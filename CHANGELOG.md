@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Hermes plugin 0.2.1: declare `everett_directory` so `hermes plugins validate --install-deps` passes against Everett 2.4.1, and register only manifest-declared tools so a newer runtime cannot fail the catalog gate. The README now states that the Everett binary (v2.4.1+) is a separate install and lists the subprocesses, files and optional background thread the plugin uses. The Hermes smoke waits out a fresh profile's first dependency sync before enabling.
+
 ## 2.4.1 — 2026-11-28
 
 ### Changed

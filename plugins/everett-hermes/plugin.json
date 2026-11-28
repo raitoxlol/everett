@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "everett-hermes",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Native Everett integration for Hermes Agent (with portable Agent Plugins v1 fallback).",
   "author": {
     "name": "Wright/raitoxlol"

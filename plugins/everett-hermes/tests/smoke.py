@@ -404,6 +404,27 @@ def _run(hermes: Path, args: list[str], env: dict[str, str], cwd: Path,
     return result
 
 
+def _enable_plugin(hermes: Path, env: dict[str, str], home: Path, *, deadline_seconds: float = 180.0) -> None:
+    """Enable the plugin, waiting out a fresh profile's first background dependency sync.
+
+    A new Hermes profile runs a background default-plugin sync (`uv lock`/`uv sync`) after its
+    first commands. While it holds the dependency lock, `plugins enable` refuses with
+    "Plugin configuration changed since this selection was read; retry." and leaves config.yaml
+    unchanged, so retrying is safe.
+    """
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        result = _run(hermes, ["plugins", "enable", "everett-hermes"], env, home, check=False)
+        if result.returncode == 0:
+            return
+        transient = "configuration changed since this selection was read" in (result.stdout + result.stderr)
+        if not transient or time.monotonic() >= deadline:
+            raise SmokeFailure(
+                f"hermes plugins enable everett-hermes exited {result.returncode}\n{result.stdout}\n{result.stderr}"
+            )
+        time.sleep(5.0)
+
+
 def _plugin_rows(hermes: Path, env: dict[str, str], home: Path) -> list[dict]:
     result = _run(hermes, ["plugins", "list", "--json", "--no-bundled"], env, home)
     try:
@@ -816,7 +837,7 @@ def main() -> int:
             print("Hermes plugin validate: local checkout passed (host-ready & safe)")
             _run(hermes, ["plugins", "install", source, "--no-enable"], env, home)
             installed = True
-            _run(hermes, ["plugins", "enable", "everett-hermes"], env, home)
+            _enable_plugin(hermes, env, home)
             rows = _plugin_rows(hermes, env, home)
             if not any(row.get("name") == "everett-hermes" and row.get("status") == "enabled"
                        for row in rows if isinstance(row, dict)):

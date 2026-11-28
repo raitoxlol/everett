@@ -1,6 +1,6 @@
 manifest_version: 2
 name: everett-hermes
-version: 0.2.0
+version: 0.2.1
 description: >-
   Native Everett integration for Hermes Agent: per-session bound MCP tools across CLI,
   TUI, Desktop, and gateway, prompt-cache-safe shared core context, automatic inbox
@@ -20,6 +20,7 @@ provides_tools:
   - everett_ls
   - everett_route
   - everett_send
+  - everett_directory
   - everett_inbox
   - everett_sent
   - everett_status
