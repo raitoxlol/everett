@@ -135,6 +135,10 @@ pub(super) enum Call {
     Directory {
         ids: Vec<String>,
         conversation: bool,
+        #[serde(default)]
+        contacts: std::collections::BTreeMap<String, crate::directory::Contact>,
+        #[serde(default)]
+        name: Option<String>,
     },
 }
 
@@ -193,6 +197,8 @@ impl Call {
             "everett_directory" => Self::Directory {
                 ids: binding.destinations.iter().cloned().collect(),
                 conversation: binding.conversation_identity,
+                contacts: binding.contacts.clone(),
+                name: args.get("name").and_then(Value::as_str).map(str::to_owned),
             },
             _ => return Err("tool is not allowed".into()),
         })
@@ -238,10 +244,9 @@ impl Call {
                     })
                     .map_err(mcp::ToolFailure::from)
             }
-            Self::Directory { ids, conversation } => Ok(Map::from_iter([(
-                "destinations".into(),
-                json!(crate::directory::resolve_all(&ids, conversation)),
-            )])),
+            Self::Directory { ids, conversation, contacts, name } => Ok(
+                crate::directory::address_book(&ids, conversation, &contacts, name.as_deref()),
+            ),
             Self::Reply { message, text }
                 if message.get("to").and_then(Value::as_str) == Some(session)
                     && message

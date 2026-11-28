@@ -11,7 +11,7 @@ pub(crate) use worker::{mcp_call as call_scoped_worker, mcp_enabled as scoped_wo
 mod ownership_shadow;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Cursor, Read},
     path::{Path, PathBuf},
@@ -67,7 +67,7 @@ const SECURITY_HEADERS: &[&str] = &[
     conversation::ADMIN_HEADER,
 ];
 const BACKEND_ERROR: &str = "backend unavailable, incompatible, or request timed out";
-const INSTRUCTIONS: &str = "This connection authorizes owner-scoped gateway access. Read the selected inbox for handoffs; reply using reply_to. Send only to authorized full IDs. everett_directory labels those IDs with their session, T3 thread or conversation names and state; call it to resolve a named existing session or T3 Code thread instead of guessing an ID. Delivery is inbox-only; no automatic routing or bot wake-up. Only when everett_start is advertised has the owner separately granted a fixed-project T3 start; it requires a private identity_handle and durable request_id, confirms dispatch only, starts a NEW run (never reaches an existing thread), and grants no additional send/read/control access. Shared core, when enabled, includes the owner's global core. To register this chat separately, call everett_identity(action=create, registration_key=<fresh private random key>, name=<chat name>, kind=chat|dot|codex). Keep identity_handle private and pass it on subsequent calls; omit session_id. A name or host conversation metadata never authenticates an inbox.";
+const INSTRUCTIONS: &str = "This connection authorizes owner-scoped gateway access. Read the selected inbox for handoffs; reply using reply_to. Send only to authorized full IDs. everett_directory is this connection's address book: it names exactly the inboxes the owner shared with it (name, harness, address, queue or queue_and_wake); call it with name=<contact> to resolve a named agent, session or T3 Code thread instead of guessing an ID, and ask the user when the match is ambiguous. Delivery is inbox-only; no automatic routing or bot wake-up. Only when everett_start is advertised has the owner separately granted a fixed-project T3 start; it requires a private identity_handle and durable request_id, confirms dispatch only, starts a NEW run (never reaches an existing thread), and grants no additional send/read/control access. Shared core, when enabled, includes the owner's global core. To register this chat separately, call everett_identity(action=create, registration_key=<fresh private random key>, name=<chat name>, kind=chat|dot|codex). Keep identity_handle private and pass it on subsequent calls; omit session_id. A name or host conversation metadata never authenticates an inbox.";
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +106,10 @@ struct Binding {
     cwd: PathBuf,
     project: String,
     destinations: BTreeSet<String>,
+    /// Optional owner-declared names for allowlisted destinations. Naming an
+    /// inbox never grants it: every key must already be in `destinations`.
+    #[serde(default)]
+    contacts: BTreeMap<String, crate::directory::Contact>,
     allow_shared_core: bool,
     #[serde(default)]
     agent_tool_permissions: Option<PathBuf>,
@@ -243,6 +247,13 @@ impl Binding {
         {
             return Err("destinations must be full valid IDs excluding this agent".into());
         }
+        if binding
+            .contacts
+            .iter()
+            .any(|(id, contact)| !binding.destinations.contains(id) || !contact.valid())
+        {
+            return Err("contacts must name allowlisted destinations with 1-100 character names".into());
+        }
         if binding.backend_command.is_empty()
             || binding.backend_command.len() > 8
             || !Path::new(&binding.backend_command[0]).is_absolute()
@@ -352,7 +363,7 @@ impl Binding {
             "everett_inbox" => &["session_id", "peek", "message_id"],
             "everett_card" => &["session_id", "what", "state", "next"],
             "everett_send" => &["session_id", "text", "to", "reply_to"],
-            "everett_directory" => &[],
+            "everett_directory" => &["name"],
             _ => return Err("tool is not allowed".into()),
         };
         if serde_json::to_vec(&args)
@@ -425,6 +436,12 @@ impl Binding {
             ]);
         }
         if name == "everett_directory" {
+            if args
+                .get("name")
+                .is_some_and(|n| !n.as_str().is_some_and(crate::directory::valid_name))
+            {
+                return Err("name must be a 1-100 character contact name".into());
+            }
             args.insert("ids".into(), json!(self.destinations));
         }
         Ok(args)
@@ -445,7 +462,7 @@ impl Binding {
             ("everett_inbox", "Read only this agent's inbox. Use message_id from an MCP event to take only that message. Use peek=true to leave it pending.", json!({"session_id":own,"peek":{"type":"boolean"},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact message ID in this inbox."}}), vec![]),
             ("everett_card", "Update only this agent's session card.", json!({"session_id":own,"what":short,"state":short,"next":short}), vec!["what","state","next"]),
             ("everett_send", "Queue an inbox-only message to an authorized existing session, T3 Code thread or conversation inbox, or reply to an owned message. No automatic bot wake-up.", json!({"session_id":own,"text":{"type":"string","minLength":1,"maxLength":16000},"to":{"type":"string","minLength":1,"maxLength":128,"description":"Exact authorized ID from everett_directory or everett_whoami.authorized_destinations; names and titles are rejected. The gateway checks the owner allowlist on every send."},"reply_to":{"type":"string","minLength":1,"maxLength":128}}), vec!["text"]),
-            ("everett_directory", "List the destinations this connection may reach through everett_send, with each authorized ID's kind (session, T3 Code thread, registered conversation, or inbox), project, title, host, availability and permitted actions. Use it to resolve a named existing session or T3 Code thread to the exact ID instead of guessing. Only owner-authorized IDs appear.", json!({}), vec![]),
+            ("everett_directory", "Address book of the inboxes the owner shared with this connection, and nothing else. Each entry has a human name, harness, kind (session, T3 Code thread, registered conversation, or inbox), canonical address (the exact `to` for everett_send), availability, and action: queue (inbox only) or queue_and_wake (the owner set up a recipient-side wake). Pass name to look one up: match is unique, ambiguous (ask the user which address), or none (ask the owner to share it). Never guess an address.", json!({"name":{"type":"string","minLength":1,"maxLength":100,"description":"Contact name to look up, e.g. \"Max\". Exact, case-insensitive; no fuzzy matching."}}), vec![]),
         ];
         specs.into_iter().filter(|(name, ..)| {
                 if self.conversation_identity {
@@ -1484,6 +1501,7 @@ mod tests {
             home: home.into(),
             project: "everett".into(),
             destinations: BTreeSet::from(["agent-two".into()]),
+            contacts: BTreeMap::new(),
             allow_shared_core: true,
             agent_tool_permissions: None,
             backend_command: vec!["/bin/false".into()],
@@ -1547,6 +1565,49 @@ mod tests {
         assert!(b
             .authorize("everett_directory", args(json!({"ids":["other"]})))
             .is_err());
+        let named = b
+            .authorize("everett_directory", args(json!({"name":"Max"})))
+            .unwrap();
+        assert_eq!(named["name"], "Max");
+        assert_eq!(named["ids"], json!(["agent-two"]));
+        for bad in [json!(""), json!(7), json!("a\nb"), json!("x".repeat(101))] {
+            assert!(b
+                .authorize("everett_directory", args(json!({"name": bad})))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn contacts_only_name_allowlisted_destinations() {
+        let home = tempfile::tempdir().unwrap();
+        let mut b = binding(home.path());
+        b.contacts = BTreeMap::from([(
+            "agent-two".to_string(),
+            crate::directory::Contact { name: "Max".into(), wakes: true },
+        )]);
+        let call = worker::Call::authorized(&b, "everett_directory", &args(json!({"name":"max"}))).unwrap();
+        let wire = serde_json::to_value(&call).unwrap();
+        assert_eq!(wire["Directory"]["contacts"]["agent-two"]["name"], "Max");
+        assert_eq!(wire["Directory"]["name"], "max");
+        let legacy: worker::Call = serde_json::from_value(json!({"Directory":{"ids":["agent-two"],"conversation":false}})).unwrap();
+        assert!(matches!(legacy, worker::Call::Directory { name: None, .. }));
+
+        let config = |contacts: Value| {
+            json!({"agent_id":"dot-one","harness":"openai-dot","cwd":home.path(),"project":"everett",
+                   "destinations":["agent-two"],"allow_shared_core":false,"contacts":contacts})
+        };
+        let load = |value: Value| {
+            let path = home.path().join("gateway.json");
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            Binding::load(&path).map(|b| b.contacts)
+        };
+        let ok = load(config(json!({"agent-two":{"name":"Max","wakes":true}}))).unwrap();
+        assert!(ok["agent-two"].wakes);
+        // Naming an inbox never grants it, and contacts carry no other fields.
+        let unshared = load(config(json!({"agent-three":{"name":"Max"}}))).unwrap_err();
+        assert!(unshared.contains("contacts must name allowlisted destinations"), "{unshared}");
+        assert!(load(config(json!({"agent-two":{"name":" "}}))).is_err());
+        assert!(load(config(json!({"agent-two":{"name":"Max","grant":true}}))).is_err());
     }
 
     #[test]

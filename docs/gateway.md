@@ -54,6 +54,28 @@ The fixed project slug is lowercase, begins with a letter or digit,
 and contains only letters, digits, `_`, or `-`, up to 64 characters.
 Destinations are exact, complete IDs, not titles, folder names, or prefixes.
 
+### Address book: name the inboxes you share
+
+`destinations` is the grant. Optional `contacts` give those inboxes human names
+so a client can find "Max" without being handed an ID:
+
+```json
+{
+  "destinations": ["hermes-max-inbox", "ext-grok-wright"],
+  "contacts": {
+    "hermes-max-inbox": {"name": "Max", "wakes": true},
+    "ext-grok-wright": {"name": "Grok"}
+  }
+}
+```
+
+Every `contacts` key must already be in `destinations`; the gateway refuses to
+start otherwise, so naming an inbox never shares it. `name` is 1-100 characters.
+Set `wakes: true` only when you have set up a recipient-side wake for that inbox
+(for example a Hermes webhook bridge or `live_wake`); the gateway itself only
+queues. Without a contact, a Hermes session is named by its profile when it has
+a non-default one, otherwise by its title or card.
+
 `allow_shared_core: true` explicitly permits the **owner-wide global core plus
 the named project core**. This is not project-only memory isolation. Setting it
 to false removes the core tool entirely; this pass does not implement a
@@ -184,12 +206,23 @@ discoverable to local agents.
 - `everett_card`: writes only this binding's card.
 - `everett_send`: explicit destination or authorized `reply_to`, inbox-only,
   nonblocking, never spawn or headless resume. Idle recipients must check inboxes.
-- `everett_directory`: labels every authorized destination ID with its kind
-  (session, T3 Code thread, registered conversation, or bare inbox), project,
-  title, host, availability, and permitted actions. Only the binding's
-  allowlisted IDs appear; an agent-supplied `ids` argument is rejected, so the
-  owner's full session list is never exposed. Use it to resolve a named
-  existing session or T3 Code thread to the exact `to` ID instead of guessing.
+- `everett_directory`: the connection's address book. Every authorized
+  destination appears with its `name` (and `name_source`: `owner`,
+  `hermes_profile` or `label`), `harness`, kind (session, T3 Code thread,
+  registered conversation, or bare inbox), canonical `address` (the exact `to`
+  for `everett_send`), project, host, availability, and `action`: `queue`, or
+  `queue_and_wake` when the owner declared a recipient-side wake. Only the
+  binding's allowlisted IDs appear; an agent-supplied `ids` argument is
+  rejected, so the owner's full session list is never exposed. Pass
+  `name` to look one up: `match` is `unique`, `ambiguous` (several shared
+  inboxes share the name; all are returned with `duplicate_name: true` and none
+  is picked), or `none` (with a `next_step` telling the user to ask the owner to
+  share it, without revealing anything else). Matching is exact and
+  case-insensitive. Sends still take the exact address, never a name. The lookup
+  runs on the gateway host over local files. It is pull-only: nothing polls
+  while idle, and a lookup costs only the per-request OAuth introspection that
+  every gateway call already makes (one HostedAuth request, a few indexed row
+  reads) when the binding uses hosted OAuth.
 
 `everett_whoami.authorized_destinations` lists the binding's current exact owner
 allowlist; `capabilities.destination_directory` reports whether
@@ -591,10 +624,14 @@ The owner supplies a separate, high-entropy
 `EVERETT_GATEWAY_IDENTITY_ADMIN_TOKEN` in the gateway environment. The existing
 [permission CLI](#owner-agent-access-over-https) manages the optional private
 `agent_tool_permissions` file for a bearer binding. Use a separate file per
-binding. Its permissions narrow the four conversation tools in discovery and
+binding. Its permissions narrow the five conversation tools in discovery and
 execution. Even `"all"` allows only `everett_whoami`, `everett_inbox`,
-`everett_card`, and `everett_send`. An OAuth conversation binding exposes
-these four tools. Owners can grant session inspection, global memory, control,
+`everett_card`, `everett_send`, and `everett_directory`. An OAuth conversation
+binding exposes these five tools. A tool-list grant written before 2.4.1 omits
+`everett_directory`, which keeps the address book hidden after an upgrade; add
+it with `everett gateway-permissions --file <path> --allow
+everett_whoami,everett_inbox,everett_card,everett_send,everett_directory` and
+refresh the client's tool list. Owners can grant session inspection, global memory, control,
 and relay administration through a separate fixed owner binding and credential.
 Those privileges can reach other sessions. Keep them outside the conversation client.
 

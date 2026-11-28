@@ -1702,6 +1702,7 @@ const CASES: &[Case] = &[
     ("conversation_identity_oauth", conversation_identity::oauth),
     ("directory_labels_and_thread_send", directory::labels_and_thread_send),
     ("conversation_directory_resolves_thread_and_inbox", conversation_identity::directory),
+    ("conversation_address_book_resolves_shared_names_only", conversation_identity::address_book),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
