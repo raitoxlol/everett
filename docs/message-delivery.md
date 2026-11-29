@@ -19,8 +19,8 @@ Hermes session. Automated runs are not profile candidates, even when shown by
 
 If multiple eligible sessions share a profile, the send is rejected. If an
 existing address selector matches first, it takes precedence over the profile
-name; use the full ID to choose a different session. MCP sends still require a
-full ID.
+name; use the full ID to choose a different session. For MCP sends, use the
+full ID rather than this CLI-only profile shortcut.
 
 ## Default local sends
 
