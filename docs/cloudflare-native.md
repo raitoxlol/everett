@@ -53,7 +53,10 @@ file, relay keys or an existing device identity to another computer.
    stops and the other computer remains signed in. Local logout alone does not revoke
    server authorization. SSH peer pairing remains an optional advanced transport.
 
-The relay only imports into an existing exact session. It stores ciphertext in transit,
+For a new same-owner message, the receiving profile must discover the exact
+harness and session ID, or admit the exact Claude session and sender through an
+enabled [receiver policy](#optional-receiver-side-claude-wake). Otherwise the
+message stays queued until expiry. The relay stores ciphertext in transit,
 with visible routing metadata. Fingerprint checks, signed observations, idempotency,
 private durable staging and the three-hop bound are shared with the existing relay.
 Cloudflare keys, pins and retry records live under `.everett/relay-cloudflare` beneath
