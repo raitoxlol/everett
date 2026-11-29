@@ -26,4 +26,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Fetch pinned mixed-version baseline
+        run: git fetch --no-tags --depth=1 origin 8b7545d6cb4e0d34146579fa0857cc06a4d9b49d
+      - name: Test mixed-version recovery
+        run: npm run test:mixed-version
       - run: npm run build:public
