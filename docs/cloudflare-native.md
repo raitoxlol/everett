@@ -62,6 +62,12 @@ device messaging; cross-owner delivery is supported only through private, explic
 inboxes. See [cross-account addressed inboxes](agent-relay.md#cross-account-addressed-inboxes).
 SSH pairing remains independent.
 
+An [owner-bound MCP gateway](gateway.md#inboxes-on-your-other-devices) can use
+this relay to queue to explicitly shared inboxes on the same account. Unlike the
+CLI example above, a gateway binding must use an exact
+`id:DEVICE_ID/HARNESS/SESSION_ID` address, not a device name. The physical
+public-relay checks above do not verify this gateway path.
+
 ## Optional receiver-side Claude wake
 
 Wake is off by default. To allow a narrowly scoped Mac-to-NUC wake, create

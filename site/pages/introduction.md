@@ -50,6 +50,17 @@ A supported integration does not mean every agent can be woken. See
  T3 Code statev2.sqlite    ─┘   peers  SSH · Cloudflare relay  hooks inject messages + core
 ```
 
+A cloud agent can also reach an explicitly shared inbox on another device
+signed in to the same account:
+
+```text
+ cloud agent → MCP gateway (exact inbox allowlist) → encrypted device relay → recipient inbox
+ gateway inbox ← encrypted device relay ← correlated reply from the recipient
+```
+
+The [gateway queues the send](/gateway/#inboxes-on-your-other-devices); the
+recipient must read the message and reply.
+
 Everything Everett writes lives under `~/.everett/` (or `EVERETT_HOME`), except the shared
 `memory.db` that every learned fact is also saved to (see [Shared core](/shared-core/)) and the
 `everett_tasks` board at `<project>/.everett/tasks.json`. Harness stores are

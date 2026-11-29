@@ -92,16 +92,30 @@ Everett account, written `id:DEVICE_ID/HARNESS/SESSION_ID`:
 
 Use the device ID that `everett relay whoami` prints on the receiving device
 (`deviceId`). Device names are refused because a rename could point the grant
-at a different device. Sends to these addresses go through Everett's encrypted
-device relay, the same path as `everett send --mode inbox` to that address, so
-the gateway host needs a current `everett login`. The receiving device needs
-`everett relay` running to import the message. It reaches the session as
-untrusted agent data from `DEVICE/HARNESS/AGENT_ID`. A reply from that session
-returns to this connection's inbox once the gateway host also runs
-`everett relay`. Replies from the connection to a relayed message are refused;
-send to the device address again instead. Remote sessions have no local card,
-so the directory names them only through `contacts`. Each send costs relay
-requests; looking them up in the directory costs nothing extra.
+at a different device. An inbox that is not in `destinations` is refused before
+any relay call.
+
+Use the built-in worker or a separately installed Everett backend that supports
+scoped device sends. Legacy or custom backends do not support this send path,
+even if the gateway lists a `device_inbox` in the directory. Those backends
+receive only local IDs for directory lookups.
+
+Sign in and register both devices on the
+[same Cloudflare relay account](cloudflare-native.md#approve-and-connect-each-computer).
+Sends use the encrypted device relay, not SSH. Run `everett relay` on the
+receiving device to import messages, and on the gateway host to import replies.
+A successful send queues the message; it doesn't prove pickup. The message
+arrives as untrusted agent data from `DEVICE/HARNESS/AGENT_ID`. The gateway
+doesn't wake the recipient, and the native Claude receiver wake policy does not
+wake for untrusted messages. A contact's `queue_and_wake` action describes
+owner-declared recipient setup, not a wake receipt.
+
+A correlated reply from the recipient is readable through `everett_inbox`.
+The gateway cannot use `reply_to` on a relayed message; send to the exact
+device address again instead. The directory does not read remote cards or
+profiles. Set a name in `contacts`; otherwise it uses a generic harness and
+device label. Directory lookups make no relay requests or check whether the
+recipient is online. Each send uses the relay.
 
 `allow_shared_core: true` explicitly permits the **owner-wide global core plus
 the named project core**. This is not project-only memory isolation. Setting it
@@ -236,7 +250,7 @@ discoverable to local agents.
 - `everett_directory`: the connection's address book. Entries have a canonical
   `address` (the exact `to` for `everett_send`), `kind` (`device_inbox` for an
   inbox on another of the owner's devices), `state` (such as
-  `running`, `idle`, or `inactive`), and metadata such as `name`,
+  `running`, `idle`, `inactive`, or `remote`), and metadata such as `name`,
   `name_source` (`owner`, `hermes_profile`, or `label`) and
   `harness` when known. Sendable entries have an `action`: `queue`, or
   `queue_and_wake` when the owner declared a recipient-side wake. Only the
@@ -276,8 +290,8 @@ events, and subscriptions are not exposed. No cloud-boundary text is routed to
 Jev. Replies require one unique message addressed to this binding in its own
 durable inbox, with the original sender in the destination allowlist.
 
-**Direct sends require an enforced exact-ID backend capability.** Older Rust
-`everett_send(to=...)` can fall back to prefix/title matching when an exact ID
+**Direct local sends through a plain MCP backend require enforced exact IDs.**
+Older Rust `everett_send(to=...)` can fall back to prefix/title matching when an exact ID
 disappears. To permit direct sends, the backend must advertise
 `capabilities.experimental.everettExactDestinationIds: {"enforced": true}` on initialize and
 actually enforce exact-ID-only delivery for gateway processes. The gateway sets
@@ -285,10 +299,10 @@ actually enforce exact-ID-only delivery for gateway processes. The gateway sets
 cannot eliminate that disappearance race. Owned-message replies, memory, inbox,
 identity, and cards do not require this capability.
 
-Backend responses must follow MCP's schema. The SDK rejects malformed initialize
-responses, including non-object experimental capability values, before any tool
-call. Missing or false exact-ID enforcement in a valid capability object blocks
-direct sends but still permits owned replies.
+Plain MCP backend responses must follow MCP's schema. The SDK rejects
+malformed initialize responses, including non-object experimental capability
+values, before any tool call. Missing or false exact-ID enforcement in a valid
+capability object blocks direct local sends but still permits owned replies.
 
 ## Optional owner-authorized native start
 
@@ -777,6 +791,11 @@ cargo test --locked --manifest-path everett-rs/Cargo.toml --test gateway_native
 
 Tests do not
 prove actual dot/Grok plan availability, TLS deployment, or runtime approval flow.
+
+The `same_owner_relay` integration suite uses two fixture device profiles and
+a fixture relay to check allowlisted lookup, encrypted delivery to the intended
+inbox, and a correlated reply readable by the gateway. These tests did not verify
+a live Mac-to-NUC send or a hosted rollout of gateway device messaging.
 
 ### Local Cloudflare gateway acceptance
 
