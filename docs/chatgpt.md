@@ -106,13 +106,28 @@ Tunnel alone does not meet the public submission requirements in the official
 ## Messaging, session starts, and conversation identity
 
 The hosted gateway accepts `everett_send` only to owner-configured exact IDs or
-an authorized `reply_to`. `everett_directory` labels those authorized IDs with
-their session, T3 Code thread, or conversation names and state, so a named
-existing thread resolves to its exact ID instead of a guess; a T3 thread ID
-delivers to the thread's provider session inbox. It forces inbox-only delivery with `spawn=false` and
-`wait=0`. A queued message does not start a T3 turn. The recipient must read its
-inbox and send a correlated reply. The default gateway cannot start sessions, wake T3,
-list arbitrary sessions, or read their transcripts. See [gateway permissions](gateway.md#allowed-tools-and-delivery).
+an authorized `reply_to`. Before using name lookup, check that the deployed
+gateway supports it and the client's `everett_directory` tool advertises
+`name`. If it does not, ask the Everett owner to check the running build and
+tool grant. Ask the owner or admin who manages the existing ChatGPT app to
+[refresh its tool list](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+from workspace app settings. A Dot cannot refresh the app from its conversation.
+Reconnecting alone cannot deploy the feature or share an inbox.
+
+Call `everett_directory(name="Max")` to search only the inboxes shared with this
+connection. For a unique match, use the returned `address` as `to` only if its
+`actions` includes `send` and the connection is granted `everett_send`.
+Directory lookup does not grant that tool. If the match is ambiguous, ask which
+inbox the user means; if there is no match, ask the owner to share it.
+Do not guess an ID.
+See [gateway address book setup](gateway.md#address-book-name-the-inboxes-you-share).
+
+A T3 thread address delivers to the thread's provider session inbox. The
+gateway forces inbox-only delivery with `spawn=false` and `wait=0`. It does not
+start a T3 turn, even if the directory reports an owner-declared recipient-side
+wake. The recipient must read its inbox and send a correlated reply. The
+default gateway cannot start sessions, wake T3, list arbitrary sessions, or
+read their transcripts. See [gateway permissions](gateway.md#allowed-tools-and-delivery).
 
 Source also includes an opt-in [owner-authorized T3 start](gateway.md#optional-owner-authorized-native-start).
 It requires a fixed local policy and exact verified OAuth account/client; it is
