@@ -174,6 +174,18 @@ fn hermes_home(home: &Path) -> std::path::PathBuf {
     db
 }
 
+fn hermes_profile_home(home: &Path, rows: &[SessionRow<'_>]) {
+    hermes_profile_home_at(home, "max", rows);
+}
+
+fn hermes_profile_home_at(home: &Path, profile_dir: &str, rows: &[SessionRow<'_>]) {
+    make_db(
+        &home.join(format!(".hermes/profiles/{profile_dir}/state.db")),
+        rows,
+        &[],
+    );
+}
+
 fn by_id(sessions: Vec<Session>) -> HashMap<String, Session> {
     sessions.into_iter().map(|s| (s.id.clone(), s)).collect()
 }
@@ -208,6 +220,246 @@ fn hermes_resume_commands_and_chat_sessions_refused() {
     let mut s = Session::new("hermes", "h", "", &db.to_string_lossy(), "", now() - 3600.0);
     s.source = "cli".into();
     assert!(!is_busy(&s, "", now()), "busy follows session activity, not the shared db mtime");
+}
+
+#[test]
+fn hermes_profile_is_visible_in_human_listing() {
+    let fx = fixture();
+    let at = now();
+    hermes_profile_home(
+        &fx.home(),
+        &[(
+            "h-max-profile-1",
+            "cli",
+            at - 3600.0,
+            "/work/service",
+            "Rebuild scheduler",
+            None,
+            None,
+            0,
+            at - 1800.0,
+        )],
+    );
+
+    let out = fx.run(&["ls", "--hours", "72", "--harness", "hermes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = fx.stdout(&out);
+    assert!(stdout.contains("hermes (max)"), "{stdout}");
+    assert!(stdout.contains("Rebuild scheduler"), "{stdout}");
+}
+
+#[test]
+fn hermes_profile_name_selects_unique_session_and_preserves_existing_addresses() {
+    let fx = fixture();
+    let at = now();
+    let id = "h-max-profile-1";
+    hermes_profile_home(
+        &fx.home(),
+        &[(
+            id,
+            "cli",
+            at - 3600.0,
+            "/work/service",
+            "Rebuild scheduler",
+            None,
+            None,
+            0,
+            at - 1800.0,
+        )],
+    );
+
+    let mut local_session = Session::new("hermes", id, "/work/service", "", "", at);
+    local_session.profile = "max".into();
+    local_session.source = "cli".into();
+    assert!(registry::find("Max", &[local_session.clone()]).is_err());
+    assert_eq!(
+        registry::find_cli_target("Max", &[local_session])
+            .unwrap()
+            .id,
+        id
+    );
+    let mut external_session = Session::new("hermes", "external-max", "", "", "", at);
+    external_session.profile = "max".into();
+    external_session.source = "external".into();
+    assert!(registry::find_cli_target("Max", &[external_session]).is_err());
+
+    let profile = fx.run(&[
+        "send",
+        "Synthetic dry-run only",
+        "--to",
+        "Max",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        profile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&profile.stderr)
+    );
+    let result: Value = serde_json::from_slice(&profile.stdout).unwrap();
+    assert_eq!(result["session"]["id"], id);
+    assert_eq!(result["session"]["profile"], "max");
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["delivered"], false);
+
+    for target in [id, "Rebuild scheduler"] {
+        let out = fx.run(&[
+            "send",
+            "Synthetic dry-run only",
+            "--to",
+            target,
+            "--dry-run",
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "target {target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["session"]["id"], id, "target {target}");
+        assert_eq!(result["dry_run"], true, "target {target}");
+    }
+}
+
+#[test]
+fn hermes_profile_resolution_preserves_exact_id_and_title_precedence() {
+    let at = now();
+    let mut profile = Session::new("hermes", "h-profile-max", "/work/profile", "", "", at);
+    profile.profile = "max".into();
+    profile.source = "cli".into();
+
+    let exact_id = Session::new("claude", "Max", "/work/id", "", "", at);
+    assert_eq!(
+        registry::find_cli_target("Max", &[profile.clone(), exact_id])
+            .unwrap()
+            .id,
+        "Max"
+    );
+
+    let mut exact_title = Session::new("claude", "title-session", "/work/title", "", "", at);
+    exact_title.title = "Max".into();
+    assert_eq!(
+        registry::find_cli_target("Max", &[profile, exact_title])
+            .unwrap()
+            .id,
+        "title-session"
+    );
+}
+
+#[test]
+fn hermes_profile_name_rejects_case_insensitive_duplicates_across_entries() {
+    let fx = fixture();
+    let at = now();
+    hermes_profile_home_at(
+        &fx.home(),
+        "profile-one",
+        &[(
+            "h-max-profile-1",
+            "cli",
+            at - 3600.0,
+            "/work/one",
+            "First task",
+            Some("Max"),
+            None,
+            0,
+            at - 1800.0,
+        )],
+    );
+    hermes_profile_home_at(
+        &fx.home(),
+        "profile-two",
+        &[(
+            "h-max-profile-2",
+            "cli",
+            at - 3600.0,
+            "/work/two",
+            "Second task",
+            Some("max"),
+            None,
+            0,
+            at - 1800.0,
+        )],
+    );
+
+    let out = fx.run(&[
+        "send",
+        "Synthetic dry-run only",
+        "--to",
+        "mAx",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("\"mAx\" matches 2 sessions"), "{stderr}");
+    assert!(
+        stderr.contains("h-max-profile-1") && stderr.contains("h-max-profile-2"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn hermes_profile_name_rejects_duplicate_sessions() {
+    let fx = fixture();
+    let at = now();
+    hermes_profile_home(
+        &fx.home(),
+        &[
+            (
+                "h-max-profile-1",
+                "cli",
+                at - 3600.0,
+                "/work/one",
+                "First task",
+                None,
+                None,
+                0,
+                at - 1800.0,
+            ),
+            (
+                "h-max-profile-2",
+                "cli",
+                at - 3600.0,
+                "/work/two",
+                "Second task",
+                None,
+                None,
+                0,
+                at - 1800.0,
+            ),
+        ],
+    );
+
+    let out = fx.run(&[
+        "send",
+        "Synthetic dry-run only",
+        "--to",
+        "Max",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("\"Max\" matches 2 sessions"), "{stderr}");
+    assert!(
+        stderr.contains("h-max-profile-1") && stderr.contains("h-max-profile-2"),
+        "{stderr}"
+    );
 }
 
 #[test]

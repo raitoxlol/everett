@@ -133,8 +133,24 @@ pub fn cmd_ls(args: &Args) -> i32 {
         return 0;
     }
     let wide = sessions.iter().map(|s| project_label(&s.cwd).chars().count()).max().unwrap_or(0).min(20);
-    let harness_wide = sessions.iter().map(|s| s.harness.chars().count()).max().unwrap_or(0).max(6);
-    for s in &sessions {
+    let harness_labels: Vec<String> = sessions
+        .iter()
+        .map(|s| {
+            let profile = s.profile.trim();
+            if s.harness == "hermes" && !profile.is_empty() {
+                format!("{} ({})", s.harness, profile)
+            } else {
+                s.harness.clone()
+            }
+        })
+        .collect();
+    let harness_wide = harness_labels
+        .iter()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    for (s, harness_label) in sessions.iter().zip(&harness_labels) {
         let dot = if s.running { "●" } else { "○" };
         let mut project = project_label(&s.cwd);
         if project.chars().count() > wide {
@@ -157,7 +173,13 @@ pub fn cmd_ls(args: &Args) -> i32 {
         }
         let line = format!(
             "{} {:<hw$} {:>4}  {:<width$}  {}",
-            dot, s.harness, ago(s.last_active), project, work, hw = harness_wide, width = wide
+            dot,
+            harness_label,
+            ago(s.last_active),
+            project,
+            work,
+            hw = harness_wide,
+            width = wide
         );
         let line: String = line.chars().take(width()).collect();
         println!("{}", line);
@@ -544,7 +566,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             return 2;
         }
         let sessions = crate::registry::scan(args.hours, true, None, "");
-        session = match crate::registry::find(to, &sessions) {
+        session = match crate::registry::find_cli_target(to, &sessions) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("everett: {}", e.message);
