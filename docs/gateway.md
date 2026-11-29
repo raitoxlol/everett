@@ -207,8 +207,9 @@ discoverable to local agents.
 - `everett_send`: explicit destination or authorized `reply_to`, inbox-only,
   nonblocking, never spawn or headless resume. Idle recipients must check inboxes.
 - `everett_directory`: the connection's address book. Entries have a canonical
-  `address` (the exact `to` for `everett_send`), kind, availability, and metadata
-  such as `name`, `name_source` (`owner`, `hermes_profile`, or `label`) and
+  `address` (the exact `to` for `everett_send`), `kind`, `state` (such as
+  `running`, `idle`, or `inactive`), and metadata such as `name`,
+  `name_source` (`owner`, `hermes_profile`, or `label`) and
   `harness` when known. Sendable entries have an `action`: `queue`, or
   `queue_and_wake` when the owner declared a recipient-side wake. Only the
   binding's allowlisted IDs appear; an agent-supplied `ids` argument is
@@ -217,9 +218,11 @@ discoverable to local agents.
   inboxes share the name; all are returned with `duplicate_name: true` and none
   is picked), or `none` (with a `next_step` telling the user to ask the owner to
   share it, without revealing anything else). Matching is exact and
-  case-insensitive. Even a `unique` match may be unavailable: send only if
-  `actions` includes `send`, and use the exact address, never the name. The lookup
-  runs on the gateway host over local files. It is pull-only: nothing polls
+  case-insensitive. Even a `unique` match may not accept sends: check that
+  `actions` includes `send` and use the exact address, never the name. This
+  describes the destination; the connection's tool permissions must also allow
+  `everett_send`. The lookup runs on the gateway host over local files.
+  It is pull-only: nothing polls
   while idle, and a lookup costs only the per-request OAuth introspection that
   every gateway call already makes (one HostedAuth request, a few indexed row
   reads) when the binding uses hosted OAuth.

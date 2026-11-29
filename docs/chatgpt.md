@@ -113,9 +113,11 @@ then refresh the client's tool list. Reconnecting alone cannot deploy the featur
 or share an inbox.
 
 Call `everett_directory(name="Max")` to search only the inboxes shared with this
-connection. Use the returned `address` as `to` only if the match is unique and
-its `actions` includes `send`. If the match is ambiguous, ask which inbox the
-user means; if there is no match, ask the owner to share it. Do not guess an ID.
+connection. For a unique match, use the returned `address` as `to` only if its
+`actions` includes `send` and the connection is granted `everett_send`.
+Directory lookup does not grant that tool. If the match is ambiguous, ask which
+inbox the user means; if there is no match, ask the owner to share it.
+Do not guess an ID.
 See [gateway address book setup](gateway.md#address-book-name-the-inboxes-you-share).
 
 A T3 thread address delivers to the thread's provider session inbox. The

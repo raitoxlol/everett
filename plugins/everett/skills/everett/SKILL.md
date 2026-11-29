@@ -26,10 +26,12 @@ For a handoff to an inbox the user names, call `everett_directory(name="Max")`
 with that name. It searches only this connection's authorized destinations. For
 an `ambiguous` match, ask which inbox the user means; for `none`, ask the owner
 to share it. Never guess an ID or pick the closest label or project. For a
-`unique` match, send to its exact `address` only if `actions` includes `send`;
-otherwise report the entry's `note`. If the tool or its `name` argument is
-missing, report that name lookup is unavailable on this connection. Ask the
-owner to check the deployed build and grant before refreshing the app's tools.
+`unique` match, use its exact `address` only if `actions` includes `send` and the
+connection is separately granted `everett_send`. If the entry lacks `send`,
+report its `note`; if the connection lacks the tool, report the missing grant.
+If the directory tool or its `name` argument is missing, report that name lookup
+is unavailable on this connection. Ask the owner to check the deployed build
+and grant before refreshing the app's tools.
 
 A T3 thread address resolves to its provider session inbox (`resolved_to`).
 The gateway queues only; `queue_and_wake` describes an owner-configured
