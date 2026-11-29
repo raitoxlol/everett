@@ -68,6 +68,9 @@ impl Server {
             while !state.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // BSD sockets inherit the listener's O_NONBLOCK; a late body
+                        // would otherwise fail read_exact with WouldBlock on macOS.
+                        stream.set_nonblocking(false).unwrap();
                         let state = state.clone();
                         workers.push(thread::spawn(move || serve(stream, state, push)));
                     }
