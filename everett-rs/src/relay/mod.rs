@@ -1019,7 +1019,9 @@ pub fn send_address_as(
             "cross-org address sends must be new root requests (hop 1); answer remote senders with everett reply",
         ));
     }
-    let external_context = context.as_ref().is_some_and(inbox::external);
+    // An external client (a Dot or bot behind a gateway) is untrusted wherever it lands.
+    let external_context = context.as_ref().is_some_and(inbox::external)
+        || crate::adapters::external::is_external(&from_harness);
     let generated = uuid::Uuid::new_v4().to_string();
     let key = key.unwrap_or(&generated).to_string();
     let attempt_key = key.clone();
@@ -1480,7 +1482,9 @@ pub fn send_as(
             .collect(),
         reply_to: String::new(),
         hops,
-        external_untrusted: context.as_ref().is_some_and(inbox::external),
+        // An external client (a Dot or bot behind a gateway) is untrusted wherever it lands.
+        external_untrusted: context.as_ref().is_some_and(inbox::external)
+            || crate::adapters::external::is_external(who["from_harness"].as_str().unwrap_or("")),
     };
     let (path, outgoing) = prepare(name, key, &payload, &keys, parent)?;
     if outgoing.envelope.expires_at <= milliseconds() {
@@ -1846,7 +1850,7 @@ fn import_inner(
             } else if !crate::registry::scan(24.0 * 365.0, true, None, &harness)
                 .iter()
                 .any(|s| s.id == session && s.harness == harness)
-                && !receiver_policy_allows(envelope, keys, &session, &harness, external_untrusted)
+                && !receiver_policy_allows(envelope, keys, &session, &harness)
             {
                 return Err(bad(
                     "recipient session not found; row remains queued until TTL",
@@ -1941,15 +1945,17 @@ fn import_inner(
     Ok(())
 }
 
+/// Admits a same-owner message for an exact Claude session the owner's receiver
+/// policy names, even when the session's transcript is not discoverable here.
+/// Trust only gates wake: untrusted messages are admitted (marked untrusted), and
+/// `record_receiver_import` refuses to schedule a wake for them.
 fn receiver_policy_allows(
     envelope: &Envelope,
     keys: &Keys,
     session_id: &str,
     harness: &str,
-    external_untrusted: bool,
 ) -> bool {
     if harness != "claude"
-        || external_untrusted
         || envelope.owner != keys.device.owner
         || envelope.recipient_owner != keys.device.owner
         || envelope.grant_id.is_some()
@@ -2006,7 +2012,10 @@ fn record_receiver_import(keys: &Keys, envelope: &Envelope, context: ImportedRec
                 cwd: rule.cwd.clone(),
                 expires_at: envelope.expires_at,
                 hops: context.hops,
-                external: envelope.owner != envelope.recipient_owner || context.external_untrusted,
+                // Same rule as the webhook path: older senders may not flag external clients.
+                external: envelope.owner != envelope.recipient_owner
+                    || context.external_untrusted
+                    || crate::adapters::external::is_external(context.sender_harness),
             };
             crate::receiver_wake::schedule(&receiver_root, imported, milliseconds())?;
         }

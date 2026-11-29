@@ -5,8 +5,11 @@
 ### Added
 
 - Gateway address book (#281): optional `contacts` name inboxes already in a binding's `destinations` (naming never grants). `everett_directory` now returns each shared inbox's human `name`, `harness`, canonical `address` and `action` (`queue` or owner-declared `queue_and_wake`), and takes `name` to resolve one: `unique`, `ambiguous` (duplicates returned, none picked) or `none` (unshared inboxes stay invisible). Hermes sessions are named by their profile when no contact is set.
+- Gateway device inboxes (#281): a binding's `destinations` can list an inbox on another device signed in to the same account as `id:DEVICE_ID/HARNESS/SESSION_ID`. `everett_send` delivers it through the encrypted device relay, the directory lists it as `device_inbox` (named by `contacts`), and the session's reply returns to the connection's inbox. Device names, and device inboxes that are not listed, are refused. A Dot gateway on one machine can now reach a Hermes session on another.
 
 ### Fixed
+
+- Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy. Trust gates only the wake: a Claude session named in the receiver's wake policy still receives untrusted messages in its inbox, even when its transcript is not visible to that Everett profile.
 
 - Gateway docs listed four conversation tools; there are five since 2.4.1. A tool-list grant written before 2.4.1 hides `everett_directory` until it is added.
 
