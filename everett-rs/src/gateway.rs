@@ -689,7 +689,14 @@ impl Gateway {
             let _permit = self.workers.try_acquire().map_err(|_| "gateway workers busy; retry later")?;
             return if name == "everett_start_status" { native_start::status(binding, policy, arguments).await } else { native_start::start(binding, policy, arguments).await };
         }
-        let args = binding.authorize(name, arguments)?;
+        let mut args = binding.authorize(name, arguments)?;
+        // Every backend gets the protocol-1 directory request; the gateway builds
+        // the address book (contacts, name lookup) from the labeled result.
+        let lookup = if name == "everett_directory" {
+            args.remove("name").and_then(|n| n.as_str().map(str::to_owned))
+        } else {
+            None
+        };
         let _permit = self
             .workers
             .try_acquire()
@@ -775,6 +782,14 @@ impl Gateway {
         let _ = child.kill().await;
         let _ = child.wait().await;
         let mut data = result?;
+        if name == "everett_directory" {
+            let entries = data
+                .get_mut("destinations")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .ok_or("backend must return labeled destinations")?;
+            data = Value::Object(crate::directory::book(entries, &binding.contacts, lookup.as_deref(), true));
+        }
         if name == "everett_whoami" && (data["session_id"] != binding.agent_id || data["harness"] != binding.harness) { return Err("backend identity differs from binding".into()); }
         if name == "everett_whoami" {
             let account_verified = agent.and_then(|a| a.account.as_ref()).is_some();
@@ -1596,12 +1611,13 @@ mod tests {
             "agent-two".to_string(),
             crate::directory::Contact { name: "Max".into(), wakes: true },
         )]);
+        // Older scoped workers deny unknown fields: the wire request keeps the
+        // protocol-1 shape even with contacts and a name lookup configured.
         let call = worker::Call::authorized(&b, "everett_directory", &args(json!({"name":"max"}))).unwrap();
-        let wire = serde_json::to_value(&call).unwrap();
-        assert_eq!(wire["Directory"]["contacts"]["agent-two"]["name"], "Max");
-        assert_eq!(wire["Directory"]["name"], "max");
-        let legacy: worker::Call = serde_json::from_value(json!({"Directory":{"ids":["agent-two"],"conversation":false}})).unwrap();
-        assert!(matches!(legacy, worker::Call::Directory { name: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&call).unwrap(),
+            json!({"Directory":{"ids":["agent-two"],"conversation":false}})
+        );
 
         let config = |contacts: Value| {
             json!({"agent_id":"dot-one","harness":"openai-dot","cwd":home.path(),"project":"everett",

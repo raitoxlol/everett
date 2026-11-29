@@ -82,6 +82,10 @@ fn backend(args: &[String]) {
                         };
                         json!({"delivered": true, "mode": "inbox", "message_id": "synthetic-reply", "to": to})
                     }
+                    // A pre-address-book backend: labels only, no names or actions beyond `send`.
+                    "everett_directory" => json!({"destinations": a["ids"].as_array().unwrap().iter()
+                        .map(|id| json!({"id": id, "host": "local", "kind": "session", "actions": ["send"], "label": format!("Session {}", id.as_str().unwrap())}))
+                        .collect::<Vec<_>>()}),
                     _ => json!({"session_id": own, "written": true}),
                 };
                 let mut result = json!({"content": [{"type": "text", "text": data.to_string()}], "structuredContent": data, "isError": false});
@@ -1122,6 +1126,34 @@ fn policy_rejects_foreign_identity_project_and_unsafe_arguments() {
     assert!(c.records().is_empty());
 }
 
+/// A separately installed older backend still receives the protocol-1
+/// directory request; the gateway applies contacts and name lookup itself.
+fn legacy_backend_directory_keeps_the_old_request_shape() {
+    let c = ctx();
+    let mut peer = c.peer(&with(fixture(&[]), json!({
+        "destinations": ["agent-two", "agent-three"],
+        "contacts": {"agent-two": {"name": "Max", "wakes": true}}
+    })));
+    let found = success(&peer.call("everett_directory", json!({"name": "max"})));
+    assert_eq!(found["match"], "unique", "{found}");
+    assert_eq!(found["destinations"][0]["address"], "agent-two");
+    assert_eq!(found["destinations"][0]["action"], "queue_and_wake");
+    let listed = success(&peer.call("everett_directory", json!({})));
+    let listed = listed["destinations"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let by = |id: &str| listed.iter().find(|e| e["address"] == id).unwrap().clone();
+    assert_eq!(by("agent-three")["name"], "Session agent-three");
+    assert_eq!(by("agent-three")["action"], "queue");
+    assert_eq!(by("agent-two")["name"], "Max");
+    let records = c.records();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!(record["name"], "everett_directory");
+        assert!(record["arguments"].get("name").is_none(), "{record}");
+        assert_eq!(record["arguments"]["ids"], json!(["agent-three", "agent-two"]), "{record}");
+    }
+}
+
 fn conversation_metadata_cannot_replace_the_gateway_binding() {
     let c = ctx();
     let mut peer = c.peer(&fixture(&[]));
@@ -1749,6 +1781,7 @@ const CASES: &[Case] = &[
     ("directory_labels_and_thread_send", directory::labels_and_thread_send),
     ("conversation_directory_resolves_thread_and_inbox", conversation_identity::directory),
     ("conversation_address_book_resolves_shared_names_only", conversation_identity::address_book),
+    ("legacy_backend_directory_keeps_the_old_request_shape", legacy_backend_directory_keeps_the_old_request_shape),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),

@@ -1632,12 +1632,7 @@ pub(crate) fn tool_directory(
             ))
         }
     };
-    Ok(crate::directory::address_book(
-        &ids,
-        false,
-        &std::collections::BTreeMap::new(),
-        name,
-    ))
+    Ok(crate::directory::address_book(&ids, name))
 }
 
 fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Value>, ToolFailure> {

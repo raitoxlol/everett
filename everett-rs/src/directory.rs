@@ -207,29 +207,40 @@ fn display_name(entry: &Map<String, Value>, contact: Option<&Contact>) -> Option
     if let Some(contact) = contact {
         return Some((contact.name.trim().to_string(), "owner"));
     }
-    let text = |key: &str| entry.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    // Derived names obey the same bound as lookups, so every advertised name resolves.
+    let text = |key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().chars().take(100).collect::<String>())
+            .filter(|s| valid_name(s))
+    };
     if entry.get("harness").and_then(Value::as_str) == Some("hermes") {
-        if let Some(profile) = text("profile").filter(|p| *p != "default") {
-            return Some((profile.to_string(), "hermes_profile"));
+        if let Some(profile) = text("profile").filter(|p| p != "default") {
+            return Some((profile, "hermes_profile"));
         }
     }
-    text("label").map(|label| (label.trim().to_string(), "label"))
+    text("label").map(|label| (label, "label"))
 }
 
-/// An address book over exactly the allowlisted IDs: each entry gains a human
-/// `name`, its canonical `address` (the exact `to` for everett_send) and the
-/// `action` a send takes. With `query`, only entries whose name matches it
-/// exactly (case-insensitively) return; duplicates are reported, never picked.
-pub(crate) fn address_book(
-    ids: &[String],
-    conversation: bool,
+/// Local MCP address book over caller-supplied IDs. Local sends pick their own
+/// delivery mode (ping by default), so entries carry no queue/wake `action`.
+pub(crate) fn address_book(ids: &[String], query: Option<&str>) -> Map<String, Value> {
+    book(resolve_all(ids, false), &BTreeMap::new(), query, false)
+}
+
+/// An address book over exactly the given labeled entries: each gains a human
+/// `name` and its canonical `address` (the exact `to` for everett_send). For a
+/// gateway (`gateway_queue`), sendable entries also state the `action` a send
+/// takes, since gateway sends only queue. With `query`, only entries whose name
+/// matches exactly (case-insensitively) return; duplicates are reported, never
+/// picked. The gateway applies this to any backend's legacy directory result.
+pub(crate) fn book(
+    entries: Vec<Value>,
     contacts: &BTreeMap<String, Contact>,
     query: Option<&str>,
+    gateway_queue: bool,
 ) -> Map<String, Value> {
-    book(resolve_all(ids, conversation), contacts, query)
-}
-
-fn book(entries: Vec<Value>, contacts: &BTreeMap<String, Contact>, query: Option<&str>) -> Map<String, Value> {
     let mut entries: Vec<Map<String, Value>> = entries
         .into_iter()
         .filter_map(|e| match e {
@@ -251,7 +262,7 @@ fn book(entries: Vec<Value>, contacts: &BTreeMap<String, Contact>, query: Option
             .get("actions")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|v| v == "send"));
-        if sendable {
+        if sendable && gateway_queue {
             let wakes = contact.is_some_and(|c| c.wakes);
             entry.insert("action".into(), json!(if wakes { "queue_and_wake" } else { "queue" }));
         }
@@ -273,9 +284,15 @@ fn book(entries: Vec<Value>, contacts: &BTreeMap<String, Contact>, query: Option
         .into_iter()
         .filter(|e| e.get("name").and_then(Value::as_str).is_some_and(|n| normalized(n) == wanted))
         .collect();
-    let (status, next) = match matches.len() {
-        0 => ("none", "No inbox shared with this connection has that name. Do not guess an ID: ask the owner to share the inbox with this connection (add its exact ID to this binding's destinations, with a contact name)."),
-        1 => ("unique", "Send with everett_send(to=<address>)."),
+    let sendable = |e: &Map<String, Value>| {
+        e.get("actions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v == "send"))
+    };
+    let (status, next) = match matches.as_slice() {
+        [] => ("none", "No inbox shared with this connection has that name. Do not guess an ID: ask the owner to share the inbox with this connection (add its exact ID to this binding's destinations, with a contact name)."),
+        [one] if sendable(one) => ("unique", "Send with everett_send(to=<address>)."),
+        [_] => ("unique", "This inbox is shared but cannot receive from this connection right now (see its note). Do not send; tell the user and ask the owner to check it."),
         _ => ("ambiguous", "Several shared inboxes have this name. Ask the user which one they mean, then send with that entry's exact address."),
     };
     Map::from_iter([
@@ -307,6 +324,7 @@ mod tests {
             vec![entry("inbox-max", json!({"kind":"inbox","state":"inactive"}))],
             &contacts,
             Some("  max "),
+            true,
         );
         assert_eq!(out["match"], "unique");
         let hit = &out["destinations"][0];
@@ -322,6 +340,7 @@ mod tests {
             vec![entry("s1", json!({"harness":"hermes","profile":"max","label":"Fix CI"}))],
             &BTreeMap::new(),
             Some("Max"),
+            true,
         );
         assert_eq!(out["match"], "unique");
         assert_eq!(out["destinations"][0]["name_source"], "hermes_profile");
@@ -338,6 +357,7 @@ mod tests {
             ],
             &BTreeMap::new(),
             Some("max"),
+            true,
         );
         assert_eq!(out["match"], "ambiguous");
         let hits = out["destinations"].as_array().unwrap();
@@ -348,7 +368,7 @@ mod tests {
 
     #[test]
     fn unknown_name_reveals_nothing_beyond_the_allowlist() {
-        let out = book(vec![entry("a", json!({"label":"Builder"}))], &BTreeMap::new(), Some("Max"));
+        let out = book(vec![entry("a", json!({"label":"Builder"}))], &BTreeMap::new(), Some("Max"), true);
         assert_eq!(out["match"], "none");
         assert_eq!(out["destinations"], json!([]));
         assert!(!Value::Object(out).to_string().contains("\"a\""));
@@ -363,12 +383,47 @@ mod tests {
             ],
             &BTreeMap::new(),
             None,
+            true,
         );
         let all = out["destinations"].as_array().unwrap();
         assert!(all[0].get("action").is_none());
         assert_eq!(all[1]["action"], "queue");
         assert!(all.iter().all(|e| e["duplicate_name"] == true));
         assert!(out.get("match").is_none());
+    }
+
+    #[test]
+    fn every_advertised_name_is_a_valid_lookup() {
+        let long = "x".repeat(120);
+        let out = book(vec![entry("a", json!({"label": long}))], &BTreeMap::new(), None, true);
+        let name = out["destinations"][0]["name"].as_str().unwrap().to_string();
+        assert_eq!(name.chars().count(), 100);
+        assert!(valid_name(&name));
+        let found = book(vec![entry("a", json!({"label": "x".repeat(120)}))], &BTreeMap::new(), Some(&name), true);
+        assert_eq!(found["match"], "unique");
+    }
+
+    #[test]
+    fn unique_unsendable_match_is_not_told_to_send() {
+        let contacts = BTreeMap::from([("max".to_string(), contact("Max", true))]);
+        let out = book(
+            vec![entry("max", json!({"kind":"unknown","actions":[]}))],
+            &contacts,
+            Some("max"),
+            true,
+        );
+        assert_eq!(out["match"], "unique");
+        assert!(out["destinations"][0].get("action").is_none());
+        let next = out["next_step"].as_str().unwrap();
+        assert!(next.contains("Do not send"), "{next}");
+    }
+
+    #[test]
+    fn local_entries_carry_no_gateway_action() {
+        let out = book(vec![entry("s", json!({"label":"Builder"}))], &BTreeMap::new(), Some("builder"), false);
+        assert_eq!(out["match"], "unique");
+        assert!(out["destinations"][0].get("action").is_none());
+        assert_eq!(out["destinations"][0]["address"], "s");
     }
 
     #[test]
