@@ -9,7 +9,7 @@ import { handleRequest, type Env } from '../src/index';
 import { bindingVerifier } from '../src/auth';
 import { boundedText } from '../src/http-body';
 import {
-  namespace, deviceBytes, fingerprint, envelopeBytes, aadBytes, observationBytes,
+  namespace, identifier, deviceBytes, fingerprint, envelopeBytes, aadBytes, observationBytes,
   rotationBytes, encode, hexString, bytes, verify, validateDevice,
   threadAadBytes, threadCopyBytes, threadPairBytes, threadContentCommitment,
   type ThreadMember, type ThreadPost,
@@ -928,6 +928,87 @@ describe('Cross-org named inbox and grant allowlist', () => {
     expect(await call(alice.p, 'enqueue', { envelope: msg })).toEqual({ messageId: msg.messageId, state: 'queued' });
     await call(bob.p, 'observe', observe(bob, msg, 'delivered'));
     expect(await call(alice.p, 'enqueue', { envelope: msg })).toEqual({ messageId: msg.messageId, state: 'delivered' });
+  });
+
+  it('simulates a lost cross-org response across recipient restart and isolates owner idempotency', async () => {
+    const alice = await agent(org(), 'alice', 'admin', 1);
+    const carol = await agent(org(), 'carol', 'admin', 9);
+    const bob = await agent(org(), 'bob', 'admin', 5);
+    const sharedDeviceId = `device-${crypto.randomUUID()}`;
+    for (const sender of [alice, carol]) {
+      const previousDeviceId = sender.p.agentId;
+      sender.p.agentId = sharedDeviceId;
+      sender.d = device(sender.p, sender.n);
+      await runInDurableObject(sender.stub, (_instance, state) => {
+        state.storage.sql.exec('UPDATE credentials SET agent_id=? WHERE agent_id=?', sharedDeviceId, previousDeviceId);
+        state.storage.sql.exec('UPDATE enrollments SET agent_id=? WHERE agent_id=?', sharedDeviceId, previousDeviceId);
+        state.storage.sql.exec(
+          'UPDATE devices SET agent_id=?,bundle=? WHERE agent_id=?',
+          sharedDeviceId, JSON.stringify(sender.d), previousDeviceId,
+        );
+      });
+    }
+
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 8);
+    const address = `review${suffix}@${suffix}`;
+    await call(bob.p, 'registerInbox', { address, harness: 'claude', session: 'inbox-b' });
+    const aliceGrant = await call(bob.p, 'grantInbox', {
+      address, senderOwner: namespace(alice.p), senderDeviceId: sharedDeviceId,
+    });
+    const carolGrant = await call(bob.p, 'grantInbox', {
+      address, senderOwner: namespace(carol.p), senderDeviceId: sharedDeviceId,
+    });
+    const idempotencyKey = 'shared-retry-key';
+    expect(identifier.safeParse(idempotencyKey).success).toBe(true);
+    expect(identifier.safeParse(JSON.stringify([namespace(alice.p), idempotencyKey])).success).toBe(false);
+    const aliceRequest = envelope(alice, bob, { grantId: aliceGrant.grantId, idempotencyKey });
+    const carolRequest = envelope(carol, bob, { grantId: carolGrant.grantId, idempotencyKey });
+
+    // The harness observes the commit directly; the sender's missing acknowledgment is simulated.
+    expect(await bob.stub.receiveCrossOwnerEnvelope(aliceRequest, alice.d)).toMatchObject({
+      ok: true, value: { messageId: aliceRequest.messageId, state: 'queued' },
+    });
+    await evictDurableObject(bob.stub);
+    const legacyRows = await runInDurableObject(bob.stub, (_instance, state) => {
+      state.storage.sql.exec(
+        'UPDATE attempts SET idempotency_key=? WHERE message_id=?', idempotencyKey, aliceRequest.messageId,
+      );
+      return state.storage.sql.exec<{ idempotency_key: string; metadata: string }>(
+        'SELECT idempotency_key,metadata FROM attempts WHERE message_id=?', aliceRequest.messageId,
+      ).toArray().map(row => ({
+        idempotencyKey: row.idempotency_key,
+        owner: (JSON.parse(row.metadata) as { owner: string }).owner,
+      }));
+    });
+    expect(legacyRows).toEqual([{ idempotencyKey, owner: namespace(alice.p) }]);
+    expect(await call(alice.p, 'enqueue', { envelope: aliceRequest })).toEqual({
+      messageId: aliceRequest.messageId, state: 'queued',
+    });
+    expect(await call(carol.p, 'enqueue', { envelope: carolRequest })).toEqual({
+      messageId: carolRequest.messageId, state: 'queued',
+    });
+
+    const pending = await call(bob.p, 'pending', { deviceId: bob.p.agentId });
+    expect(pending.envelopes.map(({ envelope: item }: { envelope: Envelope }) => item.messageId).sort()).toEqual(
+      [aliceRequest.messageId, carolRequest.messageId].sort(),
+    );
+    await call(bob.p, 'observe', observe(bob, aliceRequest, 'delivered'));
+    const claim = observe(bob, aliceRequest, 'claimed');
+    await call(bob.p, 'observe', claim);
+    expect(await call(alice.p, 'status', { fromDevice: sharedDeviceId, messageId: aliceRequest.messageId })).toMatchObject({
+      state: 'claimed', claimedAt: claim.at,
+    });
+
+    const reply = envelope(bob, alice, {
+      grantId: aliceGrant.grantId,
+      parent: { owner: aliceRequest.owner, messageId: aliceRequest.messageId },
+      hop: 2,
+    });
+    expect(await call(bob.p, 'enqueue', { envelope: reply })).toEqual({ messageId: reply.messageId, state: 'queued' });
+    expect((await call(alice.p, 'pending', { deviceId: sharedDeviceId })).envelopes.map(({ envelope: item }: { envelope: Envelope }) => item.messageId))
+      .toContain(reply.messageId);
+    await call(alice.p, 'observe', observe(alice, reply, 'delivered'));
+    expect(await call(bob.p, 'status', { fromDevice: bob.p.agentId, messageId: reply.messageId })).toMatchObject({ state: 'delivered' });
   });
 });
 

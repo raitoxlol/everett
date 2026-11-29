@@ -34,6 +34,7 @@ const deviceIdArgs = z.strictObject({ deviceId: identifier });
 const stateRank: Record<MessageState, number> = { queued: 0, expired: 0, delivered: 1, claimed: 2, replied: 3 };
 const watcherSchema = principalSchema.pick({ agentId: true, expiresAt: true }).extend({ fingerprint: z.string().regex(/^[0-9a-f]{64}$/) });
 const inboxChanged = JSON.stringify({ type: 'inbox_changed' });
+const scopedIdempotencyKey = (owner: string, key: string) => JSON.stringify([owner, key]);
 
 const meshLimit = { devices: 256, sessions: 256, receipts: 100 } as const;
 
@@ -68,6 +69,17 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     return this.ctx.storage.sql.exec<T>(sql, ...args).toArray()[0];
   }
   #owner() { return this.#row<{ namespace: string }>('SELECT namespace FROM owner WHERE singleton=1')?.namespace; }
+  #idempotentAttempt(owner: string, fromDevice: string, key: string) {
+    const current = this.#row<Attempt>(
+      'SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?',
+      fromDevice, scopedIdempotencyKey(owner, key),
+    );
+    if (current) return current;
+    const legacy = this.#row<Attempt>(
+      'SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?', fromDevice, key,
+    );
+    return legacy && (JSON.parse(legacy.metadata) as Metadata).owner === owner ? legacy : undefined;
+  }
 
   async fetch(request: Request): Promise<Response> {
     if (request.method !== 'GET' || new URL(request.url).pathname !== '/watch' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return Response.json({ error: 'not_found' }, { status: 404 });
@@ -396,7 +408,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
           this.#assertReplyCorrelation(orig, origMeta, e, owner);
         }
         const requestDigest = digest(envelopeBytes(e));
-        const old = this.#row<Attempt>('SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?', e.fromDevice, e.idempotencyKey);
+        const old = this.#idempotentAttempt(e.owner, e.fromDevice, e.idempotencyKey);
         if (old) {
           if (old.digest !== requestDigest) throw new RelayError('idempotency_conflict', 409);
           return { messageId: old.message_id, state: this.#state(old, now), newlyQueued: false };
@@ -406,7 +418,11 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
         const queued = this.#row<{ n: number }>("SELECT count(*) AS n FROM attempts WHERE to_device=? AND state='queued' AND expires_at>?", e.toDevice, now)!.n;
         if (queued >= 256) throw new RelayError('recipient_queue_full', 429);
         const { ciphertext, signature, ephemeralKey, nonce, createdAt, ...metadata } = e;
-        this.ctx.storage.sql.exec('INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)', e.messageId, e.fromDevice, e.idempotencyKey, requestDigest, 'queued', e.expiresAt, e.toDevice, JSON.stringify({ ...metadata, queuedAt: now }));
+        this.ctx.storage.sql.exec(
+          'INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)', e.messageId, e.fromDevice,
+          scopedIdempotencyKey(e.owner, e.idempotencyKey), requestDigest, 'queued', e.expiresAt,
+          e.toDevice, JSON.stringify({ ...metadata, queuedAt: now }),
+        );
         this.ctx.storage.sql.exec('INSERT INTO messages(message_id,to_device,expires_at,envelope) VALUES(?,?,?,?)', e.messageId, e.toDevice, e.expiresAt, JSON.stringify(e));
         return { messageId: e.messageId, state: 'queued' as MessageState, newlyQueued: true };
       });
@@ -862,7 +878,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     verify(sender.signingKey, e.signature, envelopeBytes(e));
     const requestDigest = digest(envelopeBytes(e));
     const reserved = this.ctx.storage.transactionSync(() => {
-      const old = this.#row<Attempt>('SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?', p.agentId, e.idempotencyKey);
+      const old = this.#idempotentAttempt(owner, p.agentId, e.idempotencyKey);
       if (old) {
         if (old.digest !== requestDigest) throw new RelayError('idempotency_conflict', 409);
         if (e.parent !== null) this.#activeGrant(e.grantId!, e.recipientOwner, e.toDevice, e.fromDevice);
@@ -897,7 +913,8 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       const { ciphertext, signature, ephemeralKey, nonce, createdAt, ...metadata } = e;
       this.ctx.storage.sql.exec(
         'INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)',
-        e.messageId, p.agentId, e.idempotencyKey, requestDigest, 'queued', e.expiresAt, e.toDevice, JSON.stringify({ ...metadata, queuedAt: now }),
+        e.messageId, p.agentId, scopedIdempotencyKey(owner, e.idempotencyKey),
+        requestDigest, 'queued', e.expiresAt, e.toDevice, JSON.stringify({ ...metadata, queuedAt: now }),
       );
       return { existing: null as Attempt | null, created: true };
     });
@@ -1232,7 +1249,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
         this.#own(p, e.fromDevice); if (e.owner !== owner) throw new RelayError('wrong_owner');
         const { sender } = this.#route(e); verify(sender.signingKey, e.signature, envelopeBytes(e));
         const requestDigest = digest(envelopeBytes(e));
-        const old = this.#row<Attempt>('SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?', p.agentId, e.idempotencyKey);
+        const old = this.#idempotentAttempt(owner, p.agentId, e.idempotencyKey);
         if (old) {
           if (old.digest !== requestDigest) throw new RelayError('idempotency_conflict', 409);
           return { messageId: old.message_id, state: this.#state(old, now) };
@@ -1252,7 +1269,11 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
         this.#rate(JSON.stringify(['account', p.issuer, p.subject]), 120, now);
         this.#rate('org', 600, now);
         const { ciphertext, signature, ephemeralKey, nonce, createdAt, ...metadata } = e;
-        this.ctx.storage.sql.exec('INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)', e.messageId, p.agentId, e.idempotencyKey, requestDigest, 'queued', e.expiresAt, e.toDevice, JSON.stringify({ ...metadata, queuedAt: now }));
+        this.ctx.storage.sql.exec(
+          'INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)', e.messageId, p.agentId,
+          scopedIdempotencyKey(owner, e.idempotencyKey), requestDigest, 'queued', e.expiresAt,
+          e.toDevice, JSON.stringify({ ...metadata, queuedAt: now }),
+        );
         this.ctx.storage.sql.exec('INSERT INTO messages(message_id,to_device,expires_at,envelope) VALUES(?,?,?,?)', e.messageId, e.toDevice, e.expiresAt, JSON.stringify(e));
         return { messageId: e.messageId, state: 'queued' };
       }
