@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,17 +11,25 @@ import { ed25519, x25519 } from '@noble/curves/ed25519';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
 
-const require = createRequire(import.meta.url);
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const wrangler = require.resolve('wrangler/package.json');
-const wranglerRequire = createRequire(wrangler);
-const { build } = wranglerRequire('esbuild');
-const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = wranglerRequire('miniflare');
 const repoRoot = resolve(packageRoot, '..');
 const previousSourceCommit = '8b7545d6cb4e0d34146579fa0857cc06a4d9b49d';
 const encoder = new TextEncoder();
 const secret = n => new Uint8Array(32).fill(n);
 const sign = (data, n) => Buffer.from(ed25519.sign(data, secret(n))).toString('hex');
+
+function toolchain(root) {
+  const packageRequire = createRequire(resolve(root, 'package.json'));
+  const wrangler = packageRequire.resolve('wrangler/package.json');
+  const wranglerRequire = createRequire(wrangler);
+  return {
+    build: wranglerRequire('esbuild').build,
+    ...wranglerRequire('miniflare'),
+  };
+}
+
+const currentToolchain = toolchain(packageRoot);
+const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = currentToolchain;
 
 async function archivePreviousCloudflare() {
   try {
@@ -30,7 +39,7 @@ async function archivePreviousCloudflare() {
     throw new Error([
       `Pinned prior source commit ${previousSourceCommit} is missing from local Git history.`,
       'This fixture does not fetch history automatically.',
-      `From the repository root, run: git fetch origin ${previousSourceCommit}`,
+      `From the repository root, run: git fetch --no-tags --depth=1 origin ${previousSourceCommit}`,
       'Then from cloudflare/, run: npm run test:mixed-version',
     ].join('\n'));
   }
@@ -46,8 +55,11 @@ async function archivePreviousCloudflare() {
       input: archive,
       maxBuffer: 64 * 1024 * 1024,
     });
+    const packageRoot = resolve(extractionRoot, 'cloudflare');
+    execFileSync('npm', ['ci', '--no-audit', '--no-fund'], { cwd: packageRoot, stdio: 'inherit' });
+    console.log('pinned prior Cloudflare dependencies installed from its archived package-lock.json');
     return {
-      packageRoot: resolve(extractionRoot, 'cloudflare'),
+      packageRoot,
       dispose: () => rm(extractionRoot, { recursive: true, force: true }),
     };
   } catch (error) {
@@ -56,8 +68,8 @@ async function archivePreviousCloudflare() {
   }
 }
 
-async function bundleWorker(entryPoint) {
-  return build({
+async function bundleWorker(entryPoint, dependencyRoot) {
+  return toolchain(dependencyRoot).build({
     entryPoints: [entryPoint],
     bundle: true,
     write: false,
@@ -65,20 +77,20 @@ async function bundleWorker(entryPoint) {
     platform: 'browser',
     target: 'es2022',
     external: ['cloudflare:workers'],
-    nodePaths: [resolve(packageRoot, 'node_modules')],
+    nodePaths: [resolve(dependencyRoot, 'node_modules')],
     logLevel: 'silent',
   });
 }
 
 async function protocolModule(previousPackageRoot) {
-  const result = await build({
+  const result = await toolchain(previousPackageRoot).build({
     entryPoints: [resolve(previousPackageRoot, 'src/protocol.ts')],
     bundle: true,
     write: false,
     format: 'esm',
     platform: 'node',
     target: 'node24',
-    nodePaths: [resolve(packageRoot, 'node_modules')],
+    nodePaths: [resolve(previousPackageRoot, 'node_modules')],
     logLevel: 'silent',
   });
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
@@ -210,10 +222,10 @@ async function createWorkerVersions(previousPackageRoot) {
     readFile(resolve(previousPackageRoot, 'package-lock.json')),
     readFile(resolve(packageRoot, 'package-lock.json')),
   ]);
-  assert.equal(previousLock.equals(currentLock), true,
-    'pinned and current Cloudflare dependency locks must match for this local bundle');
-  const previous = await bundleWorker(resolve(previousPackageRoot, 'src/index.ts'));
-  const current = await bundleWorker(resolve(packageRoot, 'src/index.ts'));
+  const lockIdentity = lock => createHash('sha256').update(lock).digest('hex');
+  console.log(`Worker dependency lock SHA-256: prior=${lockIdentity(previousLock)} current=${lockIdentity(currentLock)}`);
+  const previous = await bundleWorker(resolve(previousPackageRoot, 'src/index.ts'), previousPackageRoot);
+  const current = await bundleWorker(resolve(packageRoot, 'src/index.ts'), packageRoot);
   return { previous: previous.outputFiles[0].text, current: current.outputFiles[0].text };
 }
 
