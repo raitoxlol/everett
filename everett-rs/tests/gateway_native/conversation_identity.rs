@@ -80,6 +80,79 @@ fn card(what: &str) -> Value {
     json!({"what":what,"state":"Testing","next":"Report"})
 }
 
+/// A connection's address book is exactly the inboxes the owner shared with it:
+/// looked up by human name, duplicates reported instead of picked, unshared
+/// inboxes invisible, and the same contact resolvable after a reconnect.
+pub(super) fn address_book() {
+    let c = ctx();
+    std::fs::create_dir_all(c.home.join(".everett/inbox")).unwrap();
+    std::fs::write(c.home.join(".everett/inbox/secret-inbox.jsonl"), "").unwrap();
+    assert!(c
+        .cli(&["external", "add", "--id", "secret-inbox", "--harness", "grok-bot"])
+        .status
+        .success());
+    let binding = json!({
+        "conversation_identity": true,
+        "allow_shared_core": false,
+        "harness": "openai-dot",
+        "destinations": ["hermes-max-inbox", "max-two", "builder-inbox"],
+        "contacts": {
+            "hermes-max-inbox": {"name": "Max", "wakes": true},
+            "max-two": {"name": "MAX"},
+            "builder-inbox": {"name": "Builder"}
+        }
+    });
+    // Naming an inbox never grants it.
+    assert_eq!(
+        c.gateway_code(&c.config_path(&merged(&binding, &json!({"contacts": {"secret-inbox": {"name": "Secret"}}})))),
+        Some(2)
+    );
+    let port = c.spawn_http(bearer_command(&c, &binding));
+    let identity = registered(port, TOKEN, &create('a'));
+    let handle = identity["identity_handle"].as_str().unwrap().to_string();
+    let lookup = |port: u16, name: &str| {
+        success(&call(port, TOKEN, Some(&handle), "everett_directory", json!({"name": name})))
+    };
+
+    let ambiguous = lookup(port, "max");
+    assert_eq!(ambiguous["match"], "ambiguous", "{ambiguous}");
+    let candidates = ambiguous["destinations"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|e| e["duplicate_name"] == true && e["name_source"] == "owner"));
+    let wake = candidates.iter().find(|e| e["address"] == "hermes-max-inbox").unwrap();
+    assert_eq!(wake["action"], "queue_and_wake");
+    assert_eq!(candidates.iter().find(|e| e["address"] == "max-two").unwrap()["action"], "queue");
+
+    let builder = lookup(port, "builder");
+    assert_eq!(builder["match"], "unique", "{builder}");
+    assert_eq!(builder["destinations"][0]["address"], "builder-inbox");
+    assert_eq!(builder["destinations"][0]["name"], "Builder");
+
+    let hidden = lookup(port, "secret-inbox");
+    assert_eq!(hidden["match"], "none");
+    assert_eq!(hidden["destinations"], json!([]));
+    let listing = success(&call(port, TOKEN, Some(&handle), "everett_directory", json!({})));
+    assert!(!listing.to_string().contains("secret-inbox"), "{listing}");
+    denied(&call(port, TOKEN, Some(&handle), "everett_directory", json!({"name": ""})));
+    denied(&call(port, TOKEN, Some(&handle), "everett_send", json!({"to": "Builder", "text": "names are not addresses"})));
+
+    let sent = success(&call(port, TOKEN, Some(&handle), "everett_send",
+        json!({"to": "builder-inbox", "text": "Address book handoff"})));
+    assert_eq!(sent["queued"], true);
+    assert_eq!(sent["wake"], false);
+    let inbox = std::fs::read_to_string(c.home.join(".everett/inbox/builder-inbox.jsonl")).unwrap();
+    assert_eq!(inbox.lines().count(), 1);
+    assert!(inbox.contains("Address book handoff"), "{inbox}");
+    assert!(inbox.contains(identity["session_id"].as_str().unwrap()), "{inbox}");
+
+    // Reconnect: a restarted gateway and a retried registration resolve the same contact.
+    let again = c.spawn_http(bearer_command(&c, &binding));
+    assert_eq!(registered(again, TOKEN, &create('a'))["identity_handle"], identity["identity_handle"]);
+    let after = lookup(again, "Builder");
+    assert_eq!(after["match"], "unique");
+    assert_eq!(after["destinations"][0]["address"], "builder-inbox");
+}
+
 pub(super) fn directory() {
     let c = ctx();
     directory::t3(&c, "chat-teresis", "native-teresis", "Teresis refactor");

@@ -25,12 +25,26 @@ def _yaml_list(text: str, key: str) -> list[str]:
     return items
 
 
+def _everett_module():
+    import importlib.util
+
+    name = "everett_hermes_plugin_under_test"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[f"{name}._everett"]
+
+
 class PackageTests(unittest.TestCase):
     def test_native_manifest_declares_tools_hooks_and_schema(self):
         text = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("manifest_version: 2", text)
         self.assertIn("name: everett-hermes", text)
-        self.assertIn("version: 0.2.0", text)
+        self.assertIn("version: 0.2.1", text)
         self.assertIn("kind: standalone", text)
         self.assertIn("config_schema:", text)
 
@@ -60,10 +74,47 @@ class PackageTests(unittest.TestCase):
         for module in ("__init__.py", "_everett.py", "_inbox.py", "_wake.py", "_commands.py"):
             self.assertTrue((ROOT / module).is_file(), f"missing {module}")
 
+    def test_fallback_catalog_matches_declared_tools(self):
+        _everett = _everett_module()
+
+        text = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        declared = _yaml_list(text, "provides_tools")
+        self.assertIn("everett_directory", declared)
+        self.assertEqual(sorted(declared), sorted(t["name"] for t in _everett.FALLBACK_TOOLS))
+        self.assertEqual(set(declared), set(_everett.DECLARED_TOOLS))
+
+    def test_discovery_drops_tools_the_manifest_does_not_declare(self):
+        from unittest import mock
+
+        _everett = _everett_module()
+
+        live = [
+            {"name": "everett_directory", "inputSchema": {"type": "object"}},
+            {"name": "everett_send", "inputSchema": {"type": "object"}},
+            {"name": "everett_future_tool", "inputSchema": {"type": "object"}},
+        ]
+
+        class FakeClient:
+            def __init__(self, _binary):
+                pass
+
+            def initialize(self, timeout):
+                return None
+
+            def list_tools(self, timeout):
+                return live
+
+            def close(self):
+                return None
+
+        with mock.patch.object(_everett, "EverettMcpClient", FakeClient):
+            names = [t["name"] for t in _everett.discover_tools("/fake/everett")]
+        self.assertEqual(names, ["everett_directory", "everett_send"])
+
     def test_portable_fallback_manifest_matches_version_and_omits_identity_override(self):
         plugin = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "everett-hermes")
-        self.assertEqual(plugin["version"], "0.2.0")
+        self.assertEqual(plugin["version"], "0.2.1")
 
         mcp = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
         server = mcp["mcpServers"]["everett_hermes"]

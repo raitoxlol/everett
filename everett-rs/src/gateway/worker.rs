@@ -132,6 +132,8 @@ pub(super) enum Call {
         message: Map<String, Value>,
         text: String,
     },
+    /// Wire shape unchanged since protocol 1 so older scoped workers accept it;
+    /// the gateway builds the address book from the labeled result.
     Directory {
         ids: Vec<String>,
         conversation: bool,

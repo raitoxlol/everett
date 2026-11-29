@@ -16,10 +16,20 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
 ## Requirements
 
-- The native Hermes integration is Unreleased, after Everett v2.4.0; it is not included in v2.4.0.
-- Everett 2.4+ installed with `everett` on the `PATH` visible to Hermes (or configured via `binary`).
+- **The Everett binary, installed separately.** This plugin is Python glue around the native
+  `everett` executable; it does not bundle, download, or update that binary. Install Everett
+  v2.4.1 or newer so `everett` is on the `PATH` Hermes sees (or set `binary` to its absolute path):
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh   # ~/.local/bin, checksum-verified
+  # or: brew tap raitoxlol/tap && brew install everett
+  everett --version   # 2.4.1 or newer
+  ```
+
+  With an older binary the plugin still loads, but tools that binary lacks are not registered.
+  Without any binary it registers its declared tools and each call returns an install hint.
 - Run `everett login` once in the same local Everett profile to enable Everett MCP tools.
-- Hermes Agent `>=0.20` with native plugin support.
+- Hermes Agent `>=0.20` with native plugin support (tested on 0.23.3).
 
 ## Install
 
@@ -36,6 +46,10 @@ From a local Everett Git checkout:
 hermes plugins install "file:///absolute/path/to/everett#plugins/everett-hermes" --no-enable
 hermes plugins enable everett-hermes
 ```
+
+On a brand-new Hermes profile, `enable` can refuse once with "Plugin configuration changed since
+this selection was read; retry" while Hermes finishes its first background dependency sync. Wait a
+few seconds and run it again; config is unchanged until it succeeds.
 
 Restart Hermes (or the Hermes gateway) after enabling. Remove it with `hermes plugins remove everett-hermes`.
 
@@ -88,6 +102,21 @@ plugins:
 - **Account gate preserved**: Everett's own `everett login` check stays enforced on every MCP call.
 - **Untrusted inbox isolation**: inbox hooks and live wake traverse owned, non-group/world-writable ancestor directories and read only user-owned, private (`0600`) regular files via `O_NOFOLLOW` with per-record bounds, validate session and message IDs against strict ASCII patterns, exclude relay and named-peer records from live wake, and emit only constant-template notices containing IDs—never raw sender text.
 - **No recursion**: when Everett spawns Hermes with `EVERETT_SEND` set, prompt injection, inbox hooks, auto-cards, and live wake stay silent.
+
+## What it runs and touches
+
+- **Subprocesses:** the local `everett` executable only: `everett mcp --harness hermes` (a bounded
+  pool of up to `max_cached_clients` stdio processes, closed when sessions finalize) and short
+  `everett hook ...` / CLI calls for session binding, prompt context, cards, and `/everett`.
+- **Files outside the plugin:** reads the current session's Everett inbox under `~/.everett/inbox/`
+  (or `$EVERETT_HOME`) and writes a fallback card under `~/.everett/cards/` on session end when none
+  exists. It does not read Hermes credentials or other sessions' inboxes.
+- **Background work:** none by default. With `live_wake: true`, one thread polls local inbox file
+  metadata every `wake_poll_seconds` (1-60s) and calls `ctx.inject_message` with message IDs only.
+- **Network:** the plugin opens no connections itself. The `everett` binary contacts Everett's
+  account and relay service only for what you configure there (`everett login`, cross-device or
+  hosted inbox delivery).
+- **No telemetry and no self-update.** Updates come only from a new catalog pin.
 
 ## Verify
 

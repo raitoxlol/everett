@@ -95,6 +95,7 @@ pub fn tools() -> &'static Vec<Value> {
                 "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "inputSchema": {"type": "object", "properties": {
                     "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "string", "maxLength": 128}, "description": "Exact session, T3 thread or registered inbox IDs to label."},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "Return only entries with this exact (case-insensitive) name; duplicates come back as ambiguous."},
                 }, "required": ["ids"], "additionalProperties": false},
             }),
             json!({
@@ -1622,10 +1623,16 @@ pub(crate) fn tool_directory(
             "\"ids\" must list exact destination IDs".to_string(),
         ));
     }
-    Ok(Map::from_iter([(
-        "destinations".into(),
-        json!(crate::directory::resolve_all(&ids, false)),
-    )]))
+    let name = match args.get("name") {
+        None => None,
+        Some(Value::String(n)) if crate::directory::valid_name(n) => Some(n.as_str()),
+        Some(_) => {
+            return Err(ToolFailure::Params(
+                "\"name\" must be a 1-100 character contact name".to_string(),
+            ))
+        }
+    };
+    Ok(crate::directory::address_book(&ids, name))
 }
 
 fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Value>, ToolFailure> {

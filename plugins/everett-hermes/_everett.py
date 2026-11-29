@@ -108,6 +108,24 @@ FALLBACK_TOOLS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "everett_directory",
+        "description": "Label exact destination IDs with readable context: kind, project, title, host, availability and permitted actions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {"type": "string", "maxLength": 128},
+                    "description": "Exact session, T3 thread or registered inbox IDs to label.",
+                },
+            },
+            "required": ["ids"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "everett_inbox",
         "description": "Read waiting Everett messages for this session.",
         "inputSchema": {
@@ -486,7 +504,7 @@ class EverettMcpClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "everett-hermes", "version": "0.2.0"},
+                "clientInfo": {"name": "everett-hermes", "version": "0.2.1"},
             },
             timeout=timeout,
         )
@@ -1036,15 +1054,27 @@ def _call_timeout_seconds(name: str, arguments: Mapping[str, Any]) -> float:
     return CALL_TIMEOUT_SECONDS
 
 
+# The manifest's provides_tools is the plugin's tool contract; FALLBACK_TOOLS mirrors it exactly.
+DECLARED_TOOLS: frozenset[str] = frozenset(str(item["name"]) for item in FALLBACK_TOOLS)
+
+
 def discover_tools(binary: str | None) -> list[dict[str, Any]]:
-    """Query `everett mcp --harness hermes` for its live tool catalog; fall back if unavailable."""
+    """Query `everett mcp --harness hermes` for its live tool catalog; fall back if unavailable.
+
+    Only tools declared in plugin.yaml are returned, so a newer Everett runtime that adds tools
+    cannot register undeclared tools (which fails `hermes plugins validate`).
+    """
     if not binary:
         return [dict(item) for item in FALLBACK_TOOLS]
     client: EverettMcpClient | None = None
     try:
         client = EverettMcpClient(binary)
         client.initialize(timeout=DISCOVERY_TIMEOUT_SECONDS)
-        tools = client.list_tools(timeout=DISCOVERY_TIMEOUT_SECONDS)
+        tools = [
+            tool
+            for tool in client.list_tools(timeout=DISCOVERY_TIMEOUT_SECONDS)
+            if isinstance(tool, Mapping) and tool.get("name") in DECLARED_TOOLS
+        ]
         return tools if tools else [dict(item) for item in FALLBACK_TOOLS]
     except (EverettBridgeError, OSError):
         return [dict(item) for item in FALLBACK_TOOLS]
