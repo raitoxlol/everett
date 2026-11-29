@@ -22,16 +22,26 @@ on `events/subscribe` to this Dot's private handle. Use the same handle for
 pickup and reply. If the handle is unavailable, pause the event workflow and
 report that the Dot's private inbox could not be selected.
 
-For a handoff to an existing session or T3 Code thread (for example "send this
-to my Teresis T3 Code session"), call `everett_directory` first. It lists only
-the destinations this connection is authorized to reach, each with its exact
-`id`, `kind`, `project`, `label`, `state`, and permitted `actions`. Pick the
-entry whose `label` or `project` matches what the user named, then call
-`everett_send` with that exact `id`; a T3 thread ID is valid and resolves to the
-thread's provider session inbox (`resolved_to`). Entries with empty `actions`
-are not sendable — read the `note` for the reason and report it instead of
-guessing another target. `everett_start`, when advertised, only starts a NEW run
-in an owner-approved project and never reaches an existing thread; do not
+For a handoff to an inbox the user names, call `everett_directory(name="Max")`
+with that name. It searches only this connection's authorized destinations. For
+an `ambiguous` match, ask which inbox the user means; for `none`, ask the owner
+to share it. Never guess an ID or pick the closest label or project. For a
+`unique` match, use its exact `address` only if `actions` includes `send` and the
+connection is separately granted `everett_send`. If the entry lacks `send`,
+report its `note`. If `everett_send` is missing from the client, pause the
+handoff and ask the owner or admin who manages the existing ChatGPT app to
+refresh its tools. A Dot cannot refresh the app from the conversation. Recheck
+after the refresh; if the tool is still absent, report it as unavailable and ask
+the Everett owner to verify the grant. Report a permission denial only when the
+gateway denies the tool or the owner confirms the grant excludes it.
+If the directory tool or its `name` argument is missing, report that name lookup
+is unavailable. Ask the Everett owner to check the deployed build and grant,
+and the app owner or admin to refresh the tools.
+
+A T3 thread address resolves to its provider session inbox (`resolved_to`).
+The gateway queues only; `queue_and_wake` describes an owner-configured
+recipient-side wake, not a gateway action or proof of pickup. `everett_start`,
+when advertised, only starts a NEW run in an owner-approved project. Do not
 substitute it for an existing-thread handoff.
 
 On a `message.created` event, call `everett_inbox` with `message_id` from the

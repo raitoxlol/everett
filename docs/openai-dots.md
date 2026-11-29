@@ -47,7 +47,10 @@ The examples below use the same ids as [Grok Bot registration](grok-bot.md).
 external registration such as `ext-grok-wright`. Titles, folder
 names, and prefixes are not accepted, and a destination cannot be this agent's
 own id. A T3 thread id resolves to the thread's provider session inbox on send;
-`everett_directory` shows the binding's authorized ids with these labels.
+`everett_directory` shows the binding's authorized IDs and their labels. A
+gateway build with [address book support](gateway.md#address-book-name-the-inboxes-you-share)
+can also look up a shared inbox by name. For a hosted connection, see
+[how to check name lookup before sending](chatgpt.md#messaging-session-starts-and-conversation-identity).
 
 ```json
 {

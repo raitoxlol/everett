@@ -10,6 +10,18 @@ After choosing a row, pass that full ID to `everett send --to` or the MCP
 `everett_send` tool's `to` argument. An ID shared by multiple visible sessions
 cannot identify a unique recipient.
 
+The human `everett ls` output shows Hermes profiles as `hermes (<profile>)`.
+For local `everett send --to`, a profile name is a case-insensitive, CLI-only
+final fallback after exact IDs, T3 thread IDs, ID prefixes, titles, card names,
+and project folders. It selects only a unique, eligible non-automated local
+Hermes session. Automated runs are not profile candidates, even when shown by
+`everett ls --all`; use the full ID to target an automated run.
+
+If multiple eligible sessions share a profile, the send is rejected. If an
+existing address selector matches first, it takes precedence over the profile
+name; use the full ID to choose a different session. For MCP sends, use the
+full ID rather than this CLI-only profile shortcut.
+
 ## Default local sends
 
 `everett send` and `everett_send` default to `ping`. An idle local target runs

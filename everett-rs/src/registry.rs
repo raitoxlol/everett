@@ -81,8 +81,17 @@ fn name(s: &Session) -> String {
     head.trim().to_lowercase()
 }
 
-/// Resolve `send --to`: exact session or T3 thread ID, id prefix, title, card or project.
+/// Resolve an exact ID or T3 thread ID, ID prefix, title, card or project.
 pub fn find(target: &str, sessions: &[Session]) -> Result<Session> {
+    find_target(target, sessions, false)
+}
+
+/// Resolve a local CLI target, additionally accepting a unique Hermes profile name.
+pub fn find_cli_target(target: &str, sessions: &[Session]) -> Result<Session> {
+    find_target(target, sessions, true)
+}
+
+fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -> Result<Session> {
     let target = target.trim();
     if target.is_empty() {
         return Err(EverettError::new(2, "--to needs a session id prefix or name."));
@@ -108,13 +117,27 @@ pub fn find(target: &str, sessions: &[Session]) -> Result<Session> {
     if named.len() == 1 && crate::session::project_match_key(named[0]) == target_fold {
         named.clear();
     }
-    let passes: Vec<Vec<&Session>> = vec![
+    let mut passes: Vec<Vec<&Session>> = vec![
         aliases,
         sessions.iter().filter(|s| s.id.starts_with(target)).collect(),
         sessions.iter().filter(|s| s.title.trim().to_lowercase() == target_fold).collect(),
         named,
         sessions.iter().filter(|s| crate::session::project_match_key(s) == target_fold).collect(),
     ];
+    if allow_hermes_profile {
+        let spawned = crate::spawn_history::ids();
+        passes.push(
+            sessions
+                .iter()
+                .filter(|s| {
+                    s.harness == "hermes"
+                        && s.source != "external"
+                        && !is_auto(s, &spawned)
+                        && s.profile.trim().to_lowercase() == target_fold
+                })
+                .collect(),
+        );
+    }
     for hits in passes {
         if hits.len() == 1 {
             return Ok(hits[0].clone());
