@@ -193,6 +193,25 @@ fn resolve_one(id: &str, sessions: &[Session], conversation: bool) -> Value {
     Value::Object(e)
 }
 
+/// The entry for an allowlisted `id:DEVICE/HARNESS/SESSION` inbox on another of the
+/// owner's devices. Nothing remote is looked up: the owner's allowlist is the source,
+/// so naming it is up to an owner contact.
+pub(crate) fn device_entry(id: &str) -> Option<Value> {
+    let (device, harness, session) = crate::gateway::device_destination(id)?;
+    Some(json!({
+        "id": id,
+        "host": "device",
+        "device_id": device,
+        "harness": harness,
+        "session_id": session,
+        "kind": "device_inbox",
+        "state": "remote",
+        "label": format!("{harness} inbox on device {device}"),
+        "actions": ["send"],
+        "note": "on another of the owner's devices; a send travels through the owner's encrypted device relay and waits in that inbox. Replies arrive in this connection's inbox while both devices run everett relay.",
+    }))
+}
+
 /// One labeled entry per authorized ID, preserving the allowlist order.
 pub(crate) fn resolve_all(ids: &[String], conversation: bool) -> Vec<Value> {
     let sessions = crate::registry::scan(SCAN_HOURS, true, None, "");
@@ -315,6 +334,21 @@ mod tests {
 
     fn contact(name: &str, wakes: bool) -> Contact {
         Contact { name: name.into(), wakes }
+    }
+
+    #[test]
+    fn device_inbox_is_named_by_its_owner_contact() {
+        let max = "id:agent-nuc/hermes/hermes-max";
+        assert!(device_entry("agent-two").is_none());
+        let contacts = BTreeMap::from([(max.to_string(), contact("Max", true))]);
+        let out = book(vec![device_entry(max).unwrap()], &contacts, Some("max"), true);
+        assert_eq!(out["match"], "unique");
+        let hit = &out["destinations"][0];
+        assert_eq!(hit["address"], max);
+        assert_eq!(hit["kind"], "device_inbox");
+        assert_eq!(hit["device_id"], "agent-nuc");
+        assert_eq!(hit["action"], "queue_and_wake");
+        assert_eq!(out["next_step"], "Send with everett_send(to=<address>).");
     }
 
     #[test]

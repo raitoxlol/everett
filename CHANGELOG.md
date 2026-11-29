@@ -5,14 +5,17 @@
 ### Added
 
 - Gateway address book (#281): optional `contacts` name inboxes already in a binding's `destinations` (naming never grants). `everett_directory` now returns each shared inbox's human `name`, `harness`, canonical `address` and `action` (`queue` or owner-declared `queue_and_wake`), and takes `name` to resolve one: `unique`, `ambiguous` (duplicates returned, none picked) or `none` (unshared inboxes stay invisible). Hermes sessions are named by their profile when no contact is set.
+- Gateway device inboxes (#281): a binding's `destinations` can list an inbox on another device signed in to the same account as `id:DEVICE_ID/HARNESS/SESSION_ID`. `everett_send` delivers it through the encrypted device relay, the directory lists it as `device_inbox` (named by `contacts`), and the session's reply returns to the connection's inbox. Device names, and device inboxes that are not listed, are refused. A Dot gateway on one machine can now reach a Hermes session on another.
 
 ### Fixed
 
-- Local Hermes profiles are visible in the human-readable `everett ls` output. If no existing selector matches, `everett send --to <profile>` can select a unique, non-automated local Hermes session by its case-insensitive profile name. MCP and hosted gateway lookup are unchanged (#287).
+- Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy. Trust gates only the wake: a Claude session named in the receiver's wake policy still receives untrusted messages in its inbox, even when its transcript is not visible to that Everett profile.
 
 - Gateway docs listed four conversation tools; there are five since 2.4.1. A tool-list grant written before 2.4.1 hides `everett_directory` until it is added.
 
 - Hermes plugin 0.2.1: declare `everett_directory` so `hermes plugins validate --install-deps` passes against Everett 2.4.1, and register only manifest-declared tools so a newer runtime cannot fail the catalog gate. The README now states that the Everett binary (v2.4.1+) is a separate install and lists the subprocesses, files and optional background thread the plugin uses. The Hermes smoke waits out a fresh profile's first dependency sync before enabling.
+
+- Local Hermes profiles are visible in the human-readable `everett ls` output. If no existing selector matches, `everett send --to <profile>` can select a unique, non-automated local Hermes session by its case-insensitive profile name. This shortcut does not apply to MCP or hosted gateway lookup (#287).
 
 ## 2.4.1 — 2026-11-28
 
