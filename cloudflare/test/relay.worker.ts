@@ -969,29 +969,33 @@ describe('Cross-org named inbox and grant allowlist', () => {
       ok: true, value: { messageId: aliceRequest.messageId, state: 'queued' },
     });
     await evictDurableObject(bob.stub);
-    const legacyRows = await runInDurableObject(bob.stub, (_instance, state) => {
-      state.storage.sql.exec(
-        'UPDATE attempts SET idempotency_key=? WHERE message_id=?', idempotencyKey, aliceRequest.messageId,
-      );
-      return state.storage.sql.exec<{ idempotency_key: string; metadata: string }>(
+    const legacyRows = await runInDurableObject(bob.stub, (_instance, state) =>
+      state.storage.sql.exec<{ idempotency_key: string; metadata: string }>(
         'SELECT idempotency_key,metadata FROM attempts WHERE message_id=?', aliceRequest.messageId,
       ).toArray().map(row => ({
         idempotencyKey: row.idempotency_key,
         owner: (JSON.parse(row.metadata) as { owner: string }).owner,
-      }));
-    });
+      })),
+    );
     expect(legacyRows).toEqual([{ idempotencyKey, owner: namespace(alice.p) }]);
     expect(await call(alice.p, 'enqueue', { envelope: aliceRequest })).toEqual({
       messageId: aliceRequest.messageId, state: 'queued',
     });
-    expect(await call(carol.p, 'enqueue', { envelope: carolRequest })).toEqual({
-      messageId: carolRequest.messageId, state: 'queued',
+    expect(await carol.stub.relay(carol.p, 'enqueue', { envelope: carolRequest })).toMatchObject({
+      ok: false, error: 'idempotency_conflict', status: 409,
     });
+    const carolAttempt = await runInDurableObject(carol.stub, (_instance, state) =>
+      state.storage.sql.exec<{ message_id: string }>(
+        'SELECT message_id FROM attempts WHERE message_id=?', carolRequest.messageId,
+      ).toArray(),
+    );
+    expect(carolAttempt).toEqual([]);
+    expect(await carol.stub.relay(carol.p, 'status', {
+      fromDevice: sharedDeviceId, messageId: aliceRequest.messageId,
+    })).toMatchObject({ ok: false });
 
     const pending = await call(bob.p, 'pending', { deviceId: bob.p.agentId });
-    expect(pending.envelopes.map(({ envelope: item }: { envelope: Envelope }) => item.messageId).sort()).toEqual(
-      [aliceRequest.messageId, carolRequest.messageId].sort(),
-    );
+    expect(pending.envelopes.map(({ envelope: item }: { envelope: Envelope }) => item.messageId)).toEqual([aliceRequest.messageId]);
     await call(bob.p, 'observe', observe(bob, aliceRequest, 'delivered'));
     const claim = observe(bob, aliceRequest, 'claimed');
     await call(bob.p, 'observe', claim);

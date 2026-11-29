@@ -60,6 +60,8 @@ Canonical v2 device/envelope/observation arrays and fingerprints follow `PROTOCO
 
 New envelopes require current endpoint fingerprints and permissions, valid signatures, absolute clock skew <=5 minutes, positive TTL <=24 hours, expiry after server time and signed hop/observed-parent lineage <=3. Message IDs and sender/idempotency pairs have permanent replay rows. Exact retries run authorization/key checks first and consume no rate/queue budget; changed signed bytes conflict. Attempt rows deliberately omit ciphertext and large crypto fields.
 
+The relay reads both legacy raw idempotency keys and owner-scoped keys, but writes raw keys by default so a previous Worker can retry queued messages after rollback. `SCOPED_IDEMPOTENCY_WRITES=enabled` is an operator-only opt-in: do not enable it until the dual-read Worker is the rollback floor, because earlier raw-only Workers cannot retry scoped rows. The default does not require an environment binding change.
+
 New-message limits: 120/minute per credential, 120/minute shared by issuer/subject, 600/minute per owner; fixed UTC-minute windows. Recipient capacity is 256 unexpired ciphertext rows; body cap is 64 KiB plus the AEAD tag. Counters and queue writes roll back together. Reads do not consume messages. Signed delivery deletes ciphertext; signed claim/reply requires delivery and never regresses state. Empty blocked pages can still have `isDone:false`; clients must follow cursors. Expired ciphertext is excluded immediately by server time; deletion depends on scheduled alarm execution. Downloaded plaintext cannot be recalled.
 
 ## Remaining acceptance and capabilities
