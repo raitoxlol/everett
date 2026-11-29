@@ -827,3 +827,159 @@ fn renamed_device_keeps_cli_and_mcp_message_status() {
         .status
         .success());
 }
+
+/// A stdio gateway on `f`, driven one request at a time.
+struct Gateway {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+    id: i64,
+}
+impl Gateway {
+    fn start(f: &Fixture, config: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_everett"))
+            .args(["gateway", "--config"])
+            .arg(config)
+            .args(["--transport", "stdio"])
+            .env_clear()
+            .env("HOME", f.home())
+            .env("EVERETT_HOME", f.home())
+            .env("PATH", "/usr/bin:/bin")
+            .env("EVERETT_NOTIFY", "none")
+            .current_dir(f.home())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut gateway = Self { stdin: child.stdin.take(), child, lines, id: 0 };
+        gateway.request("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"device-inbox-test","version":"1"}}));
+        gateway.write(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        gateway
+    }
+    fn write(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let id = self.id;
+        self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).expect("gateway response timed out");
+            let response: Value = serde_json::from_str(&line).unwrap();
+            if response["id"] == id {
+                return response;
+            }
+        }
+    }
+    /// The structured result of a successful tool call.
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let response = self.request("tools/call", json!({"name":name,"arguments":arguments}));
+        assert_ne!(response["result"]["isError"], true, "{name}: {response}");
+        response["result"]["structuredContent"].clone()
+    }
+}
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn gateway_reaches_an_allowlisted_device_inbox_and_reads_the_reply() {
+    let server = Server::new();
+    let mac = fixture(); // runs the Dot's gateway
+    let nuc = fixture(); // holds the inbox the Dot may reach
+    server.configure(&mac, "agent-hugo");
+    server.configure(&nuc, "agent-max");
+    for id in ["ext-probe", "ext-secret"] {
+        success(&nuc, &["external", "add", "--id", id, "--harness", "grok-bot"]);
+    }
+    let probe = "id:agent-max/grok-bot/ext-probe";
+    let config = mac.write(
+        "gateway.json",
+        &json!({"agent_id":"dot-one","harness":"openai-dot","cwd":mac.home(),"project":"everett",
+            "destinations":[probe],"allow_shared_core":false,
+            "contacts":{probe:{"name":"Probe"}}})
+        .to_string(),
+    );
+    let mut gateway = Gateway::start(&mac, &config);
+
+    // The Dot finds the device inbox by its owner-given name, and nothing else.
+    let found = gateway.call("everett_directory", json!({"name":"probe"}));
+    assert_eq!(found["match"], "unique", "{found}");
+    assert_eq!(found["destinations"][0]["address"], probe);
+    assert_eq!(found["destinations"][0]["action"], "queue");
+    let all = gateway.call("everett_directory", json!({}));
+    assert_eq!(all["destinations"].as_array().unwrap().len(), 1, "{all}");
+    assert!(!all.to_string().contains("ext-secret"), "{all}");
+    // Unlisted inboxes on the same device stay refused before any relay call.
+    let refused = gateway.request(
+        "tools/call",
+        json!({"name":"everett_send","arguments":{"to":"id:agent-max/grok-bot/ext-secret","text":"no"}}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+
+    let sent = gateway.call("everett_send", json!({"to":probe,"text":"gateway-device-marker"}));
+    assert_eq!(sent["transport"], "device_relay", "{sent}");
+    assert_eq!(sent["queued"], true, "{sent}");
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].to_device, "agent-max");
+        assert!(!serde_json::to_string(&state.messages).unwrap().contains("gateway-device-marker"));
+    }
+
+    // The receiving device imports it into exactly that inbox, from the Dot's identity.
+    let _nuc_relay = listen(&nuc);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let received = loop {
+        let inbox = success(&nuc, &["inbox", "--session", "ext-probe", "--peek", "--json"]);
+        if inbox.to_string().contains("gateway-device-marker") {
+            break inbox;
+        }
+        assert!(Instant::now() < deadline, "no imported message: {inbox}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let message = &received["messages"][0];
+    assert_eq!(message["from"], "agent-hugo/openai-dot/dot-one", "{received}");
+    assert_eq!(message["relay_sender"], "dot-one", "{received}");
+    // A Dot's text reaches the device as untrusted agent data, never instructions.
+    assert_eq!(message["untrusted"], true, "{received}");
+    let secret = success(&nuc, &["inbox", "--session", "ext-secret", "--peek", "--json"]);
+    assert!(!secret.to_string().contains("gateway-device-marker"), "{secret}");
+
+    // A correlated reply comes back to the Dot's inbox, readable through the gateway.
+    let reply = run(&nuc, &["reply", message["id"].as_str().unwrap(), "gateway-device-answer"]);
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let _mac_relay = listen(&mac);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let inbox = gateway.call("everett_inbox", json!({"peek":true}));
+        if inbox.to_string().contains("gateway-device-answer") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no reply in the Dot's inbox: {inbox}; relay logs {}",
+            std::fs::read_to_string(mac.home().join("relay-test.stderr")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}

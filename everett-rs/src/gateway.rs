@@ -182,6 +182,24 @@ pub(crate) fn valid_destination(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// An inbox on another of the owner's devices, written `id:DEVICE_ID/HARNESS/SESSION_ID`.
+/// Only the immutable device ID form is accepted: device names are mutable labels,
+/// and a grant must not follow a rename to a different device.
+pub(crate) fn device_destination(id: &str) -> Option<(&str, &str, &str)> {
+    if id.len() > 128 {
+        return None;
+    }
+    let mut parts = id.strip_prefix("id:")?.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(device), Some(harness), Some(session), None)
+            if [device, harness, session].iter().all(|part| valid_destination(part)) =>
+        {
+            Some((device, harness, session))
+        }
+        _ => None,
+    }
+}
+
 fn valid_authority(authority: &str) -> bool {
     if authority.is_empty()
         || !authority.is_ascii()
@@ -254,9 +272,12 @@ impl Binding {
             || binding
                 .destinations
                 .iter()
-                .any(|id| !valid_destination(id) || id == &binding.agent_id)
+                .any(|id| {
+                    !(valid_destination(id) || device_destination(id).is_some())
+                        || id == &binding.agent_id
+                })
         {
-            return Err("destinations must be full valid IDs excluding this agent".into());
+            return Err("destinations must be full valid IDs or id:DEVICE_ID/HARNESS/SESSION_ID device inboxes, excluding this agent".into());
         }
         if binding
             .contacts
@@ -453,9 +474,14 @@ impl Binding {
             {
                 return Err("name must be a 1-100 character contact name".into());
             }
-            args.insert("ids".into(), json!(self.destinations));
+            args.insert("ids".into(), json!(self.local_destinations()));
         }
         Ok(args)
+    }
+
+    /// Destinations the local backend resolves; device inboxes are labeled by the gateway.
+    fn local_destinations(&self) -> Vec<String> {
+        self.destinations.iter().filter(|id| device_destination(id).is_none()).cloned().collect()
     }
 
     fn requires_handle(&self, name: &str) -> bool {
@@ -788,6 +814,8 @@ impl Gateway {
                 .and_then(Value::as_array_mut)
                 .map(std::mem::take)
                 .ok_or("backend must return labeled destinations")?;
+            let mut entries = entries;
+            entries.extend(binding.destinations.iter().filter_map(|id| crate::directory::device_entry(id)));
             data = Value::Object(crate::directory::book(entries, &binding.contacts, lookup.as_deref(), true));
         }
         if name == "everett_whoami" && (data["session_id"] != binding.agent_id || data["harness"] != binding.harness) { return Err("backend identity differs from binding".into()); }
@@ -1601,6 +1629,48 @@ mod tests {
                 .authorize("everett_directory", args(json!({"name": bad})))
                 .is_err());
         }
+    }
+
+    #[test]
+    fn device_inboxes_need_an_exact_device_id() {
+        let max = "id:agent-df76e186/hermes/20261025_053104_f9fa4c29";
+        assert_eq!(device_destination(max), Some(("agent-df76e186", "hermes", "20261025_053104_f9fa4c29")));
+        for bad in [
+            "Max NUC/hermes/s1",          // a mutable device name, not an ID
+            "id:agent-x/hermes",          // missing the session
+            "id:agent-x/hermes/s1/extra", // extra segment
+            "id:agent x/hermes/s1",       // invalid ID character
+            "id:../hermes/s1",
+            "id:agent-x//s1",
+            "agent-two",
+        ] {
+            assert_eq!(device_destination(bad), None, "{bad}");
+        }
+        assert_eq!(device_destination(&format!("id:agent-x/hermes/{}", "s".repeat(120))), None);
+
+        let home = tempfile::tempdir().unwrap();
+        let load = |destinations: Value| {
+            let path = home.path().join("gateway.json");
+            let config = json!({"agent_id":"dot-one","harness":"openai-dot","cwd":home.path(),"project":"everett",
+                "destinations":destinations,"allow_shared_core":false,
+                "contacts":{max:{"name":"Max","wakes":true}}});
+            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            Binding::load(&path)
+        };
+        let b = load(json!(["agent-two", max])).unwrap();
+        assert!(b.contacts[max].wakes);
+        // The local backend only resolves local IDs; the gateway labels the device inbox.
+        let call = worker::Call::authorized(&b, "everett_directory", &args(json!({}))).unwrap();
+        assert_eq!(
+            serde_json::to_value(&call).unwrap(),
+            json!({"Directory":{"ids":["agent-two"],"conversation":false}})
+        );
+        assert_eq!(b.authorize("everett_send", args(json!({"to":max,"text":"hi"}))).unwrap()["to"], max);
+        // A name never reaches the relay, and an unlisted device inbox stays refused.
+        assert!(b.authorize("everett_send", args(json!({"to":"Max NUC/hermes/20261025_053104_f9fa4c29","text":"hi"}))).is_err());
+        assert!(b.authorize("everett_send", args(json!({"to":"id:agent-df76e186/hermes/other","text":"hi"}))).is_err());
+        let named = load(json!(["Max NUC/hermes/20261025_053104_f9fa4c29"])).map(|_| ()).unwrap_err();
+        assert!(named.contains("id:DEVICE_ID/HARNESS/SESSION_ID"), "{named}");
     }
 
     #[test]

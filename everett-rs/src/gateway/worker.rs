@@ -193,7 +193,7 @@ impl Call {
                 text: string("text")?,
             },
             "everett_directory" => Self::Directory {
-                ids: binding.destinations.iter().cloned().collect(),
+                ids: binding.local_destinations(),
                 conversation: binding.conversation_identity,
             },
             _ => return Err("tool is not allowed".into()),
@@ -223,6 +223,27 @@ impl Call {
                 &args(json!({"what": what, "state": state, "next": next})),
                 &identity,
             ),
+            // An allowlisted inbox on another of the owner's devices: the owner's
+            // encrypted device relay carries it, as `everett send --mode inbox` would.
+            Self::Send { to, text } | Self::Queue { to, text }
+                if super::device_destination(&to).is_some() =>
+            {
+                crate::peer::send_as(&to, &text, None, Some(session), Some(harness))
+                    .map_err(mcp::ToolFailure::from)
+                    .and_then(|value| {
+                        let mut data = value.as_object().cloned().ok_or_else(|| {
+                            mcp::ToolFailure::Params("invalid device relay result".into())
+                        })?;
+                        data.extend([
+                            ("to".into(), json!(to)),
+                            ("transport".into(), json!("device_relay")),
+                            ("delivered".into(), json!(false)),
+                            ("queued".into(), json!(true)),
+                            ("wake".into(), json!(false)),
+                        ]);
+                        Ok(data)
+                    })
+            }
             Self::Send { to, text } if super::valid_destination(&to) => mcp::tool_send(
                 &args(json!({"mode":"inbox", "to":to, "text":text, "hours": crate::directory::SCAN_HOURS})),
                 &identity,

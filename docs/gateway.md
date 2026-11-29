@@ -76,6 +76,33 @@ Set `wakes: true` only when you have set up a recipient-side wake for that inbox
 queues. Without a contact, a Hermes session is named by its profile when it has
 a non-default one, otherwise by its title or card.
 
+### Inboxes on your other devices
+
+A destination can also be an inbox on another device signed in to the same
+Everett account, written `id:DEVICE_ID/HARNESS/SESSION_ID`:
+
+```json
+{
+  "destinations": ["id:agent-0123abcd/hermes/hermes-max-inbox"],
+  "contacts": {
+    "id:agent-0123abcd/hermes/hermes-max-inbox": {"name": "Max", "wakes": true}
+  }
+}
+```
+
+Use the device ID that `everett relay whoami` prints on the receiving device
+(`deviceId`). Device names are refused because a rename could point the grant
+at a different device. Sends to these addresses go through Everett's encrypted
+device relay, the same path as `everett send --mode inbox` to that address, so
+the gateway host needs a current `everett login`. The receiving device needs
+`everett relay` running to import the message. It reaches the session as
+untrusted agent data from `DEVICE/HARNESS/AGENT_ID`. A reply from that session
+returns to this connection's inbox once the gateway host also runs
+`everett relay`. Replies from the connection to a relayed message are refused;
+send to the device address again instead. Remote sessions have no local card,
+so the directory names them only through `contacts`. Each send costs relay
+requests; looking them up in the directory costs nothing extra.
+
 `allow_shared_core: true` explicitly permits the **owner-wide global core plus
 the named project core**. This is not project-only memory isolation. Setting it
 to false removes the core tool entirely; this pass does not implement a
@@ -209,7 +236,8 @@ discoverable to local agents.
 - `everett_directory`: the connection's address book. Every authorized
   destination appears with its `name` (and `name_source`: `owner`,
   `hermes_profile` or `label`), `harness`, kind (session, T3 Code thread,
-  registered conversation, or bare inbox), canonical `address` (the exact `to`
+  registered conversation, bare inbox, or `device_inbox` on another of the
+  owner's devices), canonical `address` (the exact `to`
   for `everett_send`), project, host, availability, and `action`: `queue`, or
   `queue_and_wake` when the owner declared a recipient-side wake. Only the
   binding's allowlisted IDs appear; an agent-supplied `ids` argument is
