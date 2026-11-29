@@ -6,7 +6,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
 ## What it adds
 
-- **Per-session bound Everett tools** (`everett` toolset): discovers every tool from `everett mcp --harness hermes` and runs a bounded per-`(session_id, cwd)` stdio pool so shared gateways bind each conversation to its real Hermes session ID without fabricating identity.
+- **Per-session bound Everett tools** (`everett` toolset): registers only tools declared in `plugin.yaml`, including `everett_directory` since plugin 0.2.1. It discovers their schemas from `everett mcp --harness hermes` and runs a bounded per-`(session_id, cwd)` stdio pool so shared gateways bind each conversation to its real Hermes session ID.
 - **Prompt-cache-safe shared core**: registers a bounded `everett` system prompt section frozen once per new session, injecting card guidance and Everett's compact shared core without mutating the cached prompt mid-conversation.
 - **Automatic inbox pickup**: checks a session's Everett inbox with a zero-subprocess `stat` fast path, streams validated `O_NOFOLLOW` + `0600` files directly with per-record bounds, and surfaces only validated message-ID notices in `pre_llm_call`, `transform_tool_result` (preserving JSON object structure), and `pre_verify`. Call `everett_inbox` to read message contents; raw sender text never enters hook nudges.
 - **Session lifecycle and fallback cards**: binds per-session liveness on `on_session_start` without clobbering sibling Hermes sessions in the same gateway process and keeps live wake active across idle gaps after `on_session_end`. On `/new`, `on_session_reset` tears down the old session and binds the replacement, carrying the route key when available; `on_session_delete` clears session tracking and MCP resources without writing a fallback card, and `on_session_finalize` releases liveness and closes cached MCP processes. An `<!-- everett:auto -->` fallback card is created only when no card exists.
@@ -28,6 +28,9 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
   With an older binary the plugin still loads, but tools that binary lacks are not registered.
   Without any binary it registers its declared tools and each call returns an install hint.
+  The plugin uses the local runtime's directory, not the hosted gateway's address book.
+  Everett 2.4.1 labels exact IDs; runtimes that advertise `name` can filter those IDs
+  by name. Either way, pass `ids`.
 - Run `everett login` once in the same local Everett profile to enable Everett MCP tools.
 - Hermes Agent `>=0.20` with native plugin support (tested on 0.23.3).
 

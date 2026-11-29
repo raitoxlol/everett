@@ -206,11 +206,10 @@ discoverable to local agents.
 - `everett_card`: writes only this binding's card.
 - `everett_send`: explicit destination or authorized `reply_to`, inbox-only,
   nonblocking, never spawn or headless resume. Idle recipients must check inboxes.
-- `everett_directory`: the connection's address book. Every authorized
-  destination appears with its `name` (and `name_source`: `owner`,
-  `hermes_profile` or `label`), `harness`, kind (session, T3 Code thread,
-  registered conversation, or bare inbox), canonical `address` (the exact `to`
-  for `everett_send`), project, host, availability, and `action`: `queue`, or
+- `everett_directory`: the connection's address book. Entries have a canonical
+  `address` (the exact `to` for `everett_send`), kind, availability, and metadata
+  such as `name`, `name_source` (`owner`, `hermes_profile`, or `label`) and
+  `harness` when known. Sendable entries have an `action`: `queue`, or
   `queue_and_wake` when the owner declared a recipient-side wake. Only the
   binding's allowlisted IDs appear; an agent-supplied `ids` argument is
   rejected, so the owner's full session list is never exposed. Pass
@@ -218,7 +217,8 @@ discoverable to local agents.
   inboxes share the name; all are returned with `duplicate_name: true` and none
   is picked), or `none` (with a `next_step` telling the user to ask the owner to
   share it, without revealing anything else). Matching is exact and
-  case-insensitive. Sends still take the exact address, never a name. The lookup
+  case-insensitive. Even a `unique` match may be unavailable: send only if
+  `actions` includes `send`, and use the exact address, never the name. The lookup
   runs on the gateway host over local files. It is pull-only: nothing polls
   while idle, and a lookup costs only the per-request OAuth introspection that
   every gateway call already makes (one HostedAuth request, a few indexed row
@@ -229,9 +229,10 @@ allowlist; `capabilities.destination_directory` reports whether
 `everett_directory` is granted. Read the directory before sending. A T3 Code
 thread ID is a valid destination: the gateway resolves it to the thread's
 provider session inbox (`session_id` in the directory entry) and reports
-`resolved_from`/`resolved_to`. A destination that is not a live session or T3
-thread fails with an error naming `everett_directory` as the recovery path.
-Destination grants are live policy, not a tool
+`resolved_from`/`resolved_to`. Conversation bindings can also queue to shared
+bare inboxes, but nothing picks up those messages until a session binds the
+inbox. If a destination is not sendable, check `everett_directory` for its
+availability and note. Destination grants are live policy, not a tool
 schema enum: clients cache schemas, so an enum would reject a newly authorized
 target before the gateway can check it. The gateway still rejects every full ID
 outside its allowlist before calling the backend. Existing clients with an old
