@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -16,76 +16,69 @@ const wrangler = require.resolve('wrangler/package.json');
 const wranglerRequire = createRequire(wrangler);
 const { build } = wranglerRequire('esbuild');
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = wranglerRequire('miniflare');
-const previousOwnerRelayHash = 'b620c9863b54f65a4635794b85c9e6d65b1c16c0cc83620757d106272f868919';
-const previousIndexHash = '576f4bbb02cc58f77ba5eb623ed374ad6a6785b1134ad76e5a027d77fe7f714a';
+const repoRoot = resolve(packageRoot, '..');
+const previousSourceCommit = '8b7545d6cb4e0d34146579fa0857cc06a4d9b49d';
 const encoder = new TextEncoder();
 const secret = n => new Uint8Array(32).fill(n);
 const sign = (data, n) => Buffer.from(ed25519.sign(data, secret(n))).toString('hex');
 
-function hash(value) {
-  return createHash('sha256').update(value).digest('hex');
+async function archivePreviousCloudflare() {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${previousSourceCommit}^{commit}`], { cwd: repoRoot, stdio: 'ignore' });
+  } catch (error) {
+    if (error.code === 'ENOENT') throw error;
+    throw new Error([
+      `Pinned prior source commit ${previousSourceCommit} is missing from local Git history.`,
+      'This fixture does not fetch history automatically.',
+      `From the repository root, run: git fetch origin ${previousSourceCommit}`,
+      'Then from cloudflare/, run: npm run test:mixed-version',
+    ].join('\n'));
+  }
+
+  const extractionRoot = await mkdtemp(join(tmpdir(), 'everett-pinned-prior-'));
+  try {
+    const archive = execFileSync('git', ['archive', '--format=tar', previousSourceCommit, 'cloudflare'], {
+      cwd: repoRoot,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    execFileSync('tar', ['-xf', '-', '-C', extractionRoot], {
+      cwd: repoRoot,
+      input: archive,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return {
+      packageRoot: resolve(extractionRoot, 'cloudflare'),
+      dispose: () => rm(extractionRoot, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(extractionRoot, { recursive: true, force: true });
+    throw error;
+  }
 }
 
-function replaceExactly(source, before, after, expected = 1) {
-  const count = source.split(before).length - 1;
-  assert.equal(count, expected, `legacy Worker transform expected ${expected} matches, found ${count}`);
-  return source.split(before).join(after);
-}
-
-function previousOwnerRelay(source) {
-  source = replaceExactly(source, "const scopedIdempotencyKey = (owner: string, key: string) => JSON.stringify([owner, key]);\n", '');
-  source = replaceExactly(source, '  SCOPED_IDEMPOTENCY_WRITES?: string;\n', '');
-  source = replaceExactly(source, '  #scopedIdempotencyWrites: boolean;\n\n', '');
-  source = replaceExactly(source, "    this.#scopedIdempotencyWrites = env.SCOPED_IDEMPOTENCY_WRITES === 'enabled';\n", '');
-
-  const methodsStart = source.indexOf('  #storedIdempotencyKey(');
-  const methodsEnd = source.indexOf('  async fetch(request: Request): Promise<Response> {', methodsStart);
-  assert.ok(methodsStart >= 0 && methodsEnd > methodsStart, 'legacy Worker methods are present');
-  source = source.slice(0, methodsStart) + '\n' + source.slice(methodsEnd);
-
-  source = replaceExactly(
-    source,
-    'const old = this.#idempotentAttempt(e.owner, e.fromDevice, e.idempotencyKey);',
-    "const old = this.#row<Attempt>('SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?', e.fromDevice, e.idempotencyKey);",
-  );
-  source = replaceExactly(
-    source,
-    'const old = this.#idempotentAttempt(owner, p.agentId, e.idempotencyKey);',
-    "const old = this.#row<Attempt>('SELECT * FROM attempts WHERE from_device=? AND idempotency_key=?', p.agentId, e.idempotencyKey);",
-    2,
-  );
-  source = replaceExactly(source, 'this.#storedIdempotencyKey(e.owner, e.idempotencyKey)', 'e.idempotencyKey');
-  source = replaceExactly(source, 'this.#storedIdempotencyKey(owner, e.idempotencyKey)', 'e.idempotencyKey', 2);
-  source = replaceExactly(
-    source,
-    'e.messageId, p.agentId, e.idempotencyKey,\n        requestDigest,',
-    'e.messageId, p.agentId, e.idempotencyKey, requestDigest,',
-  );
-  return source;
-}
-
-async function bundleWorker(plugins = []) {
+async function bundleWorker(entryPoint) {
   return build({
-    entryPoints: [resolve(packageRoot, 'src/index.ts')],
+    entryPoints: [entryPoint],
     bundle: true,
     write: false,
     format: 'esm',
     platform: 'browser',
     target: 'es2022',
     external: ['cloudflare:workers'],
-    plugins,
+    nodePaths: [resolve(packageRoot, 'node_modules')],
     logLevel: 'silent',
   });
 }
 
-async function protocolModule() {
+async function protocolModule(previousPackageRoot) {
   const result = await build({
-    entryPoints: [resolve(packageRoot, 'src/protocol.ts')],
+    entryPoints: [resolve(previousPackageRoot, 'src/protocol.ts')],
     bundle: true,
     write: false,
     format: 'esm',
     platform: 'node',
     target: 'node24',
+    nodePaths: [resolve(packageRoot, 'node_modules')],
     logLevel: 'silent',
   });
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
@@ -132,6 +125,12 @@ async function workerValue(miniflare, agent, operation, args = {}) {
   const result = await workerCall(miniflare, agent, operation, args);
   assert.equal(result.ok, true, `${operation}: ${result.error ?? 'worker request failed'}`);
   return result.value;
+}
+
+async function receiveCrossOwnerValue(stub, envelope, device) {
+  const result = await stub.receiveCrossOwnerEnvelope(envelope, device);
+  assert.equal(result.ok, true);
+  return { messageId: result.value.messageId, state: result.value.state };
 }
 
 async function makeAgent(miniflare, principals, protocol, org, subject, n) {
@@ -206,25 +205,16 @@ function observation(protocol, recipient, envelope, state) {
   return value;
 }
 
-async function createWorkerVersions() {
-  const current = await readFile(resolve(packageRoot, 'src/owner-relay.ts'), 'utf8');
-  const old = previousOwnerRelay(current);
-  assert.equal(hash(old), previousOwnerRelayHash, 'previous OwnerRelay snapshot matches origin/main');
-  const index = await readFile(resolve(packageRoot, 'src/index.ts'), 'utf8');
-  assert.equal(hash(index), previousIndexHash, 'Worker entrypoint matches origin/main');
-  const currentBundle = await bundleWorker();
-  let loadedPrevious = false;
-  const previousBundle = await bundleWorker([{
-    name: 'previous-owner-relay-snapshot',
-    setup(builder) {
-      builder.onLoad({ filter: /owner-relay\.ts$/ }, () => {
-        loadedPrevious = true;
-        return { contents: old, loader: 'ts' };
-      });
-    },
-  }]);
-  assert.equal(loadedPrevious, true, 'previous OwnerRelay source was bundled');
-  return { current: currentBundle.outputFiles[0].text, previous: previousBundle.outputFiles[0].text };
+async function createWorkerVersions(previousPackageRoot) {
+  const [previousLock, currentLock] = await Promise.all([
+    readFile(resolve(previousPackageRoot, 'package-lock.json')),
+    readFile(resolve(packageRoot, 'package-lock.json')),
+  ]);
+  assert.equal(previousLock.equals(currentLock), true,
+    'pinned and current Cloudflare dependency locks must match for this local bundle');
+  const previous = await bundleWorker(resolve(previousPackageRoot, 'src/index.ts'));
+  const current = await bundleWorker(resolve(packageRoot, 'src/index.ts'));
+  return { previous: previous.outputFiles[0].text, current: current.outputFiles[0].text };
 }
 
 async function mixedVersionRecovery(versions, protocol) {
@@ -289,7 +279,118 @@ async function mixedVersionRecovery(versions, protocol) {
   }
 }
 
-const versions = await createWorkerVersions();
-const protocol = await protocolModule();
-await mixedVersionRecovery(versions, protocol);
-console.log('mixed Worker recovery passed: previous -> current -> previous on persisted Durable Object storage; retry, receipt, reply, and rollback verified');
+function agentWithDeviceId(protocol, agent, deviceId) {
+  const device = { ...agent.d, deviceId, signature: '' };
+  device.signature = sign(protocol.deviceBytes(device), agent.n);
+  return { ...agent, p: { ...agent.p, agentId: deviceId }, d: device };
+}
+
+async function scopedWriteRollback(versions, protocol) {
+  const persistencePath = await mkdtemp(join(tmpdir(), 'everett-scoped-rollback-'));
+  const principals = new Map();
+  let miniflare;
+  try {
+    miniflare = makeMiniflare(versions.current, persistencePath, principals, { SCOPED_IDEMPOTENCY_WRITES: 'enabled' });
+    await miniflare.ready;
+    const alice = await makeAgent(miniflare, principals, protocol, 'scoped-alice', 'alice', 51);
+    const carol = await makeAgent(miniflare, principals, protocol, 'scoped-carol', 'carol', 61);
+    const bob = await makeAgent(miniflare, principals, protocol, 'scoped-bob', 'bob', 71);
+    const sharedDeviceId = `device-${crypto.randomUUID()}`;
+    const aliceSender = agentWithDeviceId(protocol, alice, sharedDeviceId);
+    const carolSender = agentWithDeviceId(protocol, carol, sharedDeviceId);
+    const address = `scope${crypto.randomUUID().replaceAll('-', '').slice(0, 8)}@example`;
+    await workerValue(miniflare, bob, 'registerInbox', { address, harness: 'claude', session: 'scoped-rollback' });
+    const aliceSharedGrant = await workerValue(miniflare, bob, 'grantInbox', {
+      address, senderOwner: protocol.namespace(alice.p), senderDeviceId: sharedDeviceId,
+    });
+    const carolGrant = await workerValue(miniflare, bob, 'grantInbox', {
+      address, senderOwner: protocol.namespace(carol.p), senderDeviceId: sharedDeviceId,
+    });
+    const aliceGrant = await workerValue(miniflare, bob, 'grantInbox', {
+      address, senderOwner: protocol.namespace(alice.p), senderDeviceId: alice.p.agentId,
+    });
+    const aliceRequest = makeEnvelope(protocol, aliceSender, bob, {
+      grantId: aliceSharedGrant.grantId,
+      idempotencyKey: 'scoped-shared-retry',
+    });
+    const carolRequest = makeEnvelope(protocol, carolSender, bob, {
+      grantId: carolGrant.grantId,
+      idempotencyKey: 'scoped-shared-retry',
+    });
+    assert.deepEqual(await receiveCrossOwnerValue(bob.stub, aliceRequest, aliceSender.d), {
+      messageId: aliceRequest.messageId, state: 'queued',
+    });
+    assert.deepEqual(await receiveCrossOwnerValue(bob.stub, carolRequest, carolSender.d), {
+      messageId: carolRequest.messageId, state: 'queued',
+    });
+
+    const deliveredRequest = makeEnvelope(protocol, alice, bob, {
+      grantId: aliceGrant.grantId,
+      idempotencyKey: 'scoped-delivery-retry',
+    });
+    assert.deepEqual(await workerCall(miniflare, alice, 'enqueue', { envelope: deliveredRequest }), {
+      ok: true, value: { messageId: deliveredRequest.messageId, state: 'queued' },
+    });
+    let pending = await workerValue(miniflare, bob, 'pending', { deviceId: bob.p.agentId });
+    assert.deepEqual(pending.envelopes.map(item => item.envelope.messageId), [deliveredRequest.messageId]);
+
+    await workerValue(miniflare, bob, 'observe', observation(protocol, bob, deliveredRequest, 'delivered'));
+    await workerValue(miniflare, bob, 'observe', observation(protocol, bob, deliveredRequest, 'claimed'));
+    assert.equal((await workerValue(miniflare, alice, 'status', {
+      fromDevice: alice.p.agentId, messageId: deliveredRequest.messageId,
+    })).state, 'claimed');
+
+    const reply = makeEnvelope(protocol, bob, alice, {
+      grantId: aliceGrant.grantId,
+      parent: { owner: deliveredRequest.owner, messageId: deliveredRequest.messageId },
+      hop: 2,
+      idempotencyKey: 'scoped-reply',
+    });
+    assert.deepEqual(await workerCall(miniflare, bob, 'enqueue', { envelope: reply }), {
+      ok: true, value: { messageId: reply.messageId, state: 'queued' },
+    });
+    pending = await workerValue(miniflare, alice, 'pending', { deviceId: alice.p.agentId });
+    assert.deepEqual(pending.envelopes.map(item => item.envelope.messageId), [reply.messageId]);
+    await workerValue(miniflare, alice, 'observe', observation(protocol, alice, reply, 'delivered'));
+    await workerValue(miniflare, alice, 'observe', observation(protocol, alice, reply, 'claimed'));
+    assert.equal((await workerValue(miniflare, bob, 'status', {
+      fromDevice: bob.p.agentId, messageId: reply.messageId,
+    })).state, 'claimed');
+
+    await miniflare.dispose();
+    miniflare = makeMiniflare(versions.current, persistencePath, principals);
+    await miniflare.ready;
+    const owners = await miniflare.getDurableObjectNamespace('OWNERS');
+    const bobStub = owners.get(owners.idFromName(protocol.namespace(bob.p)));
+    assert.deepEqual(await receiveCrossOwnerValue(bobStub, aliceRequest, aliceSender.d), {
+      messageId: aliceRequest.messageId, state: 'queued',
+    });
+    assert.deepEqual(await receiveCrossOwnerValue(bobStub, carolRequest, carolSender.d), {
+      messageId: carolRequest.messageId, state: 'queued',
+    });
+    assert.equal((await workerValue(miniflare, alice, 'enqueue', { envelope: deliveredRequest })).state, 'claimed');
+    assert.equal((await workerValue(miniflare, bob, 'enqueue', { envelope: reply })).state, 'claimed');
+    assert.equal((await workerValue(miniflare, bob, 'status', {
+      fromDevice: bob.p.agentId, messageId: reply.messageId,
+    })).state, 'claimed');
+    pending = await workerValue(miniflare, bob, 'pending', { deviceId: bob.p.agentId });
+    assert.deepEqual(pending.envelopes, []);
+    pending = await workerValue(miniflare, alice, 'pending', { deviceId: alice.p.agentId });
+    assert.deepEqual(pending.envelopes, []);
+  } finally {
+    if (miniflare) await miniflare.dispose();
+    await rm(persistencePath, { recursive: true, force: true });
+  }
+}
+
+const previousSource = await archivePreviousCloudflare();
+try {
+  const versions = await createWorkerVersions(previousSource.packageRoot);
+  const protocol = await protocolModule(previousSource.packageRoot);
+  await mixedVersionRecovery(versions, protocol);
+  await scopedWriteRollback(versions, protocol);
+} finally {
+  await previousSource.dispose();
+}
+console.log(`mixed Worker recovery passed with pinned prior source ${previousSourceCommit}`);
+console.log('scoped-write rollback passed: enabled -> default dual-read on persisted storage; owner isolation, receipts, and reply recovered');

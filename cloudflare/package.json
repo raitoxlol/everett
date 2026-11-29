@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",
-    "test": "vitest run && vitest run --config vitest.auth.config.ts && vitest run --config vitest.auth-public.config.ts && node test/mixed-version-recovery.mjs",
+    "test": "vitest run && vitest run --config vitest.auth.config.ts && vitest run --config vitest.auth-public.config.ts",
     "test:auth": "vitest run --config vitest.auth.config.ts",
     "test:mixed-version": "node test/mixed-version-recovery.mjs",
     "test:shared-threads": "node test/shared-threads.local.mjs",
