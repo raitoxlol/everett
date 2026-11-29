@@ -11,9 +11,16 @@ After choosing a row, pass that full ID to `everett send --to` or the MCP
 cannot identify a unique recipient.
 
 The human `everett ls` output shows Hermes profiles as `hermes (<profile>)`.
-For local `everett send --to`, that profile name is also accepted when it matches
-one Hermes session; duplicate matches are rejected, so select a unique ID instead.
-The profile-name shortcut is CLI-only; use a full ID for MCP sends.
+For local `everett send --to`, a profile name is a case-insensitive, CLI-only
+final fallback after exact IDs, T3 thread IDs, ID prefixes, titles, card names,
+and project folders. It selects only a unique, eligible non-automated local
+Hermes session. Automated runs are not profile candidates, even when shown by
+`everett ls --all`; use the full ID to target an automated run.
+
+If multiple eligible sessions share a profile, the send is rejected. If an
+existing address selector matches first, it takes precedence over the profile
+name; use the full ID to choose a different session. MCP sends still require a
+full ID.
 
 ## Default local sends
 
