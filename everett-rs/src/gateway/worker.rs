@@ -224,11 +224,12 @@ impl Call {
                 &identity,
             ),
             // An allowlisted inbox on another of the owner's devices: the owner's
-            // encrypted device relay carries it, as `everett send --mode inbox` would.
+            // encrypted device relay carries it, sealed as untrusted agent data. The
+            // SSH peer wire is never used, since it cannot carry that provenance.
             Self::Send { to, text } | Self::Queue { to, text }
                 if super::device_destination(&to).is_some() =>
             {
-                crate::peer::send_as(&to, &text, None, Some(session), Some(harness))
+                crate::relay::send_as(&to, &text, None, Some(session), Some(harness))
                     .map_err(mcp::ToolFailure::from)
                     .and_then(|value| {
                         let mut data = value.as_object().cloned().ok_or_else(|| {

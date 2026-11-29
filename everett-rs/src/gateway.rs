@@ -723,6 +723,12 @@ impl Gateway {
         } else {
             None
         };
+        if name == "everett_directory" && binding.local_destinations().is_empty() {
+            // Only device inboxes: nothing for a backend to resolve, and plain MCP
+            // backends reject an empty ID list.
+            let entries = binding.destinations.iter().filter_map(|id| crate::directory::device_entry(id)).collect();
+            return Ok(Value::Object(crate::directory::book(entries, &binding.contacts, lookup.as_deref(), true)));
+        }
         let _permit = self
             .workers
             .try_acquire()

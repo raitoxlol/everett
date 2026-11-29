@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy.
+
 - Gateway docs listed four conversation tools; there are five since 2.4.1. A tool-list grant written before 2.4.1 hides `everett_directory` until it is added.
 
 - Hermes plugin 0.2.1: declare `everett_directory` so `hermes plugins validate --install-deps` passes against Everett 2.4.1, and register only manifest-declared tools so a newer runtime cannot fail the catalog gate. The README now states that the Everett binary (v2.4.1+) is a separate install and lists the subprocesses, files and optional background thread the plugin uses. The Hermes smoke waits out a fresh profile's first dependency sync before enabling.

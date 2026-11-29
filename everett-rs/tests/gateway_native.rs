@@ -1128,6 +1128,24 @@ fn policy_rejects_foreign_identity_project_and_unsafe_arguments() {
 
 /// A separately installed older backend still receives the protocol-1
 /// directory request; the gateway applies contacts and name lookup itself.
+fn device_only_directory_never_calls_the_backend() {
+    let c = ctx();
+    let max = "id:agent-nuc/hermes/hermes-max";
+    let mut peer = c.peer(&with(fixture(&[]), json!({
+        "destinations": [max],
+        "contacts": {max: {"name": "Max", "wakes": true}}
+    })));
+    let found = success(&peer.call("everett_directory", json!({"name": "max"})));
+    assert_eq!(found["match"], "unique", "{found}");
+    assert_eq!(found["destinations"][0]["address"], max);
+    assert_eq!(found["destinations"][0]["kind"], "device_inbox");
+    assert_eq!(found["destinations"][0]["action"], "queue_and_wake");
+    let listed = success(&peer.call("everett_directory", json!({})));
+    assert_eq!(listed["destinations"].as_array().unwrap().len(), 1, "{listed}");
+    // Plain MCP backends reject an empty ID list; the gateway never sends one.
+    assert!(c.records().is_empty(), "{:?}", c.records());
+}
+
 fn legacy_backend_directory_keeps_the_old_request_shape() {
     let c = ctx();
     let mut peer = c.peer(&with(fixture(&[]), json!({
@@ -1781,6 +1799,7 @@ const CASES: &[Case] = &[
     ("directory_labels_and_thread_send", directory::labels_and_thread_send),
     ("conversation_directory_resolves_thread_and_inbox", conversation_identity::directory),
     ("conversation_address_book_resolves_shared_names_only", conversation_identity::address_book),
+    ("device_only_directory_never_calls_the_backend", device_only_directory_never_calls_the_backend),
     ("legacy_backend_directory_keeps_the_old_request_shape", legacy_backend_directory_keeps_the_old_request_shape),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),

@@ -983,3 +983,42 @@ fn gateway_reaches_an_allowlisted_device_inbox_and_reads_the_reply() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+#[test]
+fn gateway_device_sends_are_sealed_as_untrusted_agent_data() {
+    // A receiver's native Claude wake trusts the payload flag, so the sender must set it.
+    let server = Server::new();
+    let mac = fixture();
+    server.configure(&mac, "agent-hugo");
+    let receiver =
+        everett::relay::crypto::Keys::new(OWNER.into(), "agent-claude".into(), [41; 32], [42; 32]);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .devices
+        .insert("agent-claude".into(), receiver.device.clone());
+    let target = "id:agent-claude/claude/claude-session";
+    let config = mac.write(
+        "gateway.json",
+        &json!({"agent_id":"dot-one","harness":"openai-dot","cwd":mac.home(),"project":"everett",
+            "destinations":[target],"allow_shared_core":false})
+        .to_string(),
+    );
+    let mut gateway = Gateway::start(&mac, &config);
+    let sent = gateway.call("everett_send", json!({"to":target,"text":"wake-marker"}));
+    assert_eq!(sent["transport"], "device_relay", "{sent}");
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.messages.len(), 1);
+    let payload = receiver
+        .open(&state.devices["agent-hugo"], &state.messages[0], (everett::session::now() * 1000.0) as i64)
+        .unwrap();
+    match payload {
+        everett::relay::Payload::Inbox { external_untrusted, from_harness, harness, .. } => {
+            assert!(external_untrusted);
+            assert_eq!(from_harness, "openai-dot");
+            assert_eq!(harness, "claude");
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
+}
