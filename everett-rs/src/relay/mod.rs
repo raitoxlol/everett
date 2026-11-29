@@ -1850,13 +1850,7 @@ fn import_inner(
             } else if !crate::registry::scan(24.0 * 365.0, true, None, &harness)
                 .iter()
                 .any(|s| s.id == session && s.harness == harness)
-                && !receiver_policy_allows(
-                    envelope,
-                    keys,
-                    &session,
-                    &harness,
-                    external_untrusted || crate::adapters::external::is_external(&from_harness),
-                )
+                && !receiver_policy_allows(envelope, keys, &session, &harness)
             {
                 return Err(bad(
                     "recipient session not found; row remains queued until TTL",
@@ -1951,15 +1945,17 @@ fn import_inner(
     Ok(())
 }
 
+/// Admits a same-owner message for an exact Claude session the owner's receiver
+/// policy names, even when the session's transcript is not discoverable here.
+/// Trust only gates wake: untrusted messages are admitted (marked untrusted), and
+/// `record_receiver_import` refuses to schedule a wake for them.
 fn receiver_policy_allows(
     envelope: &Envelope,
     keys: &Keys,
     session_id: &str,
     harness: &str,
-    external_untrusted: bool,
 ) -> bool {
     if harness != "claude"
-        || external_untrusted
         || envelope.owner != keys.device.owner
         || envelope.recipient_owner != keys.device.owner
         || envelope.grant_id.is_some()

@@ -1022,3 +1022,57 @@ fn gateway_device_sends_are_sealed_as_untrusted_agent_data() {
         other => panic!("unexpected payload {other:?}"),
     }
 }
+
+#[test]
+fn policy_named_claude_inbox_admits_a_gateway_message_without_waking() {
+    // The receiver's policy names a Claude session whose transcript it cannot see
+    // (an isolated Everett profile). A Dot's message is admitted, marked untrusted,
+    // and never scheduled as a native wake.
+    let server = Server::new();
+    let mac = fixture();
+    let nuc = fixture();
+    server.configure(&mac, "agent-hugo");
+    server.configure(&nuc, "agent-max");
+    let session = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
+    let cwd = std::fs::canonicalize(nuc.home()).unwrap();
+    let policy = nuc.write(
+        ".everett/relay-cloudflare/receiver-wake.json",
+        &json!({"version":1,"enabled":true,
+            "allow":[{"session_id":session,"cwd":cwd,"sender_device_id":"agent-hugo"}]})
+        .to_string(),
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let target = format!("id:agent-max/claude/{session}");
+    let config = mac.write(
+        "gateway.json",
+        &json!({"agent_id":"dot-one","harness":"openai-dot","cwd":mac.home(),"project":"everett",
+            "destinations":[target],"allow_shared_core":false})
+        .to_string(),
+    );
+    let mut gateway = Gateway::start(&mac, &config);
+    gateway.call("everett_send", json!({"to":target,"text":"policy-admit-marker"}));
+
+    let _nuc_relay = listen(&nuc);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let received = loop {
+        let inbox = success(&nuc, &["inbox", "--session", session, "--peek", "--json"]);
+        if inbox.to_string().contains("policy-admit-marker") {
+            break inbox;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not admitted: {inbox}; relay logs {}",
+            std::fs::read_to_string(nuc.home().join("relay-test.stderr")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(received["messages"][0]["untrusted"], true, "{received}");
+    let jobs = nuc.home().join(".everett/relay-cloudflare/receiver-wake/jobs");
+    let scheduled: Vec<_> = std::fs::read_dir(&jobs)
+        .map(|dir| dir.filter_map(Result::ok).map(|e| e.file_name()).filter(|n| n != "ledger.lock").collect())
+        .unwrap_or_default();
+    assert!(scheduled.is_empty(), "untrusted message scheduled a wake: {scheduled:?}");
+}

@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy.
+- Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy. Trust gates only the wake: a Claude session named in the receiver's wake policy still receives untrusted messages in its inbox, even when its transcript is not visible to that Everett profile.
 
 - Gateway docs listed four conversation tools; there are five since 2.4.1. A tool-list grant written before 2.4.1 hides `everett_directory` until it is added.
 
