@@ -125,12 +125,14 @@ fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -
         sessions.iter().filter(|s| crate::session::project_match_key(s) == target_fold).collect(),
     ];
     if allow_hermes_profile {
+        let spawned = crate::spawn_history::ids();
         passes.push(
             sessions
                 .iter()
                 .filter(|s| {
                     s.harness == "hermes"
                         && s.source != "external"
+                        && !is_auto(s, &spawned)
                         && s.profile.trim().to_lowercase() == target_fold
                 })
                 .collect(),

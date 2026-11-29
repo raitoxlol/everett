@@ -463,6 +463,75 @@ fn hermes_profile_name_rejects_duplicate_sessions() {
 }
 
 #[test]
+fn hermes_profile_lookup_ignores_automated_sessions_hidden_from_listing() {
+    let fx = fixture();
+    let at = now();
+    hermes_profile_home(
+        &fx.home(),
+        &[
+            (
+                "h-max-interactive",
+                "cli",
+                at - 3600.0,
+                "/work/interactive",
+                "Interactive task",
+                Some("Max"),
+                None,
+                0,
+                at - 60.0,
+            ),
+            (
+                "h-max-scheduled",
+                "cron",
+                at - 3600.0,
+                "/work/scheduled",
+                "Scheduled task",
+                Some("Max"),
+                None,
+                0,
+                at - 30.0,
+            ),
+        ],
+    );
+
+    let listing = fx.run(&["ls", "--hours", "72", "--harness", "hermes"]);
+    assert!(
+        listing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    let listing = fx.stdout(&listing);
+    assert!(listing.contains("Interactive task"), "{listing}");
+    assert!(!listing.contains("Scheduled task"), "{listing}");
+
+    let all = fx.run(&["ls", "--hours", "72", "--harness", "hermes", "--all"]);
+    assert!(
+        all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    assert!(fx.stdout(&all).contains("Scheduled task"));
+
+    let out = fx.run(&[
+        "send",
+        "Synthetic dry-run only",
+        "--to",
+        "Max",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["session"]["id"], "h-max-interactive");
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["delivered"], false);
+}
+
+#[test]
 fn pi_sessions_share_omp_format() {
     let h = lib_home();
     let rows = [
