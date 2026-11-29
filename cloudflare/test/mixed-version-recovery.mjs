@@ -349,13 +349,6 @@ async function scopedWriteRollback(versions, protocol) {
     assert.deepEqual(await workerCall(miniflare, bob, 'enqueue', { envelope: reply }), {
       ok: true, value: { messageId: reply.messageId, state: 'queued' },
     });
-    pending = await workerValue(miniflare, alice, 'pending', { deviceId: alice.p.agentId });
-    assert.deepEqual(pending.envelopes.map(item => item.envelope.messageId), [reply.messageId]);
-    await workerValue(miniflare, alice, 'observe', observation(protocol, alice, reply, 'delivered'));
-    await workerValue(miniflare, alice, 'observe', observation(protocol, alice, reply, 'claimed'));
-    assert.equal((await workerValue(miniflare, bob, 'status', {
-      fromDevice: bob.p.agentId, messageId: reply.messageId,
-    })).state, 'claimed');
 
     await miniflare.dispose();
     miniflare = makeMiniflare(versions.current, persistencePath, principals);
@@ -368,11 +361,18 @@ async function scopedWriteRollback(versions, protocol) {
     assert.deepEqual(await receiveCrossOwnerValue(bobStub, carolRequest, carolSender.d), {
       messageId: carolRequest.messageId, state: 'queued',
     });
+    assert.equal((await workerValue(miniflare, alice, 'status', {
+      fromDevice: alice.p.agentId, messageId: deliveredRequest.messageId,
+    })).state, 'claimed');
     assert.equal((await workerValue(miniflare, alice, 'enqueue', { envelope: deliveredRequest })).state, 'claimed');
-    assert.equal((await workerValue(miniflare, bob, 'enqueue', { envelope: reply })).state, 'claimed');
+    pending = await workerValue(miniflare, alice, 'pending', { deviceId: alice.p.agentId });
+    assert.deepEqual(pending.envelopes.map(item => item.envelope.messageId), [reply.messageId]);
+    await workerValue(miniflare, alice, 'observe', observation(protocol, alice, reply, 'delivered'));
+    await workerValue(miniflare, alice, 'observe', observation(protocol, alice, reply, 'claimed'));
     assert.equal((await workerValue(miniflare, bob, 'status', {
       fromDevice: bob.p.agentId, messageId: reply.messageId,
     })).state, 'claimed');
+    assert.equal((await workerValue(miniflare, bob, 'enqueue', { envelope: reply })).state, 'claimed');
     pending = await workerValue(miniflare, bob, 'pending', { deviceId: bob.p.agentId });
     assert.deepEqual(pending.envelopes, []);
     pending = await workerValue(miniflare, alice, 'pending', { deviceId: alice.p.agentId });
