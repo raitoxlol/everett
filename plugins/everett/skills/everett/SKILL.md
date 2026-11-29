@@ -28,14 +28,15 @@ an `ambiguous` match, ask which inbox the user means; for `none`, ask the owner
 to share it. Never guess an ID or pick the closest label or project. For a
 `unique` match, use its exact `address` only if `actions` includes `send` and the
 connection is separately granted `everett_send`. If the entry lacks `send`,
-report its `note`. If `everett_send` is missing from the client, refresh the
-app's tool list for this connection and recheck. If it is still absent, report
-that the tool is unavailable and ask the owner to verify the grant. A missing
-client tool is not proof of a missing grant; report a permission denial only
-when the gateway denies the tool or the owner confirms the grant excludes it.
+report its `note`. If `everett_send` is missing from the client, pause the
+handoff and ask the owner or admin who manages the existing ChatGPT app to
+refresh its tools. A Dot cannot refresh the app from the conversation. Recheck
+after the refresh; if the tool is still absent, report it as unavailable and ask
+the Everett owner to verify the grant. Report a permission denial only when the
+gateway denies the tool or the owner confirms the grant excludes it.
 If the directory tool or its `name` argument is missing, report that name lookup
-is unavailable on this connection. Ask the owner to check the deployed build
-and grant before refreshing the app's tools.
+is unavailable. Ask the Everett owner to check the deployed build and grant,
+and the app owner or admin to refresh the tools.
 
 A T3 thread address resolves to its provider session inbox (`resolved_to`).
 The gateway queues only; `queue_and_wake` describes an owner-configured

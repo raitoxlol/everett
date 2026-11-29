@@ -108,9 +108,11 @@ Tunnel alone does not meet the public submission requirements in the official
 The hosted gateway accepts `everett_send` only to owner-configured exact IDs or
 an authorized `reply_to`. Before using name lookup, check that the deployed
 gateway supports it and the client's `everett_directory` tool advertises
-`name`. If it does not, ask the owner to check the running build and tool grant,
-then refresh the client's tool list. Reconnecting alone cannot deploy the feature
-or share an inbox.
+`name`. If it does not, ask the Everett owner to check the running build and
+tool grant. Ask the owner or admin who manages the existing ChatGPT app to
+[refresh its tool list](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+from workspace app settings. A Dot cannot refresh the app from its conversation.
+Reconnecting alone cannot deploy the feature or share an inbox.
 
 Call `everett_directory(name="Max")` to search only the inboxes shared with this
 connection. For a unique match, use the returned `address` as `to` only if its
