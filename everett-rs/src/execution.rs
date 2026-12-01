@@ -36,6 +36,17 @@ const PASS_ENV: &[&str] = &[
     // profile Everett is running under instead of falling back to ~/.hermes.
     "HERMES_HOME",
     "HERMES_PROFILE",
+    // Each harness CLI finds its own config and login through these when the owner
+    // relocated them. They name folders, never hold credentials.
+    "T3CODE_HOME",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DEVIN_HOME",
+    "PI_CODING_AGENT_DIR",
+    "MUSE_DATA_HOME",
+    // TLS trust for CLIs behind a custom certificate authority.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 
 fn passes_to_child(name: &str) -> bool {
@@ -185,6 +196,10 @@ mod tests {
         let env = inherited_env();
         assert_eq!(env.get("EVERETT_HOME").map(String::as_str), Some("/tmp/everett-home-test"));
         assert_eq!(env.get("HERMES_HOME").map(String::as_str), Some("/tmp/hermes-home-test"));
+        // A relocated harness home must reach the harness, or its CLI cannot find its data.
+        std::env::set_var("T3CODE_HOME", "/tmp/t3-home-test");
+        assert_eq!(inherited_env().get("T3CODE_HOME").map(String::as_str), Some("/tmp/t3-home-test"));
+        std::env::remove_var("T3CODE_HOME");
         std::env::remove_var("EVERETT_HOME");
         std::env::remove_var("HERMES_HOME");
     }

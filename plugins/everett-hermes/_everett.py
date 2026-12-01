@@ -72,6 +72,15 @@ _CHILD_ENV_ALLOWLIST = (
     "SSH_AUTH_SOCK",
     "HERMES_HOME",
     "HERMES_PROFILE",
+    # Relocated harness homes (folders, never credentials) so spawned CLIs find their data.
+    "T3CODE_HOME",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DEVIN_HOME",
+    "PI_CODING_AGENT_DIR",
+    "MUSE_DATA_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 )
 
 _TYPESAFE_SECRET = "TYPESAFE_API_KEY"
