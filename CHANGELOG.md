@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.5.0 — 2026-12-01
+
 ### Added
 
 - Gateway address book (#281): optional `contacts` name inboxes already in a binding's `destinations` (naming never grants). `everett_directory` now returns each shared inbox's human `name`, `harness`, canonical `address` and `action` (`queue` or owner-declared `queue_and_wake`), and takes `name` to resolve one: `unique`, `ambiguous` (duplicates returned, none picked) or `none` (unshared inboxes stay invisible). Hermes sessions are named by their profile when no contact is set.
