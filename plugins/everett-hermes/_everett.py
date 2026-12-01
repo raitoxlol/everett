@@ -44,6 +44,38 @@ _FOREIGN_IDENTITY_ENV = (
     "GROK_SESSION_ID",
 )
 
+# Names copied from Hermes's environment into the `everett` binary this plugin spawns.
+# Harness CLIs authenticate from their own config files, so provider credentials
+# (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) are deliberately absent: Everett must never
+# hand one vendor's key to another vendor's CLI. EVERETT_* rides along by prefix;
+# TYPESAFE_API_KEY is the one secret added back, and only from the declared secret
+# (plugin.yaml config_schema) via Hermes's profile secret scope.
+_CHILD_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+    "HERMES_HOME",
+    "HERMES_PROFILE",
+)
+
+_TYPESAFE_SECRET = "TYPESAFE_API_KEY"
+
 _READ_ONLY_TOOLS = frozenset({
     "everett_ls",
     "everett_route",
@@ -426,11 +458,36 @@ def find_binary(configured: str = "") -> str | None:
     return os.path.realpath(found) if found else None
 
 
+def _declared_secret(name: str) -> str:
+    """Read a plugin.yaml-declared secret through Hermes's profile secret scope.
+
+    Fail-open: a host without ``agent.secret_scope`` (or a multiplexed scope that
+    does not own this profile's value) leaves the variable unset rather than
+    borrowing another profile's credential.
+    """
+    try:
+        from agent.secret_scope import get_secret
+    except Exception:
+        return ""
+    try:
+        return (get_secret(name) or "").strip()
+    except Exception:
+        return ""
+
+
 def build_child_env(session_id: str | None = None) -> dict[str, str]:
-    """Build subprocess env without leaking an outer harness's session ID."""
-    env = dict(os.environ)
+    """Build the child env from an allowlist, never from all of os.environ.
+
+    Provider keys stay with the CLI that owns them; only the declared
+    TYPESAFE_API_KEY crosses, so `everett` can still reach the Jev router.
+    """
+    env = {name: os.environ[name] for name in _CHILD_ENV_ALLOWLIST if name in os.environ}
+    env.update({name: value for name, value in os.environ.items() if name.startswith("EVERETT_")})
     for key in _FOREIGN_IDENTITY_ENV:
         env.pop(key, None)
+    key = _declared_secret(_TYPESAFE_SECRET)
+    if key:
+        env[_TYPESAFE_SECRET] = key
     env["EVERETT_HARNESS_NAME"] = "hermes"
     if valid_session_id(session_id):
         env["EVERETT_SESSION_ID"] = str(session_id)

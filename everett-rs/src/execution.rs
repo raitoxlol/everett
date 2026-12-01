@@ -3,8 +3,47 @@ use std::path::PathBuf;
 
 use crate::error::{EverettError, Result};
 
+/// Names copied from Everett's own environment into every child it spawns.
+///
+/// Harness CLIs (Claude Code, Codex, Hermes, ...) authenticate from their own config
+/// files, so provider credentials (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+/// `TYPESAFE_API_KEY`, ...) are deliberately absent: Everett must never hand one
+/// vendor's key to another vendor's CLI. `EVERETT_*` rides along by prefix below.
+const PASS_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    // Some CLIs resolve config or expand `~` from the passwd entry; keep it in step with HOME.
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    // Harness config/cache locations when the user relocated them off $HOME.
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    // Git over SSH inside a spawned harness signs with the running agent's socket.
+    "SSH_AUTH_SOCK",
+    // `hermes` picks its profile by HERMES_HOME; a spawned child must stay in the
+    // profile Everett is running under instead of falling back to ~/.hermes.
+    "HERMES_HOME",
+    "HERMES_PROFILE",
+];
+
+fn passes_to_child(name: &str) -> bool {
+    PASS_ENV.contains(&name) || name.starts_with("EVERETT_")
+}
+
 pub(crate) fn inherited_env() -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+    let mut env: HashMap<String, String> = std::env::vars().filter(|(k, _)| passes_to_child(k)).collect();
     if env.remove("EVERETT_GATEWAY_OWNER_AGENT").is_some() {
         for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
             env.remove(key);
@@ -90,5 +129,63 @@ impl Drop for HeadlessCommand {
         if let Some(path) = &self.output {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scrub(names: &[&str]) {
+        for name in names {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn spawned_child_gets_the_allowlist_and_never_a_provider_key() {
+        if !crate::test_support::isolated("execution::tests::spawned_child_gets_the_allowlist_and_never_a_provider_key") {
+            return;
+        }
+        let secrets = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TYPESAFE_API_KEY", "AWS_SECRET_ACCESS_KEY"];
+        for name in secrets {
+            std::env::set_var(name, "sk-parent-only");
+        }
+        std::env::set_var("UNRELATED_PARENT_VAR", "leaked");
+        let env = child_env(&HashMap::new());
+        scrub(&secrets);
+        std::env::remove_var("UNRELATED_PARENT_VAR");
+
+        let command = vec!["/bin/sh".into(), "-c".into(),
+            "for k in OPENAI_API_KEY ANTHROPIC_API_KEY TYPESAFE_API_KEY AWS_SECRET_ACCESS_KEY UNRELATED_PARENT_VAR; do \
+             eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done; echo \"PATH=$PATH\"; echo \"EVERETT_SEND=$EVERETT_SEND\""
+                .into()];
+        let output = crate::proc::run_capture(&command, None, &env, 10.0).unwrap();
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        let mut checked = 0;
+        for line in output.stdout.lines() {
+            let (name, value) = line.split_once('=').unwrap_or((line, ""));
+            match name {
+                "PATH" => assert!(!value.is_empty(), "PATH must survive"),
+                "EVERETT_SEND" => assert_eq!(value, "1"),
+                _ => assert_eq!(value, "unset", "{name} must not reach the child"),
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 7, "every probe line must be observed");
+    }
+
+    #[test]
+    fn inherited_env_keeps_everett_and_hermes_profile_names() {
+        if !crate::test_support::isolated("execution::tests::inherited_env_keeps_everett_and_hermes_profile_names") {
+            return;
+        }
+        std::env::set_var("EVERETT_HOME", "/tmp/everett-home-test");
+        std::env::set_var("HERMES_HOME", "/tmp/hermes-home-test");
+        let env = inherited_env();
+        assert_eq!(env.get("EVERETT_HOME").map(String::as_str), Some("/tmp/everett-home-test"));
+        assert_eq!(env.get("HERMES_HOME").map(String::as_str), Some("/tmp/hermes-home-test"));
+        std::env::remove_var("EVERETT_HOME");
+        std::env::remove_var("HERMES_HOME");
     }
 }

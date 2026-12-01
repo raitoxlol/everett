@@ -103,6 +103,7 @@ plugins:
 ## Security model
 
 - **No fabricated identity**: native tool calls require a valid Hermes session ID and never fall back to process-based heuristics. Foreign harness env vars (`CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, etc.) are stripped from child processes.
+- **Allowlisted child environment**: the `everett` child gets only `PATH`, `HOME`, the locale/terminal/temp names, `XDG_*`, `SSH_AUTH_SOCK`, `HERMES_HOME`/`HERMES_PROFILE`, and `EVERETT_*`. Provider keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) are never forwarded. The only secret added back is `TYPESAFE_API_KEY`, declared in `plugin.yaml` and read through `agent.secret_scope.get_secret`.
 - **Account gate preserved**: Everett's own `everett login` check stays enforced on every MCP call.
 - **Untrusted inbox isolation**: inbox hooks and live wake traverse owned, non-group/world-writable ancestor directories and read only user-owned, private (`0600`) regular files via `O_NOFOLLOW` with per-record bounds, validate session and message IDs against strict ASCII patterns, exclude relay and named-peer records from live wake, and emit only constant-template notices containing IDs—never raw sender text.
 - **No unattended run starts**: spawning or resuming an agent run is a human decision. The `pre_tool_call` approval hook applies in CLI, TUI, Desktop, and gateway sessions, and also inside headless Hermes runs Everett starts with `EVERETT_SEND` set, so a spawned agent cannot start further runs on its own. Plain inbox sends remain unapproved.

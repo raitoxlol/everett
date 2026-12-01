@@ -1047,5 +1047,51 @@ class RealEverettIntegrationTests(unittest.TestCase):
                 self.assertIn("valid Hermes session ID", unbound.get("error", ""))
 
 
+class ChildEnvTests(unittest.TestCase):
+    def test_build_child_env_is_an_allowlist_not_a_copy_of_os_environ(self):
+        with patch.dict(os.environ, {
+            "OPENAI_API_KEY": "sk-openai",
+            "ANTHROPIC_API_KEY": "sk-anthropic",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "UNRELATED_PARENT_VAR": "leaked",
+            "CLAUDE_SESSION_ID": "foreign-claude",
+            "EVERETT_HOME": "/tmp/everett-child-env-home",
+            "EVERETT_SESSION_ID": "outer-session",
+        }, clear=False), patch.object(EVERETT_MOD, "_declared_secret", return_value=""):
+            env = EVERETT_MOD.build_child_env("hermes-env-test")
+
+        for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY",
+                     "UNRELATED_PARENT_VAR", "CLAUDE_SESSION_ID", "TYPESAFE_API_KEY"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["PATH"], os.environ["PATH"])
+        self.assertEqual(env["HOME"], os.environ["HOME"])
+        self.assertEqual(env["EVERETT_HOME"], "/tmp/everett-child-env-home")
+        self.assertEqual(env["EVERETT_SESSION_ID"], "hermes-env-test")
+        self.assertEqual(env["EVERETT_HARNESS_NAME"], "hermes")
+
+    def test_build_child_env_passes_the_declared_secret_not_the_ambient_one(self):
+        with patch.dict(os.environ, {"TYPESAFE_API_KEY": "ambient-copy"}, clear=False), \
+                patch.object(EVERETT_MOD, "_declared_secret", return_value="declared-key") as secret:
+            env = EVERETT_MOD.build_child_env()
+        secret.assert_called_once_with("TYPESAFE_API_KEY")
+        self.assertEqual(env["TYPESAFE_API_KEY"], "declared-key")
+
+    def test_declared_secret_reads_hermes_secret_scope(self):
+        fake_scope = types.ModuleType("agent.secret_scope")
+        fake_scope.get_secret = lambda name, default=None: {
+            "TYPESAFE_API_KEY": " scoped-key ",
+            "OTHER_SECRET": "other",
+        }.get(name, default)
+        fake_agent = types.ModuleType("agent")
+        fake_agent.secret_scope = fake_scope
+        with patch.dict(sys.modules, {"agent": fake_agent, "agent.secret_scope": fake_scope}):
+            self.assertEqual(EVERETT_MOD._declared_secret("TYPESAFE_API_KEY"), "scoped-key")
+            self.assertEqual(EVERETT_MOD._declared_secret("MISSING_SECRET"), "")
+
+    def test_declared_secret_is_empty_without_a_hermes_host(self):
+        with patch.dict(sys.modules, {"agent": None, "agent.secret_scope": None}):
+            self.assertEqual(EVERETT_MOD._declared_secret("TYPESAFE_API_KEY"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

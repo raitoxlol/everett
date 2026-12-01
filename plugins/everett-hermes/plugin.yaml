@@ -80,3 +80,10 @@ config_schema:
     type: int
     default: 16
     description: Maximum number of per-session Everett MCP subprocesses kept warm in the pool (clamped to 1-64).
+  typesafe_api_key:
+    type: secret
+    env: TYPESAFE_API_KEY
+    description: >-
+      Optional Jev (typesafe.ai) API key, stored in this profile's .env. The plugin passes
+      it to the Everett binary it spawns so routing can use the Jev router; without it,
+      routing stays local.
