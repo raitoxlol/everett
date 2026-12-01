@@ -42,6 +42,7 @@ provides_tools:
   - everett_broadcast
   - everett_tasks
 provides_hooks:
+  - pre_tool_call
   - on_session_start
   - on_session_end
   - on_session_finalize

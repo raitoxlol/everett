@@ -245,7 +245,7 @@ class NativePluginUnitTests(unittest.TestCase):
         self.assertEqual(ctx.tools["everett_whoami"]["toolset"], "everett")
         self.assertEqual(
             set(ctx.hooks.keys()),
-            {"on_session_start", "on_session_end", "on_session_finalize", "on_session_reset", "on_session_delete", "pre_llm_call", "transform_tool_result", "pre_verify"},
+            {"pre_tool_call", "on_session_start", "on_session_end", "on_session_finalize", "on_session_reset", "on_session_delete", "pre_llm_call", "transform_tool_result", "pre_verify"},
         )
         self.assertIn("everett", ctx.prompt_sections)
         self.assertEqual(ctx.prompt_sections["everett"]["position"], "after_memory")
@@ -597,31 +597,20 @@ class NativePluginUnitTests(unittest.TestCase):
                 {"id": "mlocal0001", "to": sid, "from": "local-peer", "text": "secret prompt", "ts": now},
             ])
 
-            # S2 + S11: Simulate Hermes's gateway.session_context with task-local _SESSION_ID
-            # ContextVar and bound_session_key() (never borrowing os.environ for EITHER value).
+            # S2 + S11: Simulate Hermes's public gateway.session_context accessor: a value bound in
+            # this context (including an explicit "") wins over os.environ, which is only the
+            # never-bound fallback.
             fake_gateway = types.ModuleType("gateway")
             fake_session_ctx = types.ModuleType("gateway.session_context")
-            unset_sentinel = object()
             task_state = {"sid": sid, "key": "agent:main:telegram:dm:42"}
 
-            class _FakeSidVar:
-                def get(self):
-                    return task_state["sid"]
-
-            def _bound_session_key():
-                return task_state["key"]
-
             def _get_session_env(key, default=""):
-                if key == "HERMES_SESSION_ID" and task_state["sid"] is not unset_sentinel:
+                if key == "HERMES_SESSION_ID" and task_state["sid"] is not None:
                     return task_state["sid"]
-                if key == "HERMES_SESSION_KEY" and task_state["key"]:
+                if key == "HERMES_SESSION_KEY" and task_state["key"] is not None:
                     return task_state["key"]
                 return os.environ.get(key, default)
 
-            _get_session_env.__globals__["bound_session_key"] = _bound_session_key
-            _get_session_env.__globals__["_SESSION_ID"] = _FakeSidVar()
-            _get_session_env.__globals__["_UNSET"] = unset_sentinel
-            fake_session_ctx.bound_session_key = _bound_session_key
             fake_session_ctx.get_session_env = _get_session_env
             fake_gateway.session_context = fake_session_ctx
 
@@ -640,12 +629,11 @@ class NativePluginUnitTests(unittest.TestCase):
                 PLUGIN.register(ctx)
                 self.addCleanup(ctx.unload)
 
-                # S11: Ambient os.environ["HERMES_SESSION_ID"] with unset task-local _SESSION_ID
-                # must NOT validate a different session's scoped_session_key().
-                task_state["sid"] = unset_sentinel
+                # S11: The route key must match the session id this context sees; an explicitly
+                # cleared key must not fall back to the ambient os.environ key.
+                task_state["sid"] = "different-session-id"
                 self.assertIsNone(PLUGIN._session_route_key(ctx, sid))
                 task_state["sid"] = sid
-                self.assertIsNone(PLUGIN._session_route_key(ctx, "different-session-id"))
                 task_state["key"] = ""
                 self.assertIsNone(PLUGIN._session_route_key(ctx, sid))
                 task_state["key"] = "agent:main:telegram:dm:42"

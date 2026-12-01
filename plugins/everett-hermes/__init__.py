@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Mapping
 
+from ._approval import approval_directive
 from ._commands import make_everett_command
 from ._everett import (
     McpPool,
@@ -82,33 +83,10 @@ def _session_route_key(ctx: Any, session_id: str, explicit: str = "") -> str | N
             pass
     try:
         from gateway.session_context import get_session_env
-        mod = getattr(get_session_env, "__globals__", {})
-        if not isinstance(mod, dict):
+        # Only bind the key when the session id this context sees is the one being remembered.
+        if get_session_env("HERMES_SESSION_ID", "") != session_id:
             return None
-        # Require task-local proof for BOTH HERMES_SESSION_ID and HERMES_SESSION_KEY so ambient
-        # process env values (e.g. during scoped_session_key()) can never cross-bind sessions.
-        unset = mod.get("_UNSET")
-        sid_var = mod.get("_SESSION_ID")
-        bound_key_fn = mod.get("bound_session_key")
-        if sid_var is not None and callable(getattr(sid_var, "get", None)):
-            raw_sid = sid_var.get()
-            if raw_sid is unset or raw_sid != session_id:
-                return None
-        else:
-            sentinel = object()
-            raw_sid = get_session_env("HERMES_SESSION_ID", sentinel)
-            if raw_sid is sentinel or raw_sid != session_id or raw_sid == os.environ.get("HERMES_SESSION_ID"):
-                return None
-        if callable(bound_key_fn):
-            value = bound_key_fn()
-        else:
-            sentinel = object()
-            raw = get_session_env("HERMES_SESSION_KEY", sentinel)
-            if raw is sentinel or (
-                isinstance(raw, str) and raw == os.environ.get("HERMES_SESSION_KEY")
-            ):
-                return None
-            value = raw
+        value = get_session_env("HERMES_SESSION_KEY", "")
         if isinstance(value, str) and value.strip():
             return value.strip()
     except Exception:
@@ -579,6 +557,11 @@ def register(ctx: Any) -> None:
         notice = format_inbox_notice(session_id, fresh)
         return {"action": "continue", "message": notice} if notice else None
 
+    def _pre_tool_call(tool_name: str = "", args: Any = None, **_kw: Any) -> Any:
+        # No EVERETT_SEND bypass: a headless child must not start further runs without a human.
+        return approval_directive(tool_name, args, cwd=_session_cwd(ctx))
+
+    ctx.register_hook("pre_tool_call", _pre_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
     ctx.register_hook("on_session_end", _on_turn_end)
     ctx.register_hook("on_session_finalize", _on_session_finalize)

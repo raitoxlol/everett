@@ -53,6 +53,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(
             declared_hooks,
             [
+                "pre_tool_call",
                 "on_session_start",
                 "on_session_end",
                 "on_session_finalize",
