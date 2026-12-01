@@ -208,6 +208,7 @@ if args[:1] == ["mcp"]:
                 {{"name": "everett_whoami", "description": "whoami", "inputSchema": {{"type": "object", "properties": {{}}}}}},
                 {{"name": "everett_send", "description": "send", "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}}}, "required": ["text"]}}}},
                 {{"name": "everett_inbox", "description": "inbox", "inputSchema": {{"type": "object", "properties": {{}}}}}},
+                {{"name": "everett_status", "description": "status", "inputSchema": {{"type": "object", "properties": {{}}}}}},
             ]
             print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"tools": tools}}}}), flush=True)
         elif method == "tools/call":
@@ -774,6 +775,78 @@ class NativePluginUnitTests(unittest.TestCase):
                 watcher.untrack(race_sid)
                 self.assertEqual(watcher.poll_once(), 0)
                 self.assertEqual(len(ctx.injected), before)
+
+    def test_host_isolated_follows_the_plugin_host_process_marker(self):
+        with patch.dict(os.environ, {"HERMES_PLUGIN_HOST_PROCESS": "1"}, clear=False):
+            self.assertTrue(WAKE_MOD.host_isolated())
+        with patch.dict(os.environ, {"HERMES_PLUGIN_HOST_PROCESS": "0"}, clear=False):
+            self.assertFalse(WAKE_MOD.host_isolated())
+
+    def test_live_wake_says_unavailable_under_host_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = _write_fake_everett(root)
+            sid = "hermes-host-iso"
+            _write_private_inbox(root, sid, [{"id": "m801", "to": sid, "from": "local", "text": "hi", "ts": time.time()}])
+            ctx = FakeContext(
+                settings={"binary": str(fake_bin), "live_wake": True, "wake_poll_seconds": 60.0},
+                cwd=str(root),
+            )
+            with patch.dict(
+                os.environ,
+                {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_PLUGIN_HOST_PROCESS": "1"},
+                clear=False,
+            ):
+                os.environ.pop("EVERETT_SEND", None)
+                with self.assertLogs("everett-hermes", level="WARNING") as logs:
+                    PLUGIN.register(ctx)
+                self.addCleanup(ctx.unload)
+
+                # One clear register-time line, naming the mode and the reason.
+                warnings = [line for line in logs.output if "plugins.isolation" in line]
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("live_wake is off", warnings[0])
+                self.assertIn("no session route key", warnings[0])
+
+                # No watcher: a tracked-looking session is never nudged, even with a route key.
+                ctx.hooks["on_session_start"][0](session_id=sid, platform="tui", session_key="ses_host")
+                ctx.hooks["on_session_end"][0](session_id=sid, platform="tui", completed=True)
+                self.assertEqual(ctx.injected, [])
+
+                cmd = ctx.commands["everett"]["handler"]
+                status = cmd("status", session_id=sid, platform="tui")
+                self.assertIn("Live wake: unavailable (plugins.isolation: host", status)
+                self.assertNotIn("Live wake: on", status)
+                self.assertIn("Live wake is unavailable (plugins.isolation: host", cmd("inbox", session_id=sid))
+
+                # The inbox and status tools explain it to the model, not just the slash command.
+                for tool in ("everett_inbox", "everett_status"):
+                    self.assertIn(
+                        "Live wake is unavailable (plugins.isolation: host",
+                        ctx.tools[tool]["description"],
+                    )
+
+                # Passive pickup is unaffected: the ID surfaces on the session's next turn.
+                notice = ctx.hooks["pre_llm_call"][0](session_id=sid, platform="tui")
+                self.assertIsInstance(notice, dict)
+                self.assertIn("m801", notice["context"])
+                self.assertEqual(ctx.injected, [])
+
+    def test_live_wake_still_starts_in_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = _write_fake_everett(root)
+            sid = "hermes-inproc-wake"
+            ctx = FakeContext(settings={"binary": str(fake_bin), "live_wake": True, "wake_poll_seconds": 60.0}, cwd=str(root))
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+                os.environ.pop("EVERETT_SEND", None)
+                os.environ.pop("HERMES_PLUGIN_HOST_PROCESS", None)
+                PLUGIN.register(ctx)
+                self.addCleanup(ctx.unload)
+                status = ctx.commands["everett"]["handler"]("status", session_id=sid, platform="tui")
+                self.assertIn("Live wake: on", status)
+                self.assertNotIn("unavailable", status)
+                self.assertNotIn("unavailable", ctx.tools["everett_inbox"]["description"])
 
     def test_slash_command_and_prompt_section_and_recursion_guard(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,8 +12,8 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 - **Session lifecycle and fallback cards**: binds per-session liveness on `on_session_start` without clobbering sibling Hermes sessions in the same gateway process and keeps live wake active across idle gaps after `on_session_end`. On `/new`, `on_session_reset` tears down the old session and binds the replacement, carrying the route key when available; `on_session_delete` clears session tracking and MCP resources without writing a fallback card, and `on_session_finalize` releases liveness and closes cached MCP processes. An `<!-- everett:auto -->` fallback card is created only when no card exists.
 - **Human approval for agent-run starts**: a `pre_tool_call` hook escalates the calls that can launch or resume model-directed agent runs — `everett_send` with `spawn: true` or `mode: "resume"`, and `everett_control` `start`, `send`, and `wake` — to Hermes's approval prompt. The prompt names the harness, target profile/session, directory, and the first 200 characters of the text. Denial, timeout, or no reachable approver fails closed. Plain sends into an existing inbox never prompt.
 - **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` and `/everett inbox` work from local session state without the `everett` executable; `/everett sent` requires it.
-- **Opt-in live inbox wake**: when `live_wake: true` is enabled, a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). Live wake requires a session route key. Normal shared-session callbacks do not supply one under `plugins.isolation: host`, so the watcher cannot wake idle shared sessions in that mode. The setting is off by default.
-- **Host isolation**: native tools and session binding are unaffected, and passive inbox hooks still surface ID-only notices on ordinary turns. Keep host isolation enabled; `/everett inbox` lists unread message IDs from local session state, then use `everett_inbox` in an ordinary turn to read their contents.
+- **Opt-in live inbox wake**: when `live_wake: true` is enabled, a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). Live wake requires a session route key, which Hermes exposes to an in-process plugin only. It is therefore unavailable under `plugins.isolation: host` (see [Live wake under host isolation](#live-wake-under-host-isolation)); the plugin logs one line at load, and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say so. The setting is off by default.
+- **Host isolation**: native tools, session binding, prompt context, and passive inbox hooks are unaffected; unread IDs still surface on ordinary turns. Keep host isolation enabled; `/everett inbox` lists unread message IDs from local session state, then use `everett_inbox` in an ordinary turn to read their contents. Live wake is the one feature that does not work there.
 
 ## Requirements
 
@@ -123,10 +123,27 @@ plugins:
         inject_core: true       # Freeze Everett core + card note into new session prompts
         inbox_hooks: true       # Surface unread validated message IDs on turn/tool/verify hooks
         auto_cards: true        # Write fallback <!-- everett:auto --> cards on session end
-        live_wake: false        # Opt-in background watcher using ctx.inject_message
+        live_wake: false        # Opt-in background watcher using ctx.inject_message (in-process only)
         wake_poll_seconds: 5.0  # Poll interval for live_wake (1.0-60.0s)
         max_cached_clients: 16  # Max per-session MCP subprocesses kept warm (1-64)
 ```
+
+### Live wake under host isolation
+
+With `plugins.isolation: host` Hermes imports this plugin into a separate plugin-host process and
+talks to it only over `ctx`. `ctx.inject_message` still exists there, but it needs the target
+session's route key, and Hermes gives out-of-process plugin code no session context: hook payloads
+carry `session_id`, not the route key, and the task-local `HERMES_SESSION_KEY` that in-process code
+reads is never bound in the host. A route key only reaches a plugin as a slash-command handler
+keyword, which is not available for an idle session.
+
+So with `live_wake: true` and host isolation the plugin does not start the watcher. It logs one
+line at load, `/everett status` reports `Live wake: unavailable (plugins.isolation: host - no
+session route key in Hermes's plugin host)`, and `/everett inbox` plus the `everett_inbox` and
+`everett_status` tool descriptions say the same. Inbox pickup keeps working: unread IDs surface on
+the session's next turn through `pre_llm_call`, `transform_tool_result`, and `pre_verify`, and
+`/everett inbox` lists them without a turn. To get idle wake, run the plugin with
+`plugins.isolation: in_process` (the default) and keep `live_wake: true`.
 
 ## Security model
 
@@ -145,8 +162,10 @@ plugins:
 - **Files outside the plugin:** reads the current session's Everett inbox under `~/.everett/inbox/`
   (or `$EVERETT_HOME`) and writes a fallback card under `~/.everett/cards/` on session end when none
   exists. It does not read Hermes credentials or other sessions' inboxes.
-- **Background work:** none by default. With `live_wake: true`, one thread polls local inbox file
-  metadata every `wake_poll_seconds` (1-60s) and calls `ctx.inject_message` with message IDs only.
+- **Background work:** none by default. With `live_wake: true` in-process, one thread polls local
+  inbox file metadata every `wake_poll_seconds` (1-60s) and calls `ctx.inject_message` with message
+  IDs only. Under `plugins.isolation: host` no thread starts (see
+  [Live wake under host isolation](#live-wake-under-host-isolation)).
 - **Network:** the plugin opens no connections itself. The `everett` binary contacts Everett's
   account and relay service only for what you configure there (`everett login`, cross-device or
   hosted inbox delivery).

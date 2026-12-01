@@ -17,6 +17,7 @@
 - The binary no longer reads `~/.hermes/.env` for `TYPESAFE_API_KEY`. The Hermes plugin declares it as a secret and passes it from the profile's secret scope.
 - Hermes listing, search and resume stay inside the calling profile when the plugin names it (`EVERETT_HERMES_PROFILE`). Cross-profile access needs the owner setting `hermes.cross_profile = true` or `EVERETT_HERMES_CROSS_PROFILE=1`. Without a calling profile (outside Hermes) behaviour is unchanged.
 - The Hermes plugin no longer reads private names off `get_session_env.__globals__`, and never borrows another session's route key from the process environment.
+- Hermes plugin `live_wake` is now honest about `plugins.isolation: host`: Hermes gives an out-of-process plugin no session route key, so the watcher cannot wake an idle session. The plugin logs one line at load and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say live wake is unavailable and why; passive inbox pickup is unchanged. In-process live wake works as before.
 
 - Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy. Trust gates only the wake: a Claude session named in the receiver's wake policy still receives untrusted messages in its inbox, even when its transcript is not visible to that Everett profile.
 

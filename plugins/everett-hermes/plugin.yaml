@@ -71,7 +71,7 @@ config_schema:
   live_wake:
     type: bool
     default: false
-    description: Opt-in background watcher that nudges active sessions via ctx.inject_message when local inbox messages arrive.
+    description: Opt-in background watcher that nudges active sessions via ctx.inject_message when local inbox messages arrive. In-process only; unavailable under plugins.isolation host, where the plugin reports it and inbox IDs surface on the next turn.
   wake_poll_seconds:
     type: float
     default: 5.0

@@ -5,10 +5,28 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import threading
 from typing import Any
 
 from ._inbox import InboxTracker, everett_home, format_inbox_notice, valid_session_id
+
+
+# Set by Hermes in the out-of-process plugin host it starts for ``plugins.isolation: host``
+# (``hermes_cli/plugin_isolation.py::HOST_PROCESS_ENV``).
+HOST_PROCESS_ENV = "HERMES_PLUGIN_HOST_PROCESS"
+
+LIVE_WAKE_REASON = "plugins.isolation: host - no session route key in Hermes's plugin host"
+
+LIVE_WAKE_UNAVAILABLE = (
+    f"Live wake is unavailable ({LIVE_WAKE_REASON}): ctx.inject_message cannot start a turn in "
+    "an idle session. Unread IDs still surface on your next turn."
+)
+
+
+def host_isolated() -> bool:
+    """True when Hermes loaded this plugin into its out-of-process plugin host."""
+    return os.environ.get(HOST_PROCESS_ENV) == "1"
 
 
 @dataclass
