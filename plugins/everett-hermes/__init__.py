@@ -83,10 +83,15 @@ def _session_route_key(ctx: Any, session_id: str, explicit: str = "") -> str | N
             pass
     try:
         from gateway.session_context import get_session_env
-        # Only bind the key when the session id this context sees is the one being remembered.
-        if get_session_env("HERMES_SESSION_ID", "") != session_id:
+        # Public accessor only. It falls back to process env when no task-local value is bound,
+        # so a value equal to os.environ is ambient, not proof, and must never cross-bind sessions.
+        missing = object()
+        raw_sid = get_session_env("HERMES_SESSION_ID", missing)
+        if raw_sid is missing or raw_sid != session_id:
             return None
-        value = get_session_env("HERMES_SESSION_KEY", "")
+        value = get_session_env("HERMES_SESSION_KEY", missing)
+        if value is missing or (isinstance(value, str) and value == os.environ.get("HERMES_SESSION_KEY")):
+            return None
         if isinstance(value, str) and value.strip():
             return value.strip()
     except Exception:

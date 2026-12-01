@@ -636,6 +636,10 @@ class NativePluginUnitTests(unittest.TestCase):
                 task_state["sid"] = sid
                 task_state["key"] = ""
                 self.assertIsNone(PLUGIN._session_route_key(ctx, sid))
+                # Unbound key: the accessor falls back to the ambient os.environ key, which belongs
+                # to another session and must never be borrowed.
+                task_state["key"] = None
+                self.assertIsNone(PLUGIN._session_route_key(ctx, sid))
                 task_state["key"] = "agent:main:telegram:dm:42"
                 self.assertEqual(PLUGIN._session_route_key(ctx, sid), "agent:main:telegram:dm:42")
 

@@ -139,7 +139,8 @@ impl WakeRunner for SystemWakeRunner {
         cwd: &str,
         timeout: f64,
     ) -> std::result::Result<RunOutput, String> {
-        let env = std::env::vars().collect();
+        // Allowlisted env only: a woken harness must never inherit provider keys.
+        let env = crate::execution::inherited_env();
         run_capture(argv, Some(cwd), &env, timeout).map_err(|e| e.to_string())
     }
 
@@ -541,6 +542,9 @@ fn run_pty_until(
     command
         .args(&argv[1..])
         .current_dir(cwd)
+        // Allowlisted env only: a woken harness must never inherit provider keys.
+        .env_clear()
+        .envs(crate::execution::inherited_env())
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
