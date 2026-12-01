@@ -149,7 +149,8 @@ fn jev_key_sources_and_apply_report_never_echo_the_key() {
     assert_eq!(config::jev_key(), (String::new(), None));
     std::fs::create_dir_all(h.path().join(".hermes")).unwrap();
     std::fs::write(h.path().join(".hermes/.env"), "OTHER=1\nTYPESAFE_API_KEY=from-hermes\n").unwrap();
-    assert_eq!(config::jev_key(), ("from-hermes".into(), Some(config::JevKeySource::Hermes)));
+    // Hermes's .env belongs to its default profile; Everett never reads it for a key.
+    assert_eq!(config::jev_key(), (String::new(), None));
     config::set_value("typesafe_api_key", "from-config").unwrap();
     assert_eq!(config::jev_key(), ("from-config".into(), Some(config::JevKeySource::Config)));
     std::env::set_var("TYPESAFE_API_KEY", "from-env");

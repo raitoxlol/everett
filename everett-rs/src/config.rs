@@ -132,7 +132,6 @@ pub fn get(key: &str, env: Option<&str>, default: &str) -> String {
 pub enum JevKeySource {
     Env,
     Config,
-    Hermes,
 }
 
 impl JevKeySource {
@@ -140,12 +139,15 @@ impl JevKeySource {
         match self {
             Self::Env => "env",
             Self::Config => "config",
-            Self::Hermes => "hermes",
         }
     }
 }
 
-/// Resolve the first nonempty Jev key: environment, Everett config, then Hermes.
+/// Resolve the first nonempty Jev key: environment, then Everett config.
+///
+/// Hermes's `~/.hermes/.env` is deliberately not read here: it is the default
+/// profile's secret file, not Everett's, and a host integration passes the key
+/// to the child it spawns instead (see the everett-hermes plugin).
 pub fn jev_key() -> (String, Option<JevKeySource>) {
     let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default().trim().to_string();
     if !key.is_empty() {
@@ -154,17 +156,6 @@ pub fn jev_key() -> (String, Option<JevKeySource>) {
     let key = get("typesafe_api_key", None, "");
     if !key.is_empty() {
         return (key, Some(JevKeySource::Config));
-    }
-    if let Ok(text) = fs::read_to_string(home().join(".hermes").join(".env")) {
-        for line in text.lines() {
-            let Some((name, value)) = line.split_once('=') else { continue };
-            if name.trim() == "TYPESAFE_API_KEY" {
-                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-                if !value.is_empty() {
-                    return (value.to_string(), Some(JevKeySource::Hermes));
-                }
-            }
-        }
     }
     (String::new(), None)
 }

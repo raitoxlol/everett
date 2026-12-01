@@ -184,7 +184,7 @@ everett onboard --yes --schedule-merge      # macOS/Linux: also schedule nightly
 when many are running; without it, routing uses local BM25 matching without network calls.
 Harness resumes and LLM memory merges use their model providers. The onboarding step offers
 "paste a key" or "skip" -- if a key is already found
-(`TYPESAFE_API_KEY`, `~/.everett/config.toml`, or `~/.hermes/.env`), it shows "Jev key found ✓
+(`TYPESAFE_API_KEY` or `~/.everett/config.toml`), it shows "Jev key found ✓
 (source)" and defaults to skip. A pasted key is validated with one test route call (5 s timeout);
 on failure you can keep it anyway or skip. The key is masked while typing and never echoed or
 logged, and is saved as `typesafe_api_key` in `~/.everett/config.toml` (created `chmod 600`,
@@ -346,7 +346,7 @@ transcripts support recent user/assistant reads; Devin SQLite sessions and Muse 
 | T3 Code | Inbox; hooks where supported, otherwise explicit MCP polling; no CLI resume | not supported |
 | OpenAI dots / Grok Bot | Registered external inbox via owner-authorized MCP; no provider resume. Optional owner webhook nudge: [Wake a Grok Bot](#wake-a-grok-bot). | not supported |
 
-The harness appends the request and the reply to that session's history. Hermes sessions that belong to a chat platform (Telegram, Discord, and so on) are listed and routable, but `send` refuses them, because a CLI resume would not reach that chat. Scripted Hermes runs (cron, oneshot, webhook) are hidden like other automated runs. Grok sessions are read from `~/.grok/sessions/<url-encoded cwd>/<id>/` (`summary.json` for id, folder, and title; `prompt_history.jsonl` for the typed requests). A Grok session counts as running while `~/.grok/active_sessions.json` names it with a live process id. Headless `grok -p` runs are hidden like other scripted runs. Devin CLI sessions are read from `sessions.db` under `$DEVIN_HOME`, else the platform data dir (`~/Library/Application Support/devin/cli` on macOS, `~/.local/share/devin/cli` on Linux): the `sessions` table gives id, folder, title, and activity; `message_nodes` gives the user asks when the CLI build has it, otherwise `transcripts/<id>.json` carries the listing. Hidden sessions are skipped. Devin has session-binding hooks but no inbox-injection hooks. Idle sessions use headless `devin --resume <id>`; open sessions require explicit MCP inbox polling. Muse Code sessions are read from `session-index.db` under `$MUSE_DATA_HOME`, else `$XDG_DATA_HOME/muse`, else `~/.local/share/muse`: the `sessions` table gives id, workspace folder, title, first prompt, and activity, and each session's `session.jsonl` log gives the latest user request. A route that needs a manual hand-off prints `muse resume <id>`.
+The harness appends the request and the reply to that session's history. Hermes sessions that belong to a chat platform (Telegram, Discord, and so on) are listed and routable, but `send` refuses them, because a CLI resume would not reach that chat. Scripted Hermes runs (cron, oneshot, webhook) are hidden like other automated runs. Inside Hermes, the native plugin passes its active profile, so `everett ls`, search, routing and `send` see and resume only that profile's sessions; `send` refuses a session in another profile with an explicit error. Cross-profile access is an owner opt-in (`[hermes] cross_profile = true` in `~/.everett/config.toml` or `EVERETT_HERMES_CROSS_PROFILE=1`), never a tool argument. Run outside Hermes with no profile passed, Everett keeps listing every local profile as before. Grok sessions are read from `~/.grok/sessions/<url-encoded cwd>/<id>/` (`summary.json` for id, folder, and title; `prompt_history.jsonl` for the typed requests). A Grok session counts as running while `~/.grok/active_sessions.json` names it with a live process id. Headless `grok -p` runs are hidden like other scripted runs. Devin CLI sessions are read from `sessions.db` under `$DEVIN_HOME`, else the platform data dir (`~/Library/Application Support/devin/cli` on macOS, `~/.local/share/devin/cli` on Linux): the `sessions` table gives id, folder, title, and activity; `message_nodes` gives the user asks when the CLI build has it, otherwise `transcripts/<id>.json` carries the listing. Hidden sessions are skipped. Devin has session-binding hooks but no inbox-injection hooks. Idle sessions use headless `devin --resume <id>`; open sessions require explicit MCP inbox polling. Muse Code sessions are read from `session-index.db` under `$MUSE_DATA_HOME`, else `$XDG_DATA_HOME/muse`, else `~/.local/share/muse`: the `sessions` table gives id, workspace folder, title, first prompt, and activity, and each session's `session.jsonl` log gives the latest user request. A route that needs a manual hand-off prints `muse resume <id>`.
 
 T3 Code is a desktop GUI that runs Codex, Claude Code, and Grok underneath. Everett marks the
 matching session with source `t3code` (`[t3code]` in `ls`) and uses the thread title when needed.
@@ -599,7 +599,7 @@ and Codex app chat folders are not projects. The local router boosts a project w
 the request contains its name's words consecutively and in order, ignoring case
 and punctuation: `web-mesh` matches `web mesh`, not `mesh web`.
 
-The Jev key is read from, in order: `TYPESAFE_API_KEY`, `typesafe_api_key` in `~/.everett/config.toml`, then `TYPESAFE_API_KEY` in `~/.hermes/.env`. Force a router with `--router local|jev`, or set `router = "local"` in the config.
+The Jev key is read from, in order: `TYPESAFE_API_KEY`, then `typesafe_api_key` in `~/.everett/config.toml`. Host integrations pass it to the child they spawn (the Hermes plugin declares it as a secret). Force a router with `--router local|jev`, or set `router = "local"` in the config.
 
 ## Session cards
 
@@ -796,9 +796,12 @@ issuer = "https://everett.raitox.tech"  # EVERETT_AUTH_ISSUER; identity, not the
 base_url = "https://relay.raitox.tech"  # EVERETT_AUTH_BASE_URL; optional relay URL
 # relay_aliases = "https://everett.raitox.tech,https://relay.raitox.tech"  # EVERETT_AUTH_RELAY_ALIASES; default shown
 
+[hermes]
+cross_profile = false                   # EVERETT_HERMES_CROSS_PROFILE; let one Hermes profile list and resume another's sessions
+
 ```
 
-Environment overrides: `EVERETT_VAULT`, `EVERETT_VAULT_DIR`, `EVERETT_HARNESS`, `EVERETT_ROUTER`, `TYPESAFE_API_KEY`, `EVERETT_NOTIFY`, `EVERETT_NOTIFY_COMMAND`, `EVERETT_ESCALATE_MINUTES`, `EVERETT_AUTH_ISSUER`, `EVERETT_AUTH_BASE_URL`, `EVERETT_AUTH_RELAY_ALIASES`, `EVERETT_MEMORY_DB` (the memory.db path, or `off`; see [Shared core](#shared-core-one-mind-many-sessions)), and `EVERETT_HOME` (the root used in place of `~`). Existing configs that set only `issuer` keep using that origin as the connect URL. GitHub sign-in stays on the issuer. Pins treat every origin in `relay_aliases` as the same relay; an explicit list replaces the public pair above.
+Environment overrides: `EVERETT_VAULT`, `EVERETT_VAULT_DIR`, `EVERETT_HARNESS`, `EVERETT_ROUTER`, `TYPESAFE_API_KEY`, `EVERETT_NOTIFY`, `EVERETT_NOTIFY_COMMAND`, `EVERETT_ESCALATE_MINUTES`, `EVERETT_HERMES_CROSS_PROFILE`, `EVERETT_AUTH_ISSUER`, `EVERETT_AUTH_BASE_URL`, `EVERETT_AUTH_RELAY_ALIASES`, `EVERETT_MEMORY_DB` (the memory.db path, or `off`; see [Shared core](#shared-core-one-mind-many-sessions)), and `EVERETT_HOME` (the root used in place of `~`). Existing configs that set only `issuer` keep using that origin as the connect URL. GitHub sign-in stays on the issuer. Pins treat every origin in `relay_aliases` as the same relay; an explicit list replaces the public pair above.
 
 ## Accounts
 

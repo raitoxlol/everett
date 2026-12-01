@@ -1,6 +1,6 @@
 manifest_version: 2
 name: everett-hermes
-version: 0.2.1
+version: 0.2.2
 description: >-
   Native Everett integration for Hermes Agent: per-session bound MCP tools across CLI,
   TUI, Desktop, and gateway, prompt-cache-safe shared core context, automatic inbox
@@ -42,6 +42,7 @@ provides_tools:
   - everett_broadcast
   - everett_tasks
 provides_hooks:
+  - pre_tool_call
   - on_session_start
   - on_session_end
   - on_session_finalize
@@ -79,3 +80,10 @@ config_schema:
     type: int
     default: 16
     description: Maximum number of per-session Everett MCP subprocesses kept warm in the pool (clamped to 1-64).
+  typesafe_api_key:
+    type: secret
+    env: TYPESAFE_API_KEY
+    description: >-
+      Optional Jev (typesafe.ai) API key, stored in this profile's .env. The plugin passes
+      it to the Everett binary it spawns so routing can use the Jev router; without it,
+      routing stays local.

@@ -10,6 +10,55 @@ use crate::timefmt::iso_from_epoch;
 pub const INTERACTIVE: &[&str] = &["cli", "tui", "desktop", "webui"];
 pub const AUTOMATED: &[&str] = &["cron", "oneshot", "webhook", "kanban", "delegate", "subagent"];
 
+/// Set by the native plugin to the Hermes profile running the calling session.
+pub const PROFILE_ENV: &str = "EVERETT_HERMES_PROFILE";
+/// Owner-only opt-in for cross-profile listing and resume. Never a tool argument.
+pub const CROSS_PROFILE_ENV: &str = "EVERETT_HERMES_CROSS_PROFILE";
+
+/// The Hermes profile that launched this process, as passed by the plugin.
+///
+/// `None` when the binary runs outside Hermes: listing then keeps its historical
+/// all-profiles behaviour, because there is no calling profile to scope it to.
+pub fn calling_profile() -> Option<String> {
+    std::env::var(PROFILE_ENV)
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// Cross-profile access is an owner setting (`hermes.cross_profile` in the Everett
+/// config, or the env override), so a model cannot opt itself out of the scope.
+pub fn cross_profile() -> bool {
+    matches!(
+        crate::config::get("hermes.cross_profile", Some(CROSS_PROFILE_ENV), "false")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// The profile to scope to: the caller's own, unless the owner allowed cross-profile.
+fn scoped_profile() -> Option<String> {
+    calling_profile().filter(|_| !cross_profile())
+}
+
+/// Refusal text when a resume would leave the calling profile, else `None`.
+pub fn cross_profile_refusal(session: &Session) -> Option<String> {
+    let calling = scoped_profile()?;
+    let target = if session.profile.trim().is_empty() { "default" } else { session.profile.trim() };
+    if target.eq_ignore_ascii_case(&calling) {
+        return None;
+    }
+    Some(format!(
+        "Hermes session {} belongs to profile `{}`, but this Hermes process is profile `{}`. \
+         Listing and resume stay inside the calling profile by default. The owner can allow \
+         cross-profile access with `hermes.cross_profile = true` in ~/.everett/config.toml or \
+         {} = 1.",
+        session.id, target, calling, CROSS_PROFILE_ENV
+    ))
+}
+
 /// Hermes allows a standalone home or a selected named profile.
 pub fn profile_home(default_home: &std::path::Path) -> PathBuf {
     std::env::var("HERMES_HOME").ok()
@@ -18,7 +67,21 @@ pub fn profile_home(default_home: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| default_home.join(".hermes"))
 }
 
+/// Every local profile's `state.db` (listing, search and route all read this).
+///
+/// Inside Hermes the plugin names the calling profile, so only that profile's DB
+/// is visible; the owner's `hermes.cross_profile` opt-in restores every profile.
+/// With no profile passed (the binary used outside Hermes) the historical
+/// all-profiles view is kept, since there is no caller to scope it to.
 pub fn databases() -> Vec<(String, PathBuf)> {
+    let found = all_databases();
+    match scoped_profile() {
+        Some(calling) => found.into_iter().filter(|(name, _)| name == &calling).collect(),
+        None => found,
+    }
+}
+
+fn all_databases() -> Vec<(String, PathBuf)> {
     let root = profile_home(&home());
     let mut found = Vec::new();
     if root.join("state.db").is_file() {
