@@ -65,6 +65,10 @@ If you previously added a manual `mcp_servers.everett` entry, remove it from the
 
 Profile selection follows Hermes's home settings: a non-empty `HERMES_HOME` overrides the default root, with `~/` (or `~\` on Windows) expanded against OS `$HOME`; otherwise the root is `$HOME/.hermes` (not `EVERETT_HOME`). A valid non-`default` name in that root's `active_profile` selects `profiles/<name>` when that directory exists; otherwise the root/default profile is inspected. Edit settings and remove duplicate MCP entries in the selected profile's `config.yaml`.
 
+### Profile scope
+
+The plugin passes the active Hermes profile to every Everett child it starts (`EVERETT_HERMES_PROFILE`). Inside Hermes, `everett ls`, session search, routing and `everett_send` therefore see and resume only the calling profile's `state.db`; a resume aimed at a session in another profile is refused with an error naming both profiles. Cross-profile access is an owner decision: set `hermes.cross_profile = true` in `~/.everett/config.toml`, or start Hermes with `EVERETT_HERMES_CROSS_PROFILE=1`. There is no tool argument for it, so a model cannot widen its own scope. With no profile passed (an `everett` binary run outside Hermes), listing keeps its previous all-profiles behaviour.
+
 ## Portable and manual MCP alternatives
 
 Use the portable `plugin.json`/`mcp.json` pair only with a non-Hermes host that accepts Agent

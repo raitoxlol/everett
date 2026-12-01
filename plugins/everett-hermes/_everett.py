@@ -475,6 +475,34 @@ def _declared_secret(name: str) -> str:
         return ""
 
 
+def _active_hermes_home() -> Path | None:
+    """The active Hermes profile home, through Hermes's own context-aware resolver."""
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
+    except Exception:
+        raw = os.environ.get("HERMES_HOME", "").strip()
+        return Path(raw).expanduser() if raw else None
+
+
+def _profile_name_from_home(home: Path | None) -> str:
+    """Name a Hermes home the same way everett-rs names it: `profiles/<name>`, else `default`."""
+    if home is None:
+        return ""
+    home = home.expanduser()
+    return home.name if home.parent.name == "profiles" else "default"
+
+
+def hermes_profile_env() -> dict[str, str]:
+    """Tell the Everett child which Hermes profile is calling, so it scopes listing and resume.
+
+    Empty when no home can be resolved; the binary then keeps its all-profiles behaviour.
+    """
+    name = _profile_name_from_home(_active_hermes_home())
+    return {"EVERETT_HERMES_PROFILE": name} if name else {}
+
+
 def build_child_env(session_id: str | None = None) -> dict[str, str]:
     """Build the child env from an allowlist, never from all of os.environ.
 
@@ -489,6 +517,7 @@ def build_child_env(session_id: str | None = None) -> dict[str, str]:
     if key:
         env[_TYPESAFE_SECRET] = key
     env["EVERETT_HARNESS_NAME"] = "hermes"
+    env.update(hermes_profile_env())
     if valid_session_id(session_id):
         env["EVERETT_SESSION_ID"] = str(session_id)
     return env

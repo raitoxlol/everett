@@ -52,6 +52,12 @@ pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
             Ok(vec!["pi".into(), "--session".into(), session.path.clone(), "-p".into(), text.into()])
         }
         "hermes" => {
+            // The plugin passes the calling profile. Refuse a resume that would drive
+            // another profile unless the owner opted in; no profile set (outside Hermes)
+            // keeps the historical behaviour.
+            if let Some(message) = hermes::cross_profile_refusal(session) {
+                return Err(EverettError::new(2, message));
+            }
             if !session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str()) {
                 return Err(EverettError::new(
                     2,
