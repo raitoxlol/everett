@@ -1,16 +1,18 @@
-# Everett 2.4.1
+# Everett 2.5.0
 
-An authorized agent can start a new T3 run in the owner's fixed default project or an approved project alias, then check only that accepted run with `everett_start_status` (#282). The Muse VM is a supported external inbox, and Muse Code is documented as a local harness (#277, #278, #283).
+The Hermes plugin (0.2.2) asks the user before the model starts or resumes another agent run. Child processes get an allowlisted environment, so provider keys stay with the CLI that owns them, and the binary no longer reads Hermes's `.env` (#296).
 
-This release also includes the Muse Code local harness, four MCP tools (`search`, `peers`, `broadcast`, `tasks`), Teresis-backed `everett recall`, the native Hermes plugin, `everett_directory`, and the other unreleased fixes accumulated since 2.4.0. See the changelog for the full list.
+Hermes listing, search and resume stay inside the calling profile. To allow cross-profile access, set `hermes.cross_profile = true` in `~/.everett/config.toml`. This is the behaviour change behind the minor version.
+
+Gateways can name shared inboxes in an address book and reach allowlisted inboxes on the owner's other devices (#281, #289). See the changelog for every fix since 2.4.1.
 
 Install the runtime on Linux or macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.4.1/install.sh -o everett-install.sh
-EVERETT_VERSION=v2.4.1 sh everett-install.sh
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.5.0/install.sh -o everett-install.sh
+EVERETT_VERSION=v2.5.0 sh everett-install.sh
 export PATH="$HOME/.local/bin:$PATH"
 everett --version
 ```
 
-See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.4.1/CHANGELOG.md).
+See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.5.0/CHANGELOG.md).

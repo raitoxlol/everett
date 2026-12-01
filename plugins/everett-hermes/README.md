@@ -19,12 +19,12 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
 - **The Everett binary, installed separately.** This plugin is Python glue around the native
   `everett` executable; it does not bundle, download, or update that binary. Install Everett
-  v2.4.1 or newer so `everett` is on the `PATH` Hermes sees (or set `binary` to its absolute path):
+  v2.5.0 or newer so `everett` is on the `PATH` Hermes sees (or set `binary` to its absolute path):
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh   # ~/.local/bin, checksum-verified
   # or: brew tap raitoxlol/tap && brew install everett
-  everett --version   # 2.4.1 or newer
+  everett --version   # 2.5.0 or newer
   ```
 
   With an older binary the plugin still loads, but tools that binary lacks are not registered.
