@@ -464,14 +464,18 @@ pub fn add(
         }
         expected_device = Some(existing.device_id);
     }
-    if pin.exists() {
+    // A pin without a saved peer config is left over from an earlier failed
+    // pairing and protects nothing: rpc() refuses unknown peers. Start fresh
+    // from the out-of-band --host-key instead of failing strict checking.
+    let fresh = expected_device.is_none();
+    let reuse_pin = !fresh && pin.exists();
+    if reuse_pin {
         if key_fingerprint(&pin)? != fingerprint {
             return Err(bad("pinned SSH host-key mismatch"));
         }
         fs::copy(&pin, temporary.path()).map_err(io_error)?;
     }
-    let first = !pin.exists();
-    let mut probe = ssh(&peer, temporary.path(), false, first);
+    let mut probe = ssh(&peer, temporary.path(), false, !reuse_pin);
     probe.arg("true");
     run(probe, Vec::new(), 8192)?;
     if key_fingerprint(temporary.path())? != fingerprint {
@@ -480,6 +484,7 @@ pub fn add(
         ));
     }
     save(&pin, &fs::read(temporary.path()).map_err(io_error)?)?;
+    let result = (|| -> Result<Value> {
     let mut inspect = ssh(&peer, &pin, false, false);
     inspect.arg(format!(
         "{} peer identity",
@@ -531,6 +536,12 @@ pub fn add(
         &serde_json::to_vec(&peer).map_err(|e| bad(e.to_string()))?,
     )?;
     Ok(json!({"peer": name, "device_id": peer.device_id, "host_fingerprint": fingerprint, "replies": "status polling"}))
+    })();
+    // A fresh pairing that fails after pinning must not leave the pin behind.
+    if result.is_err() && fresh {
+        let _ = fs::remove_file(&pin);
+    }
+    result
     })
 }
 
@@ -1089,12 +1100,16 @@ fn remove_ssh_locked(name: &str) -> Result<Value> {
     Ok(json!({"removed": name, "remote_key_revoked": true}))
 }
 
-fn forget_ssh_locked(name: &str) -> Result<()> {
+fn forget_pin(name: &str) -> Result<()> {
     match fs::remove_file(known_hosts(name)?) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(io_error(e)),
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(e)),
     }
+}
+
+fn forget_ssh_locked(name: &str) -> Result<()> {
+    forget_pin(name)?;
     fs::remove_file(config_path(name)?).map_err(io_error)
 }
 
@@ -1117,6 +1132,12 @@ pub fn remove_scoped(name: &str, transport: Option<&str>) -> Result<Value> {
     let _alias_guard = alias_lock()?;
     let ssh = config_path(name)?.exists();
     let cloudflare = crate::relay::configured(name);
+    let orphan_scope = transport == Some("ssh") || (transport.is_none() && !cloudflare);
+    if !ssh && orphan_scope && known_hosts(name)?.exists() {
+        // Left over from a failed pairing (before add cleaned up after itself).
+        forget_pin(name)?;
+        return Ok(json!({"removed": name, "orphaned_pin": true}));
+    }
     remove_alias_binding(
         ssh,
         cloudflare,

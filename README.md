@@ -521,7 +521,7 @@ only run Everett RPC: no shell, PTY, or forwarding. Host-key changes fail closed
 
 ```sh
 everett ls --peer linux-box --json
-everett send --to linux-box/claude/<full-session-id> --idempotency-key task-42 --json 'Check the failing test'
+everett send --to linux-box/claude/<full-session-id> --mode inbox --idempotency-key task-42 --json 'Check the failing test'
 everett peer status linux-box <returned-message-id>
 ```
 

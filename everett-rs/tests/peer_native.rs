@@ -407,6 +407,42 @@ fn incomplete_pairing_and_local_revocation_fail_closed() {
     );
 }
 
+fn failed_pairing_leaves_no_pin_and_orphaned_pins_do_not_block() {
+    let p = Pair::new();
+    let pin = p.local.path().join(".everett/peer/linux.known_hosts");
+    write(p.remote.path().join("ignore-authorized-keys"), "");
+    assert_eq!(p.add().status.code(), Some(7));
+    assert!(!pin.exists(), "a failed fresh pairing left its host-key pin behind");
+    fs::remove_file(p.remote.path().join("ignore-authorized-keys")).unwrap();
+
+    // A pin left by an older failed pairing (here: a different host key) has no
+    // peer config. `peer remove` clears it instead of answering "unknown peer".
+    key(&p.remote.path().join("stale_host"));
+    let stale = fs::read_to_string(p.remote.path().join("stale_host.pub")).unwrap();
+    let stale = stale.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    write(&pin, &format!("box {stale}\n"));
+    let removed = checked(p.run(&["peer", "remove", "linux"]));
+    assert_eq!(removed["orphaned_pin"], json!(true));
+    assert!(!pin.exists());
+
+    // And it no longer blocks pairing the same name from scratch.
+    write(&pin, &format!("box {stale}\n"));
+    checked(p.add());
+    assert!(!fs::read_to_string(&pin).unwrap().contains(&stale));
+    assert!(p.local.path().join(".everett/peer/linux.json").exists());
+
+    // An orphaned SSH pin next to a Cloudflare peer of the same name: an explicit
+    // SSH removal clears only the pin and leaves the Cloudflare peer alone.
+    let other_pin = p.local.path().join(".everett/peer/other.known_hosts");
+    let relay = p.local.path().join(".everett/relay-cloudflare/peers/other.json");
+    write(&other_pin, &format!("box {stale}\n"));
+    write(&relay, "{}");
+    let removed = checked(p.run(&["peer", "remove", "other", "--transport", "ssh"]));
+    assert_eq!(removed["orphaned_pin"], json!(true));
+    assert!(!other_pin.exists());
+    assert!(relay.exists());
+}
+
 fn cloudflare_alias_rejects_ssh_before_identity_pin_or_remote_key_side_effects() {
     let p = Pair::new();
     write(p.local.path().join(".everett/relay-cloudflare/peers/linux.json"), "{}");
@@ -835,6 +871,10 @@ fn bound_external_send_returns_relay_transport() {
 
 type Case = (&'static str, fn());
 const CASES: &[Case] = &[
+    (
+        "failed_pairing_leaves_no_pin_and_orphaned_pins_do_not_block",
+        failed_pairing_leaves_no_pin_and_orphaned_pins_do_not_block,
+    ),
     (
         "cloudflare_alias_rejects_ssh_before_identity_pin_or_remote_key_side_effects",
         cloudflare_alias_rejects_ssh_before_identity_pin_or_remote_key_side_effects,

@@ -90,6 +90,11 @@ first revoke on the receiver, then remove the obsolete sender config and known-h
 verify the new fingerprints, and pair again. Backups may contain the revoked line; restoring a
 backup can restore access. Revocation takes effect on new SSH connections, not an already-running RPC.
 
+A failed `peer add` deletes the known-hosts pin it created and saves no config. A pin left by an
+older failed pairing does not block a new `peer add`, and `peer remove` deletes it with
+`"orphaned_pin": true`. That cleanup is local only: the failed pairing may already have installed
+the sender's key on the receiver, so run `everett peer revoke <caller-device-id>` there as well.
+
 ### Device revocation
 
 Cloudflare device revocation does not revoke SSH authorizations.
@@ -103,7 +108,7 @@ everett ls --peer linux-box --json
 everett peer ls linux-box --all
 everett peer card linux-box/claude/<full-session-id>
 everett send --to linux-box/claude/<full-session-id> \
-  --idempotency-key task-42 --json 'Check the failing test and reply with what changed'
+  --mode inbox --idempotency-key task-42 --json 'Check the failing test and reply with what changed'
 everett peer status linux-box <returned-message-id>
 ```
 

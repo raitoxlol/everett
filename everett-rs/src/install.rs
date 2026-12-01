@@ -186,13 +186,27 @@ fn command_tokens(command: &str) -> Option<Vec<String>> {
 /// `script`, else None. A registration that still mentions Everett + the script
 /// but whose Everett binary is gone or non-executable is stale: it fails silently.
 fn hook_state(command: &str, script: &str) -> Option<bool> {
-    if !command.contains(script) || !command.contains("everett") {
+    hook_state_for(command, script, &exe())
+}
+
+/// `own_exe` is this binary's path. Our own `<own_exe> hook <script>` command is
+/// Everett's even when the path does not contain "everett" (a renamed binary or
+/// a build directory), so installing twice never stacks duplicate hooks.
+fn hook_state_for(command: &str, script: &str, own_exe: &str) -> Option<bool> {
+    if !command.contains(script) {
+        return None;
+    }
+    let tokens = command_tokens(command);
+    let own = tokens.as_ref().is_some_and(|t| {
+        t.len() == 3 && t[0] == own_exe && t[1] == "hook" && t[2] == script
+    });
+    if !own && !command.contains("everett") {
         return None;
     }
     if is_legacy_hook(command) {
         return Some(false); // launches the retired Python package
     }
-    match command_tokens(command).and_then(|t| t.first().cloned()) {
+    match tokens.and_then(|t| t.first().cloned()) {
         Some(first) => Some(crate::proc::executable_ok(&first)),
         None => Some(false),
     }
@@ -1374,5 +1388,28 @@ mod hermes_yaml_tests {
         std::env::set_var("HERMES_HOME", "~/.hermes");
         let (ok2, detail2, _) = hermes_plugin_status();
         assert_eq!(ok2, Some(true), "expected ~/.hermes active_profile to report ok: {detail2}");
+    }
+}
+
+#[cfg(test)]
+mod hook_identity_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn own_hook_is_recognized_when_the_binary_path_lacks_everett() {
+        let dir = tempfile::Builder::new().prefix("hookid").tempdir_in("/tmp").unwrap();
+        let bin = dir.path().join("evt");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let own = bin.to_string_lossy().to_string();
+        assert!(!own.contains("everett"), "fixture path must not contain everett: {own}");
+        let command = format!("{} hook grok_stop", shlex_quote(&own));
+        // Our own command counts as installed, so a second install adds no duplicate.
+        assert_eq!(hook_state_for(&command, "grok_stop", &own), Some(true));
+        // Another tool's hook with the same script name is not ours.
+        assert_eq!(hook_state_for("/usr/local/bin/other hook grok_stop", "grok_stop", &own), None);
+        // The old substring rule still marks a missing Everett binary as stale.
+        assert_eq!(hook_state_for("/gone/everett hook grok_stop", "grok_stop", &own), Some(false));
     }
 }
