@@ -360,7 +360,11 @@ pub fn notify(
     let line = notify_line(event, reason);
     let mut runs: Vec<NotifyRun> = Vec::new();
     if (mode == "command" || mode == "both") && !command.is_empty() {
-        let mut env: HashMap<String, String> = std::env::vars().collect();
+        // The notifier is owner-configured, but it is still a child: it starts from the
+        // allowlist (so no provider key in Everett's own process reaches it) plus the
+        // EVERETT_EVENT_* vars below. There is no config key for extra variables; set
+        // them inside the command itself (`MY_TOKEN=… /path/notify "$1"`).
+        let mut env: HashMap<String, String> = crate::execution::inherited_env();
         env.insert("EVERETT_EVENT_KIND".into(), event.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string());
         env.insert("EVERETT_EVENT_TEXT".into(), event.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string());
         env.insert("EVERETT_EVENT_SESSION".into(), session_str(event, "session"));
@@ -391,7 +395,7 @@ pub fn notify(
         if !sub.is_empty() {
             script += &format!(" subtitle {}", applescript(sub));
         }
-        runs.push((vec!["osascript".into(), "-e".into(), script], None));
+        runs.push((vec!["osascript".into(), "-e".into(), script], Some(crate::execution::inherited_env())));
     }
     let mut argv_list = Vec::new();
     for (argv, env) in &runs {
@@ -404,7 +408,8 @@ pub fn notify(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if let Some(env) = env {
-                cmd.envs(env);
+                // `envs` only adds to what the child already inherits, so clear first.
+                cmd.env_clear().envs(env);
             }
             if let Ok(mut child) = cmd.spawn() {
                 std::thread::spawn(move || {
@@ -687,6 +692,50 @@ pub fn classify(message: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_child_gets_the_allowlist_and_never_a_provider_key() {
+        if !crate::test_support::isolated("events::tests::notify_child_gets_the_allowlist_and_never_a_provider_key") {
+            return;
+        }
+        let dump = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("notify-env-{}.txt", std::process::id()));
+        std::env::set_var("EVERETT_HOME", "/nonexistent-everett-notify-test");
+        std::env::set_var("OPENAI_API_KEY", "sk-parent-only");
+        std::env::set_var("EVERETT_NOTIFY", "command");
+        std::env::set_var("EVERETT_NOTIFY_COMMAND", format!(
+            "for k in OPENAI_API_KEY EVERETT_EVENT_KIND PATH; do \
+             eval \"v=\\${{$k-unset}}\"; echo \"$k=$v\"; done > {}",
+            dump.display()
+        ));
+        let mut event = Map::new();
+        event.insert("kind".into(), json!("blocked"));
+        event.insert("text".into(), json!("need creds"));
+        let runs = notify(&event, "", None);
+        for name in ["OPENAI_API_KEY", "EVERETT_NOTIFY", "EVERETT_NOTIFY_COMMAND", "EVERETT_HOME"] {
+            std::env::remove_var(name);
+        }
+        assert_eq!(runs.len(), 1, "only the command run is configured");
+        let mut text = String::new();
+        for _ in 0..100 {
+            if let Ok(t) = std::fs::read_to_string(&dump) {
+                if !t.is_empty() {
+                    text = t;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&dump);
+        assert!(text.contains("OPENAI_API_KEY=unset"), "{text}");
+        assert!(text.contains("EVERETT_EVENT_KIND=blocked"), "{text}");
+        assert!(!text.contains("PATH=unset"), "{text}");
+    }
+
     #[test]
     fn age_shows_seconds_under_a_minute() {
         assert_eq!(super::age(0.0), "0s");

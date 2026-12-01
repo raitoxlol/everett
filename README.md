@@ -583,7 +583,7 @@ Everett knows what each session is doing, not just what it was about.
   Only the last four prose lines count; code blocks, quotes, and tables are ignored. An automatic event that repeats the session's current state within 10 minutes, or with the same text, is dropped, so a chatty session does not spam.
 - **Seeing them.** `everett ls` prefixes sessions that are blocked or need input (`⚠ blocked 32h: waiting on staging key · <card>`). `everett_ls` returns `state` and `state_kind` for every session. `everett events --since 24h` lists them.
 - **Subscriptions.** `everett subscribe <session|project>` (or `everett_subscribe`) puts another session's or a whole project's events into your inbox, so they are injected at your next turn. Stored in `~/.everett/subscriptions.json`. A session never receives its own events.
-- **The human.** `blocked` and `needs-input` also go to you. By default that is a macOS notification (`osascript`). Set `notify_command` to run your own command as well, for example one that pushes a message to your phone. It runs under `sh -c` with the one-line summary as `$1` and `EVERETT_EVENT_KIND`, `EVERETT_EVENT_TEXT`, `EVERETT_EVENT_SESSION`, `EVERETT_EVENT_PROJECT`, `EVERETT_EVENT_REASON`, and `EVERETT_EVENT_JSON` in its environment. Notifiers run detached, so hooks never wait on them.
+- **The human.** `blocked` and `needs-input` also go to you. By default that is a macOS notification (`osascript`). Set `notify_command` to run your own command as well, for example one that pushes a message to your phone. It runs under `sh -c` with the one-line summary as `$1` and `EVERETT_EVENT_KIND`, `EVERETT_EVENT_TEXT`, `EVERETT_EVENT_SESSION`, `EVERETT_EVENT_PROJECT`, `EVERETT_EVENT_REASON`, and `EVERETT_EVENT_JSON` in its environment. Like every other child, it gets Everett's allowlisted environment (`PATH`, `HOME`, locale, `TMPDIR`, `XDG_*`, `EVERETT_*`, …), not the caller's: provider keys such as `OPENAI_API_KEY` or `TYPESAFE_API_KEY` never reach it. There is no config key for extra variables; set them in the command itself, for example `MY_TOKEN=… /path/notify "$1"`. Notifiers run detached, so hooks never wait on them.
 - **Escalation.** A session still `blocked` or `needs-input` after `escalate_minutes` (default 30) triggers one more notification ("blocked for 45 min: …"). The check runs at most once a minute from any session's hooks, and on demand with `everett events --check` (for example from cron).
 
 ## Routing
@@ -787,7 +787,7 @@ router = "local"              # local | jev
 typesafe_api_key = "…"        # Jev key ([jev] api_key also works)
 merge_llm = "claude"          # trunk merge engine: claude | codex | none
 notify = "osascript"          # blocked/needs-input: osascript | command | both | none
-notify_command = "…"          # e.g. a push-notification command; gets the summary as $1 (sets notify default to both)
+notify_command = "…"          # e.g. a push-notification command; gets the summary as $1 (sets notify default to both); runs with the allowlisted env, so put extra variables in the command
 escalate_minutes = 30         # re-notify once when a session stays blocked this long (0 = never)
 
 [auth]
