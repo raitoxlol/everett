@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Hermes plugin 0.3.0 finds `everett` outside a service's minimal `PATH` (`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), checks it is 2.5.0 or newer, and names the checked paths and the install command when it is missing.
+- Two more children use that allowlist instead of copying the whole process environment: the `everett doctor` MCP stdio probe (plus the server's configured `env` map) and the `notify_command` / `osascript` notifier (plus `EVERETT_EVENT_*`). An owner who needs extra variables for the notifier sets them inside the command; there is no config key for them.
+- Hermes plugin `live_wake` is now honest about `plugins.isolation: host`: Hermes gives an out-of-process plugin no session route key, so the watcher cannot wake an idle session. The plugin logs one line at load and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say live wake is unavailable and why; passive inbox pickup is unchanged. In-process live wake works as before.
+
 ## 2.5.0 — 2026-12-01
 
 ### Added
@@ -13,11 +19,9 @@
 
 - Hermes plugin 0.2.2 (Hermes catalog review): `everett_send` with `spawn` or `resume`, and `everett_control` `start` / `send` / `wake`, now ask the user through a `pre_tool_call` approval before a run starts. Plain inbox sends are unchanged.
 - Child processes no longer inherit provider keys. The Hermes plugin and the binary's harness children (including Claude wake) get an allowlisted environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`/`LC_*`, `TZ`, `TERM`, `TMPDIR`/`TMP`/`TEMP`, `XDG_*`, `SSH_AUTH_SOCK`, `HERMES_HOME`, `HERMES_PROFILE`, relocated harness homes (`T3CODE_HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `DEVIN_HOME`, `PI_CODING_AGENT_DIR`, `MUSE_DATA_HOME`), `SSL_CERT_FILE`/`SSL_CERT_DIR` and `EVERETT_*`.
-- Two more children use that allowlist instead of copying the whole process environment: the `everett doctor` MCP stdio probe (plus the server's configured `env` map) and the `notify_command` / `osascript` notifier (plus `EVERETT_EVENT_*`). An owner who needs extra variables for the notifier sets them inside the command; there is no config key for them.
 - The binary no longer reads `~/.hermes/.env` for `TYPESAFE_API_KEY`. The Hermes plugin declares it as a secret and passes it from the profile's secret scope.
 - Hermes listing, search and resume stay inside the calling profile when the plugin names it (`EVERETT_HERMES_PROFILE`). Cross-profile access needs the owner setting `hermes.cross_profile = true` or `EVERETT_HERMES_CROSS_PROFILE=1`. Without a calling profile (outside Hermes) behaviour is unchanged.
 - The Hermes plugin no longer reads private names off `get_session_env.__globals__`, and never borrows another session's route key from the process environment.
-- Hermes plugin `live_wake` is now honest about `plugins.isolation: host`: Hermes gives an out-of-process plugin no session route key, so the watcher cannot wake an idle session. The plugin logs one line at load and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say live wake is unavailable and why; passive inbox pickup is unchanged. In-process live wake works as before.
 
 - Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy. Trust gates only the wake: a Claude session named in the receiver's wake policy still receives untrusted messages in its inbox, even when its transcript is not visible to that Everett profile.
 

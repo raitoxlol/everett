@@ -33,7 +33,7 @@ CLI_TIMEOUT_SECONDS = 10.0
 VERSION_TIMEOUT_SECONDS = 2.0
 
 # The plugin needs this Everett release; an older binary returns an upgrade hint per tool call.
-MIN_EVERETT = "2.4.1"
+MIN_EVERETT = "2.5.0"
 INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh"
 
 # launchd/systemd services often run with a minimal PATH (/usr/bin:/bin), so look in the
@@ -708,7 +708,7 @@ class EverettMcpClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "everett-hermes", "version": "0.2.2"},
+                "clientInfo": {"name": "everett-hermes", "version": "0.3.0"},
             },
             timeout=timeout,
         )

@@ -35,7 +35,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
   so a mistyped path is reported rather than silently replaced.
 
   With an older binary the plugin still loads, but each tool call returns an upgrade message
-  naming the found path, its version, and the 2.4.1 minimum. Without any binary it registers its
+  naming the found path, its version, and the 2.5.0 minimum. Without any binary it registers its
   declared tools and each call lists every location checked plus the one install command and
   `everett login`. The plugin uses the local runtime's directory, not the hosted gateway's
   address book.
@@ -54,7 +54,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
   `plugins.entries.everett-hermes.settings.binary` to the absolute path, or reinstall with
   `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh`, then run
   `everett login`.
-- **Everett older than 2.4.1.** The plugin loads, but tool calls return a message naming the
+- **Everett older than 2.5.0.** The plugin loads, but tool calls return a message naming the
   found path, its version, and the minimum instead of failing obscurely. Upgrade with
   `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh` or
   `cargo install --git https://github.com/raitoxlol/everett everett`.

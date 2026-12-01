@@ -48,7 +48,7 @@ class BinaryDiscoveryTests(unittest.TestCase):
         message.start()
         self.addCleanup(message.stop)
 
-    def _fake_binary(self, path: Path, version: str = "2.4.1", executable: bool = True) -> Path:
+    def _fake_binary(self, path: Path, version: str = "2.5.0", executable: bool = True) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"#!/bin/sh\necho 'everett {version}'\n", encoding="utf-8")
         path.chmod(0o755 if executable else 0o644)
