@@ -63,32 +63,32 @@ fn config_key_sources_and_default_harness() {
         std::fs::write(p, text).unwrap();
     };
     assert_eq!(jev_key().0, "");
+    // ~/.hermes/.env is the default Hermes profile's secret file, not Everett's.
     write(".hermes/.env", "OTHER=1\nTYPESAFE_API_KEY=\"from-hermes\"\n");
-    assert_eq!(jev_key().0, "from-hermes");
+    assert_eq!(jev_key(), (String::new(), None));
     write(".everett/config.toml", "# c\nvault = \"~/Notes\"  # mine\ndefault_harness = codex\n[jev]\napi_key = 'k-1'\n");
-    assert_eq!(jev_key().0, "k-1");
+    assert_eq!(jev_key(), ("k-1".into(), Some(JevKeySource::Config)));
     std::env::set_var("TYPESAFE_API_KEY", "from-env");
-    assert_eq!(jev_key().0, "from-env");
+    assert_eq!(jev_key(), ("from-env".into(), Some(JevKeySource::Env)));
     std::env::remove_var("TYPESAFE_API_KEY");
     assert_eq!(local_route("x y", &[], Some(NOW), None)["command"], "codex 'x y'");
 }
 
 #[test]
-fn empty_hermes_assignments_do_not_hide_a_usable_jev_key() {
+fn hermes_dotenv_never_supplies_a_jev_key() {
     let h = lib_home();
     std::fs::create_dir_all(h.path().join(".hermes")).unwrap();
     std::fs::write(
         h.path().join(".hermes/.env"),
         "TYPESAFE_API_KEY=\"\"\nTYPESAFE_API_KEY='from-hermes'\n",
     ).unwrap();
-    assert_eq!(jev_key(), ("from-hermes".into(), Some(JevKeySource::Hermes)));
-    let jev = |_: &str, _: &Map<String, Value>, key: &str| {
-        assert_eq!(key, "from-hermes");
-        Ok(json!({"choice": "new", "confidence": 1.0}).as_object().unwrap().clone())
+    assert_eq!(jev_key(), (String::new(), None));
+    let jev = |_: &str, _: &Map<String, Value>, _: &str| -> everett::error::Result<Map<String, Value>> {
+        panic!("jev must not run without a key")
     };
     let result = route_with("fresh task", &[], None, None, &jev, None).unwrap();
-    assert_eq!(result["router"], "jev");
-    assert!(everett::onboard::apply_jev(&everett::onboard::default_config()).contains("a key is still set"));
+    assert_eq!(result["router"], "local");
+    assert!(everett::onboard::apply_jev(&everett::onboard::default_config()).contains("using local matching"));
 }
 
 #[test]

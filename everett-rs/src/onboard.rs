@@ -228,7 +228,6 @@ fn key_source_label(source: Option<crate::config::JevKeySource>) -> &'static str
     match source {
         Some(crate::config::JevKeySource::Env) => "TYPESAFE_API_KEY in the environment",
         Some(crate::config::JevKeySource::Config) => "typesafe_api_key in ~/.everett/config.toml",
-        Some(crate::config::JevKeySource::Hermes) => "TYPESAFE_API_KEY in ~/.hermes/.env",
         _ => "an unknown source",
     }
 }

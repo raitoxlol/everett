@@ -332,7 +332,6 @@ pub fn run(hours: f64) -> i32 {
     let source = match source {
         Some(crate::config::JevKeySource::Env) => "TYPESAFE_API_KEY in the environment",
         Some(crate::config::JevKeySource::Config) => "typesafe_api_key in ~/.everett/config.toml",
-        Some(crate::config::JevKeySource::Hermes) => "TYPESAFE_API_KEY in ~/.hermes/.env",
         None => "an unknown source",
     };
     if key.is_empty() {

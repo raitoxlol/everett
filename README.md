@@ -184,7 +184,7 @@ everett onboard --yes --schedule-merge      # macOS/Linux: also schedule nightly
 when many are running; without it, routing uses local BM25 matching without network calls.
 Harness resumes and LLM memory merges use their model providers. The onboarding step offers
 "paste a key" or "skip" -- if a key is already found
-(`TYPESAFE_API_KEY`, `~/.everett/config.toml`, or `~/.hermes/.env`), it shows "Jev key found ✓
+(`TYPESAFE_API_KEY` or `~/.everett/config.toml`), it shows "Jev key found ✓
 (source)" and defaults to skip. A pasted key is validated with one test route call (5 s timeout);
 on failure you can keep it anyway or skip. The key is masked while typing and never echoed or
 logged, and is saved as `typesafe_api_key` in `~/.everett/config.toml` (created `chmod 600`,
@@ -599,7 +599,7 @@ and Codex app chat folders are not projects. The local router boosts a project w
 the request contains its name's words consecutively and in order, ignoring case
 and punctuation: `web-mesh` matches `web mesh`, not `mesh web`.
 
-The Jev key is read from, in order: `TYPESAFE_API_KEY`, `typesafe_api_key` in `~/.everett/config.toml`, then `TYPESAFE_API_KEY` in `~/.hermes/.env`. Force a router with `--router local|jev`, or set `router = "local"` in the config.
+The Jev key is read from, in order: `TYPESAFE_API_KEY`, then `typesafe_api_key` in `~/.everett/config.toml`. Host integrations pass it to the child they spawn (the Hermes plugin declares it as a secret). Force a router with `--router local|jev`, or set `router = "local"` in the config.
 
 ## Session cards
 
