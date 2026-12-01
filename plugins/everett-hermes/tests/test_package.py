@@ -44,7 +44,7 @@ class PackageTests(unittest.TestCase):
         text = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("manifest_version: 2", text)
         self.assertIn("name: everett-hermes", text)
-        self.assertIn("version: 0.2.1", text)
+        self.assertIn("version: 0.2.2", text)
         self.assertIn("kind: standalone", text)
         self.assertIn("config_schema:", text)
 
@@ -115,7 +115,7 @@ class PackageTests(unittest.TestCase):
     def test_portable_fallback_manifest_matches_version_and_omits_identity_override(self):
         plugin = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "everett-hermes")
-        self.assertEqual(plugin["version"], "0.2.1")
+        self.assertEqual(plugin["version"], "0.2.2")
 
         mcp = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
         server = mcp["mcpServers"]["everett_hermes"]

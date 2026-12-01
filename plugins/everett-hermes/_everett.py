@@ -590,7 +590,7 @@ class EverettMcpClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "everett-hermes", "version": "0.2.1"},
+                "clientInfo": {"name": "everett-hermes", "version": "0.2.2"},
             },
             timeout=timeout,
         )
