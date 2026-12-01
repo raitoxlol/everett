@@ -997,6 +997,9 @@ class RealEverettIntegrationTests(unittest.TestCase):
         binary = _real_everett_binary()
         if not binary:
             self.skipTest("no built everett binary available")
+        version_problem = EVERETT_MOD.binary_version_error(binary)
+        if version_problem:
+            self.skipTest(version_problem)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackIssuer)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

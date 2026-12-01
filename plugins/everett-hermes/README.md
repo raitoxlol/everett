@@ -19,21 +19,45 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
 - **The Everett binary, installed separately.** This plugin is Python glue around the native
   `everett` executable; it does not bundle, download, or update that binary. Install Everett
-  v2.5.0 or newer so `everett` is on the `PATH` Hermes sees (or set `binary` to its absolute path):
+  v2.5.0 or newer:
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh   # ~/.local/bin, checksum-verified
   # or: brew tap raitoxlol/tap && brew install everett
+  # or: cargo install --git https://github.com/raitoxlol/everett everett
   everett --version   # 2.5.0 or newer
   ```
 
-  With an older binary the plugin still loads, but tools that binary lacks are not registered.
-  Without any binary it registers its declared tools and each call returns an install hint.
-  The plugin uses the local runtime's directory, not the hosted gateway's address book.
+  The plugin looks for `everett` in this order: the `binary` setting, `PATH`, then
+  `~/.local/bin/everett`, `~/.cargo/bin/everett`, `/opt/homebrew/bin/everett`, and
+  `/usr/local/bin/everett`. The fallbacks matter when Hermes runs as a launchd/systemd service
+  with a minimal `PATH` such as `/usr/bin:/bin`. An explicit `binary` setting is authoritative,
+  so a mistyped path is reported rather than silently replaced.
+
+  With an older binary the plugin still loads, but each tool call returns an upgrade message
+  naming the found path, its version, and the 2.4.1 minimum. Without any binary it registers its
+  declared tools and each call lists every location checked plus the one install command and
+  `everett login`. The plugin uses the local runtime's directory, not the hosted gateway's
+  address book.
   Everett 2.4.1 labels exact IDs; runtimes that advertise `name` can filter those IDs
   by name. Either way, pass `ids`.
 - Run `everett login` once in the same local Everett profile to enable Everett MCP tools.
 - Hermes Agent `>=0.20` with native plugin support (tested on 0.23.3).
+
+### Known issues
+
+- **Everett installed but not found under a service manager.** launchd/systemd often start
+  Hermes with a minimal `PATH`. The plugin checks `~/.local/bin/everett`, `~/.cargo/bin/everett`,
+  `/opt/homebrew/bin/everett`, and `/usr/local/bin/everett` after `PATH`, so a Homebrew, cargo,
+  or `install.sh` install is found without editing the service environment. If a tool still says
+  Everett was not found, its message lists every checked location; set
+  `plugins.entries.everett-hermes.settings.binary` to the absolute path, or reinstall with
+  `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh`, then run
+  `everett login`.
+- **Everett older than 2.4.1.** The plugin loads, but tool calls return a message naming the
+  found path, its version, and the minimum instead of failing obscurely. Upgrade with
+  `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh` or
+  `cargo install --git https://github.com/raitoxlol/everett everett`.
 
 ## Install
 
@@ -95,7 +119,7 @@ plugins:
       # Required by Hermes only if you want live_wake to trigger gateway chat turns:
       allow_gateway_injection: false
       settings:
-        binary: ""              # Optional absolute path to `everett`
+        binary: ""              # Optional absolute path; otherwise PATH then well-known install dirs
         inject_core: true       # Freeze Everett core + card note into new session prompts
         inbox_hooks: true       # Surface unread validated message IDs on turn/tool/verify hooks
         auto_cards: true        # Write fallback <!-- everett:auto --> cards on session end
