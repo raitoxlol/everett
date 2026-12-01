@@ -6,6 +6,7 @@ import atexit
 from collections import OrderedDict
 from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -24,12 +25,13 @@ from ._everett import (
     write_fallback_auto_card,
 )
 from ._inbox import InboxTracker, format_inbox_notice, valid_session_id
-from ._wake import InboxWakeWatcher
+from ._wake import LIVE_WAKE_REASON, LIVE_WAKE_UNAVAILABLE, InboxWakeWatcher, host_isolated
 
 
 TOOLSET_NAME = "everett"
 PLUGIN_DIR = Path(__file__).resolve().parent
 SKILL_PATH = PLUGIN_DIR / "skills" / "everett-hermes" / "SKILL.md"
+logger = logging.getLogger("everett-hermes")
 
 
 def _setting(ctx: Any, key: str, default: Any) -> Any:
@@ -195,12 +197,27 @@ def register(ctx: Any) -> None:
         with session_meta_lock:
             return _current_session_gen_locked(session_id)
 
+    # Live wake needs the session's route key to target an idle session. Under
+    # plugins.isolation: host the plugin runs in Hermes's separate host process with no session
+    # context, and no public hook delivers a route key outside a slash command, so the watcher is
+    # not started: say so once, plainly, instead of polling into refusals.
+    live_wake_requested = bool(_setting(ctx, "live_wake", False))
+    live_wake_unavailable = live_wake_requested and host_isolated() and not _in_everett_send()
     wake_watcher: InboxWakeWatcher | None = None
-    if _setting(ctx, "live_wake", False) and not _in_everett_send():
-        wake_watcher = InboxWakeWatcher(
-            ctx,
-            poll_seconds=_setting(ctx, "wake_poll_seconds", 5.0),
-        )
+    if live_wake_requested and not _in_everett_send():
+        if live_wake_unavailable:
+            logger.warning(
+                "Everett live_wake is off: %s; unread IDs still surface on your next turn.",
+                LIVE_WAKE_REASON,
+            )
+        else:
+            wake_watcher = InboxWakeWatcher(
+                ctx,
+                poll_seconds=_setting(ctx, "wake_poll_seconds", 5.0),
+            )
+
+    def _live_wake_note() -> str:
+        return LIVE_WAKE_REASON if live_wake_unavailable else ""
 
     def _remember_session(
         session_id: str,
@@ -253,6 +270,8 @@ def register(ctx: Any) -> None:
     for tool in tools:
         tool_name = str(tool["name"])
         description = str(tool.get("description") or f"Everett tool {tool_name}.")
+        if live_wake_unavailable and tool_name in ("everett_inbox", "everett_status"):
+            description = f"{description} {LIVE_WAKE_UNAVAILABLE}"
         parameters = _normalize_parameters(tool.get("inputSchema"))
 
         def _make_handler(name: str):
@@ -583,7 +602,8 @@ def register(ctx: Any) -> None:
             make_everett_command(
                 binary_resolver=resolve_binary,
                 cwd_resolver=lambda: _session_cwd(ctx),
-                live_wake_enabled=lambda: bool(_setting(ctx, "live_wake", False)),
+                live_wake_enabled=lambda: wake_watcher is not None,
+                live_wake_note=_live_wake_note,
                 inbox_tracker=inbox_tracker,
                 on_session_key=lambda sid, key: _remember_session(sid, session_key=key),
             ),

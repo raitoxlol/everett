@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Hermes plugin 0.3.0 finds `everett` outside a service's minimal `PATH` (`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), checks it is 2.5.0 or newer, and names the checked paths and the install command when it is missing.
+- Two more children use that allowlist instead of copying the whole process environment: the `everett doctor` MCP stdio probe (plus the server's configured `env` map) and the `notify_command` / `osascript` notifier (plus `EVERETT_EVENT_*`). An owner who needs extra variables for the notifier sets them inside the command; there is no config key for them.
+- Hermes plugin `live_wake` is now honest about `plugins.isolation: host`: Hermes gives an out-of-process plugin no session route key, so the watcher cannot wake an idle session. The plugin logs one line at load and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say live wake is unavailable and why; passive inbox pickup is unchanged. In-process live wake works as before.
+
 ## 2.5.0 — 2026-12-01
 
 ### Added

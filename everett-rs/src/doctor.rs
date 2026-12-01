@@ -21,7 +21,9 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         .collect();
     let mut cmd = vec![command.clone()];
     cmd.extend(args.clone());
-    let mut child_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    // The probe starts the registered MCP server, so it is a child like any other:
+    // it gets the allowlist, and only the server's own configured `env` on top.
+    let mut child_env: std::collections::HashMap<String, String> = crate::execution::inherited_env();
     child_env.extend(env);
     let result = match crate::proc::run_capture_stdin(&cmd, None, &child_env, 5.0, Some(&input)) {
         Ok(r) => r,
@@ -432,6 +434,33 @@ pub fn run(hours: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_probe_child_gets_the_allowlist_and_never_a_provider_key() {
+        if !crate::test_support::isolated("doctor::tests::mcp_probe_child_gets_the_allowlist_and_never_a_provider_key") {
+            return;
+        }
+        let dump = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("probe-env-{}.txt", std::process::id()));
+        std::env::set_var("OPENAI_API_KEY", "sk-parent-only");
+        let configured = std::collections::HashMap::from([
+            ("EVERETT_PROBE_MARKER".to_string(), "configured".to_string()),
+            ("EVERETT_PROBE_DUMP".to_string(), dump.display().to_string()),
+        ]);
+        let script = "for k in OPENAI_API_KEY EVERETT_PROBE_MARKER PATH; do \
+             eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done > \"$EVERETT_PROBE_DUMP\"";
+        let launch = Some(("/bin/sh".to_string(), vec!["-c".to_string(), script.to_string()], configured));
+        let _ = probe_mcp(launch);
+        std::env::remove_var("OPENAI_API_KEY");
+        let text = std::fs::read_to_string(&dump).expect("the probe child must run");
+        let _ = std::fs::remove_file(&dump);
+        assert!(text.contains("OPENAI_API_KEY=unset"), "{text}");
+        assert!(text.contains("EVERETT_PROBE_MARKER=configured"), "{text}");
+        assert!(!text.contains("PATH=unset"), "{text}");
+    }
 
     #[test]
     fn owner_label_prefers_the_account_id_from_a_claim_array() {

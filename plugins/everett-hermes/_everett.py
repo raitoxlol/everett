@@ -30,6 +30,20 @@ MAX_SEND_TIMEOUT_SECONDS = 1950.0
 TIMEOUT_HEADROOM_SECONDS = 30.0
 CLIENT_IDLE_TTL_SECONDS = 600.0
 CLI_TIMEOUT_SECONDS = 10.0
+VERSION_TIMEOUT_SECONDS = 2.0
+
+# The plugin needs this Everett release; an older binary returns an upgrade hint per tool call.
+MIN_EVERETT = "2.5.0"
+INSTALL_COMMAND = "curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh"
+
+# launchd/systemd services often run with a minimal PATH (/usr/bin:/bin), so look in the
+# usual install locations after PATH before declaring Everett missing.
+WELL_KNOWN_BINARY_PATHS: tuple[str, ...] = (
+    "~/.local/bin/everett",
+    "~/.cargo/bin/everett",
+    "/opt/homebrew/bin/everett",
+    "/usr/local/bin/everett",
+)
 
 AUTO_CARD_MARKER = "<!-- everett:auto -->"
 
@@ -456,15 +470,119 @@ class EverettBridgeError(RuntimeError):
     pass
 
 
+def _executable_file(path: Path) -> bool:
+    """True only for a regular file that is executable (symlinks to one are fine)."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK)
+
+
 def find_binary(configured: str = "") -> str | None:
+    """Resolve the Everett binary: configured setting, PATH, then well-known install dirs."""
     raw = (configured or "").strip()
     if raw:
         candidate = Path(raw).expanduser()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate.resolve())
-        return None
+        # An explicit setting is authoritative: a typo must not silently run another runtime.
+        return str(candidate.resolve()) if _executable_file(candidate) else None
     found = shutil.which("everett")
-    return os.path.realpath(found) if found else None
+    if found:
+        return os.path.realpath(found)
+    for raw_path in WELL_KNOWN_BINARY_PATHS:
+        candidate = Path(raw_path).expanduser()
+        if _executable_file(candidate):
+            return str(candidate.resolve())
+    return None
+
+
+def checked_binary_locations(configured: str = "") -> list[str]:
+    """The places `find_binary` looks, in order, for an actionable missing-binary message."""
+    locations: list[str] = []
+    raw = (configured or "").strip()
+    locations.append(
+        f"the configured binary setting ({raw})" if raw else "the configured binary setting (when set)"
+    )
+    locations.append("PATH")
+    locations.extend(str(Path(item).expanduser()) for item in WELL_KNOWN_BINARY_PATHS)
+    return locations
+
+
+def missing_binary_message(configured: str = "") -> str:
+    checked = ", ".join(checked_binary_locations(configured))
+    return (
+        f"Everett executable was not found. Checked: {checked}. "
+        f"Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin), then run `everett login`."
+    )
+
+
+MISSING_BINARY_MESSAGE = missing_binary_message()
+
+_version_cache: dict[tuple[str, int, int, int], str] = {}
+_version_lock = threading.Lock()
+
+
+def _parse_version(text: str) -> tuple[int, int, int] | None:
+    for token in text.split():
+        parts = token.split(".")
+        if len(parts) == 3 and all(part.isdigit() for part in parts):
+            return int(parts[0]), int(parts[1]), int(parts[2])
+    return None
+
+
+def binary_version(binary: str) -> str:
+    """Return the cached `everett --version` for `binary`, or '' when it cannot be read.
+
+    The cache key is the resolved file plus its inode, size and mtime, so an in-place
+    upgrade (or a symlink moved to a new version) is read again without a Hermes restart.
+    """
+    real = os.path.realpath(binary)
+    try:
+        stat = os.stat(real)
+        key = (real, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        key = (real, 0, 0, 0)
+    with _version_lock:
+        cached = _version_cache.get(key)
+    if cached is not None:
+        return cached
+    version = ""
+    try:
+        result = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=VERSION_TIMEOUT_SECONDS,
+            env=build_child_env(),
+        )
+        if result.returncode == 0:
+            parsed = _parse_version(result.stdout)
+            if parsed is not None:
+                version = ".".join(str(part) for part in parsed)
+    except (OSError, subprocess.SubprocessError):
+        version = ""
+    with _version_lock:
+        _version_cache[key] = version
+    return version
+
+
+def binary_version_error(binary: str) -> str | None:
+    """Return an upgrade message when `binary` is older than MIN_EVERETT, else None."""
+    version = binary_version(binary)
+    if not version:
+        return None
+    parsed = _parse_version(version)
+    minimum = _parse_version(MIN_EVERETT)
+    if parsed is None or minimum is None or parsed >= minimum:
+        return None
+    return (
+        f"Everett at {binary} is version {version}, older than the minimum {MIN_EVERETT} "
+        f"this plugin needs. Upgrade it with: {INSTALL_COMMAND} "
+        "(or `cargo install --git https://github.com/raitoxlol/everett everett`), "
+        "then run `everett login`."
+    )
 
 
 def _declared_secret(name: str) -> str:
@@ -599,7 +717,7 @@ class EverettMcpClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "everett-hermes", "version": "0.2.2"},
+                "clientInfo": {"name": "everett-hermes", "version": "0.3.0"},
             },
             timeout=timeout,
         )
@@ -1016,10 +1134,11 @@ class McpPool:
         try:
             binary = self._binary_resolver()
             if not binary:
-                return json.dumps({
-                    "error": "Everett executable was not found on PATH. Install Everett or set plugins.entries.everett-hermes.settings.binary.",
-                    "isError": True,
-                })
+                return json.dumps({"error": MISSING_BINARY_MESSAGE, "isError": True})
+
+            version_problem = binary_version_error(binary)
+            if version_problem:
+                return json.dumps({"error": version_problem, "isError": True})
 
             timeout = _call_timeout_seconds(name, arguments)
 

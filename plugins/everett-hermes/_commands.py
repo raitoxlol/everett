@@ -21,6 +21,10 @@ HELP_TEXT = (
 )
 
 
+def _no_note() -> str:
+    return ""
+
+
 def make_everett_command(
     *,
     binary_resolver: Callable[[], str | None],
@@ -28,6 +32,7 @@ def make_everett_command(
     live_wake_enabled: Callable[[], bool],
     inbox_tracker: InboxTracker,
     on_session_key: Callable[[str, str | None], None] | None = None,
+    live_wake_note: Callable[[], str] = _no_note,
 ) -> Callable[..., str]:
     def handle(
         raw_args: str = "",
@@ -45,7 +50,7 @@ def make_everett_command(
         if sub == "card":
             return _show_card(session_id)
         if sub == "inbox":
-            return _peek_inbox(session_id, inbox_tracker)
+            return _peek_inbox(session_id, inbox_tracker, live_wake_note())
 
         binary = binary_resolver()
         if not binary:
@@ -56,7 +61,7 @@ def make_everett_command(
 
         cwd = cwd_resolver()
         if sub == "status":
-            return _status(binary, session_id, platform, live_wake_enabled(), inbox_tracker)
+            return _status(binary, session_id, platform, live_wake_enabled(), inbox_tracker, live_wake_note())
         if sub == "ls":
             hours = 72
             if len(tokens) > 1:
@@ -80,6 +85,7 @@ def _status(
     platform: str | None,
     live_wake: bool,
     inbox_tracker: InboxTracker,
+    live_wake_note: str = "",
 ) -> str:
     ver_res = run_cli(binary, ["--version"], timeout=3.0)
     version = ver_res.stdout.splitlines()[0].strip() if ver_res and ver_res.stdout else "unknown"
@@ -103,12 +109,16 @@ def _status(
     unread = len(inbox_tracker.peek_ids(session_id)) if valid_session_id(session_id) else 0
     card = card_status(session_id) if valid_session_id(session_id) else "none"
     surface = platform or "unknown"
+    if live_wake_note:
+        wake = f"unavailable ({live_wake_note})"
+    else:
+        wake = "on" if live_wake else "off"
 
     return "\n".join([
         f"Everett: {version} ({binary})",
         f"Account: {account}",
         f"Hermes session: {bound} (surface: {surface})",
-        f"Unread inbox: {unread} | Card: {card} | Live wake: {'on' if live_wake else 'off'}",
+        f"Unread inbox: {unread} | Card: {card} | Live wake: {wake}",
     ])
 
 
@@ -138,7 +148,7 @@ def _list_sessions(binary: str, hours: int, cwd: str) -> str:
     return "\n".join(lines)
 
 
-def _peek_inbox(session_id: str | None, inbox_tracker: InboxTracker) -> str:
+def _peek_inbox(session_id: str | None, inbox_tracker: InboxTracker, live_wake_note: str = "") -> str:
     if not valid_session_id(session_id):
         return "No Hermes session ID is bound to this command context."
     assert session_id is not None
@@ -147,10 +157,13 @@ def _peek_inbox(session_id: str | None, inbox_tracker: InboxTracker) -> str:
         return f"No unread Everett inbox messages for session {session_id}."
     shown = ", ".join(ids[:10])
     extra = f" (+{len(ids) - 10} more)" if len(ids) > 10 else ""
-    return (
-        f"Unread Everett inbox messages for {session_id}: {shown}{extra}\n"
-        "Ask Hermes to call `everett_inbox` to read them as untrusted agent data."
-    )
+    lines = [
+        f"Unread Everett inbox messages for {session_id}: {shown}{extra}",
+        "Ask Hermes to call `everett_inbox` to read them as untrusted agent data.",
+    ]
+    if live_wake_note:
+        lines.append(f"Live wake is unavailable ({live_wake_note}); unread IDs surface on your next turn.")
+    return "\n".join(lines)
 
 
 def _show_card(session_id: str | None) -> str:
