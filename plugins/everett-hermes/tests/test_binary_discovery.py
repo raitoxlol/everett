@@ -120,6 +120,16 @@ class BinaryDiscoveryTests(unittest.TestCase):
         self.assertEqual(EVERETT.binary_version(str(binary)), "2.4.1")
         self.assertEqual(counter.read_text(encoding="utf-8"), "x")
 
+    def test_in_place_upgrade_is_read_again_without_restart(self):
+        binary = self._fake_binary(self.home / ".local" / "bin" / "everett", version="2.4.1")
+        self.assertIsNotNone(EVERETT.binary_version_error(str(binary)))
+        binary.write_text("#!/bin/sh\necho 'everett 2.5.0 (upgraded)'\n", encoding="utf-8")
+        binary.chmod(0o755)
+        stat = binary.stat()
+        os.utime(binary, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(EVERETT.binary_version(str(binary)), "2.5.0")
+        self.assertIsNone(EVERETT.binary_version_error(str(binary)))
+
     def test_missing_message_lists_checked_locations_and_fix(self):
         message = EVERETT.missing_binary_message()
         self.assertIn("PATH", message)

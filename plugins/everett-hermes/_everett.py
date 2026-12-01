@@ -518,7 +518,7 @@ def missing_binary_message(configured: str = "") -> str:
 
 MISSING_BINARY_MESSAGE = missing_binary_message()
 
-_version_cache: dict[str, str] = {}
+_version_cache: dict[tuple[str, int, int, int], str] = {}
 _version_lock = threading.Lock()
 
 
@@ -531,8 +531,17 @@ def _parse_version(text: str) -> tuple[int, int, int] | None:
 
 
 def binary_version(binary: str) -> str:
-    """Return the cached `everett --version` for `binary`, or '' when it cannot be read."""
-    key = os.path.realpath(binary)
+    """Return the cached `everett --version` for `binary`, or '' when it cannot be read.
+
+    The cache key is the resolved file plus its inode, size and mtime, so an in-place
+    upgrade (or a symlink moved to a new version) is read again without a Hermes restart.
+    """
+    real = os.path.realpath(binary)
+    try:
+        stat = os.stat(real)
+        key = (real, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        key = (real, 0, 0, 0)
     with _version_lock:
         cached = _version_cache.get(key)
     if cached is not None:
