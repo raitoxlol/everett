@@ -9,6 +9,12 @@
 
 ### Fixed
 
+- Hermes plugin 0.2.2 (Hermes catalog review): `everett_send` with `spawn` or `resume`, and `everett_control` `start` / `send` / `wake`, now ask the user through a `pre_tool_call` approval before a run starts. Plain inbox sends are unchanged.
+- Child processes no longer inherit provider keys. The Hermes plugin and the binary's harness children (including Claude wake) get an allowlisted environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`/`LC_*`, `TZ`, `TERM`, `TMPDIR`/`TMP`/`TEMP`, `XDG_*`, `SSH_AUTH_SOCK`, `HERMES_HOME`, `HERMES_PROFILE` and `EVERETT_*`.
+- The binary no longer reads `~/.hermes/.env` for `TYPESAFE_API_KEY`. The Hermes plugin declares it as a secret and passes it from the profile's secret scope.
+- Hermes listing, search and resume stay inside the calling profile when the plugin names it (`EVERETT_HERMES_PROFILE`). Cross-profile access needs the owner setting `hermes.cross_profile = true` or `EVERETT_HERMES_CROSS_PROFILE=1`. Without a calling profile (outside Hermes) behaviour is unchanged.
+- The Hermes plugin no longer reads private names off `get_session_env.__globals__`, and never borrows another session's route key from the process environment.
+
 - Relay sends from external clients (Dots and bots behind a gateway) are now sealed as untrusted agent data, and a receiver treats an external sender harness as untrusted for native Claude wake, matching its webhook path. Before, a fresh relayed message from an external client could count as trusted for a Claude inbox's wake policy. Trust gates only the wake: a Claude session named in the receiver's wake policy still receives untrusted messages in its inbox, even when its transcript is not visible to that Everett profile.
 
 - Gateway docs listed four conversation tools; there are five since 2.4.1. A tool-list grant written before 2.4.1 hides `everett_directory` until it is added.
