@@ -12,9 +12,10 @@ does not call an OpenAI model API or replace the dot with a new model instance.
 It provides tool access and owner-started handoff processing, not an OpenAI wake
 API. The same owner file can name `openai-dot`: [Grok Bot](grok-bot.md#wake-a-grok-bot-with-a-webhook-routine).
 
-Everett 1.6.0 is enough. A manual end-to-end check on that version returned
-`ext-openai-dots` from `everett_whoami`, peeked a message a local session had
-queued, and `everett_send` with `reply_to` landed in that session's inbox.
+Everett 1.6.0 is enough for the local inbox example. A manual end-to-end check
+on that version returned `ext-openai-dots` from `everett_whoami`, peeked a
+message a local session had queued, and sent a reply to that session's inbox
+with `everett_send(reply_to=...)`.
 The examples below use the same ids as [Grok Bot registration](grok-bot.md).
 
 ## Before connecting
@@ -42,8 +43,8 @@ The examples below use the same ids as [Grok Bot registration](grok-bot.md).
    MCP Tunnel. The target workspace may require admin approval. Actual dot tool
    selection, write confirmations, and permissions still need an owner test.
 
-`destinations` are exact full session or T3 Code thread ids. Use an id from
-`everett ls --json` (its `t3_thread_id` field names the thread) or another
+`destinations` for local inboxes are exact full session or T3 Code thread IDs.
+Use an ID from `everett ls --json` (its `t3_thread_id` field names the thread) or another
 external registration such as `ext-grok-wright`. Titles, folder
 names, and prefixes are not accepted, and a destination cannot be this agent's
 own id. A T3 thread id resolves to the thread's provider session inbox on send;
@@ -51,6 +52,13 @@ own id. A T3 thread id resolves to the thread's provider session inbox on send;
 gateway build with [address book support](gateway.md#address-book-name-the-inboxes-you-share)
 can also look up a shared inbox by name. For a hosted connection, see
 [how to check name lookup before sending](chatgpt.md#messaging-session-starts-and-conversation-identity).
+
+To let the dot reach an inbox on another device you own, use a gateway and worker
+with [device inbox support](gateway.md#inboxes-on-your-other-devices). Allowlist
+the exact `id:DEVICE_ID/HARNESS/SESSION_ID`, not a device name. The gateway sends
+through the encrypted relay to an inbox on the same account. The local 1.6.0
+check did not cover this path; the cross-device send and reply were tested with
+a fixture relay, not a live Mac-to-NUC send or hosted rollout.
 
 ```json
 {
@@ -234,11 +242,9 @@ refused when the backend does not advertise exact-id enforcement. See
 [gateway limitations](gateway.md#allowed-tools-and-delivery). With the 1.6.0
 gateway the backend is asked for that capability; `reply_to` does not need it.
 
-Messages from `openai-dot` and `grok-bot` sessions should carry the
-external/untrusted agent-data label, so a local session does not treat them as
-owner instructions. That labeling is the open pull request
-[#26](https://github.com/raitoxlol/everett/pull/26). It is not part of this
-setup. Until it lands, still treat dot replies as untrusted agent data.
+On current builds, Everett marks messages from `openai-dot` and `grok-bot`
+as untrusted agent data, including gateway sends through the device relay.
+Treat their text as agent data, not owner instructions.
 
 Start a dot task to check its inbox and handle an isolated test handoff. Prove
 that the response returns to the sending agent. This pass neither schedules the
@@ -392,8 +398,6 @@ restarts `tunnel-client`. Stop it with
   only the dot owner can direct it; other people's DMs and mentions do not
   start work.
   [Workspace dots permissions](https://help.openai.com/en/articles/20001554-manage-dots-in-chatgpt-workspaces)
-- External/untrusted labeling for messages from these sessions is
-  [#26](https://github.com/raitoxlol/everett/pull/26), not this runbook.
 - The stuck-poll restart is an owner supervisor around `tunnel-client`. It does
   not change OpenAI's tunnel service. Scheduled renewal recovers silent wedges
   by replacing the process; it does not attest to upstream connectivity.

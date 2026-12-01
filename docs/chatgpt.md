@@ -122,6 +122,14 @@ inbox the user means; if there is no match, ask the owner to share it.
 Do not guess an ID.
 See [gateway address book setup](gateway.md#address-book-name-the-inboxes-you-share).
 
+On a gateway and worker that support [device inboxes](gateway.md#inboxes-on-your-other-devices),
+an owner-shared inbox on another device signed in to the same account appears
+as `device_inbox`. Send to its exact `id:DEVICE_ID/HARNESS/SESSION_ID` address.
+The gateway queues it through the encrypted relay; a correlated reply is
+readable in `everett_inbox`. To follow up on a relayed message, send to the
+device address again rather than using `reply_to`. Check the running build
+before using this path; fixture tests do not establish hosted availability.
+
 A T3 thread address delivers to the thread's provider session inbox. The
 gateway forces inbox-only delivery with `spawn=false` and `wait=0`. It does not
 start a T3 turn, even if the directory reports an owner-declared recipient-side
