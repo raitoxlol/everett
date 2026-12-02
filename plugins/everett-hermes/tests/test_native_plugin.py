@@ -160,7 +160,14 @@ def _write_private_inbox(
     return target
 
 
-def _write_fake_everett(directory: Path, *, crash_first_call: bool = False, slow_delay: float = 0.0) -> Path:
+def _write_fake_everett(
+    directory: Path,
+    *,
+    crash_first_call: bool = False,
+    slow_delay: float = 0.0,
+    queue_only_inbox: bool = False,
+    version: str = "2.4.0-fake",
+) -> Path:
     marker = directory / "crashed-once"
     script = directory / "everett"
     script.write_text(
@@ -170,7 +177,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if args == ["--version"]:
-    print("everett 2.4.0-fake")
+    print("everett " + {version!r})
     raise SystemExit(0)
 if args[:2] == ["whoami", "--json"]:
     print(json.dumps({{"signed_in": True, "owner": "fake-owner", "device_name": "fake-box"}}))
@@ -205,7 +212,10 @@ if args[:1] == ["mcp"]:
         method = msg.get("method")
         req_id = msg.get("id")
         if method == "initialize":
-            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05", "capabilities": {{"tools": {{}}}}}}}}), flush=True)
+            capabilities = {{"tools": {{}}}}
+            if {queue_only_inbox!r} and os.environ.get("EVERETT_HERMES_QUEUE_ONLY_INBOX") == "1":
+                capabilities["experimental"] = {{"everettHermesQueueOnlyInbox": {{"enforced": True}}}}
+            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05", "capabilities": capabilities}}}}), flush=True)
         elif method == "tools/list":
             tools = [
                 {{"name": "everett_whoami", "description": "whoami", "inputSchema": {{"type": "object", "properties": {{}}}}}},
@@ -293,6 +303,33 @@ class NativePluginUnitTests(unittest.TestCase):
             self.assertIn("valid Hermes session ID", res_unbound["error"])
             self.assertTrue(res_bad["isError"])
             self.assertIn("valid Hermes session ID", res_bad["error"])
+
+    def test_inbox_sends_require_runtime_capability_but_replies_still_work(self):
+        cases = (
+            ("everett_send", {"to": "local-agent"}),
+            ("everett_broadcast", {"targets": ["local-agent"]}),
+        )
+        for capable in (False, True):
+            with self.subTest(capable=capable), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                binary = _write_fake_everett(root, version="2.5.0", queue_only_inbox=capable)
+                pool = EVERETT_MOD.McpPool(lambda: str(binary))
+                try:
+                    for name, target in cases:
+                        args = {"text": "fixture send", "mode": "inbox", **target}
+                        result = json.loads(pool.call_tool(name, args, session_id="hermes-test"))
+                        if capable:
+                            self.assertEqual(result["tool"], name)
+                            self.assertEqual(result["args"], args)
+                        else:
+                            self.assertTrue(result["isError"])
+                            self.assertIn("lacks Hermes queue-only inbox support", result["error"])
+
+                    reply = {"text": "fixture reply", "mode": "inbox", "reply_to": "m0123456789"}
+                    result = json.loads(pool.call_tool("everett_send", reply, session_id="hermes-test"))
+                    self.assertEqual(result["args"], reply)
+                finally:
+                    pool.close_all()
 
     def test_read_only_recovers_after_crash_but_mutating_send_does_not_retry(self):
         with tempfile.TemporaryDirectory() as tmp:

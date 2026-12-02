@@ -653,6 +653,7 @@ pub(crate) fn ping_with_binding(
         };
         let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
             wait: 0.0, poll: 1.0, key: None, t3_binding: Some(binding), local_only: false,
+            dispatch_local_webhook: true,
         })?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
         let receipt = crate::t3_wake::wake_bound(binding, session, mid).map_err(|failure| {
@@ -778,18 +779,7 @@ pub fn send_inbox_as(
     key: Option<&str>,
 ) -> Result<Map<String, Value>> {
     send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-        wait, poll, key, t3_binding: None, local_only: false,
-    })
-}
-
-pub(crate) fn send_local_inbox(
-    session: &Session,
-    text: &str,
-    caller: Option<&str>,
-    caller_harness: Option<&str>,
-) -> Result<Map<String, Value>> {
-    send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-        wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: true,
+        wait, poll, key, t3_binding: None, local_only: false, dispatch_local_webhook: true,
     })
 }
 
@@ -815,22 +805,23 @@ pub(crate) fn queue_conversation_inbox(
     ]))
 }
 
-struct InboxOptions<'a> {
-    local_only: bool,
-    wait: f64,
-    poll: f64,
-    key: Option<&'a str>,
-    t3_binding: Option<&'a inbox::t3_dispatch::Binding>,
+pub(crate) struct InboxOptions<'a> {
+    pub local_only: bool,
+    pub dispatch_local_webhook: bool,
+    pub wait: f64,
+    pub poll: f64,
+    pub key: Option<&'a str>,
+    pub t3_binding: Option<&'a inbox::t3_dispatch::Binding>,
 }
 
-fn send_inbox_with_options(
+pub(crate) fn send_inbox_with_options(
     session: &Session,
     text: &str,
     caller: Option<&str>,
     caller_harness: Option<&str>,
     options: InboxOptions<'_>,
 ) -> Result<Map<String, Value>> {
-    let InboxOptions { wait, poll, key, t3_binding, local_only } = options;
+    let InboxOptions { wait, poll, key, t3_binding, local_only, dispatch_local_webhook } = options;
     if !wait.is_finite() || wait < 0.0 {
         return Err(EverettError::new(2, "--wait must be a finite number of seconds, 0 or more."));
     }
@@ -868,7 +859,7 @@ fn send_inbox_with_options(
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
     let message = post_inbox_message(&session.id, text, &who, t3_binding)?;
-    let webhook = if external::is_external(&session.harness) {
+    let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
             Ok(value) => value,
             Err(error) => Some(json!({"state": "error", "reason": error.message})),

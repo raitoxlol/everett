@@ -10,7 +10,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 - **Prompt-cache-safe shared core**: registers a bounded `everett` system prompt section frozen once per new session, injecting card guidance and Everett's compact shared core without mutating the cached prompt mid-conversation.
 - **Automatic inbox pickup**: checks a session's Everett inbox with a zero-subprocess `stat` fast path, streams validated `O_NOFOLLOW` + `0600` files directly with per-record bounds, and surfaces only validated message-ID notices in `pre_llm_call`, `transform_tool_result` (preserving JSON object structure), and `pre_verify`. Call `everett_inbox` to read message contents; raw sender text never enters hook nudges.
 - **Session lifecycle and fallback cards**: binds per-session liveness on `on_session_start` without clobbering sibling Hermes sessions in the same gateway process and keeps live wake active across idle gaps after `on_session_end`. On `/new`, `on_session_reset` tears down the old session and binds the replacement, carrying the route key when available; `on_session_delete` clears session tracking and MCP resources without writing a fallback card, and `on_session_finalize` releases liveness and closes cached MCP processes. An `<!-- everett:auto -->` fallback card is created only when no card exists.
-- **Approval for agent-run starts**: explicit and default `ping`, `auto`, `resume`, and spawn requests from `everett_send` or `everett_broadcast` use the Hermes approval prompt. T3 wake retries and the `everett_control` actions `start`, `send`, and `wake` use the same prompt. Use `mode: inbox` to queue a message or `reply_to` to reply without starting a turn.
+- **Approval for agent-run starts**: explicit and default `ping`, `auto`, `resume`, and spawn requests from `everett_send` or `everett_broadcast` use the Hermes approval prompt. T3 wake retries and the `everett_control` actions `start`, `send`, and `wake` use the same prompt. Use `mode: inbox` to queue a local message without invoking Everett's owner webhook. Use `reply_to` to answer an inbox message.
 - **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` and `/everett inbox` work from local session state without the `everett` executable; `/everett sent` requires it.
 - **Opt-in live inbox wake**: when `live_wake: true` is enabled, a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). Live wake requires a session route key, which Hermes exposes to an in-process plugin only. It is therefore unavailable under `plugins.isolation: host` (see [Live wake under host isolation](#live-wake-under-host-isolation)); the plugin logs one line at load, and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say so. The setting is off by default.
 - **Host isolation**: native tools, session binding, prompt context, and passive inbox hooks are unaffected; unread IDs still surface on ordinary turns. Keep host isolation enabled; `/everett inbox` lists unread message IDs from local session state, then use `everett_inbox` in an ordinary turn to read their contents. Live wake is the one feature that does not work there.
@@ -58,6 +58,12 @@ It connects Hermes to your local Everett runtime with per-session caller identit
   found path, its version, and the minimum instead of failing obscurely. Upgrade with
   `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh` or
   `cargo install --git https://github.com/raitoxlol/everett everett`.
+
+- **Runtime lacks Hermes queue-only inbox support.** The native plugin checks the
+  running binary for this capability. Update the Everett binary to enable new
+  `mode=inbox` sends and broadcasts. Replies and inbox reads still work with
+  Everett 2.5.0. Local inbox delivery skips Everett's owner webhook. Remote inbox
+  delivery follows the receiving device's automation policy.
 
 ## Install
 

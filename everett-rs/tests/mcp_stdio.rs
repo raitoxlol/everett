@@ -110,6 +110,69 @@ impl Server {
     }
 }
 
+#[test]
+fn native_hermes_inbox_queues_without_consulting_local_webhook_policy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+    let now = everett::session::now();
+    fx.write(
+        ".everett/external/local-agent.json",
+        &json!({
+            "id":"local-agent", "harness":"grok-bot", "title":"Local fixture",
+            "cwd":fx.home(), "updated":now
+        }).to_string(),
+    );
+    // A private, invalid policy detects entry into the webhook path without allowing a POST.
+    let policy = fx.write(".everett/relay-cloudflare/receiver-webhook.json", "{}");
+    std::fs::set_permissions(policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let calls = [
+        ("everett_send", json!({"mode":"inbox", "to":"local-agent", "text":"queued send"})),
+        ("everett_broadcast", json!({"mode":"inbox", "targets":["local-agent"], "text":"queued broadcast"})),
+    ];
+    let native = common::mcp_calls(
+        &fx, &["--harness", "hermes"],
+        &[("EVERETT_SESSION_ID", "hermes-source"), ("EVERETT_HERMES_QUEUE_ONLY_INBOX", "1")],
+        &calls,
+    );
+    assert_eq!(native[0]["isError"], false, "{}", native[0]);
+    assert_eq!(native[1]["isError"], false, "{}", native[1]);
+    let sent = &native[0]["structuredContent"];
+    let broadcast = &native[1]["structuredContent"]["results"][0]["result"];
+    for receipt in [sent, broadcast] {
+        assert_eq!(receipt["queued"], true, "{receipt}");
+        assert_eq!(receipt["reply_inbox"], "hermes-source");
+        assert_eq!(receipt["wake"], false);
+        assert!(receipt.get("webhook").is_none(), "{receipt}");
+    }
+
+    let control = common::mcp_calls(
+        &fx,
+        &["--harness", "pi"],
+        &[("EVERETT_SESSION_ID", "ordinary-source"), ("EVERETT_HERMES_QUEUE_ONLY_INBOX", "1")],
+        &calls[..1],
+    );
+    assert_eq!(control[0]["structuredContent"]["webhook"]["state"], "error");
+
+    let cli = fx.run_stdin(
+        &["send", "fixture CLI", "--to", "local-agent", "--mode", "inbox", "--json"],
+        "",
+        &[("EVERETT_HERMES_QUEUE_ONLY_INBOX", "1")],
+    );
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli["webhook"]["state"], "error");
+
+    let records = std::fs::read_to_string(fx.home().join(".everett/inbox/local-agent.jsonl")).unwrap();
+    let messages: Vec<Value> = records.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["id"], sent["message_id"]);
+    assert_eq!(messages[0]["text"], "queued send");
+    assert_eq!(messages[1]["id"], broadcast["message_id"]);
+    assert_eq!(messages[1]["text"], "queued broadcast");
+}
+
 fn text(result: &Value) -> String {
     result["content"][0]["text"]
         .as_str()

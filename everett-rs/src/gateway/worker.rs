@@ -249,6 +249,7 @@ impl Call {
                 &args(json!({"mode":"inbox", "to":to, "text":text, "hours": crate::directory::SCAN_HOURS})),
                 &identity,
                 true,
+                false,
             ),
             Self::Queue { to, text } if super::valid_destination(&to) => {
                 let target = crate::directory::queue_target(&to);
