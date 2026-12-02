@@ -77,6 +77,9 @@ def _hook(ctx):
 class ApprovalHookTests(unittest.TestCase):
     def _registered(self, cwd: str = "/work/project"):
         ctx = FakeContext(settings={"binary": "/nonexistent/everett"}, cwd=cwd)
+        bypass_guard = patch.object(PLUGIN, "approval_bypass_disabled", return_value=True)
+        bypass_guard.start()
+        self.addCleanup(bypass_guard.stop)
         PLUGIN.register(ctx)
         self.addCleanup(ctx.unload)
         return ctx
@@ -121,12 +124,8 @@ class ApprovalHookTests(unittest.TestCase):
         ctx = self._registered()
         hook = _hook(ctx)
         for args in (
-            {"text": "hi", "to": "hermes-2"},
-            {"text": "hi", "to": "hermes-2", "mode": "ping"},
             {"text": "hi", "to": "hermes-2", "mode": "inbox"},
-            {"text": "hi", "to": "hermes-2", "mode": "auto"},
             {"text": "hi", "reply_to": "m123"},
-            {"text": "hi", "to": "hermes-2", "spawn": False},
         ):
             with self.subTest(args=args):
                 self.assertIsNone(hook(tool_name="everett_send", args=args))
@@ -155,6 +154,42 @@ class ApprovalHookTests(unittest.TestCase):
                     self.assertIn("t3-thread-1", verdict["message"])
                     self.assertIn(APPROVAL_MOD.DEFAULT_WAKE_TEXT, verdict["message"])
 
+    def test_broadcast_resume_or_spawn_requires_approval(self):
+        ctx = self._registered()
+        hook = _hook(ctx)
+        targets = ["hermes-9", "t3-thread-1"]
+        resume = hook(tool_name="everett_broadcast", args={"text": "ship it", "targets": targets, "mode": "resume"})
+        self.assertEqual(resume["action"], "approve")
+        self.assertEqual(resume["rule_key"], "everett_broadcast:resume")
+        self.assertIn("2 targets", resume["message"])
+        self.assertIn("hermes-9", resume["message"])
+        self.assertIn("ship it", resume["message"])
+        # tool_broadcast forwards every argument to each send, so a stray spawn flag counts too.
+        spawn = hook(tool_name="everett_broadcast", args={"text": "x", "targets": targets, "spawn": True})
+        self.assertEqual(spawn["rule_key"], "everett_broadcast:spawn")
+
+    def test_ping_and_auto_require_approval_for_send_and_broadcast(self):
+        hook = _hook(self._registered())
+        for name, target in (
+            ("everett_send", {"to": "hermes-9"}),
+            ("everett_broadcast", {"targets": ["hermes-9"]}),
+        ):
+            for override, expected in (({}, "ping"), ({"mode": "ping"}, "ping"), ({"mode": "auto"}, "auto")):
+                with self.subTest(name=name, override=override):
+                    verdict = hook(tool_name=name, args={"text": "check this", **target, **override})
+                    self.assertEqual(verdict["action"], "approve")
+                    self.assertEqual(verdict["rule_key"], f"{name}:{expected}")
+                    self.assertIn("hermes-9", verdict["message"])
+        self.assertIsNone(hook(
+            tool_name="everett_broadcast", args={"text": "x", "targets": ["hermes-9"], "mode": "inbox"},
+        ))
+
+    def test_t3_wake_retry_requires_approval(self):
+        hook = _hook(self._registered())
+        verdict = hook(tool_name="everett_retry", args={"message_id": "m123"})
+        self.assertEqual(verdict["action"], "approve")
+        self.assertIn("m123", verdict["message"])
+
     def test_control_observers_and_stop_need_no_approval(self):
         ctx = self._registered()
         hook = _hook(ctx)
@@ -181,11 +216,21 @@ class ApprovalHookTests(unittest.TestCase):
         self.assertIsNone(hook(tool_name="everett_send", args="spawn"))
         self.assertIsNone(hook(tool_name="everett_control", args={}))
 
-    def test_everett_send_environment_does_not_bypass_approval(self):
+    def test_headless_everett_child_cannot_start_a_turn(self):
         ctx = self._registered()
         with patch.dict(os.environ, {"EVERETT_SEND": "1"}):
             verdict = _hook(ctx)(tool_name="everett_send", args={"text": "x", "spawn": True})
-        self.assertEqual(verdict["action"], "approve")
+        self.assertEqual(verdict["action"], "block")
+
+    def test_approval_bypass_blocks_starts_but_allows_inbox(self):
+        hook = _hook(self._registered())
+        with patch.object(PLUGIN, "approval_bypass_disabled", return_value=False):
+            self.assertEqual(hook(
+                tool_name="everett_broadcast", args={"text": "x", "targets": ["hermes-9"]},
+            )["action"], "block")
+            self.assertIsNone(hook(
+                tool_name="everett_send", args={"text": "x", "to": "hermes-9", "mode": "inbox"},
+            ))
 
     def test_directive_helpers_are_plain_json_ready(self):
         directive = APPROVAL_MOD.approval_directive(

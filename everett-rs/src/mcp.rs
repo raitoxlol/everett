@@ -41,6 +41,12 @@ const INSTRUCTIONS: &str =
 
 pub(crate) const EXACT_DESTINATION_IDS: &str = "everettExactDestinationIds";
 pub(crate) const EXACT_INBOX_PICKUP: &str = "everettExactInboxPickup";
+const HERMES_QUEUE_ONLY_INBOX: &str = "everettHermesQueueOnlyInbox";
+
+fn hermes_queue_only_inbox(launch: Option<&str>) -> bool {
+    launch == Some("hermes")
+        && std::env::var("EVERETT_HERMES_QUEUE_ONLY_INBOX").as_deref() == Ok("1")
+}
 
 fn s(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
@@ -673,7 +679,7 @@ fn tool_control(
                 forward.insert("to".into(), json!(s.id));
                 // resolve_session looked back a week; keep tool_send's lookup window the same.
                 forward.insert("hours".into(), json!(168.0));
-                return tool_send(&forward, identity, false);
+                return tool_send(&forward, identity, false, false);
             }
         }
         "read" => control::read(&thread, session.as_ref(), messages, caller),
@@ -687,8 +693,9 @@ pub(crate) fn tool_send(
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
     exact_ids: bool,
+    queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
-    use crate::send::{send_for, send_inbox_as, spawn_for};
+    use crate::send::{send_for, send_inbox_with_options, spawn_for, InboxOptions};
     let text = str_arg(args, "text", true)?;
     let to = str_arg(args, "to", false)?;
     let hours = hours_arg(args)?;
@@ -994,23 +1001,20 @@ pub(crate) fn tool_send(
         return Ok(out);
     }
     if matches!(delivery, crate::send::Delivery::Inbox) {
-        let result = if exact_ids {
-            crate::send::send_local_inbox(&session, &text, caller, caller_harness)
-        } else {
-            send_inbox_as(
+        let result = send_inbox_with_options(
             &session,
             &text,
-            wait,
             caller,
             caller_harness,
-            1.0,
-            if idempotency_key.is_empty() {
-                None
-            } else {
-                Some(idempotency_key.as_str())
+            InboxOptions {
+                wait: if exact_ids { 0.0 } else { wait },
+                poll: 1.0,
+                key: (!exact_ids && !idempotency_key.is_empty()).then_some(idempotency_key.as_str()),
+                t3_binding: None,
+                local_only: exact_ids,
+                dispatch_local_webhook: !(queue_only_inbox && mode == "inbox"),
             },
-            )
-        }
+        )
         .map_err(ToolFailure::Tool)?;
         let note = if result.get("transport").and_then(Value::as_str) == Some("relay") {
             "Queued on the encrypted relay for the remote device; no wake-up or consumption is confirmed. Poll everett peer status or read replies with everett_inbox."
@@ -1730,6 +1734,7 @@ fn tool_broadcast(
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
     exact_ids: bool,
+    queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     str_arg(args, "text", true)?;
     let targets = args
@@ -1758,7 +1763,7 @@ fn tool_broadcast(
         let mut sub = args.clone();
         sub.insert("to".into(), json!(target));
         sub.remove("targets");
-        match tool_send(&sub, identity, exact_ids) {
+        match tool_send(&sub, identity, exact_ids, queue_only_inbox) {
             Ok(value) => {
                 sent += 1;
                 results.push(json!({"target": target, "ok": true, "result": value}));
@@ -1807,6 +1812,7 @@ fn call_handler(
     name: &str,
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
+    queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     if name.starts_with("everett_agent_") {
         let value = match name {
@@ -1894,7 +1900,10 @@ fn call_handler(
     match name {
         "everett_ls" => tool_ls(args, identity),
         "everett_route" => tool_route(args, identity),
-        "everett_send" => tool_send(args, identity, std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1")),
+        "everett_send" => tool_send(
+            args, identity, std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1"),
+            queue_only_inbox,
+        ),
         "everett_learn" => tool_learn(args),
         "everett_recall" => tool_recall(args),
         "everett_core" => tool_core(args),
@@ -1911,7 +1920,10 @@ fn call_handler(
         "everett_control" => tool_control(args, identity),
         "everett_search" => tool_search(args),
         "everett_peers" => tool_peers(args),
-        "everett_broadcast" => tool_broadcast(args, identity, std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1")),
+        "everett_broadcast" => tool_broadcast(
+            args, identity, std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1"),
+            queue_only_inbox,
+        ),
         "everett_tasks" => tool_tasks(args, identity),
         _ => Err(ToolFailure::Params(format!("unknown tool: {}", name))),
     }
@@ -2077,7 +2089,7 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
             .unwrap_or("")),
     );
     log("call", log_fields);
-    let (data, is_error) = match call_handler(name, &args, &identity) {
+    let (data, is_error) = match call_handler(name, &args, &identity, hermes_queue_only_inbox(launch)) {
         Ok(mut data) => {
             if name == "everett_whoami" {
                 let identity = data.get_mut("identity").expect("whoami returns identity");
@@ -2238,6 +2250,9 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
                     (EXACT_DESTINATION_IDS): {"enforced": true},
                     (EXACT_INBOX_PICKUP): {"enforced": true},
                 });
+            }
+            if hermes_queue_only_inbox(launch) {
+                capabilities["experimental"][HERMES_QUEUE_ONLY_INBOX] = json!({"enforced": true});
             }
             if crate::gateway::scoped_worker_enabled() {
                 capabilities["experimental"][crate::gateway::WORKER_CAPABILITY] =
