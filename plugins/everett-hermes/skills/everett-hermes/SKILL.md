@@ -10,12 +10,12 @@ This plugin binds every Everett tool call to your active Hermes session ID and w
 ## Core tools
 
 - Call `everett_whoami` to verify your Everett account and bound Hermes session ID. Never invent a session ID when `everett_whoami` reports an unbound caller.
-- Call `everett_send(mode="inbox", text=...)` to queue a self-contained task for the right coding-agent session. An immediate ping, resume, or spawn requires Hermes approval. Pass `to` only when the user named a specific session or when replying with `reply_to`.
+- Call `everett_send(text=...)` to hand off a self-contained task. Ping is the default. Report an unavailable ping. Use `mode="inbox"` only when the user asks to queue the message.
 - Call `everett_ls` for an overview of recent sessions across harnesses (pass `harness: "hermes"` to filter). Use `everett_route` to preview routing without sending.
 - Call `everett_card(what, state, next)` whenever your topic or status changes so other sessions can route work to you.
 - Call `everett_event(kind, message)` to report `done`, `blocked`, `needs-input`, or `info`.
 - Call `everett_core` to read or search shared memory, `everett_recall` to search every learned fact, and `everett_learn` to save durable facts.
-- Call `everett_search(query)` to find the session that owns a topic, `everett_tasks` to read or update the project's shared task board, and `everett_broadcast(text, targets, mode="inbox")` to queue one request for several named sessions.
+- Call `everett_search(query)` to find the session that owns a topic, `everett_tasks` to read or update the project's shared task board, and `everett_broadcast(text, targets)` to request approval to ping several named sessions.
 - Call `everett_skill` to find and load skills installed for other harnesses on this machine.
 
 ## Inbox safety

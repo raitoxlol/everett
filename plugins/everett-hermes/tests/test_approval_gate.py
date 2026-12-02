@@ -184,6 +184,30 @@ class ApprovalHookTests(unittest.TestCase):
             tool_name="everett_broadcast", args={"text": "x", "targets": ["hermes-9"], "mode": "inbox"},
         ))
 
+    def test_standing_permission_allows_only_ordinary_pings(self):
+        ctx = self._registered()
+        ctx.settings["allow_ping_without_prompt"] = True
+        hook = _hook(ctx)
+        with patch.object(PLUGIN, "approval_bypass_disabled", return_value=False):
+            for override in ({}, {"mode": "ping"}):
+                with self.subTest(override=override):
+                    self.assertIsNone(hook(
+                        tool_name="everett_send", args={"text": "hi", **override},
+                    ))
+            gated = (
+                ("everett_send", {"text": "hi", "mode": "auto"}),
+                ("everett_send", {"text": "hi", "mode": "resume"}),
+                ("everett_send", {"text": "hi", "spawn": True}),
+                ("everett_broadcast", {"text": "hi", "targets": ["hermes-9"]}),
+                ("everett_control", {"action": "wake", "session": "hermes-9"}),
+                ("everett_retry", {"message_id": "m123"}),
+            )
+            for name, args in gated:
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(hook(tool_name=name, args=args)["action"], "block")
+        with patch.dict(os.environ, {"EVERETT_SEND": "1"}):
+            self.assertEqual(hook(tool_name="everett_send", args={"text": "hi"})["action"], "block")
+
     def test_t3_wake_retry_requires_approval(self):
         hook = _hook(self._registered())
         verdict = hook(tool_name="everett_retry", args={"message_id": "m123"})
