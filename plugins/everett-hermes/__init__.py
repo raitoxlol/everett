@@ -680,7 +680,7 @@ def register(ctx: Any) -> None:
         notice = format_inbox_notice(session_id, fresh)
         return {"action": "continue", "message": notice} if notice else None
 
-    def _pre_tool_call(tool_name: str = "", args: Any = None, **_kw: Any) -> Any:
+    def _authorize_tool_call(tool_name: str = "", args: Any = None, **_kw: Any) -> Any:
         directive = approval_directive(tool_name, args, cwd=_session_cwd(ctx))
         if directive is None:
             return None
@@ -694,7 +694,12 @@ def register(ctx: Any) -> None:
             "message": f"{tool_name} requires a Hermes approval prompt to start an agent turn.",
         }
 
-    ctx.register_hook("pre_tool_call", _pre_tool_call)
+    try:
+        from hermes_cli.plugins import SUPPORTS_FINAL_TOOL_AUTHORIZATION
+    except ImportError:
+        SUPPORTS_FINAL_TOOL_AUTHORIZATION = False
+    approval_hook = "pre_tool_authorize" if SUPPORTS_FINAL_TOOL_AUTHORIZATION is True else "pre_tool_call"
+    ctx.register_hook(approval_hook, _authorize_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
     ctx.register_hook("on_session_end", _on_turn_end)
     ctx.register_hook("on_session_finalize", _on_session_finalize)
