@@ -784,7 +784,7 @@ fn onboard_tui_custom_agent_selection_survives_resize_and_back() {
     p.send("k");
     p.see("File changed on apply:");
     p.resize(80, 24);
-    p.see("config.toml");
+    p.see("Receive messages after tool calls");
     p.send("\r\r");
     p.review();
     p.send("b");
