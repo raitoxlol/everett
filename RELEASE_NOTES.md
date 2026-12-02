@@ -1,6 +1,6 @@
-# Everett 2.5.1
+# Everett 2.5.2
 
-Everett 2.5.1 improves relay recovery, speeds up T3 session discovery and MCP inbox pickup, and checks each native archive before publication.
+Everett 2.5.2 improves relay recovery, speeds up T3 session discovery and MCP inbox pickup, and checks each native archive before publication.
 
 - **Relay recovery.** A newly authenticated receiver can reclaim an old WebSocket slot for its device and scan for queued messages. The public Cloudflare Worker also batches presence writes, skips unchanged expiry alarms, and uses one query for the device directory. The Mac and NUC exchanged a single request and correlated reply through the deployed relay after the update.
 - **MCP inbox and T3 discovery.** An inbox batch is sized in one pass, and duplicate message IDs no longer produce duplicate entries. T3 discovery uses indexed provider joins. In local synthetic fixtures, the largest speedups were 54× for inbox pickup and 217× for T3 listing without lookup indexes. Results vary by workload and database indexes.
@@ -10,10 +10,10 @@ Everett 2.5.1 improves relay recovery, speeds up T3 session discovery and MCP in
 Install the runtime on macOS or Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.5.1/install.sh -o everett-install.sh
-EVERETT_VERSION=v2.5.1 sh everett-install.sh
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.5.2/install.sh -o everett-install.sh
+EVERETT_VERSION=v2.5.2 sh everett-install.sh
 export PATH="$HOME/.local/bin:$PATH"
 everett --version
 ```
 
-See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.5.1/CHANGELOG.md).
+See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.5.2/CHANGELOG.md).

@@ -28,7 +28,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - if: runner.os != 'macOS'
+        run: cargo test --locked
+      - if: runner.os == 'macOS'
+        # Tunnel watchdog tests use real process deadlines and need a serial runner.
+        run: cargo test --locked -- --test-threads=1
 
   msrv:
     runs-on: ubuntu-latest

@@ -23,7 +23,8 @@ fn tasks_board_lifecycle() {
 
     let listed = tool_json(&call(&fx, "everett_tasks", json!({})));
     assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["board"], fx.home().join(".everett/tasks.json").to_string_lossy().as_ref());
+    let expected_board = fx.home().canonicalize().unwrap().join(".everett/tasks.json");
+    assert_eq!(listed["board"].as_str().map(std::path::Path::new), Some(expected_board.as_path()));
 
     let claimed = tool_json(&call(&fx, "everett_tasks", json!({"action": "claim", "id": id})));
     assert_eq!(claimed["task"]["status"], "claimed");
