@@ -254,7 +254,9 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     wire.call("everett_peers", json!({"action": "list"}));
     std::fs::create_dir(root.join(".git")).unwrap();
     let board = wire.call("everett_tasks", json!({"action": "add", "title": "Verify capability tools"}));
-    assert_eq!(wire.call("everett_tasks", json!({}))["board"], root.join(".everett/tasks.json").to_string_lossy().as_ref());
+    let listed = wire.call("everett_tasks", json!({}));
+    let expected_board = root.canonicalize().unwrap().join(".everett/tasks.json");
+    assert_eq!(listed["board"].as_str().map(Path::new), Some(expected_board.as_path()));
     let tid = board["added"]["id"].as_str().unwrap();
     wire.call("everett_tasks", json!({"action": "claim", "id": tid}));
     wire.call("everett_tasks", json!({"action": "done", "id": tid}));
