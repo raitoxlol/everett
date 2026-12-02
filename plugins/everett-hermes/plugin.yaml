@@ -56,6 +56,10 @@ config_schema:
     type: str
     default: ""
     description: Optional absolute path to the everett executable (defaults to everett on PATH).
+  allow_ping_without_prompt:
+    type: bool
+    default: false
+    description: "Standing permission for ordinary everett_send pings in this profile. Spawn, resume, broadcast, retry, and headless safeguards still apply."
   inject_core:
     type: bool
     default: true

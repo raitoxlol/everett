@@ -583,15 +583,17 @@ def register(ctx: Any) -> None:
 
     def _pre_tool_call(tool_name: str = "", args: Any = None, **_kw: Any) -> Any:
         directive = approval_directive(tool_name, args, cwd=_session_cwd(ctx))
-        if directive and (_in_everett_send() or not approval_bypass_disabled()):
-            return {
-                "action": "block",
-                "message": (
-                    f"{tool_name} requires a Hermes approval prompt to start an agent turn. "
-                    "Use mode=inbox to queue a message."
-                ),
-            }
-        return directive
+        if directive is None:
+            return None
+        if not _in_everett_send():
+            if directive["rule_key"] == "everett_send:ping" and _setting(ctx, "allow_ping_without_prompt", False):
+                return None
+            if approval_bypass_disabled():
+                return directive
+        return {
+            "action": "block",
+            "message": f"{tool_name} requires a Hermes approval prompt to start an agent turn.",
+        }
 
     ctx.register_hook("pre_tool_call", _pre_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
