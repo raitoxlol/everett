@@ -782,7 +782,7 @@ def _assert_signed_out_result(state: ModelState) -> None:
     _require_signed_out_account_error(signed_out_error)
 
 
-PROMPT_GUIDE_LINE = "call everett_send(text=<a self-contained task>) and let Everett route it"
+PROMPT_GUIDE_LINE = 'call everett_send(mode="inbox", text=<a self-contained task>)'
 
 
 def _assert_prompt_guide(requests: list[dict]) -> None:

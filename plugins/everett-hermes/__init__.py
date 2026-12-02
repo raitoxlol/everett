@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any, Mapping
 
-from ._approval import approval_directive
+from ._approval import approval_bypass_disabled, approval_directive
 from ._commands import make_everett_command
 from ._everett import (
     McpPool,
@@ -582,8 +582,16 @@ def register(ctx: Any) -> None:
         return {"action": "continue", "message": notice} if notice else None
 
     def _pre_tool_call(tool_name: str = "", args: Any = None, **_kw: Any) -> Any:
-        # No EVERETT_SEND bypass: a headless child must not start further runs without a human.
-        return approval_directive(tool_name, args, cwd=_session_cwd(ctx))
+        directive = approval_directive(tool_name, args, cwd=_session_cwd(ctx))
+        if directive and (_in_everett_send() or not approval_bypass_disabled()):
+            return {
+                "action": "block",
+                "message": (
+                    f"{tool_name} requires a Hermes approval prompt to start an agent turn. "
+                    "Use mode=inbox to queue a message."
+                ),
+            }
+        return directive
 
     ctx.register_hook("pre_tool_call", _pre_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
