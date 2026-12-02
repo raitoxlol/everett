@@ -13,7 +13,7 @@ case "$(uname -s)-$(uname -m)" in
   Darwin-x86_64) target=x86_64-apple-darwin ;;
   Linux-x86_64) target=x86_64-unknown-linux-musl ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-musl ;;
-  *) echo "everett: no prebuilt binary for $(uname -s) $(uname -m); use: cargo install --git https://github.com/$repo everett" >&2; exit 1 ;;
+  *) echo "everett: no prebuilt binary for $(uname -s) $(uname -m); use: cargo install --locked --git https://github.com/$repo everett" >&2; exit 1 ;;
 esac
 
 if [ "$version" = latest ]; then
@@ -28,7 +28,21 @@ staged=""
 trap 'rm -rf "$tmp"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
 curl -fsSL "$base/$archive" -o "$tmp/$archive"
 curl -fsSL "$base/$archive.sha256" -o "$tmp/$archive.sha256"
-(cd "$tmp" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$archive.sha256"; else shasum -a 256 -c "$archive.sha256"; fi) >/dev/null
+# Check the downloaded archive itself. The manifest cannot select another input.
+if ! read -r expected listed extra < "$tmp/$archive.sha256" ||
+   [ "${listed#\*}" != "$archive" ] || [ -n "$extra" ]; then
+  echo "everett: checksum manifest does not name $archive" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum < "$tmp/$archive")"
+else
+  actual="$(shasum -a 256 < "$tmp/$archive")"
+fi
+if [ "${actual%% *}" != "$expected" ]; then
+  echo "everett: checksum mismatch for $archive" >&2
+  exit 1
+fi
 
 tar -xzf "$tmp/$archive" -C "$tmp"
 mkdir -p "$dir"
@@ -46,6 +60,11 @@ case "$installed_version" in
   everett\ [0-9]*) ;;
   *) echo "everett: downloaded binary returned an invalid version; existing installation preserved" >&2; exit 1 ;;
 esac
+first_line="$(printf '%s\n' "$installed_version" | head -n 1)"
+if [ "$version" != latest ] && [ "$first_line" != "everett ${version#v}" ]; then
+  echo "everett: expected $version, got $first_line; existing installation preserved" >&2
+  exit 1
+fi
 mv -f "$staged" "$dir/everett"
 staged=""
 echo "installed $installed_version to $dir/everett"

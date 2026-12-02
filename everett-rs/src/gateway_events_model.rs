@@ -1,11 +1,12 @@
 //! Bounded model of Dot event delivery (#206): an event whose webhook answered 2xx
-//! is never posted again, and a late result never changes a refreshed subscription.
+//! is never posted again after its receipt reaches SQLite or the fallback journal.
+//! A late failure never changes a refreshed subscription.
 //!
 //! Every response status is crossed with every interference that can land while
 //! the webhook is in flight (subscription refresh, a writer holding the database,
 //! both), then followed by repeated retries. Each step is compared with the small
 //! spec in `Spec`, against a real SQLite store.
-//! `scripts/check-delivery-model.py` mutates the real code back to the historical
+//! `scripts/check-runtime-model.py delivery` mutates the real code back to the historical
 //! mistakes and requires this module to fail on each.
 
 use super::*;
@@ -50,6 +51,8 @@ fn args() -> Value {
 struct Interference {
     refresh: bool,
     writer_holds_database: bool,
+    restart: bool,
+    journal_unavailable: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,7 +75,7 @@ impl Spec {
             200..=299 if interference.writer_holds_database => spec.unrecorded_ack = true,
             200..=299 => spec.done = true,
             410 if untouched => spec.subscribed = false,
-            400..=499 if untouched => spec.done = true,
+            400..=499 if untouched && !matches!(status, 408 | 429) => spec.done = true,
             _ => {}
         }
         spec
@@ -91,7 +94,7 @@ impl Spec {
         match status {
             200..=299 => self.done = true,
             410 => self.subscribed = false,
-            400..=499 => self.done = true,
+            400..=499 if !matches!(status, 408 | 429) => self.done = true,
             _ => {}
         }
     }
@@ -105,16 +108,21 @@ fn observe(events: &Events, gate: &Gate) -> Spec {
         posts: gate.posts.load(Ordering::SeqCst),
         done: done.unwrap_or(false),
         subscribed: subscribed > 0,
-        unrecorded_ack: !events.acknowledgments.lock().unwrap().is_empty(),
+        unrecorded_ack: !events.acknowledgments.lock().unwrap().is_empty()
+            || Acknowledgment::journal(&db).and_then(|path| fs::read_dir(path).ok())
+                .is_some_and(|mut entries| entries.next().is_some()),
     }
 }
 
 #[test]
 fn delivery_outcomes_match_the_spec_under_every_interference() {
-    for status in [204u16, 503, 400, 410] {
+    for status in [204u16, 503, 400, 408, 410, 413, 429] {
         for refresh in [false, true] {
-            for writer_holds_database in [false, true] {
-                let interference = Interference { refresh, writer_holds_database };
+            for (writer_holds_database, restart, journal_unavailable) in [
+                (false, false, false), (false, true, false), (true, false, false),
+                (true, true, false), (true, false, true), (true, true, true),
+            ] {
+                let interference = Interference { refresh, writer_holds_database, restart, journal_unavailable };
                 let case = format!("status {status} {interference:?}");
                 let home = tempfile::tempdir().unwrap();
                 let path = home.path().join("events.sqlite");
@@ -150,14 +158,31 @@ fn delivery_outcomes_match_the_spec_under_every_interference() {
                 let mut writer = Connection::open(&path).unwrap();
                 let held = writer_holds_database
                     .then(|| writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap());
+                let journal = path.with_extension("receipts");
+                if interference.journal_unavailable {
+                    fs::write(&journal, "blocking the journal directory").unwrap();
+                }
                 release.send(()).unwrap();
                 let delivered = in_flight.join().unwrap();
+                if interference.journal_unavailable {
+                    fs::remove_file(&journal).unwrap();
+                }
                 drop(held);
 
                 let mut spec = Spec::in_flight(status, interference);
                 assert_eq!(delivered.is_err(), writer_holds_database, "deliver result, {case}");
                 assert_eq!(observe(&events, &gate), spec, "after the in-flight post, {case}");
 
+                let events = if interference.restart {
+                    // Reopen the database and recover the external receipt journal.
+                    drop(events);
+                    if interference.journal_unavailable {
+                        spec.unrecorded_ack = false;
+                    }
+                    Events::with_db(Connection::open(&path).unwrap(), home.path().into(), gate.clone()).unwrap()
+                } else {
+                    events
+                };
                 for round in 1..=3 {
                     events.db.lock().unwrap().execute("UPDATE deliveries SET next=0", []).unwrap();
                     // Straight to deliver: leases() also flushes receipts and would hide a missing flush here.
@@ -168,7 +193,8 @@ fn delivery_outcomes_match_the_spec_under_every_interference() {
                     assert_eq!(observe(&events, &gate), spec, "after retry {round}, {case}");
                 }
                 if status < 300 {
-                    assert_eq!(spec.posts, 1, "a 2xx event was posted again, {case}");
+                    let expected = if interference.restart && interference.journal_unavailable { 2 } else { 1 };
+                    assert_eq!(gate.posts.load(Ordering::SeqCst), expected, "2xx posts, {case}");
                 }
             }
         }
@@ -217,4 +243,51 @@ fn a_claim_that_cannot_commit_posts_nothing() {
     events.db.lock().unwrap().execute_batch("DROP TRIGGER reject_claim").unwrap();
     events.deliver(&lease).unwrap();
     assert_eq!(gate.posts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fallback_replay_is_idempotent_and_only_completes_the_matching_claim() {
+    for matches in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("events.sqlite");
+        let (started, _) = mpsc::channel();
+        let (_, wait) = mpsc::channel();
+        let gate = Arc::new(Gate {
+            status: 204,
+            posts: AtomicUsize::new(0),
+            block: AtomicBool::new(false),
+            started,
+            release: Mutex::new(wait),
+        });
+        let events = Events::with_db(Connection::open(&path).unwrap(), home.path().into(), gate.clone()).unwrap();
+        events.subscribe(&principal(None), &args()).unwrap();
+        let lease = events.leases().unwrap().remove(0);
+        let receipt = Acknowledgment {
+            subscription: lease.id,
+            message: "message".into(),
+            claim: "old-claim".into(),
+        };
+        let directory = {
+            let db = events.db.lock().unwrap();
+            let claim = if matches { "old-claim" } else { "new-claim" };
+            db.execute(
+                "INSERT INTO deliveries(subscription,message,event,body,claim) VALUES (?,?,'event','{}',?)",
+                params![receipt.subscription, receipt.message, claim],
+            ).unwrap();
+            Acknowledgment::journal(&db).unwrap()
+        };
+        drop(events);
+        for _ in 0..2 {
+            receipt.save(&directory).unwrap();
+            let reopened = Events::with_db(Connection::open(&path).unwrap(), home.path().into(), gate.clone()).unwrap();
+            reopened.leases().unwrap();
+            let db = reopened.db.lock().unwrap();
+            let state: (bool, i64) = db.query_row("SELECT done,attempts FROM deliveries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            }).unwrap();
+            assert_eq!(state, (matches, i64::from(matches)));
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        assert_eq!(gate.posts.load(Ordering::SeqCst), 0);
+    }
 }

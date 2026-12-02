@@ -174,7 +174,6 @@ if (!fileToPage.has('README.md')) fileToPage.set('README.md', 'introduction');
 
 
 const REPO_BLOB = `${site.repo}/blob/${site.branch}/`;
-const MEDIA_PREFIX = 'docs/assets/';
 
 // Returns {page:{slug,anchor}} | {asset:path} | {href:url}
 function resolveLink(url, file, page) {
@@ -219,7 +218,6 @@ function resolveRepoPath(repoPath, anchor, url, page) {
     }
     return { page: { slug, anchor: '' } };
   }
-  if (repoPath.startsWith(MEDIA_PREFIX)) return { asset: `media/${repoPath.slice(MEDIA_PREFIX.length)}` };
   if (!fs.existsSync(path.join(ROOT, repoPath))) problems.push(`${page.slug}: missing repository file: ${url} -> ${repoPath}`);
   return { href: `${REPO_BLOB}${repoPath}${anchor ? `#${anchor}` : ''}` };
 }
@@ -541,7 +539,14 @@ function homePage() {
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 fs.cpSync(path.join(SITE_DIR, 'assets'), path.join(OUT, 'assets'), { recursive: true });
-if (fs.existsSync(path.join(ROOT, MEDIA_PREFIX))) fs.cpSync(path.join(ROOT, MEDIA_PREFIX), path.join(OUT, 'media'), { recursive: true });
+for (const [source, destination] of [
+  ['everett-favicon-sun.svg', 'favicon.svg'],
+  ['everett-og-card.png', 'og-card.png'],
+  ['fonts/Sora-var.woff2', 'fonts/Sora-var.woff2'],
+  ['fonts/Sora-OFL.txt', 'fonts/Sora-OFL.txt'],
+]) {
+  fs.copyFileSync(path.join(ROOT, 'brand/assets', source), path.join(OUT, 'assets', destination));
+}
 
 const search = [];
 const llmsFull = [];

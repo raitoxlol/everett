@@ -63,7 +63,7 @@ fn v2(fx: &Fixture) -> Connection {
     let path = fx.home().join(".t3/userdata/statev2.sqlite");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let con = Connection::open(path).unwrap();
-    con.execute_batch(include_str!("../../tests/fixtures/t3_v2.sql"))
+    con.execute_batch(include_str!("fixtures/t3_v2.sql"))
         .unwrap();
     let now = Utc::now().to_rfc3339();
     con.execute("INSERT INTO projection_projects VALUES ('p','Project','/work/project',NULL,'[]',?1,?1,NULL)",
@@ -146,6 +146,8 @@ fn current_t3_without_provider_transcript_uses_native_driver_and_readonly_projec
     assert_eq!(s["last_user"], "latest real request");
     assert!(list(&fx, "claude").is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), before);
+    con.execute("CREATE INDEX message_ends ON orchestration_v2_projection_messages(thread_id, created_at, message_id)", []).unwrap();
+    assert_eq!(list(&fx, "codex"), sessions, "indexed and unindexed stores use the same endpoints");
     let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert!(ro
         .execute("DELETE FROM orchestration_v2_projection_threads", [])

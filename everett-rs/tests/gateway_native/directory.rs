@@ -7,7 +7,7 @@ pub(super) fn t3(c: &Ctx, thread: &str, native: &str, title: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch(include_str!("../../../tests/fixtures/t3_v2.sql"))
+        .execute_batch(include_str!("../fixtures/t3_v2.sql"))
         .unwrap();
     t3_at(c, thread, native, title, &chrono::Utc::now().to_rfc3339());
 }

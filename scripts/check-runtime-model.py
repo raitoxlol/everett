@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Run one implementation-linked model and require its historical mutants to fail inside a test."""
+
+import argparse
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODELS = {
+    'dispatch': (
+        'src/inbox/t3_dispatch.rs', 't3_dispatch::model',
+        {
+            'confirmed receipt ignored, retry dispatches again': [
+                ('Some(Some(receipt)) => return Ok((receipt, true)),', 'Some(Some(_)) => {}'),
+            ],
+            'uncertain failure releases the reservation': [
+                ('Err(failure) if failure.retryable => {', 'Err(failure) => {'),
+            ],
+            'reservation never committed before dispatch': [
+                ('reserve.commit().map_err(journal_error)?;', 'drop(reserve);'),
+            ],
+            'unsaved confirmation reported as retryable': [
+                ('confirmation: {error}")),\n        retryable: false,',
+                 'confirmation: {error}")),\n        retryable: true,'),
+            ],
+        },
+    ),
+    'delivery': (
+        'src/gateway_events.rs', 'gateway_events::model',
+        {
+            'a receipt that could not be written is forgotten': [
+                ('if receipt.apply(db).is_err() {', 'if receipt.apply(db).is_err() { receipts.clear(); return Err(storage()); } if false {'),
+            ],
+            'a SQLite-blocked receipt is lost on restart': [
+                ('if journal.as_ref().is_some_and(|directory| receipt.save(directory).is_ok()) {',
+                 'if journal.is_none() {'),
+            ],
+            'a stale receipt completes a newer claim': [
+                ('WHERE subscription=?1 AND message=?2 AND claim=?3 AND done=0',
+                 'WHERE subscription=?1 AND message=?2 AND ?3 IS NOT NULL AND done=0'),
+            ],
+            'delivery sends before saved receipts are flushed': [
+                ('let mut db = self.db.lock().map_err(|_| storage())?;\n        self.flush_acknowledgments(&db, None)?;',
+                 'let mut db = self.db.lock().map_err(|_| storage())?;'),
+            ],
+            'a late result mutates a refreshed subscription': [
+                ("id=?3 AND revision=?6 AND token IS ?7 AND expires>?8 AND blocked='')",
+                 "id=?3 AND ?6 IS NOT NULL AND ?7 IS ?7 AND expires>?8 AND blocked='')"),
+            ],
+            'webhook is posted though the claim did not commit': [
+                ('if rows.next().map_err(|_| storage())?.is_some() {\n                    return Err(storage());\n                }',
+                 'let _ = rows.next();'),
+            ],
+        },
+    ),
+    'transcript': (
+        'src/session.rs', 'session::tests::every_record_fully_inside_an_edge_window_is_read_once',
+        {
+            'discard complete head record when its newline sits just outside the window': [
+                ("if file.read(&mut boundary)? == 0 || boundary[0] != b'\\n' {",
+                 'if file.read(&mut boundary)? <= 1 {'),
+            ],
+            'discard complete tail record when the preceding byte is a newline': [
+                ("let start = tail.iter().position(|&byte| byte == b'\\n').map_or(tail.len(), |i| i + 1);",
+                 "let start = tail.iter().skip(1).position(|&byte| byte == b'\\n').map_or(tail.len(), |i| i + 2);"),
+            ],
+        },
+    ),
+    'inbox-budget': (
+        'src/mcp.rs', 'additive_size_matches_the_full_encoder_for_every_prefix',
+        {
+            'ignore the framing change when appending a message': [
+                ('2 * encoded_inbox_size(session, &[Value::Null])\n        - encoded_inbox_size(session, &[Value::Null, Value::Null])',
+                 'encoded_inbox_size(session, &[])'),
+            ],
+        },
+    ),
+    'projection': (
+        'src/adapters/t3code.rs', 'provider_join_preserves_each_pair_for_all_null_and_link_combinations',
+        {
+            'exclude hidden historical provider links': [
+                ('WHERE ({hidden}) AND (p.provider_thread_id', 'WHERE 0 AND ({hidden}) AND (p.provider_thread_id'),
+            ],
+            'return the active hidden link twice': [
+                (' IS NOT TRUE"', ' IS NOT NULL"'),
+            ],
+        },
+    ),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('model', choices=MODELS)
+    args = parser.parse_args()
+    source, tests, mutants = MODELS[args.model]
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'everett-rs' / 'target')).resolve()
+    passed = True
+    with tempfile.TemporaryDirectory() as tmp:
+        crate = Path(tmp) / 'everett-rs'
+        shutil.copytree(ROOT / 'everett-rs', crate, ignore=shutil.ignore_patterns('target'))
+        path = crate / source
+        original = path.read_text()
+        for name, edits in [('unmodified', []), *mutants.items()]:
+            code = original
+            for old, new in edits:
+                assert code.count(old) == 1, f'mutation site moved: {old!r}'
+                code = code.replace(old, new)
+            path.write_text(code)
+            result = subprocess.run(
+                ['cargo', 'test', '--locked', '--lib', tests],
+                cwd=crate, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            if edits:
+                ok = result.returncode != 0 and 'test result: FAILED' in result.stdout
+            else:
+                ok = result.returncode == 0 and '0 passed; 0 failed' not in result.stdout
+            print(f'{"PASS" if ok else "FAIL"}: {name}', flush=True)
+            if not ok:
+                print(result.stdout[-3000:])
+                passed = False
+    return 0 if passed else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

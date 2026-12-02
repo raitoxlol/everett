@@ -1,18 +1,19 @@
-# Everett 2.5.0
+# Everett 2.5.1
 
-The Hermes plugin (0.2.2) asks the user before the model starts or resumes another agent run. Child processes get an allowlisted environment, so provider keys stay with the CLI that owns them, and the binary no longer reads Hermes's `.env` (#296).
+Everett 2.5.1 improves relay recovery, speeds up T3 session discovery and MCP inbox pickup, and checks each native archive before publication.
 
-Hermes listing, search and resume stay inside the calling profile. To allow cross-profile access, set `hermes.cross_profile = true` in `~/.everett/config.toml`. This is the behaviour change behind the minor version.
+- **Relay recovery.** A newly authenticated receiver can reclaim an old WebSocket slot for its device and scan for queued messages. The public Cloudflare Worker also batches presence writes, skips unchanged expiry alarms, and uses one query for the device directory. The Mac and NUC exchanged a single request and correlated reply through the deployed relay after the update.
+- **MCP inbox and T3 discovery.** An inbox batch is sized in one pass, and duplicate message IDs no longer produce duplicate entries. T3 discovery uses indexed provider joins. In local synthetic fixtures, the largest speedups were 54× for inbox pickup and 217× for T3 listing without lookup indexes. Results vary by workload and database indexes.
+- **Hermes handoffs.** The native plugin finds Everett outside a service's reduced `PATH`, keeps `ping` as its default, and asks for approval before a broadcast resumes agents. It also reports when host isolation prevents idle wake.
+- **Install integrity.** Pinned installs check the downloaded archive and exact version before replacing an existing executable. Release builds check the extracted archive through the installer, CLI, MCP, gateway, tunnel, and plugin fixtures.
 
-Gateways can name shared inboxes in an address book and reach allowlisted inboxes on the owner's other devices (#281, #289). See the changelog for every fix since 2.4.1.
-
-Install the runtime on Linux or macOS:
+Install the runtime on macOS or Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.5.0/install.sh -o everett-install.sh
-EVERETT_VERSION=v2.5.0 sh everett-install.sh
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.5.1/install.sh -o everett-install.sh
+EVERETT_VERSION=v2.5.1 sh everett-install.sh
 export PATH="$HOME/.local/bin:$PATH"
 everett --version
 ```
 
-See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.5.0/CHANGELOG.md).
+See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.5.1/CHANGELOG.md).

@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/everett-hero-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/everett-hero-light.svg" />
-    <img alt="Everett: one layer above all your coding-agent sessions" src="docs/assets/brand/everett-hero-light.svg" width="560" />
+    <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-hero-light.svg" />
+    <img alt="Everett: one layer above all your coding-agent sessions" src="brand/assets/everett-hero-light.svg" width="560" />
   </picture>
 </p>
 
@@ -34,10 +34,9 @@
 
 | Area | Current support and limits |
 | --- | --- |
-| Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery, headless resume and spawn, plus native hooks, extensions, or the Hermes plugin where supported. |
+| Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery. Headless resume, spawn, inbox pickup, and wake vary by harness and session type. See [what each agent supports](docs/agent-support.md). |
 | GUI and cloud | T3 Code threads are recognized through their underlying harness sessions. OpenAI dots and Grok Bot connect through registered external MCP inboxes. ChatGPT uses the [Everett hosted plugin](plugins/everett/README.md), Everett Local, or gateway HTTPS / Secure MCP Tunnel ([ChatGPT setup](docs/chatgpt.md)). Muse Code is supported as a local CLI below; the Meta Muse VM agent registers as an external inbox agent (`muse-agent`, [Muse setup](docs/muse.md)); Hark compatibility is unverified. |
-| Wake support | Claude Code has native local wake and an optional relay receiver policy. Dots and Grok Bot can use owner-configured webhook nudges. Other harnesses use headless resume or inbox pickup. See [agent support and wake](docs/agent-support.md). |
-| Proof bar | The maintainer waived the v2.2.0 live proof bar; live same-org, cross-org, and external-binding evidence is not recorded. See [proof-bar status](docs/v2.2-proof-bar.md) and [Grok Bot 0.77 reachability](docs/grok-bot.md#grok-bot-077-reachability). |
+| Wake support | Claude Code, OMP, Hermes, and T3 Code have local wake or nudge paths with different requirements. Registered Dots and Grok Bot can use owner-configured webhook nudges. See [agent support and wake](docs/agent-support.md). |
 
 ## Quickstart
 
@@ -62,7 +61,7 @@ Or via Homebrew or Cargo:
 
 ```bash
 brew tap raitoxlol/tap && brew install everett
-cargo install --git https://github.com/raitoxlol/everett everett   # from source
+cargo install --locked --git https://github.com/raitoxlol/everett everett   # from source
 ```
 
 `onboard --yes --no-backfill` backs up and applies the default hook and MCP registrations
@@ -106,8 +105,8 @@ Pinning only `EVERETT_VERSION` still runs the installer from the URL you downloa
 `install.sh` verifies the release checksum; `EVERETT_VERSION=vX.Y.Z` pins a release and
 `EVERETT_INSTALL_DIR` changes the target directory. Rerun it to update.
 
-From source (needs a Rust toolchain): `cargo install --git https://github.com/raitoxlol/everett everett`,
-or `cargo install --path everett-rs` from a checkout.
+From source (needs a Rust toolchain): `cargo install --locked --git https://github.com/raitoxlol/everett everett`,
+or `cargo install --locked --path everett-rs` from a checkout.
 
 **Upgrading from the retired Python package (pipx).** Install the binary, then run
 `everett install-hooks --apply` and `everett install-mcp --apply`. They back up each file and replace
@@ -162,13 +161,6 @@ The welcome has an animated balloon and multiple colors. Set `EVERETT_NO_ANIM=1`
 or `NO_COLOR=1` to disable color. Input stays available during animation. To review with synthetic
 sessions in a disposable home, build the debug binary and run `sh scripts/demo-onboarding.sh`.
 
-[Captured terminal journey](docs/assets/onboarding/onboarding-motion.gif) uses actual PTY cells
-from synthetic sessions, rendered with Menlo on a dark canvas. It is not a Termius screenshot.
-This historical capture predates the current welcome and account wording. The binary
-`onboarding-motion.gif` and `onboarding-summary.png` under `docs/assets/onboarding/`
-need recapture: the summary now directs users to sign in if needed and call `everett_ls`,
-not just list tools. The text above describes the current flow.
-
 `--yes` explicitly applies defaults without prompting:
 
 ```bash
@@ -211,7 +203,7 @@ health check does not show a stuck control-plane poll. See the dots doc.
 ### Local dashboard (Rust binary)
 
 ```bash
-cargo install --path everett-rs
+cargo install --locked --path everett-rs
 everett dashboard
 everett --hours 168 dashboard --port 7347 --no-open
 ```
@@ -872,15 +864,15 @@ The code lives in `everett-rs/`.
 
 ```bash
 cd everett-rs
-cargo build --release            # binary at target/release/everett
-cargo test                       # isolated suite: temp HOME, never touches real stores
+cargo build --release --locked   # binary at target/release/everett
+cargo test --locked              # exercises synthetic stores and loopback services
 ```
 
 `tests/release_journey.rs` drives the CLI and every MCP tool through routing, messages, replies,
 status subscriptions and global/project memory. Point it at a packaged binary with
-`EVERETT_VERIFY_BINARY=/path/to/everett cargo test --test release_journey`.
+`EVERETT_VERIFY_BINARY=/path/to/everett cargo test --locked --test release_journey`.
 See the [verification skill](.agents/skills/verify-everett/SKILL.md).
-GitHub Actions runs `cargo test` and the release journey against a release build on macOS and Linux.
+GitHub Actions checks the minimum Rust version and exercises release builds on macOS and Linux. These checks use fixtures. Live provider and hosted delivery evidence is tracked separately in the [acceptance notes](docs/v2.2-proof-bar.md).
 
 Release tags publish prebuilt binaries for macOS (arm64, x86_64) and Linux (static musl,
 x86_64, aarch64), each with a `.sha256`, plus a rendered Homebrew formula (`everett.rb`).

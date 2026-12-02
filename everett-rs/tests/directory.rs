@@ -48,7 +48,7 @@ fn t3(fx: &Fixture, thread: &str, native: &str, title: &str) {
     let path = fx.home().join(".t3/userdata/statev2.sqlite");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let con = rusqlite::Connection::open(path).unwrap();
-    con.execute_batch(include_str!("../../tests/fixtures/t3_v2.sql"))
+    con.execute_batch(include_str!("fixtures/t3_v2.sql"))
         .unwrap();
     let now = chrono::Utc::now().to_rfc3339();
     con.execute(

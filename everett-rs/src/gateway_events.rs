@@ -31,10 +31,67 @@ pub(super) struct Events {
     transport: Arc<dyn Webhook>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Acknowledgment {
     subscription: String,
     message: String,
     claim: String,
+}
+
+impl Acknowledgment {
+    fn apply(&self, db: &Connection) -> rusqlite::Result<()> {
+        // Refresh keeps the row. A replacement or newer claim invalidates this receipt.
+        db.execute(
+            "UPDATE deliveries SET done=1, attempts=attempts+1
+             WHERE subscription=?1 AND message=?2 AND claim=?3 AND done=0",
+            params![self.subscription, self.message, self.claim],
+        )?;
+        Ok(())
+    }
+
+    fn journal(db: &Connection) -> Option<PathBuf> {
+        db.path().filter(|path| !path.is_empty()).map(|path| Path::new(path).with_extension("receipts"))
+    }
+
+    fn save(&self, directory: &Path) -> Result<(), Failure> {
+        crate::storage::private_dir(directory).map_err(|_| storage())?;
+        let bytes = serde_json::to_vec(self).map_err(|_| storage())?;
+        crate::storage::save(&directory.join(format!("{}.json", self.claim)), &bytes)
+            .map_err(|_| storage())?;
+        File::open(directory).and_then(|dir| dir.sync_all()).map_err(|_| storage())
+    }
+
+    fn replay(directory: &Path, db: &Connection) -> Result<(), Failure> {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(storage()),
+        };
+        for entry in entries {
+            let path = entry.map_err(|_| storage())?.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let file = match OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(storage()),
+            };
+            if !file.metadata().map_err(|_| storage())?.is_file() {
+                return Err(storage());
+            }
+            let receipt: Self = serde_json::from_reader(file.take(4096)).map_err(|_| storage())?;
+            receipt.apply(db).map_err(|_| storage())?;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(storage()),
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Verification {
@@ -535,15 +592,19 @@ impl Events {
         accepted: Option<Acknowledgment>,
     ) -> Result<(), Failure> {
         let mut receipts = self.acknowledgments.lock().map_err(|_| storage())?;
+        let journal = Acknowledgment::journal(db);
         receipts.extend(accepted);
         while let Some(receipt) = receipts.last() {
-            // Refresh keeps the row. A replacement or newer claim invalidates this receipt.
-            db.execute(
-                "UPDATE deliveries SET done=1, attempts=attempts+1
-                 WHERE subscription=?1 AND message=?2 AND claim=?3 AND done=0",
-                params![receipt.subscription, receipt.message, receipt.claim],
-            ).map_err(|_| storage())?;
+            if receipt.apply(db).is_err() {
+                if journal.as_ref().is_some_and(|directory| receipt.save(directory).is_ok()) {
+                    receipts.pop();
+                }
+                return Err(storage());
+            }
             receipts.pop();
+        }
+        if let Some(directory) = journal {
+            Acknowledgment::replay(&directory, db)?;
         }
         Ok(())
     }

@@ -139,8 +139,8 @@ fn serve(mut stream: TcpStream, state: Arc<Shared>, push: bool) {
             .map(|(_, value)| value.trim())),
         Some(format!("Bearer {TOKEN}").as_str())
     );
-    state.paths.lock().unwrap().push(path.clone());
     if path == "/v2/relay/watch" {
+        state.paths.lock().unwrap().push(path.clone());
         if !push {
             let mut consumed = Vec::new();
             let mut byte = [0];
@@ -237,7 +237,15 @@ fn serve(mut stream: TcpStream, state: Arc<Shared>, push: bool) {
         })
         .unwrap_or(0);
     let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
+    match stream.read_exact(&mut body) {
+        Ok(()) => {}
+        Err(error) if matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ) => return,
+        Err(error) => panic!("fixture request body: {error}"),
+    }
+    state.paths.lock().unwrap().push(path.clone());
     if state.revoked.load(Ordering::SeqCst) {
         response(&mut stream, 401, json!({"error":"invalid_token"}));
         return;

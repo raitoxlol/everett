@@ -37,8 +37,10 @@ file, relay keys or an existing device identity to another computer.
    Same-owner devices trust the authenticated Cloudflare directory automatically. No
    fingerprint exchange or local pin is required. Each device has independent Ed25519
    and X25519 keys. Same-owner key rotation is discovered through active bundle checks.
-3. Keep `everett relay` running on both computers. Cloudflare polls every five seconds while idle.
-   Temporary failures retain encrypted staging and retry with backoff up to 30 seconds.
+3. Keep `everett relay` running on both computers. The receiver uses push notifications and
+   makes no recurring inbox requests while idle. If a send stays queued, run `everett relay diagnose`
+   on the receiving computer and check that its receiver is running for that Everett profile.
+   Temporary failures retain encrypted staging and retry with backoff.
    The CLI does not install a background service. Receiver-side Claude wake is disabled
    unless the receiving owner writes the exact local policy described below.
 4. Send with `everett send "test request" --to 'Other Computer/codex/EXACT_SESSION_ID' --mode inbox --idempotency-key first-test --json`.

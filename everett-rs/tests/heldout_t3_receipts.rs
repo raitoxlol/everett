@@ -26,7 +26,7 @@ fn plant(home: &Path) {
     let path = home.join(".t3/userdata/statev2.sqlite");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let con = Connection::open(path).unwrap();
-    con.execute_batch(include_str!("../../tests/fixtures/t3_v2.sql")).unwrap();
+    con.execute_batch(include_str!("fixtures/t3_v2.sql")).unwrap();
     let now = chrono::Utc::now().to_rfc3339();
     con.execute("INSERT INTO projection_projects VALUES ('p','Project','/work/project',NULL,'[]',?1,?1,NULL)", [&now]).unwrap();
     for (thread, prov, native) in [(THREAD, "prov-a", SESSION), (OTHER_THREAD, "prov-b", OTHER_SESSION)] {

@@ -94,48 +94,90 @@ fn columns(con: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
     rows.collect()
 }
 
-fn prompts(con: &Connection, thread_id: &str, v2: bool) -> rusqlite::Result<(String, String)> {
-    let table = if v2 {
-        "orchestration_v2_projection_messages"
+fn read_prompts(con: &Connection, v2: bool, projection: &mut Projection) -> rusqlite::Result<()> {
+    let (table, field) = if v2 {
+        ("orchestration_v2_projection_messages", "payload_json")
     } else {
-        "projection_thread_messages"
+        ("projection_thread_messages", "text")
     };
-    if columns(con, table)?.is_empty() {
-        return Ok((String::new(), String::new()));
-    }
-    let field = if v2 { "payload_json" } else { "text" };
-    let mut texts = Vec::new();
-    for order in ["ASC", "DESC"] {
-        let text = (|| -> rusqlite::Result<String> {
-            let mut stmt = con.prepare(&format!(
-                "SELECT {} FROM {} WHERE thread_id=?1 AND role='user' \
-                 ORDER BY created_at {}, message_id {} LIMIT 1",
-                field, table, order, order
-            ))?;
-            let mut rows = stmt.query([thread_id])?;
-            let raw: Option<String> = match rows.next()? {
-                Some(row) => row.get(0)?,
-                None => None,
-            };
-            let Some(raw) = raw else {
-                return Ok(String::new());
-            };
-            if v2 {
-                Ok(serde_json::from_str::<Value>(&raw)
-                    .ok()
-                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default())
-            } else {
-                Ok(raw)
+    let excerpt = |raw: String| {
+        if v2 {
+            serde_json::from_str::<Value>(&raw).ok()
+                .and_then(|row| row["text"].as_str().map(|value| clean(value, 200)))
+                .unwrap_or_default()
+        } else {
+            clean(&raw, 200)
+        }
+    };
+    let indexed: bool = con.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pragma_index_list(?1) AS idx JOIN pragma_index_info(idx.name) AS col
+             WHERE idx.partial=0 AND col.seqno=0 AND col.name='thread_id'
+         )",
+        [table], |row| row.get(0),
+    )?;
+    if indexed {
+        // Reuse two endpoint lookups per thread without reading the entire message history.
+        let end = |order| format!(
+            "SELECT {field} FROM {table} WHERE thread_id=?1 AND role='user'
+             ORDER BY created_at {order}, message_id {order} LIMIT 1"
+        );
+        let mut stmt = con.prepare(&format!("SELECT ({}), ({})", end("ASC"), end("DESC")))?;
+        for thread in projection.active.values_mut() {
+            if let Ok((first, last)) = stmt.query_row([&thread.id], |row| {
+                Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
+            }) {
+                thread.session.first_user = excerpt(first);
+                thread.session.last_user = excerpt(last);
             }
-        })()
-        .unwrap_or_default();
-        texts.push(clean(&text, 200));
+        }
+        return Ok(());
     }
-    Ok((texts.remove(0), texts.remove(0)))
+
+    // Without a thread index, one partitioned scan replaces two full scans per thread.
+    let mut stmt = con.prepare(&format!(
+        "WITH ranked AS (
+             SELECT thread_id, {field} AS content,
+                    row_number() OVER (PARTITION BY thread_id ORDER BY created_at, message_id) AS position,
+                    count(*) OVER (PARTITION BY thread_id) AS total
+             FROM {table} WHERE role='user'
+         )
+         SELECT thread_id, position, total, content FROM ranked WHERE position=1 OR position=total"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut prompts = HashMap::<String, (String, String)>::new();
+    while let Some(row) = rows.next()? {
+        let (Ok(id), Ok(position), Ok(total)) = (row.get(0), row.get::<_, i64>(1), row.get::<_, i64>(2)) else {
+            continue;
+        };
+        let text = excerpt(row.get(3).unwrap_or_default());
+        let ends = prompts.entry(id).or_default();
+        if position == 1 {
+            ends.0.clone_from(&text);
+        }
+        if position == total {
+            ends.1 = text;
+        }
+    }
+    for thread in projection.active.values_mut() {
+        if let Some((first, last)) = prompts.get(&thread.id) {
+            thread.session.first_user.clone_from(first);
+            thread.session.last_user.clone_from(last);
+        }
+    }
+    Ok(())
 }
 
-fn read(con: &Connection, path: &Path) -> rusqlite::Result<Projection> {
+fn provider_links(select: &str, hidden: &str) -> String {
+    format!(
+        "{select} ON p.provider_thread_id=t.active_provider_thread_id
+         UNION ALL
+         {select} ON p.thread_id=t.thread_id
+         WHERE ({hidden}) AND (p.provider_thread_id=t.active_provider_thread_id) IS NOT TRUE"
+    )
+}
+
+fn read(con: &Connection, path: &Path, include_prompts: bool) -> rusqlite::Result<Projection> {
     let v2 = !columns(con, "orchestration_v2_projection_threads")?.is_empty();
     let table = if v2 {
         "orchestration_v2_projection_threads"
@@ -166,14 +208,14 @@ fn read(con: &Connection, path: &Path) -> rusqlite::Result<Projection> {
     };
     let hidden = format!("t.deleted_at IS NOT NULL {} {}", archive_hidden, project_hidden);
     let sql = if v2 {
-        format!(
+        // Two equijoins let SQLite use the provider ID and thread ID indexes.
+        // The second half excludes pairs already selected by the first.
+        let select = format!(
             "SELECT t.thread_id, p.driver, p.payload_json, t.title, t.created_at, t.updated_at, \
-             t.payload_json, {}, ({}) FROM {} t {} \
-             JOIN orchestration_v2_projection_provider_threads p \
-             ON p.provider_thread_id=t.active_provider_thread_id OR (p.thread_id=t.thread_id AND ({})) \
-             ORDER BY t.updated_at DESC, t.thread_id",
-            workspace, hidden, table, project_join, hidden
-        )
+             t.payload_json, {workspace}, ({hidden}) FROM {table} t {project_join} \
+             JOIN orchestration_v2_projection_provider_threads p"
+        );
+        format!("{} ORDER BY 6 DESC, 1", provider_links(&select, &hidden))
     } else {
         let worktree = if cols.contains("worktree_path") {
             "COALESCE(t.worktree_path, '')"
@@ -246,7 +288,6 @@ fn read(con: &Connection, path: &Path) -> rusqlite::Result<Projection> {
         } else {
             worktree
         };
-        let (first, last) = prompts(con, &thread_id, v2).unwrap_or_default();
         let mut session = Session::new(
             harness,
             sid,
@@ -257,25 +298,26 @@ fn read(con: &Connection, path: &Path) -> rusqlite::Result<Projection> {
         );
         session.title = clean(&title, 120);
         session.source = SOURCE.into();
-        session.first_user = first;
-        session.last_user = last;
         out.active.entry(native_key)
             .or_insert(Thread {
                 id: thread_id,
                 session,
             });
     }
+    if include_prompts && !out.active.is_empty() {
+        let _ = read_prompts(con, v2, &mut out);
+    }
     Ok(out)
 }
 
-fn read_threads(path: &Path) -> Projection {
+fn read_threads(path: &Path, include_prompts: bool) -> Projection {
     if !path.is_file() {
         return Projection::default();
     }
     let result = (|| {
         let con = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         con.busy_timeout(Duration::from_secs(1))?;
-        read(&con, path)
+        read(&con, path, include_prompts)
     })();
     result.unwrap_or_else(|e| {
         warn(&format!("skip {}: {}", path.display(), e));
@@ -285,7 +327,7 @@ fn read_threads(path: &Path) -> Projection {
 
 /// Active T3 metadata keyed by harness/native ID, never by provider instance ID.
 pub fn threads(path: &Path) -> ThreadMap {
-    read_threads(path)
+    read_threads(path, false)
         .active
         .into_iter()
         .map(|(key, thread)| (key, (thread.id, thread.session.title)))
@@ -328,21 +370,23 @@ pub(crate) fn thread_id_in(session: &Session, db_path: &Path) -> Option<String> 
 
 pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
     let cutoff = now() - since_hours * 3600.0;
-    let projection = read_threads(&db_path());
+    let projection = read_threads(&db_path(), true);
     sessions.retain(|s| {
         let key = (s.harness.clone(), s.id.clone());
         !projection.hidden.contains(&key) || projection.active.contains_key(&key)
     });
-    for (_, thread) in projection.active {
+    let mut indexes = HashMap::with_capacity(sessions.len());
+    for (i, session) in sessions.iter().enumerate() {
+        indexes.entry((session.harness.clone(), session.id.clone())).or_insert(i);
+    }
+    for (key, thread) in projection.active {
         let mut t = thread.session;
         if !harness.is_empty() && t.harness != harness {
             continue;
         }
         t.t3_thread_id = Some(thread.id);
-        if let Some(s) = sessions
-            .iter_mut()
-            .find(|s| s.harness == t.harness && s.id == t.id)
-        {
+        if let Some(&i) = indexes.get(&key) {
+            let s = &mut sessions[i];
             s.source = SOURCE.into();
             s.t3_thread_id = t.t3_thread_id;
             if s.title.is_empty() {
@@ -363,5 +407,44 @@ pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
         } else if t.last_active >= cutoff {
             sessions.push(t)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_join_preserves_each_pair_for_all_null_and_link_combinations() {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(
+            "CREATE TABLE t (thread_id TEXT, active_provider_thread_id TEXT, hidden INTEGER);
+             CREATE TABLE p (provider_thread_id TEXT, thread_id TEXT);",
+        ).unwrap();
+        let ids = [None, Some("a"), Some("b")];
+        for scope in [None, Some(0), Some(1)] {
+            for thread_id in ids {
+                for provider_id in ids {
+                    con.execute("INSERT INTO t VALUES (?1,?2,?3)", rusqlite::params![thread_id, provider_id, scope]).unwrap();
+                }
+            }
+        }
+        for thread_id in ids {
+            for provider_id in ids {
+                con.execute("INSERT INTO p VALUES (?1,?2)", rusqlite::params![provider_id, thread_id]).unwrap();
+            }
+        }
+        let select = "SELECT t.rowid,p.rowid FROM t JOIN p";
+        let pairs = |sql: &str| {
+            let mut statement = con.prepare(sql).unwrap();
+            let mut rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(
+            pairs(&provider_links(select, "t.hidden")),
+            pairs(&format!("{select} ON p.provider_thread_id=t.active_provider_thread_id OR (p.thread_id=t.thread_id AND t.hidden)")),
+        );
     }
 }

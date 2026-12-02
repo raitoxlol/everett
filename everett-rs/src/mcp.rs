@@ -1279,6 +1279,23 @@ fn tool_skill(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
     }
 }
 
+fn inbox_result(session: &str, messages: &[Value]) -> Map<String, Value> {
+    Map::from_iter([("session".into(), json!(session)), ("messages".into(), json!(messages))])
+}
+
+fn encoded_inbox_size(session: &str, messages: &[Value]) -> usize {
+    serde_json::to_vec(&tool_result(inbox_result(session, messages), false))
+        .expect("JSON values are serializable")
+        .len()
+}
+
+fn inbox_batch_overhead(session: &str) -> usize {
+    // A nonempty array has fixed framing and one separator between each pair.
+    // Two singleton results include the framing twice and omit that separator.
+    2 * encoded_inbox_size(session, &[Value::Null])
+        - encoded_inbox_size(session, &[Value::Null, Value::Null])
+}
+
 pub(crate) fn tool_inbox(
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
@@ -1309,15 +1326,9 @@ pub(crate) fn tool_inbox(
         args.contains_key("message_id").then_some(message_id.as_str()),
         args.contains_key("reply_to").then_some(reply_to.as_str()),
     );
-    let mut messages: Vec<Value> = Vec::new();
-    let mut out = Map::new();
-    out.insert("session".into(), json!(sid));
-    out.insert("messages".into(), json!(messages));
-    let size_of = |out: &Map<String, Value>| {
-        serde_json::to_vec(&tool_result(out.clone(), false))
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX)
-    };
+    let overhead = inbox_batch_overhead(&sid);
+    let mut size = overhead;
+    let mut messages = Vec::new();
     for m in &items {
         let mut msg = Map::new();
         for k in [
@@ -1368,42 +1379,29 @@ pub(crate) fn tool_inbox(
             }
             msg.insert("text".into(), safe["text"].clone());
         }
-        messages.push(Value::Object(msg));
-        out.insert("messages".into(), json!(messages));
-        if size_of(&out) > MAX_TOOL_RESULT {
-            let last = messages.pop().unwrap();
-            out.insert("messages".into(), json!(messages));
-            if messages.is_empty() {
-                // The first pending message alone exceeds the limit: deliver it
-                // truncated rather than leaving this inbox stuck forever.
-                let mut msg = last.as_object().cloned().unwrap_or_default();
-                let text = msg
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mut keep = text.chars().count();
-                loop {
-                    msg.insert(
-                        "text".into(),
-                        json!(text.chars().take(keep).collect::<String>()),
-                    );
-                    msg.insert("truncated".into(), json!(true));
-                    messages.push(Value::Object(msg.clone()));
-                    out.insert("messages".into(), json!(messages));
-                    if size_of(&out) <= MAX_TOOL_RESULT || keep == 0 {
-                        break;
-                    }
-                    messages.pop();
-                    keep = keep * 9 / 10;
-                }
-                out.insert("messages".into(), json!(messages));
-            }
-            break;
+        let mut msg = Value::Object(msg);
+        size += encoded_inbox_size(&sid, std::slice::from_ref(&msg)) - overhead;
+        if size <= MAX_TOOL_RESULT {
+            messages.push(msg);
+            continue;
         }
-    }
-    if size_of(&out) > MAX_TOOL_RESULT {
-        return Err(ToolFailure::Tool(EverettError::new(2, "Inbox message metadata exceeds the response limit. Nothing was consumed.")));
+        if messages.is_empty() {
+            let text = msg["text"].as_str().unwrap_or("").to_owned();
+            let mut keep = text.chars().count();
+            msg["truncated"] = json!(true);
+            loop {
+                msg["text"] = json!(text.chars().take(keep).collect::<String>());
+                if encoded_inbox_size(&sid, std::slice::from_ref(&msg)) <= MAX_TOOL_RESULT {
+                    messages.push(msg);
+                    break;
+                }
+                if keep == 0 {
+                    return Err(ToolFailure::Tool(EverettError::new(2, "Inbox message metadata exceeds the response limit. Nothing was consumed.")));
+                }
+                keep = keep * 9 / 10;
+            }
+        }
+        break;
     }
     let ids: Vec<&str> = messages
         .iter()
@@ -1411,7 +1409,6 @@ pub(crate) fn tool_inbox(
         .collect();
     if let Some(claimed) = crate::inbox::reveal_pending(&sid, &ids, peek)? {
         messages.retain(|message| message["id"].as_str().is_some_and(|id| claimed.contains(id)));
-        out.insert("messages".into(), json!(messages));
         if let Some(hops) = items
             .iter()
             .filter(|m| {
@@ -1425,7 +1422,7 @@ pub(crate) fn tool_inbox(
             crate::inbox::record_hops(&sid, hops);
         }
     }
-    Ok(out)
+    Ok(inbox_result(&sid, &messages))
 }
 
 fn tool_retry(
@@ -2382,4 +2379,37 @@ pub fn serve(launch: Option<&str>) -> i32 {
     }
     log("stop", Map::new());
     0
+}
+
+#[cfg(test)]
+mod inbox_size_properties {
+    use super::*;
+
+    #[test]
+    fn additive_size_matches_the_full_encoder_for_every_prefix() {
+        let values = [
+            json!(null),
+            json!(false),
+            json!(17),
+            json!("\"\n\t\\🌍"),
+            json!([]),
+            json!({}),
+            json!({"text":"é\r\n", "relay_lineage":[{"nested":true},null]}),
+        ];
+        for session in ["s", "quoted\"🌍", "x".repeat(128).as_str()] {
+            let overhead = inbox_batch_overhead(session);
+            for a in &values {
+                for b in &values {
+                    for c in &values {
+                        let messages = [a.clone(), b.clone(), c.clone()];
+                        let mut size = overhead;
+                        for (i, message) in messages.iter().enumerate() {
+                            size += encoded_inbox_size(session, std::slice::from_ref(message)) - overhead;
+                            assert_eq!(size, encoded_inbox_size(session, &messages[..=i]));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

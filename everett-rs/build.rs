@@ -13,7 +13,9 @@ fn main() {
         let out = Command::new("git").args(["rev-parse", "HEAD"]).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }).filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))).unwrap_or_else(|| "unknown".into());
-    let dirty = Command::new("git").args(["diff", "--quiet", "HEAD", "--", "."]).status().map(|s| !s.success()).unwrap_or(true);
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=normal", "--", "."])
+        .output().map(|out| !out.status.success() || !out.stdout.is_empty()).unwrap_or(true);
     println!("cargo:rustc-env=EVERETT_BUILD_REVISION={revision}");
     println!("cargo:rustc-env=EVERETT_BUILD_DIRTY={dirty}");
 }

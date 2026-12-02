@@ -28,24 +28,26 @@ cargo build --release --locked
 EVERETT_VERIFY_BINARY="$PWD/target/release/everett" cargo test --locked --test release_journey
 ```
 
-Run this on both macOS and a healthy Linux runner. A passing macOS run does not
-clear the Linux gate. Keep logs with the exact source revision and binary hash.
-From the repository root, also run:
+Run this on both macOS and Linux. Keep logs with the exact source revision and
+binary hash. The release checks use Python 3.12 for the plugin suites. From the
+repository root, also run:
 
 ```sh
 npm --prefix cloudflare ci
 npm --prefix cloudflare run typecheck
 npm --prefix cloudflare test
+npm --prefix cloudflare run test:mixed-version
 npm --prefix cloudflare run build:public
-python3 -m unittest discover -s scripts -p 'test_*.py' -v
+EVERETT_VERIFY_BINARY="$PWD/everett-rs/target/release/everett" python3 -m unittest discover -s scripts -p 'test_*.py' -v
 python3 -m unittest discover -s plugins/everett-claude/tests -p 'test_*.py' -v
-node --test everett-rs/tests/omp_session_start.test.mjs
+npm --prefix site ci && npm --prefix site test
+node --test everett-rs/tests/omp_session_start.test.mjs everett-rs/tests/pi_session_start.test.mjs
 ```
 
 Sanity-check the optimized binary with `--version` and `relay diagnose` in a
 disposable home. The release journey exercises onboarding and doctor in an
-isolated home, plus all 13 stdio MCP tools. It simulates harness resumes; actual
-provider pickup and a correlated reply require separate live acceptance.
+isolated home, plus every advertised stdio MCP tool. It simulates harness resumes.
+Actual provider pickup and a correlated reply require separate live acceptance.
 
 ## 3. Write RELEASE_NOTES.md
 
@@ -83,9 +85,13 @@ git push origin main --follow-tags
 - Builds release binaries for `x86_64-apple-darwin`, `aarch64-apple-darwin`,
   `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, packages each as
   `everett-<target>.tar.gz` + `.sha256`.
-- Tests each optimized binary through the CLI/MCP release journey on a matching
-  runner architecture. Other architectures are cross-built and checksum verified;
-  they require a matching host for execution evidence.
+- Runs the fixture-isolation, private-write, and mutation checks before packaging.
+- Uses `scripts/package-release.sh TARGET BINARY OUTPUT_DIR` to create an archive
+  and checksum. Each archive is extracted, checked for revision and clean-source
+  provenance, and installed from an isolated download fixture on a matching host.
+  Linux archives must contain statically linked binaries. The extracted binary
+  runs the CLI/MCP journey, gateway and tunnel checks, and the Everett Local and
+  Hermes plugin tests.
 - Renders `dist/everett.rb` (Homebrew formula) via `scripts/render_formula.sh`
   and uploads everything to the `vX.Y.Z` GitHub release (creating the release
   from `RELEASE_NOTES.md` if step 3 has not already).

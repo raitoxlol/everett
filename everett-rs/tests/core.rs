@@ -273,31 +273,27 @@ fn learn_project_scope_reaches_repo_root_from_deep_directories() {
     let fx = fixture();
     let repo = fx.home().join("fixture-repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
-    let shallow = repo.join("work");
-    std::fs::create_dir_all(&shallow).unwrap();
-    let mut deep = repo.clone();
-    for index in 1..=12 {
-        deep = deep.join(format!("layer-{index}"));
+    let mut cwd = repo.clone();
+    for depth in 0..=24 {
+        std::fs::create_dir_all(&cwd).unwrap();
+        let fact = format!("Synthetic project fact at depth {depth}");
+        let out = fx.run_in(&cwd, &["learn", &fact, "--scope", "project"]);
+        assert_eq!(out.status.code(), Some(0), "{fact}: {}", fx.stdout(&out));
+        assert!(fx.stdout(&out).contains("(project fixture-repo)"), "{fact}: {}", fx.stdout(&out));
+        cwd.push(format!("layer-{depth}"));
     }
-    std::fs::create_dir_all(&deep).unwrap();
     let orphan = fx.home().join("orphan/child");
     std::fs::create_dir_all(&orphan).unwrap();
-
-    for (cwd, fact, expected) in [
-        (&shallow, "Synthetic shallow project fact", "fixture-repo"),
-        (&deep, "Synthetic deeply nested project fact", "fixture-repo"),
-        (&orphan, "Synthetic orphan project fact", "child"),
-    ] {
-        let out = fx.run_in(cwd, &["learn", fact, "--scope", "project"]);
-        assert_eq!(out.status.code(), Some(0), "{fact}: {}", fx.stdout(&out));
-        let text = fx.stdout(&out);
-        assert!(text.contains(&format!("(project {expected})")), "{fact}: {text}");
-    }
+    let out = fx.run_in(&orphan, &["learn", "Synthetic orphan project fact", "--scope", "project"]);
+    assert_eq!(out.status.code(), Some(0), "{}", fx.stdout(&out));
+    assert!(fx.stdout(&out).contains("(project child)"), "{}", fx.stdout(&out));
 
     let merge = fx.run_in(&repo, &["trunk", "merge", "--llm", "none"]);
     assert_eq!(merge.status.code(), Some(0), "{}", fx.stdout(&merge));
     let core = std::fs::read_to_string(fx.home().join(".everett/core/projects/fixture-repo.md")).unwrap();
-    assert!(core.contains("Synthetic deeply nested project fact"), "{core}");
+    for depth in 0..=24 {
+        assert!(core.lines().any(|line| line.ends_with(&format!("Synthetic project fact at depth {depth}"))), "{core}");
+    }
     assert!(std::fs::read_to_string(fx.home().join(".everett/core/projects/child.md")).unwrap().contains("Synthetic orphan project fact"));
     assert!(!fx.home().join(".everett/core/projects/layer-12.md").exists());
 }

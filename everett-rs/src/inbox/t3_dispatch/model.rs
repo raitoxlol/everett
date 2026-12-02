@@ -4,7 +4,7 @@
 //! The spec below is a three-state machine. Every attempt sequence up to
 //! `MAX_ATTEMPTS`, and every attempt that starts while another is inside its
 //! dispatch window, is replayed against a real SQLite journal and compared
-//! with the spec. `scripts/check-dispatch-model.py` mutates the real code to
+//! with the spec. `scripts/check-runtime-model.py dispatch` mutates the real code to
 //! the historical bugs and requires this module to fail on each.
 
 use std::path::Path;

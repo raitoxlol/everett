@@ -42,6 +42,10 @@ npm --prefix cloudflare run build:public
 4. Observe at least five quiet minutes. Healthy push connections must create no scheduled inbox requests. Protocol Ping/Pong is expected and does not count as an application heartbeat. Send queued work and verify notification-driven pickup without a 60-second polling wait. Local claims and outgoing work must still progress on the five-second maintenance cycle.
 5. On a disposable canary, interrupt the connection, queue encrypted work offline, then reconnect. Confirm recovery without duplicate publication. Verify logout, credential expiry/replacement, member/device revocation, and signed key rotation stop invalid subscriptions. Never revoke an owner's working device for a test. Due webhook retries must still authorize before dispatch; transient uncertainty must preserve retry state.
 
+If the edge still holds two sockets for the device, the new authenticated receiver
+replaces the oldest valid socket and receives an initial inbox scan. The per-device
+connection rate limit still applies.
+
 After a healthy hour and analytics inspection, expand one receiver at a time. Record final hashes and counts. Do not count downtime as a saving.
 
 The authorized deployment command, from `cloudflare/`, is:
@@ -83,6 +87,11 @@ See [Durable Objects code updates](https://developers.cloudflare.com/durable-obj
 3. Compare equal windows before and after the canary. Record updated receiver counts, connection/reconnect frequency, message volume, failures, and downtime. Separate startup, active work, retries, and idle periods. Wait for analytics to populate and check the next complete UTC day.
 4. Calculate `requests / window_seconds * 86400` as an observed run rate only when the window represents the intended workload. A quiet push connection has no recurring idle request schedule. Reconnect storms, receipt retries, messages, login, and other account traffic can still exhaust the 100,000 daily allowance. Use 80,000/day as an operational headroom target, not a promised capacity.
 5. Check duration, SQL rows, storage, and the billing view separately. Hibernation avoids idle socket duration charges; active handlers and storage remain metered. Analytics request counts alone do not establish a dollar reduction.
+
+Compare write counts for equivalent workloads. The relay records device presence at
+most once per minute per device, so console timestamps can lag recent activity.
+The owner object keeps the earliest message expiry alarm and skips a storage write
+when the deadline is unchanged. An empty queue has no scheduled expiry.
 
 | Stage | UTC window | Worker version | Receiver hashes/count | DO requests by namespace | Worker requests | Reconnects/messages/errors |
 | --- | --- | --- | --- | --- | --- | --- |

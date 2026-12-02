@@ -74,8 +74,10 @@ fn event_log_state_and_describe() {
 fn event_timestamps_round_trip_exactly() {
     let h = lib_home();
     let cwd = project(&h);
-    // These values were found by searching adjacent f64s with the default JSON parser.
-    for start in [1793180897.9323323, 1793180897.9323335, 1793180897.9323401] {
+    // The historical failures sit inside this contiguous range of f64 timestamps.
+    let origin = 1793180897.9323323_f64.to_bits();
+    for bits in origin - 16..=origin + 48 {
+        let start = f64::from_bits(bits);
         let event = record(&cwd, "blocked", "waiting on staging key", "", Some(start)).unwrap();
         assert_eq!(event["ts"], json!(start));
         let state = events::state("s1").unwrap();

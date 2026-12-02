@@ -172,11 +172,39 @@ fn ask_returns_exact_ids_for_indistinguishable_cards() {
 }
 
 #[test]
-fn duplicate_exact_ids_require_disambiguation() {
+fn only_a_unique_match_at_the_highest_recipient_tier_resolves() {
     let _h = lib_home();
-    let first = session("shared-id", "/w/one", "billing", "", NOW);
-    let mut second = first.clone();
-    second.harness = "codex".into();
-    let result = everett::registry::find("shared-id", &[first, second]);
-    assert!(result.is_err(), "an exact ID shared by two harnesses cannot select either inbox");
+    let target = "target";
+    for mut mask in 0..3_usize.pow(5) {
+        let mut candidates = Vec::new();
+        let mut expected = None;
+        for tier in 0..5 {
+            let count = mask % 3;
+            mask /= 3;
+            for index in 0..count {
+                let mut s = session(&format!("s-{tier}-{index}"), "/w/other", "", "", NOW);
+                s.harness = if index == 0 { "claude" } else { "codex" }.into();
+                match tier {
+                    0 => s.id = target.into(),
+                    1 => s.id = format!("{target}-{index}"),
+                    2 => s.title = target.into(),
+                    3 => s.card = format!("What: {target}: verify work"),
+                    _ => s.cwd = format!("/w/{target}"),
+                }
+                expected.get_or_insert_with(|| (count, s.harness.clone(), s.id.clone()));
+                candidates.push(s);
+            }
+        }
+        for _ in 0..2 {
+            let actual = everett::registry::find(target, &candidates);
+            match &expected {
+                Some((1, harness, id)) => {
+                    let actual = actual.unwrap();
+                    assert_eq!((&actual.harness, &actual.id), (harness, id));
+                }
+                _ => assert!(actual.is_err(), "{candidates:?}"),
+            }
+            candidates.reverse();
+        }
+    }
 }

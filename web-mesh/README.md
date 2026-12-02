@@ -153,7 +153,6 @@ idempotency key, native credential or gateway credential enters the projection.
 ```sh
 npm --prefix cloudflare run typecheck
 npm --prefix cloudflare test
-node scripts/mesh/score.mjs
 npm --prefix web-mesh test
 npm --prefix web-mesh run check
 node web-mesh/test/local-e2e.mjs

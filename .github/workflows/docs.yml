@@ -3,9 +3,9 @@ name: Docs site
 on:
   push:
     branches: [main]
-    paths: ['README.md', 'CHANGELOG.md', 'docs/**', 'plugins/*/README.md', 'site/**', 'everett-rs/Cargo.toml', '.github/workflows/docs.yml']
+    paths: ['README.md', 'CHANGELOG.md', 'docs/**', 'brand/assets/**', 'plugins/*/README.md', 'site/**', 'everett-rs/Cargo.toml', '.github/workflows/docs.yml']
   pull_request:
-    paths: ['README.md', 'CHANGELOG.md', 'docs/**', 'plugins/*/README.md', 'site/**', 'everett-rs/Cargo.toml', '.github/workflows/docs.yml']
+    paths: ['README.md', 'CHANGELOG.md', 'docs/**', 'brand/assets/**', 'plugins/*/README.md', 'site/**', 'everett-rs/Cargo.toml', '.github/workflows/docs.yml']
   workflow_dispatch:
 
 permissions:
@@ -48,7 +48,7 @@ jobs:
         if: github.event_name != 'pull_request' && steps.pages-enabled.outputs.enabled == 'true'
         uses: actions/configure-pages@v5
       # --strict fails the job on any unresolved link or anchor in README.md / docs/.
-      - run: node build.mjs --strict
+      - run: npm test
         env:
           SITE_URL: ${{ steps.pages.outputs.base_url }}
       - if: github.event_name != 'pull_request' && steps.pages-enabled.outputs.enabled == 'true'

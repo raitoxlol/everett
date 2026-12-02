@@ -173,65 +173,34 @@ pub fn file_mtime(path: &Path) -> f64 {
 pub type EdgeRows = (Vec<Map<String, Value>>, Vec<Map<String, Value>>);
 
 pub fn read_edges(path: &Path) -> EdgeRows {
+    let Ok(mut file) = fs::File::open(path) else { return EdgeRows::default() };
+    let Ok(metadata) = file.metadata() else { return EdgeRows::default() };
+    read_windows(&mut file, metadata.len(), CHUNK as u64).unwrap_or_default()
+}
+
+fn read_windows(file: &mut (impl Read + Seek), size: u64, window: u64) -> std::io::Result<EdgeRows> {
+    let rows = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes).split('\n')
+            .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+            .collect()
+    };
     let mut head = Vec::new();
+    file.take(window.min(size)).read_to_end(&mut head)?;
+    if size <= window {
+        return Ok((rows(&head), Vec::new()));
+    }
+    if !head.ends_with(b"\n") {
+        let mut boundary = [0; 1];
+        if file.read(&mut boundary)? == 0 || boundary[0] != b'\n' {
+            head.truncate(head.iter().rposition(|&byte| byte == b'\n').map_or(0, |i| i + 1));
+        }
+    }
+    let offset = window.max(size - window);
+    file.seek(SeekFrom::Start(offset - 1))?;
     let mut tail = Vec::new();
-    let Ok(mut f) = fs::File::open(path) else {
-        return (head, tail);
-    };
-    let size = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    let mut buf = vec![0u8; CHUNK.min(size.max(1))];
-    let Ok(n) = f.read(&mut buf) else {
-        return (head, tail);
-    };
-    let head_text = String::from_utf8_lossy(&buf[..n]);
-    let mut head_lines: Vec<&str> = head_text.split('\n').collect();
-    if size > CHUNK {
-        // The last element is a partial line — unless the byte right after the
-        // window is its newline, in which case it is a complete record.
-        let boundary_newline = f
-            .seek(SeekFrom::Start(CHUNK as u64))
-            .and_then(|_| {
-                let mut b = [0u8; 1];
-                f.read(&mut b).map(|n| n == 1 && b[0] == b'\n')
-            })
-            .unwrap_or(false);
-        if !(boundary_newline && head_lines.last().is_some_and(|l| !l.is_empty())) {
-            head_lines.pop();
-        }
-    }
-    for line in head_lines {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) {
-            head.push(obj);
-        }
-    }
-    if size <= CHUNK {
-        return (head, tail);
-    }
-    let offset = CHUNK.max(size - CHUNK) as u64;
-    let mut prev = [0u8; 1];
-    let tail_partial = f
-        .seek(SeekFrom::Start(offset - 1))
-        .and_then(|_| f.read(&mut prev))
-        .map(|n| n == 1 && prev[0] != b'\n')
-        .unwrap_or(true);
-    if f.seek(SeekFrom::Start(offset)).is_err() {
-        return (head, tail);
-    }
-    let mut tbuf = Vec::new();
-    if f.read_to_end(&mut tbuf).is_err() {
-        return (head, tail);
-    }
-    let tail_text = String::from_utf8_lossy(&tbuf);
-    let tail_lines: Vec<&str> = tail_text
-        .split('\n')
-        .skip(if tail_partial { 1 } else { 0 })
-        .collect();
-    for line in tail_lines {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) {
-            tail.push(obj);
-        }
-    }
-    (head, tail)
+    file.take(size - offset + 1).read_to_end(&mut tail)?;
+    let start = tail.iter().position(|&byte| byte == b'\n').map_or(tail.len(), |i| i + 1);
+    Ok((rows(&head), rows(&tail[start..])))
 }
 
 pub fn scan_full(path: &Path, limit_lines: usize) -> Vec<Map<String, Value>> {
@@ -325,61 +294,49 @@ mod tests {
     }
 
     #[test]
-    fn read_edges_keeps_tail_line_at_record_boundary() {
-        // Build a file whose tail window starts exactly on a record boundary:
-        // the byte at offset-1 is '\n' and the tagged record begins there.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.jsonl");
-        let tagged = serde_json::to_string(&serde_json::json!({"type": "user", "i": 999999})).unwrap();
-        // offset = CHUNK.max(size - CHUNK), so the boundary must be past CHUNK.
-        let start = CHUNK + tagged.len() + 1; // tail starts at `start` → size = start + CHUNK
-        let first = {
-            let base = serde_json::to_string(&serde_json::json!({"type": "user", "i": 0})).unwrap();
-            format!("{}{}\n", " ".repeat(start - base.len() - 1), base)
-        };
-        let mut body = first + &tagged + "\n";
-        let short = serde_json::to_string(&serde_json::json!({"type": "user", "i": 1})).unwrap();
-        let need = start + CHUNK - body.len();
-        assert!(need > short.len() + 1, "test setup: cannot pad to boundary");
-        body.push_str(&" ".repeat(need - short.len() - 1));
-        body.push_str(&short);
-        body.push('\n');
-        let bytes = body.into_bytes();
-        assert_eq!(bytes.len(), start + CHUNK, "test setup: wrong size");
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(bytes[start - 1], b'\n', "test setup: boundary not aligned");
-        let (_, tail) = read_edges(&path);
-        assert!(
-            tail.first().and_then(|m| m.get("i")).and_then(|v| v.as_i64()) == Some(999999),
-            "boundary record was dropped"
-        );
+    fn every_record_fully_inside_an_edge_window_is_read_once() {
+        use std::io::Cursor;
+
+        let lines = ["", "junk", "[]", "null", "{}", r#"{"x":"é"}"#, r#"{"id":1}"#];
+        for a in lines {
+            for b in lines {
+                for c in lines {
+                    for trailing_newline in ["", "\n"] {
+                        let document = format!("{a}\n{b}\n{c}{trailing_newline}");
+                        let size = document.len();
+                        for window in 1..=size + 1 {
+                            let (mut head, mut tail) = (Vec::new(), Vec::new());
+                            let mut start = 0;
+                            for line in document.split('\n') {
+                                let end = start + line.len();
+                                if let Ok(record) = serde_json::from_str::<Map<String, Value>>(line) {
+                                    if end <= window {
+                                        head.push(record);
+                                    } else if size > window && start >= window.max(size - window) {
+                                        tail.push(record);
+                                    }
+                                }
+                                start = end + 1;
+                            }
+                            let actual = read_windows(&mut Cursor::new(document.as_bytes()), size as u64, window as u64).unwrap();
+                            assert_eq!(actual, (head, tail), "document={document:?}, window={window}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn read_edges_keeps_head_line_ending_at_window_boundary() {
-        // The tagged record's last byte is at CHUNK-1 and its newline sits at
-        // CHUNK: the head window ends on a complete record, not a partial line.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.jsonl");
-        let tagged = serde_json::to_string(&serde_json::json!({"type": "user", "i": 999999})).unwrap();
-        let rec0 = serde_json::to_string(&serde_json::json!({"type": "user", "i": 0})).unwrap();
-        let mut bytes = format!("{rec0}\n").into_bytes();
-        let pad = CHUNK - tagged.len() - bytes.len();
-        bytes.extend(std::iter::repeat_n(b' ', pad));
-        bytes.extend_from_slice(tagged.as_bytes());
-        assert_eq!(bytes.len(), CHUNK, "test setup: tagged record must end at the boundary");
-        bytes.push(b'\n');
-        let tail_rec = serde_json::to_string(&serde_json::json!({"type": "user", "i": 1})).unwrap();
-        bytes.extend_from_slice(tail_rec.as_bytes());
-        bytes.push(b'\n');
-        assert!(bytes.len() > CHUNK && bytes.len() <= 2 * CHUNK, "test setup: wrong size");
-        std::fs::write(&path, &bytes).unwrap();
-        let (head, tail) = read_edges(&path);
-        assert!(head.iter().any(|m| m["i"] == 0), "first record missing: {head:?}");
-        assert!(
-            head.iter().any(|m| m["i"] == 999999),
-            "boundary record dropped from head: {head:?}"
-        );
-        assert!(tail.iter().any(|m| m["i"] == 1), "tail record missing: {tail:?}");
+    fn read_edges_does_not_consume_bytes_appended_after_the_size_snapshot() {
+        use std::io::Cursor;
+
+        let snapshot = "{\"id\":1}\n{\"id\":2}\n";
+        let grown = format!("{snapshot}{{\"id\":3}}\n");
+        let (head, tail) = read_windows(&mut Cursor::new(grown.as_bytes()), snapshot.len() as u64, 9).unwrap();
+        assert_eq!(head[0]["id"], 1);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0]["id"], 2);
     }
+
 }

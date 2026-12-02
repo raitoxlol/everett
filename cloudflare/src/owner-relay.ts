@@ -33,11 +33,14 @@ const empty = z.strictObject({});
 const addressPart = identifier.max(128).refine(value => value !== '.' && value !== '..');
 const deviceIdArgs = z.strictObject({ deviceId: identifier });
 const stateRank: Record<MessageState, number> = { queued: 0, expired: 0, delivered: 1, claimed: 2, replied: 3 };
-const watcherSchema = principalSchema.pick({ agentId: true, expiresAt: true }).extend({ fingerprint: z.string().regex(/^[0-9a-f]{64}$/) });
+const watcherSchema = principalSchema.pick({ agentId: true, expiresAt: true }).extend({
+  fingerprint: z.string().regex(/^[0-9a-f]{64}$/), connectedAt: z.number().optional(),
+});
 const inboxChanged = JSON.stringify({ type: 'inbox_changed' });
 const scopedIdempotencyKey = (owner: string, key: string) => JSON.stringify([owner, key]);
 
 const meshLimit = { devices: 256, sessions: 256, receipts: 100 } as const;
+const meshSeenIntervalMs = 60_000;
 
 export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
   #scopedIdempotencyWrites: boolean;
@@ -99,12 +102,19 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     try {
       const p = principalSchema.parse(JSON.parse(decodeURIComponent(request.headers.get('X-Everett-Principal') ?? 'null')));
       this.#authorize(p);
-      const device = this.#activeDevice(p.agentId);
-      this.#rate(JSON.stringify(['watch', p.agentId]), 12, Date.now());
-      if (this.ctx.getWebSockets(p.agentId).filter(socket => socket.readyState === WebSocket.OPEN).length >= 2) throw new RelayError('connection_limit', 429);
+      const currentFingerprint = fingerprint(this.#activeDevice(p.agentId));
+      const now = Date.now();
+      this.#rate(JSON.stringify(['watch', p.agentId]), 12, now);
+      const open = this.ctx.getWebSockets(p.agentId)
+        .filter(socket => socket.readyState === WebSocket.OPEN && this.#watcherActive(socket, currentFingerprint))
+        .map(socket => ({ socket, connectedAt: watcherSchema.parse(socket.deserializeAttachment()).connectedAt ?? 0 }))
+        .sort((a, b) => a.connectedAt - b.connectedAt);
+      // Edge sockets can outlive a disconnected receiver. A fresh authenticated
+      // subscription can reclaim its own oldest slot and gets an initial scan.
+      for (const { socket } of open.slice(0, -1)) socket.close(1001, 'replaced by newer receiver');
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1], [p.agentId]);
-      pair[1].serializeAttachment({ agentId: p.agentId, expiresAt: p.expiresAt, fingerprint: fingerprint(device) });
+      pair[1].serializeAttachment({ agentId: p.agentId, expiresAt: p.expiresAt, fingerprint: currentFingerprint, connectedAt: now });
       pair[1].send(inboxChanged);
       return new Response(null, { status: 101, webSocket: pair[0] });
     } catch (error) {
@@ -112,11 +122,11 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     }
   }
 
-  #watcherActive(socket: WebSocket): boolean {
+  #watcherActive(socket: WebSocket, knownFingerprint?: string): boolean {
     try {
       const bound = watcherSchema.parse(socket.deserializeAttachment());
       if (bound.expiresAt <= Date.now()) throw new RelayError('invalid_token', 401);
-      if (fingerprint(this.#activeDevice(bound.agentId)) !== bound.fingerprint) throw new RelayError('device_key_changed');
+      if ((knownFingerprint ?? fingerprint(this.#activeDevice(bound.agentId))) !== bound.fingerprint) throw new RelayError('device_key_changed');
       return true;
     } catch {
       socket.close(1008, 'notification authorization expired or changed');
@@ -259,7 +269,9 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     return this.env.ADDRESSES.get(this.env.ADDRESSES.idFromName('global'));
   }
   #touchSeen(agentId: string) {
-    this.ctx.storage.sql.exec('INSERT INTO mesh_seen VALUES(?,?) ON CONFLICT(agent_id) DO UPDATE SET at=excluded.at', agentId, Date.now());
+    this.ctx.storage.sql.exec(`INSERT INTO mesh_seen VALUES(?,?)
+      ON CONFLICT(agent_id) DO UPDATE SET at=excluded.at
+      WHERE mesh_seen.at <= excluded.at - ?`, agentId, Date.now(), meshSeenIntervalMs);
   }
   #activeGrant(grantId: string, senderOwner: string, senderDeviceId: string, recipientDeviceId: string) {
     const grant = this.#row<InboxGrant>('SELECT * FROM inbox_grants WHERE grant_id=?', grantId);
@@ -1216,11 +1228,12 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       case 'device': { const { deviceId } = deviceIdArgs.parse(args); this.#activeDevice(p.agentId); return this.#activeDevice(deviceId); }
       case 'devices': {
         empty.parse(args); this.#activeDevice(p.agentId);
-        const result: Device[] = [];
-        for (const row of this.ctx.storage.sql.exec<{ agent_id: string }>('SELECT agent_id FROM devices ORDER BY agent_id LIMIT 256')) {
-          try { result.push(this.#activeDevice(row.agent_id)); } catch (error) { if (!(error instanceof RelayError)) throw error; }
-        }
-        return result;
+        return this.ctx.storage.sql.exec<{ bundle: string }>(`
+          SELECT d.bundle FROM (SELECT agent_id, bundle FROM devices ORDER BY agent_id LIMIT 256) d
+          JOIN credentials c ON c.agent_id=d.agent_id AND c.status='active'
+          JOIN members m ON m.subject=c.subject AND m.status='active'
+          ORDER BY d.agent_id
+        `).toArray().map(row => JSON.parse(row.bundle) as Device);
       }
       case 'credentials': {
         empty.parse(args);
@@ -1315,9 +1328,13 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
 
   #state(a: Attempt, now: number): MessageState { return a.state === 'queued' && a.expires_at <= now ? 'expired' : a.state; }
   async #scheduleExpiry() {
+    const scheduled = await this.ctx.storage.getAlarm();
     const next = this.#row<{ expires_at: number }>('SELECT min(expires_at) AS expires_at FROM messages');
-    if (next?.expires_at != null) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next.expires_at));
-    else await this.ctx.storage.deleteAlarm();
+    if (next?.expires_at != null) {
+      if (scheduled !== next.expires_at) {
+        await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next.expires_at));
+      }
+    } else if (scheduled !== null) await this.ctx.storage.deleteAlarm();
   }
   async alarm() {
     const now = Date.now();

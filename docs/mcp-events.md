@@ -34,7 +34,12 @@ Subscriptions expire after at most one day, capped at the verified OAuth token
 expiry. Refresh with a fresh token before that deadline to retain subscription
 identity and delivery history. Caller-supplied expiry claims are not used. Delivery retries keep the event ID,
 use exponential backoff, and stop after eight attempts. HTTP 410 removes the
-subscription; 413 and acknowledged deliveries are never retried.
+subscription. HTTP 413 stops delivery of that event.
+
+Everett records a successful acknowledgment in SQLite. If SQLite rejects the write,
+Everett saves the acknowledgment in a private filesystem journal and applies it before
+claiming more work. A crash before either write succeeds can still cause a retry.
+The event ID stays the same, so receivers can use it to deduplicate processing.
 
 The private SQLite store lives under `.everett/gateway-events` in the gateway home.
 It contains callback signing secrets and OAuth credentials needed for revalidation.

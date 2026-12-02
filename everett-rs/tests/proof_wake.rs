@@ -84,7 +84,7 @@ fn t3_fixture(exit: i32) -> Fixture {
     let path = f.home().join(".t3/userdata/statev2.sqlite");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let con = Connection::open(path).unwrap();
-    con.execute_batch(include_str!("../../tests/fixtures/t3_v2.sql")).unwrap();
+    con.execute_batch(include_str!("fixtures/t3_v2.sql")).unwrap();
     let now = chrono::Utc::now().to_rfc3339();
     con.execute("INSERT INTO projection_projects VALUES ('p','Proof',?1,NULL,'[]',?2,?2,NULL)",
         [f.home().to_str().unwrap(), &now]).unwrap();

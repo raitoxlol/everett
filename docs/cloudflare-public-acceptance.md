@@ -2,7 +2,9 @@
 
 Use the existing Cloudflare device credentials on the Mac and NUC. This procedure does not sign in, enroll a device, or revoke a device. The driver captures only JSON metadata returned by the Everett CLI. It does not open credential files or print command output that could contain private data.
 
-The driver stages a unique message, retries it with the same idempotency key while the NUC listener is stopped, and checks that the NUC reads one copy and sends one reply after reconnect. Device revocation remains a separate owner action that needs explicit approval in the browser.
+The driver sends a unique message twice with one idempotency key, reads one copy on
+the receiving device, and verifies the correlated reply with both receivers running.
+It can also check offline queueing and reconnect. Device revocation remains a separate owner action.
 
 ## Check the two existing devices
 
@@ -38,19 +40,27 @@ python3 scripts/accept_cloudflare_public.py prepare \
 
 Type the NUC SSH alias when prompted. Record the run ID printed by the command. It is a test label, not a credential.
 
-## Queue one message while the NUC is offline
+## Send to a disposable Codex session
 
-Stop the NUC's `everett relay` listener for the test. Do not stop an unrelated service. Run `queue` with the recorded run ID. Before sending, the driver checks the ownership record and confirms both aliases still pin the recorded device IDs and fingerprints:
+Create a disposable Codex session on each device and get its exact ID from
+`everett ls --harness codex --all --json`. Use the same IDs in `queue` and `deliver`.
+The driver verifies both sessions and both temporary pins before sending.
+Use `--receiver-online` for a canary with both listeners running. For an offline
+reconnect test, stop only the selected receiver and omit `--receiver-online`.
 
 ```sh
 python3 scripts/accept_cloudflare_public.py queue \
   --ssh-host nuc \
   --run-id 012345abcdef \
+  --local-session LOCAL_CODEX_SESSION_ID \
+  --remote-session REMOTE_CODEX_SESSION_ID \
+  --receiver-online \
   --everett /absolute/path/to/everett-v2 \
   --remote-everett /absolute/path/to/everett-v2
 ```
 
-Type `QUEUE 012345abcdef` when prompted. The driver sends the same test message twice with one idempotency key. It passes this stage only if both sends return the same message ID and the server reports `queued`.
+Type `QUEUE 012345abcdef` when prompted. Both sends must return the same message ID.
+The server may report `delivered` if the online receiver has already picked it up.
 
 ## Reconnect and reply
 
@@ -60,11 +70,15 @@ Start `everett relay` on the Mac and NUC in terminals you control. Leave those p
 python3 scripts/accept_cloudflare_public.py deliver \
   --ssh-host nuc \
   --run-id 012345abcdef \
+  --local-session LOCAL_CODEX_SESSION_ID \
+  --remote-session REMOTE_CODEX_SESSION_ID \
   --everett /absolute/path/to/everett-v2 \
   --remote-everett /absolute/path/to/everett-v2
 ```
 
-Type `DELIVER 012345abcdef` when prompted. The driver waits for one matching NUC inbox message, marks it read, checks that no duplicate remains, sends a reply, and waits for one reply in the Mac's run-specific inbox and a signed `replied` state.
+Type `DELIVER 012345abcdef` when prompted. The driver waits for one matching
+message, marks that exact message read, sends a reply, and waits for one matching
+reply in the sender's disposable inbox and a signed `replied` state.
 
 ## Remove temporary peer pins
 

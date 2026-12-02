@@ -9,8 +9,8 @@ Each check below was proved red on a real past mistake and green on `main`. A ch
 | Mistake (PR) | Prevents it | Rerun green | Rerun red (known-bad) |
 | --- | --- | --- | --- |
 | Test child inherits host `DEVIN_HOME`, lists real sessions (#230, #237, #241) | `common::fixture_command` clears the environment; `tests/fixture_isolation.rs` | `scripts/check-fixture-isolation.py` | `scripts/check-fixture-isolation.py --known-bad ebb13b2` |
-| T3 nudge sent twice on retry, in-flight window, or after an uncertain failure (#205) | `inbox/t3_dispatch/model.rs`: spec replayed against a real SQLite journal | `cargo test --lib t3_dispatch::model` | `scripts/check-dispatch-model.py` (mutates a copy back to each mistake; all must fail) |
-| Dot event posted again after a refresh, a busy receipt write, or an uncommitted claim (#206) | `gateway_events_model.rs`: every status crossed with refresh and a writer-held database, then retries, against a real SQLite store | `cargo test --lib gateway_events::model` | `scripts/check-delivery-model.py` |
+| T3 nudge sent twice on retry, in-flight window, or after an uncertain failure (#205) | `inbox/t3_dispatch/model.rs`: spec replayed against a real SQLite journal | `cargo test --lib t3_dispatch::model` | `scripts/check-runtime-model.py dispatch` (mutates a copy back to each mistake; all must fail) |
+| Dot event posted again after a refresh, a busy receipt write, or an uncommitted claim (#206) | `gateway_events_model.rs`: every status crossed with refresh and a writer-held database, then retries, against a real SQLite store | `cargo test --lib gateway_events::model` | `scripts/check-runtime-model.py delivery` |
 | Private file created under the umask by rename or copy (#236, #246, #260); `events.rs` state files were still 0644 | `tests/storage_discipline.rs` ratchet on `fs::rename`/`fs::copy` per source file; `storage::save` | `cargo test --test storage_discipline` | `scripts/check-private-writes.py` (fails at the commit before each of the three fixes) |
 
 ## Rules

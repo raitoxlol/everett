@@ -256,13 +256,13 @@ pub fn done_ids(session_id: &str) -> HashSet<String> {
 /// Undelivered, unexpired messages, oldest first.
 pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
     let now = at.unwrap_or_else(now);
-    let done = done_ids(session_id);
+    let mut seen = done_ids(session_id);
     read(session_id)
         .into_iter()
         .filter(|m| {
             let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            !id.is_empty() && !done.contains(id) && now - ts < TTL
+            valid_id(id) && now - ts < TTL && seen.insert(id.to_owned())
         })
         .collect()
 }
@@ -308,12 +308,11 @@ pub(crate) fn claim_pending(session_id: &str, selected: &[&str]) -> Result<HashS
     let selected: HashSet<&str> = selected.iter().copied().collect();
     let _guard = lock_file(&target)?;
     let eligible = pending(session_id, None);
-    let mut claimed = HashSet::new();
-    let ids: Vec<&str> = eligible.iter().filter_map(|item| item["id"].as_str())
-        .filter(|id| selected.contains(id) && claimed.insert((*id).to_owned()))
+    let ids: Vec<_> = eligible.iter().filter_map(|item| item["id"].as_str())
+        .filter(|id| selected.contains(id))
         .collect();
     acknowledge_locked(session_id, &ids)?;
-    Ok(claimed)
+    Ok(ids.into_iter().map(str::to_owned).collect())
 }
 
 fn acknowledge_locked(session_id: &str, ids: &[&str]) -> Result<()> {
@@ -784,6 +783,7 @@ pub fn persist_relay_context(session_id: &str, ids: &[&str]) -> Result<()> {
     // writers (CLI, MCP, hooks) serialize the complete monotonic merge here.
     let _provenance_guard = crate::storage::lock(&target.with_extension("lock"))?;
     let old = relay_context(session_id);
+    let ids: HashSet<_> = ids.iter().copied().collect();
     let received: Vec<_> = read(session_id)
         .into_iter()
         .filter(|m| {

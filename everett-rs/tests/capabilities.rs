@@ -3,6 +3,12 @@ mod common;
 use common::{fixture, jsonl, mcp_calls, tool_json};
 use serde_json::json;
 
+fn project() -> common::Fixture {
+    let fx = fixture();
+    std::fs::create_dir(fx.home().join(".git")).unwrap();
+    fx
+}
+
 fn call(fx: &common::Fixture, name: &str, args: serde_json::Value) -> serde_json::Value {
     mcp_calls(fx, &[], &[("EVERETT_SESSION_ID", "caller-1")], &[(name, args)])
         .remove(0)
@@ -10,14 +16,14 @@ fn call(fx: &common::Fixture, name: &str, args: serde_json::Value) -> serde_json
 
 #[test]
 fn tasks_board_lifecycle() {
-    let fx = fixture();
+    let fx = project();
     let added = tool_json(&call(&fx, "everett_tasks", json!({"action": "add", "title": "fix login redirect"})));
     let id = added["added"]["id"].as_str().unwrap().to_string();
     assert_eq!(added["added"]["status"], "open");
 
     let listed = tool_json(&call(&fx, "everett_tasks", json!({})));
     assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
-    assert!(listed["board"].as_str().unwrap().ends_with(".everett/tasks.json"));
+    assert_eq!(listed["board"], fx.home().join(".everett/tasks.json").to_string_lossy().as_ref());
 
     let claimed = tool_json(&call(&fx, "everett_tasks", json!({"action": "claim", "id": id})));
     assert_eq!(claimed["task"]["status"], "claimed");
@@ -37,7 +43,7 @@ fn tasks_board_lifecycle() {
 
 #[test]
 fn tasks_list_does_not_create_a_lock() {
-    let fx = fixture();
+    let fx = project();
     let listed = tool_json(&call(&fx, "everett_tasks", json!({})));
     assert_eq!(listed["tasks"], json!([]));
     let board = std::path::Path::new(listed["board"].as_str().unwrap());
@@ -46,7 +52,7 @@ fn tasks_list_does_not_create_a_lock() {
 
 #[test]
 fn tasks_board_guards() {
-    let fx = fixture();
+    let fx = project();
     let added = tool_json(&call(&fx, "everett_tasks", json!({"action": "add", "title": "first"})));
     let id = added["added"]["id"].as_str().unwrap().to_string();
     tool_json(&call(&fx, "everett_tasks", json!({"action": "claim", "id": id})));
@@ -63,10 +69,7 @@ fn tasks_board_guards() {
 
 #[test]
 fn tasks_board_rejects_symlink() {
-    let fx = fixture();
-    // The MCP server's cwd is the fixture home; make it the project root and
-    // point .everett at another directory.
-    std::fs::create_dir_all(fx.home().join(".git")).unwrap();
+    let fx = project();
     let outside = fx.home().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, fx.home().join(".everett")).unwrap();

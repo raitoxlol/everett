@@ -2,8 +2,21 @@
 
 ## Unreleased
 
+## 2.5.1 (2026-12-02)
+
+### Changed
+
+- Use indexed joins for T3 session discovery and size MCP inbox batches in one pass. Both changes preserve the existing result limits.
+- Coalesce relay presence writes, skip unchanged expiry alarms, and read the device directory with one bounded query.
+- Remove stale design drafts, duplicate assets, and unused test fixtures. Preserve the documented mesh console.
+
 ### Fixed
 
+- Let a newly authenticated relay connection reclaim an old WebSocket slot for its device and recover queued messages.
+- Queue one inbox entry per valid message ID. Persist successful webhook acknowledgments when SQLite is temporarily unavailable so restart recovery can replay the receipt.
+- Keep Hermes `ping` as the default handoff mode and require approval for broadcasts that would resume agents (#300, #301).
+- Release a peer name after a failed SSH pairing and find Everett's own hooks when the executable is installed outside the usual location (#299).
+- Pinned installs verify the downloaded archive and exact Everett version before replacing an existing executable. Native release builds test the extracted archive through the installer and plugin fixtures. Homebrew formula generation requires a checksum manifest for all four archives.
 - Hermes plugin 0.3.0 finds `everett` outside a service's minimal `PATH` (`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), checks it is 2.5.0 or newer, and names the checked paths and the install command when it is missing.
 - Two more children use that allowlist instead of copying the whole process environment: the `everett doctor` MCP stdio probe (plus the server's configured `env` map) and the `notify_command` / `osascript` notifier (plus `EVERETT_EVENT_*`). An owner who needs extra variables for the notifier sets them inside the command; there is no config key for them.
 - Hermes plugin `live_wake` is now honest about `plugins.isolation: host`: Hermes gives an out-of-process plugin no session route key, so the watcher cannot wake an idle session. The plugin logs one line at load and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say live wake is unavailable and why; passive inbox pickup is unchanged. In-process live wake works as before.

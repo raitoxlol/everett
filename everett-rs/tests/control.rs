@@ -221,7 +221,7 @@ fn t3_send_carries_hops_to_the_receiving_session() {
     let db = fx.home().join(".t3/userdata/statev2.sqlite");
     fs::create_dir_all(db.parent().unwrap()).unwrap();
     let con = rusqlite::Connection::open(&db).unwrap();
-    con.execute_batch(include_str!("../../tests/fixtures/t3_v2.sql")).unwrap();
+    con.execute_batch(include_str!("fixtures/t3_v2.sql")).unwrap();
     let now = chrono::Utc::now().to_rfc3339();
     con.execute("INSERT INTO projection_projects VALUES ('p','Project','/work/project',NULL,'[]',?1,?1,NULL)", [&now]).unwrap();
     con.execute("INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,payload_json) VALUES (?1,'p','T','codex','full-access','default','provider',?2,?2,'{}')", [THREAD, &now]).unwrap();

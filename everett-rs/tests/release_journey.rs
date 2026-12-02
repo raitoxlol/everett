@@ -252,7 +252,9 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     let found = wire.call("everett_search", json!({"query": "upload retries"}));
     assert!(found["results"].as_array().unwrap().iter().any(|r| r["id"] == "verify-worker"), "{found}");
     wire.call("everett_peers", json!({"action": "list"}));
+    std::fs::create_dir(root.join(".git")).unwrap();
     let board = wire.call("everett_tasks", json!({"action": "add", "title": "Verify capability tools"}));
+    assert_eq!(wire.call("everett_tasks", json!({}))["board"], root.join(".everett/tasks.json").to_string_lossy().as_ref());
     let tid = board["added"]["id"].as_str().unwrap();
     wire.call("everett_tasks", json!({"action": "claim", "id": tid}));
     wire.call("everett_tasks", json!({"action": "done", "id": tid}));

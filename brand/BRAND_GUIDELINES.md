@@ -1,6 +1,6 @@
 # Everett brand guidelines
 
-Draft reference sheet for review. Nothing is published. Applies to CLI copy, the local dashboard, README, docs site, landing page, release notes, and social posts. Grounded in Everett 2.4.0 (`everett-rs`, commit `d8ed972`), `DESIGN.md`, and `PRODUCT.md`.
+Canonical visual assets and guidelines for the Everett CLI, dashboard, and documentation.
 
 ## Canonical lock (do not regenerate)
 
@@ -73,17 +73,6 @@ Signal rule: orange marks activity and primary actions, red marks attention, and
 - **Motion:** 150 to 180 ms transitions. Honor `prefers-reduced-motion` on web and `EVERETT_NO_ANIM=1` and `NO_COLOR=1` in the terminal.
 
 ## 5. Package and asset index
-
-### Brand and marketing drafts
-
-| File | Contents |
-| --- | --- |
-| [`BRAND_GUIDELINES.md`](BRAND_GUIDELINES.md) | This master reference sheet. |
-| [`IDENTITY.md`](IDENTITY.md) | Origin, mission, 6 taglines, audience, comparison, 6 messaging pillars, voice guide, and finalized `M6` logo specs. |
-| [`LANDING_PAGE.md`](LANDING_PAGE.md) | Section-by-section landing page wireframe and copy outline. |
-| [`LAUNCH_ANNOUNCEMENT.md`](LAUNCH_ANNOUNCEMENT.md) | Everett 2.4 launch post and Show HN draft. |
-| [`README_HERO.md`](README_HERO.md) | Light/dark README hero block, 6 curated badges, SVG banner spec, and asset plan. |
-| [`SOCIAL_POSTS.md`](SOCIAL_POSTS.md) | 5 post drafts for X, Bluesky/Mastodon, LinkedIn, Reddit, and a Skill Hub spotlight. |
 
 ### Finalized `M6` visual asset family (`brand/assets/`)
 

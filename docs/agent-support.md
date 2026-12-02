@@ -59,8 +59,9 @@ See [dots setup](openai-dots.md) and [Grok Bot webhook wake](grok-bot.md#wake-a-
    a verified native nudge to an attached local Claude background session.
    An attached OMP session with a live extension capability accepts the request
    for an idle watcher nudge, reported separately as `extension_pending`.
-   Unsupported immediate transports fail without a queue fallback. T3 threads,
-   external registrations, and remote transports require explicit legacy inbox mode.
+   A supported T3 thread accepts a fixed inbox nudge through the T3 CLI.
+   Unsupported immediate transports fail without a queue fallback. External
+   registrations and remote transports require explicit inbox mode.
 2. **Wake Claude.** Local `send --to FULL_UUID --wake` requires an interactive
    terminal, Claude Code 2.1.285 or newer, and a verified idle background session
    in its recorded project directory. MCP cannot request this flag. A receiving

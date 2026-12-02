@@ -16,22 +16,32 @@ pub fn is_auto(s: &Session, spawned: &HashSet<String>) -> bool {
     s.auto || AUTO_PREFIXES.iter().any(|p| s.first_user.starts_with(p))
 }
 
+fn harness_commands(ps: &str) -> impl Iterator<Item = &str> {
+    ps.lines().filter(|line| crate::harness::binary_pattern().is_match(line))
+}
+
+fn running<'a>(s: &Session, mut commands: impl Iterator<Item = &'a str>, at: f64) -> bool {
+    !external::is_external(&s.harness)
+        && (at - s.last_active < LIVE_WINDOW
+            || (!s.id.is_empty() && commands.any(|line| line.contains(&s.id))))
+}
+
 pub fn mark_running(sessions: &mut [Session], ps_out: &str, at: f64) {
-    for s in sessions.iter_mut() {
-        s.running = s.running || session_running(s, Some(ps_out), Some(at));
+    let commands: Vec<_> = harness_commands(ps_out).collect();
+    for s in sessions {
+        s.running = s.running || running(s, commands.iter().copied(), at);
     }
 }
 
 /// Recheck one session's running state immediately before a send.
 pub fn session_running(s: &Session, ps_out: Option<&str>, at: Option<f64>) -> bool {
-    if external::is_external(&s.harness) {
-        return false;
+    let at = at.unwrap_or_else(now);
+    match ps_out {
+        Some(ps) => running(s, harness_commands(ps), at),
+        None if external::is_external(&s.harness) => false,
+        None if at - s.last_active < LIVE_WINDOW => true,
+        None => running(s, harness_commands(&ps_commands()), at),
     }
-    let ps = ps_out.map(|p| p.to_string()).unwrap_or_else(ps_commands);
-    let now = at.unwrap_or_else(now);
-    (!s.id.is_empty()
-        && ps.lines().any(|line| line.contains(&s.id) && crate::harness::binary_pattern().is_match(line)))
-        || (now - s.last_active) < LIVE_WINDOW
 }
 
 /// Recent local and durable external sessions; `harness` filters before the local cap.

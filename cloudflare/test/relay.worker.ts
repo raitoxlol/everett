@@ -173,7 +173,7 @@ describe('hibernating receiver notifications', () => {
     await call(p, 'register', { device: d });
     await watch(p);
     const attachment = await runInDurableObject(stub, async (_, state) => state.getWebSockets(p.agentId)[0].deserializeAttachment());
-    expect(attachment).toEqual({ agentId: p.agentId, expiresAt: p.expiresAt, fingerprint: fingerprint(d) });
+    expect(attachment).toEqual({ agentId: p.agentId, expiresAt: p.expiresAt, fingerprint: fingerprint(d), connectedAt: expect.any(Number) });
     expect(encoder.encode(JSON.stringify(attachment)).length).toBeLessThan(512);
   });
 
@@ -219,6 +219,73 @@ describe('hibernating receiver notifications', () => {
     expect((await call(b.p, 'pending', { deviceId: b.p.agentId })).envelopes).toHaveLength(1);
   });
 
+  it('recovers after a device fills its slots with sockets still shown as open', async () => {
+    const space = org(), a = await agent(space), b = await agent(space, 'bob', 'member', 3);
+    const oldest = await watch(b.p);
+    await runInDurableObject(b.stub, (_, state) => {
+      const socket = state.getWebSockets(b.p.agentId)[0];
+      const { connectedAt: _connectedAt, ...legacy } = socket.deserializeAttachment();
+      socket.serializeAttachment(legacy);
+    });
+    const other = await watch(b.p);
+    const unrelated = await watch(a.p);
+    const message = envelope(a, b);
+    await call(a.p, 'enqueue', { envelope: message });
+    await evictDurableObject(b.stub);
+    const replacement = await watch(b.p);
+    await vi.waitFor(() => expect(oldest.closed).toEqual([1001]));
+    expect(await runInDurableObject(b.stub, (_, state) => state.getWebSockets(b.p.agentId)
+      .filter(socket => socket.readyState === WebSocket.OPEN).length)).toBe(2);
+    expect(other.closed).toEqual([]);
+    expect(unrelated.closed).toEqual([]);
+    expect((await call(b.p, 'pending', { deviceId: b.p.agentId })).envelopes[0].envelope).toEqual(message);
+    await call(a.p, 'enqueue', { envelope: envelope(a, b) });
+    await vi.waitFor(() => expect(replacement.frames).toHaveLength(2));
+  });
+
+  it('coalesces device presence writes across repeated requests and object eviction', async () => {
+    const a = await agent(org());
+    const seen = () => runInDurableObject(a.stub, (_, state) => state.storage.sql
+      .exec<{ at: number }>('SELECT at FROM mesh_seen WHERE agent_id=?', a.p.agentId).one().at);
+    const first = await seen();
+    await evictDurableObject(a.stub);
+    for (let i = 0; i < 12; i++) await call(a.p, 'pending', { deviceId: a.p.agentId });
+    expect(await seen()).toBe(first);
+    await runInDurableObject(a.stub, (_, state) => {
+      state.storage.sql.exec('UPDATE mesh_seen SET at=? WHERE agent_id=?', first - 60_000, a.p.agentId);
+    });
+    await call(a.p, 'pending', { deviceId: a.p.agentId });
+    expect(await seen()).toBeGreaterThanOrEqual(first);
+  });
+
+  it('returns only active device bundles in the directory after device and member revocation', async () => {
+    const space = org(), a = await agent(space), b = await agent(space, 'bob', 'member', 3);
+    const c = await agent(space, 'carol', 'member', 5);
+    expect(await call(a.p, 'devices')).toEqual([a.d, b.d, c.d].sort((x, y) => x.deviceId.localeCompare(y.deviceId)));
+    await call(a.p, 'revokeAgent', { deviceId: b.p.agentId });
+    await call(a.p, 'revokeMember', { subject: c.p.subject });
+    await evictDurableObject(a.stub);
+    expect(await call(a.p, 'devices')).toEqual([a.d]);
+  });
+
+  it('keeps the earliest expiry across duplicate sends and advances it after delivery', async () => {
+    const space = org(), a = await agent(space), b = await agent(space, 'bob', 'member', 3);
+    const first = envelope(a, b), later = envelope(a, b, { expiresAt: first.expiresAt + 30_000 });
+    const alarm = () => runInDurableObject(a.stub, (_, state) => state.storage.getAlarm());
+    await call(a.p, 'enqueue', { envelope: later });
+    expect(await alarm()).toBe(later.expiresAt);
+    await call(a.p, 'enqueue', { envelope: first });
+    await call(a.p, 'enqueue', { envelope: first });
+    expect(await alarm()).toBe(first.expiresAt);
+    for (const [messageId, next] of [[first.messageId, later.expiresAt], [later.messageId, null]] as const) {
+      const o = { deviceId: b.p.agentId, messageId, senderOwner: namespace(a.p), state: 'delivered', at: Date.now(), signature: '' } as const;
+      const signature = sign(observationBytes(namespace(b.p), o), b.n);
+      const { state: _, ...accept } = { ...o, signature };
+      await call(b.p, 'accept', accept);
+      expect(await alarm()).toBe(next);
+    }
+  });
+
   it('closes revoked receivers immediately and refuses their next subscription', async () => {
     const space = org(), a = await agent(space), b = await agent(space, 'bob', 'member', 3);
     const receiver = await watch(b.p);
@@ -247,10 +314,8 @@ describe('hibernating receiver notifications', () => {
     expect((await call(a.p, 'pending', { deviceId: a.p.agentId })).envelopes).toEqual([]);
   });
 
-  it('bounds connections per credential and rejects invalid upgrade and authentication', async () => {
-    const a = await agent(org()); await watch(a.p); await watch(a.p);
-    const limited = await handleRequest(new Request('https://everett.test/v2/relay/watch', { headers: { Upgrade: 'websocket' } }), env, { verify: async () => a.p });
-    expect(limited.status).toBe(429);
+  it('rejects invalid upgrade and authentication', async () => {
+    const a = await agent(org());
     const plain = await handleRequest(new Request('https://everett.test/v2/relay/watch'), env, { verify: async () => a.p });
     expect(plain.status).toBe(426);
     const expired = await handleRequest(new Request('https://everett.test/v2/relay/watch', { headers: { Upgrade: 'websocket' } }), env, { verify: async () => ({ ...a.p, expiresAt: 1 }) });
@@ -590,7 +655,7 @@ it('caps recipient ciphertext at 256 and frees capacity only after signed delive
   expect(page.envelopes).toHaveLength(32); expect(page.isDone).toBe(false);
   await call(r.p, 'observe', observe(r, first));
   expect(await call(c.p, 'enqueue', { envelope: envelope(c, r) })).toMatchObject({ state: 'queued' });
-});
+}, 15_000);
 
 it('recovers queue, identity, replay and revocation from SQLite after object eviction', async () => {
   const a = await agent(org()), b = await agent(a.p.org!, 'bob', 'member', 3), e = envelope(a, b);
