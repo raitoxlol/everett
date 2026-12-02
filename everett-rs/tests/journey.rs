@@ -652,6 +652,7 @@ fn onboard_tui_full_wizard_applies() {
     p.see("Restart each selected MCP client");
     p.see("even empty, verifies the tool");
     p.see("run `everett login` in this profile");
+    p.send("jjj");
     p.see("Saved settings alone are not proof");
     p.send("\r");
     p.see("d results   enter continue   q exit");
@@ -781,9 +782,9 @@ fn onboard_tui_custom_agent_selection_survives_resize_and_back() {
     p.send("d");
     p.see("Codex / setup details");
     p.send("k");
-    p.see("config.toml");
-    p.resize(80, 24);
     p.see("File changed on apply:");
+    p.resize(80, 24);
+    p.see("config.toml");
     p.send("\r\r");
     p.review();
     p.send("b");

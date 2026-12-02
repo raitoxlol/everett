@@ -292,14 +292,14 @@ fn control_forwards_timeout_to_non_t3_ping() {
     ]));
     fs::File::open(fx.home().join(".codex/sessions/2026/11/14/target.jsonl")).unwrap()
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
-    let binary = fx.write("bin/codex", "#!/bin/sh\nprintf invoked > \"$HOME/codex-invoked\"\nexec sleep 1\n");
+    let binary = fx.write("bin/codex", "#!/bin/sh\nprintf invoked > \"$HOME/codex-invoked\"\nexec sleep 3\n");
     fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
     let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
     let results = mcp_calls(&fx, &[], &[("PATH",&path),("EVERETT_SESSION_ID","caller")],
-        &[("everett_control",json!({"action":"send","session":id,"text":"go","timeout":0.05}))]);
+        &[("everett_control",json!({"action":"send","session":id,"text":"go","timeout":1}))]);
     assert!(fx.home().join("codex-invoked").exists(), "{}", results[0]);
     assert_eq!(results[0]["isError"],true,"{}",results[0]);
-    assert!(results[0].to_string().contains("did not reply within 0.05s"),"{}",results[0]);
+    assert!(results[0].to_string().contains("did not reply within 1s"),"{}",results[0]);
 }
 
 #[test]
