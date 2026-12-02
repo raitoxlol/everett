@@ -785,7 +785,9 @@ fn onboard_tui_custom_agent_selection_survives_resize_and_back() {
     p.see("File changed on apply:");
     p.resize(80, 24);
     p.see("Receive messages after tool calls");
-    p.send("\r\r");
+    p.send("b");
+    p.see("Choose your agents");
+    p.send("\r");
     p.review();
     p.send("b");
     p.see("Codex / setup guide");
