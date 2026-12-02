@@ -179,7 +179,10 @@ if args[:2] == ["ls", "--json"]:
     print(json.dumps([{{"id": "s-1", "harness": "hermes", "running": True, "title": "demo task"}}]))
     raise SystemExit(0)
 if args[:2] == ["core", "show"]:
+    print("Everett shared core (the same for every session; facts other sessions learned):")
     print("- always verify hooks")
+    print()
+    print("When you learn something other sessions should know (a decision, a convention, a gotcha), run `everett learn <fact>` (add `--project <name>` for project-only facts).")
     raise SystemExit(0)
 if args[:2] == ["hook", "hermes_bind"]:
     sid = args[2]
@@ -862,8 +865,14 @@ class NativePluginUnitTests(unittest.TestCase):
 
                 prompt_fn = ctx.prompt_sections["everett"]["content"]
                 rendered = prompt_fn({"session_id": sid, "cwd": str(root)})
-                self.assertIn(f"{sid}.md", rendered)
-                self.assertIn("fake-fact", rendered)
+                # Hermes gets tool-based guidance, not the file-write card note other harnesses get.
+                self.assertNotIn(f"{sid}.md", rendered)
+                self.assertNotIn("everett learn", rendered)
+                for tool in ("everett_send", "everett_status", "everett_inbox", "everett_card", "everett_learn"):
+                    self.assertIn(tool, rendered)
+                self.assertIn("reply_to", rendered)
+                self.assertIn("always verify hooks", rendered)
+                self.assertNotIn("run `everett learn", rendered)
 
                 cmd = ctx.commands["everett"]["handler"]
                 status = cmd("status", session_id=sid, platform="tui")

@@ -337,13 +337,12 @@ def _make_install_source(root: Path) -> str:
     repository = root / "source"
     package = repository / "plugins" / "everett-hermes"
     package.mkdir(parents=True)
+    # Every top-level module ships: a hard-coded list once left out _approval.py, so the
+    # installed plugin failed to import and Hermes registered no Everett tools.
+    modules = tuple(sorted(path.name for path in PLUGIN_ROOT.glob("*.py")))
     files = (
         "plugin.yaml",
-        "__init__.py",
-        "_everett.py",
-        "_inbox.py",
-        "_wake.py",
-        "_commands.py",
+        *modules,
         "plugin.json",
         "mcp.json",
         "README.md",
@@ -783,9 +782,26 @@ def _assert_signed_out_result(state: ModelState) -> None:
     _require_signed_out_account_error(signed_out_error)
 
 
+PROMPT_GUIDE_LINE = "call everett_send(text=<a self-contained task>) and let Everett route it"
+
+
+def _assert_prompt_guide(requests: list[dict]) -> None:
+    """The model must see the plugin's tool guide, not the file-write card note for hook harnesses."""
+    system = " ".join(
+        _content_text(message.get("content"))
+        for payload in requests
+        for message in payload.get("messages", [])
+        if isinstance(message, dict) and message.get("role") == "system"
+    )
+    if PROMPT_GUIDE_LINE not in system:
+        raise SmokeFailure("Hermes system prompt did not include the Everett tool guide")
+    if "write that file" in system:
+        raise SmokeFailure("Hermes system prompt still carried the file-write card note")
+
+
 def _assert_client_results(state: ModelState, expected_session_id: str, hermes_home: Path,
                            chat: subprocess.CompletedProcess) -> tuple[int, bool, str]:
-    _assert_tool_flow(state, SIGNED_IN, {WHOAMI})
+    _assert_prompt_guide(_assert_tool_flow(state, SIGNED_IN, {WHOAMI}))
     session_id = _read_oneshot_session_id(hermes_home, chat)
     whoami_text = _read_hermes_tool_result(hermes_home, session_id, WHOAMI, {})
     list_text = _read_hermes_tool_result(
@@ -882,6 +898,7 @@ def main() -> int:
             print(f"Hermes fallback card: {auto_card.name} written on session end")
             if identity_bound:
                 print("Hermes caller identity: bound ID matches the calling chat and its state.db row")
+            print("Hermes system prompt: Everett tool guide present, no file-write card note")
         finally:
             _cleanup_profile(
                 hermes, env, home, installed,

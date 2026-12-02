@@ -1,7 +1,9 @@
 """Human approval for Everett calls that can start or resume agent runs.
 
 Hermes's ``pre_tool_call`` hook turns a returned ``{"action": "approve", ...}`` into a user
-approval prompt and fails closed when nobody can answer. Plain sends into an existing inbox are
+approval prompt and fails closed when nobody can answer. ``everett_send`` and
+``everett_broadcast`` need approval only for resume or spawn; ``everett_control`` for start,
+send, and wake. Plain sends into an existing inbox are
 ordinary message delivery and stay unapproved.
 """
 
@@ -48,6 +50,28 @@ def _send_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
     }
 
 
+def _broadcast_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
+    # everett_broadcast forwards every argument to one everett_send per target, so a resume or a
+    # stray spawn flag starts runs in each target just as a single send would.
+    mode = str(args.get("mode") or "ping").strip().lower() or "ping"
+    spawn = args.get("spawn") is True
+    if not spawn and mode != "resume":
+        return None
+    raw_targets = args.get("targets")
+    targets = [t.strip() for t in raw_targets if isinstance(t, str) and t.strip()] if isinstance(raw_targets, list) else []
+    shown = ", ".join(targets[:5]) + (f" and {len(targets) - 5} more" if len(targets) > 5 else "")
+    verb = "start or resume" if spawn else "resume"
+    return {
+        "action": "approve",
+        "rule_key": "everett_broadcast:spawn" if spawn else "everett_broadcast:resume",
+        "message": (
+            f"everett_broadcast (mode={mode}) will {verb} agent runs in {len(targets)} targets "
+            f"({shown or 'none given'}) from {cwd or 'the current session directory'} "
+            f"with: {_clip(args.get('text'))!r}"
+        ),
+    }
+
+
 def _control_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
     action = str(args.get("action") or "").strip().lower()
     if action not in ("start", "send", "wake"):
@@ -88,6 +112,8 @@ def approval_directive(tool_name: str, args: Any, cwd: str = "") -> dict[str, st
         return None
     if tool_name == "everett_send":
         return _send_directive(args, cwd)
+    if tool_name == "everett_broadcast":
+        return _broadcast_directive(args, cwd)
     if tool_name == "everett_control":
         return _control_directive(args, cwd)
     return None

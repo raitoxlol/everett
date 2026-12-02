@@ -155,6 +155,30 @@ class ApprovalHookTests(unittest.TestCase):
                     self.assertIn("t3-thread-1", verdict["message"])
                     self.assertIn(APPROVAL_MOD.DEFAULT_WAKE_TEXT, verdict["message"])
 
+    def test_broadcast_resume_or_spawn_requires_approval(self):
+        ctx = self._registered()
+        hook = _hook(ctx)
+        targets = ["hermes-9", "t3-thread-1"]
+        resume = hook(tool_name="everett_broadcast", args={"text": "ship it", "targets": targets, "mode": "resume"})
+        self.assertEqual(resume["action"], "approve")
+        self.assertEqual(resume["rule_key"], "everett_broadcast:resume")
+        self.assertIn("2 targets", resume["message"])
+        self.assertIn("hermes-9", resume["message"])
+        self.assertIn("ship it", resume["message"])
+        # tool_broadcast forwards every argument to each send, so a stray spawn flag counts too.
+        spawn = hook(tool_name="everett_broadcast", args={"text": "x", "targets": targets, "spawn": True})
+        self.assertEqual(spawn["rule_key"], "everett_broadcast:spawn")
+
+    def test_broadcast_ping_and_inbox_need_no_approval(self):
+        ctx = self._registered()
+        hook = _hook(ctx)
+        for mode in (None, "ping", "auto", "inbox"):
+            args = {"text": "x", "targets": ["hermes-9"]}
+            if mode:
+                args["mode"] = mode
+            with self.subTest(mode=mode):
+                self.assertIsNone(hook(tool_name="everett_broadcast", args=args))
+
     def test_control_observers_and_stop_need_no_approval(self):
         ctx = self._registered()
         hook = _hook(ctx)
