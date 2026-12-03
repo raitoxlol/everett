@@ -658,6 +658,35 @@ fn failed_forget_is_retried() {
     assert!(!memory_contents(&got).iter().any(|c| c.contains("ccache")), "{got}");
 }
 
+
+#[test]
+fn partial_memory_forget_reports_committed_removals_with_error() {
+    let _h = lib_home();
+    let home = _h.path();
+    let fact = "Quartz partial deletion witness";
+    let mut store = MemoryStore::open(&db_path(&home)).unwrap();
+    let opts = RememberOpts { fuzzy_dedupe: false, ..Default::default() };
+    store.remember(fact, &opts).unwrap();
+    drop(store);
+
+    let db = db_path(&home);
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute(
+        "INSERT INTO memories (id,scope,kind,key,content,tags,meta,source,importance,pinned,content_hash,created_at,updated_at,accessed_at,access_count,expires_at,superseded_by,superseded_at,deleted_at) SELECT id||'-copy',scope,kind,key,content,tags,meta,source,importance,pinned,content_hash,created_at,updated_at+0.1,accessed_at,access_count,expires_at,superseded_by,superseded_at,deleted_at FROM memories WHERE content=?",
+        [fact],
+    ).unwrap();
+    con.execute(
+        &format!("CREATE TRIGGER fail_second_forget BEFORE UPDATE OF deleted_at ON memories WHEN (SELECT COUNT(*) FROM memories WHERE content='{}' AND deleted_at IS NULL)=1 BEGIN SELECT RAISE(ABORT,'blocked second delete'); END", fact.replace('\'', "''")),
+        [],
+    )
+    .unwrap();
+    drop(con);
+
+    let outcome = everett::memory::forget(fact, "global").unwrap();
+    assert_eq!(outcome.removed, 1);
+    assert!(outcome.error.is_some());
+}
+
 #[test]
 fn correcting_a_fact_only_in_memory_reports_a_change() {
     let fx = fixture();

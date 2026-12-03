@@ -126,21 +126,33 @@ pub fn has(text: &str, scope_name: &str) -> bool {
     !matching(&store, text, scope_name).is_empty()
 }
 
+pub struct ForgetOutcome {
+    pub removed: usize,
+    pub error: Option<EverettError>,
+}
+
 /// Soft-delete every active memory in `scope_name` whose content matches `text`.
-/// Errors propagate so a failed forget can be told apart from a zero-match.
-pub fn forget(text: &str, scope_name: &str) -> Result<usize> {
+/// A failure after an earlier commit keeps that committed count visible.
+pub fn forget(text: &str, scope_name: &str) -> Result<ForgetOutcome> {
     let Some(path) = db_path() else {
-        return Ok(0);
+        return Ok(ForgetOutcome { removed: 0, error: None });
     };
     let mut store = match open_existing(&path)? {
         Some(store) => store,
-        None => return Ok(0),
+        None => return Ok(ForgetOutcome { removed: 0, error: None }),
     };
     let mut removed = 0;
+    let mut error = None;
     for memory in matching(&store, text, scope_name) {
-        removed += store.forget_id(&memory.id, false)?;
+        match store.forget_id(&memory.id, false) {
+            Ok(count) => removed += count,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
     }
-    Ok(removed)
+    Ok(ForgetOutcome { removed, error })
 }
 
 /// Replace the memory for `old` in `scope_name` with `new`, or record `new`

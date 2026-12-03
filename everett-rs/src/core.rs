@@ -538,9 +538,12 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
             None => {
                 if crate::memory::db_path().is_some() {
                     match crate::memory::forget(fact, &scope_name) {
-                        Ok(removed) => {
-                            changed |= removed > 0;
-                            result.insert("memory_removed".into(), json!(removed));
+                        Ok(outcome) => {
+                            changed |= outcome.removed > 0;
+                            result.insert("memory_removed".into(), json!(outcome.removed));
+                            if let Some(e) = outcome.error {
+                                result.insert("memory_error".into(), json!(e.message));
+                            }
                         }
                         Err(e) => {
                             result.insert("memory_error".into(), json!(e.message));
