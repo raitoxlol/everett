@@ -547,6 +547,35 @@ impl Delivery {
             Self::Resume => "resume",
         }
     }
+
+    /// A qualified target can distinguish harnesses that share an inbox filename.
+    pub(crate) fn validate_inbox_target(
+        &self,
+        session: &Session,
+        candidates: &[Session],
+    ) -> Result<()> {
+        let mut matches = candidates.iter().filter(|candidate| candidate.id == session.id);
+        if matches.nth(1).is_none() {
+            return Ok(());
+        }
+        let uses_local_inbox = match self {
+            Self::Inbox => !external::is_external(&session.harness)
+                || external::device_target(&session.id).is_none(),
+            Self::Ping(Some(_)) => true,
+            Self::Ping(None) => matches!(
+                ping_transport(session, None),
+                PingTransport::Attached | PingTransport::OmpExtension
+            ),
+            Self::Resume => false,
+        };
+        if uses_local_inbox {
+            return Err(EverettError::new(2, format!(
+                "Session ID {:?} matches multiple sessions that share a local inbox.",
+                session.id,
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn delivery_for(

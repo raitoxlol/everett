@@ -64,6 +64,23 @@ fn qualified_local_send_selects_only_the_exact_harness_and_id_in_the_window() {
     assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("multiple sessions"));
 }
 
+#[test]
+fn qualified_local_send_rejects_a_shared_inbox_id() {
+    let f = fixture();
+    f.write(".claude/projects/app/shared.jsonl", &common::jsonl(&[
+        json!({"sessionId":"shared","type":"ai-title","aiTitle":"Native session"}),
+    ]));
+    let registered = f.run(&["external", "add", "--id", "shared", "--harness", "openai-dot"]);
+    assert!(registered.status.success(), "{registered:?}");
+
+    for target in ["local:openai-dot/shared", "local:claude/shared"] {
+        let output = f.run(&["send", "test", "--to", target, "--mode", "inbox"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("multiple sessions"));
+    }
+    assert!(!f.home().join(".everett/inbox/shared.jsonl").exists());
+}
+
 fn native_ping_fixture(outcome: &str) -> common::Fixture {
     let f = fixture();
     f.write(".claude/projects/native/session.jsonl", &common::jsonl(&[json!({

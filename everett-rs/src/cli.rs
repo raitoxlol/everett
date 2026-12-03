@@ -560,14 +560,13 @@ pub fn cmd_send(args: &Args) -> i32 {
         return e.code;
     }
     let mut r = Map::new();
-    let session;
-    if let Some(to) = &args.to {
+    let (session, qualified_candidates) = if let Some(to) = &args.to {
         if args.spawn {
             eprintln!("everett: --to and --spawn are exclusive.");
             return 2;
         }
         let sessions = crate::registry::scan(args.hours, true, None, "");
-        session = match crate::registry::find_cli_target(to, &sessions) {
+        let session = match crate::registry::find_cli_target(to, &sessions) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("everett: {}", e.message);
@@ -584,6 +583,8 @@ pub fn cmd_send(args: &Args) -> i32 {
         r.insert("confidence".into(), json!(1.0));
         r.insert("router".into(), json!("direct"));
         r.insert("session".into(), session.to_dict());
+        let qualified_candidates = to.starts_with(crate::registry::LOCAL_TARGET_PREFIX).then_some(sessions);
+        (session, qualified_candidates)
     } else {
         let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
         let caller = crate::host::caller_session_id();
@@ -631,8 +632,8 @@ pub fn cmd_send(args: &Args) -> i32 {
             return 0;
         };
         r = result;
-        session = selected;
-    }
+        (selected, None)
+    };
     let label = session_label(&session);
     let routed_line = if args.to.is_some() {
         None
@@ -656,6 +657,10 @@ pub fn cmd_send(args: &Args) -> i32 {
             return e.code;
         }
     }};
+    if let Err(e) = delivery.validate_inbox_target(&session, qualified_candidates.as_deref().unwrap_or_default()) {
+        eprintln!("everett: {}", e.message);
+        return e.code;
+    }
     let mode = delivery.mode();
     if mode == "inbox" {
         if args.wake {

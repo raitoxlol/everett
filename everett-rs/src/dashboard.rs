@@ -265,11 +265,19 @@ fn allowed_host(host: Option<&str>, port: u16) -> bool {
 
 fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions: &[Session]) -> String {
     let (target, inbox) = if current_device == Some(card.agent.as_str()) {
+        let unavailable = r#"<p class="command-note">This session is unavailable for local delivery.</p>"#;
         let target = format!("{}{}/{}", registry::LOCAL_TARGET_PREFIX, card.harness, card.session);
         let Ok(session) = registry::find_cli_target(&target, send_sessions) else {
-            return r#"<p class="command-note">This session is unavailable for local delivery.</p>"#.into();
+            return unavailable.into();
         };
-        (target, crate::adapters::external::is_external(&session.harness))
+        let inbox = crate::adapters::external::is_external(&session.harness);
+        let mode = if inbox { "inbox" } else { "ping" };
+        let eligible = crate::send::delivery_for(&session, mode, None, None)
+            .and_then(|delivery| delivery.validate_inbox_target(&session, send_sessions));
+        if eligible.is_err() {
+            return unavailable.into();
+        }
+        (target, inbox)
     } else {
         (card.target.clone(), true)
     };

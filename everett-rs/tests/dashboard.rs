@@ -139,6 +139,59 @@ fn authored_card_omits_ping_without_a_unique_local_match() {
 }
 
 #[test]
+fn authored_external_card_omits_inbox_for_a_shared_session_id() {
+    let card = current_author_card("openai-dot", "shared-inbox-id");
+    let sessions = [
+        Session::new(&card.harness, &card.session, "", "", "", 0.0),
+        Session::new("claude", &card.session, "", "", "", 0.0),
+    ];
+    let page = everett::dashboard::render_with_authors(
+        &sessions,
+        std::slice::from_ref(&card),
+        &sessions,
+        Some(&card.agent),
+        "",
+        72.0,
+        10.0,
+    );
+    assert!(page.contains("Session: shared-inbox-id"));
+    assert!(!page.contains("Copy inbox command"));
+}
+
+#[test]
+fn authored_card_omits_ping_for_attached_standalone_codex() {
+    let home = common::lib_home();
+    let fixture = common::Fixture { dir: home.dir };
+    common::plant(&fixture, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+    let card = current_author_card("codex", "x-1");
+    fixture.write(".everett/inbox/live/x-1.json", &serde_json::json!({
+        "pid": std::process::id(),
+        "harness": "codex",
+        "ts": everett::session::now(),
+    }).to_string());
+    let output = fixture.run(&["send", "Your message", "--to", "local:codex/x-1", "--dry-run"]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No immediate ping transport"));
+
+    let sessions: Vec<Session> = fixture
+        .ls_json()
+        .into_iter()
+        .map(|value| serde_json::from_value(value).unwrap())
+        .collect();
+    let page = everett::dashboard::render_with_authors(
+        &sessions,
+        std::slice::from_ref(&card),
+        &sessions,
+        Some(&card.agent),
+        "",
+        72.0,
+        10.0,
+    );
+    assert!(page.contains("Session: x-1"));
+    assert!(!page.contains("Copy ping command"));
+}
+
+#[test]
 fn authored_external_card_copies_local_inbox_command() {
     let fixture = common::fixture();
     let card = current_author_card("openai-dot", "external-inbox");
