@@ -600,6 +600,12 @@ pub fn mcp_entry(harness: &str, data: &Map<String, Value>) -> std::result::Resul
         .cloned())
 }
 
+fn mcp_launch_matches(command: &str, args: &[String], harness: &str, windows: bool) -> bool {
+    let name = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    (name == "everett" || (windows && name.eq_ignore_ascii_case("everett.exe")))
+        && args == mcp_args(harness)
+}
+
 pub fn mcp_status(harness: &str) -> (String, String) {
     let entry = match mcp_config(harness).and_then(|d| mcp_entry(harness, &d)) {
         Ok(e) => e,
@@ -641,11 +647,7 @@ pub fn mcp_status(harness: &str) -> (String, String) {
     if is_legacy_mcp(entry) {
         return ("stale".into(), "registration launches the retired Python package".to_string());
     }
-    let name = PathBuf::from(command)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if !(name == "everett" && args == mcp_args(harness)) {
+    if !mcp_launch_matches(command, &args, harness, cfg!(windows)) {
         return ("stale".into(), "registration does not launch Everett stdio MCP".to_string());
     }
     if let Some(env) = entry.get("env") {
@@ -1299,6 +1301,24 @@ pub fn hermes_plugin_status() -> (Option<bool>, String, Option<&'static str>) {
             "everett-hermes plugin not installed; run `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes`".into(),
             Some("hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes"),
         )
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_windows_mcp_launcher_with_exact_arguments() {
+        let args = mcp_args("omp");
+        let wrong_args = mcp_args("codex");
+        for command in ["everett.exe", "C:/Program Files/Everett/EvErEtT.ExE"] {
+            assert!(!mcp_launch_matches(command, &wrong_args, "omp", true));
+            assert!(!mcp_launch_matches(command, &args, "omp", false));
+            assert!(mcp_launch_matches(command, &args, "omp", true), "{command}");
+        }
+        assert!(!mcp_launch_matches("everett.cmd", &args, "omp", true));
+        assert!(mcp_launch_matches("/usr/bin/everett", &args, "omp", false));
     }
 }
 

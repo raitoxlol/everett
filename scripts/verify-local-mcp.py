@@ -68,7 +68,7 @@ def scenario(exe, home, issuer, claude=None):
     if os.name != "nt":
         env["HOME"] = str(home)
 
-    def run(*args, caller=None, data=None):
+    def run(*args, caller=None, data=None, allowed_codes=(0,)):
         child_env = env.copy()
         if caller:
             child_env["CLAUDE_CODE_SESSION_ID"] = caller
@@ -76,7 +76,7 @@ def scenario(exe, home, issuer, claude=None):
             [str(exe), *args], cwd=home, env=child_env, input=data,
             capture_output=True, text=True, encoding="utf-8", timeout=30,
         )
-        assert result.returncode == 0, (args, result.stdout, result.stderr)
+        assert result.returncode in allowed_codes, (args, result.stdout, result.stderr)
         return result.stdout
 
     def call(caller, name, arguments):
@@ -120,7 +120,8 @@ def scenario(exe, home, issuer, claude=None):
 
     if claude is not None:
         run("install-mcp", "--claude", "--apply")
-        config = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+        config_path = home / ".claude.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
         launcher = config["mcpServers"]["everett"]
         assert Path(launcher["command"]).resolve() == exe, launcher
         assert launcher["args"] == ["mcp"], launcher
@@ -140,6 +141,18 @@ def scenario(exe, home, issuer, claude=None):
             capture_output=True, text=True, encoding="utf-8", timeout=40,
         )
         assert checked.returncode == 0 and "Connected" in checked.stdout, checked
+        if os.name == "nt":
+            launcher["command"] = str(exe.with_name("EvErEtT.ExE"))
+            saved = json.dumps(config)
+            config_path.write_text(saved, encoding="utf-8")
+            repeated = run("install-mcp", "--claude", "--apply")
+            assert "already registered" in repeated, repeated
+            assert config_path.read_text(encoding="utf-8") == saved
+            doctor = run("doctor", allowed_codes=(0, 1))
+            assert any(
+                line.startswith("[ok  ]   claude ") and "initialize + tools/list passed" in line
+                for line in doctor.splitlines()
+            ), doctor
 
     sessions = json.loads(run("ls", "--json"))
     assert {session["id"] for session in sessions} == {SENDER, RECIPIENT}, sessions
