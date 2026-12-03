@@ -6,9 +6,19 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      caller_run_id:
+        description: Caller run ID used only for concurrency grouping
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
+
+concurrency:
+  group: cloudflare-${{ inputs.caller_run_id }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
