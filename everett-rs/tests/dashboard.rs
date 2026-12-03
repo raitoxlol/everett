@@ -8,24 +8,87 @@ use std::time::Duration;
 struct Dashboard(Child);
 
 #[test]
-fn authored_cards_show_separate_identity_tags_and_escape_untrusted_metadata() {
-    let card = everett::messaging::AuthorCard {
-        owner: "account".into(), author: "alice<&>".into(), agent: "agent-1".into(),
-        session: "session-1".into(), harness: "codex".into(),
-        card: "Repair login\n<script>alert(1)</script>".into(), updated_at: 1_000.0,
+fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
+    let remote = everett::messaging::AuthorCard {
+        owner: "fixture-owner".into(),
+        author: "alice<&>".into(),
+        agent: "agent-1".into(),
+        session: "session-1".into(),
+        harness: "codex".into(),
+        card: "Repair login\n<script>alert(1)</script>".into(),
+        updated_at: 1_000.0,
         target: "id:agent-1/codex/session-1".into(),
     };
-    let local = everett::session::Session::new("claude", "local-1", "", "local task", "", 0.0);
-    let page = everett::dashboard::render_with_authors(&[local], &[card], "", 72.0, 10.0);
-    for text in ["Author: alice&lt;&amp;&gt;", "Agent: agent-1", "Session: session-1",
-        "Agent: local", "Session: local-1", "Repair login\n&lt;script&gt;alert(1)&lt;/script&gt;",
-        "id:agent-1/codex/session-1", "Copy ping command", "No queue fallback", "everett relay authors"] {
+    let current = everett::messaging::AuthorCard {
+        agent: "fixture-agent".into(),
+        target: "id:fixture-agent/codex/session-1".into(),
+        ..remote.clone()
+    };
+    let local = everett::session::Session::new("codex", "session-1", "", "local task", "", 0.0);
+    let page = everett::dashboard::render_with_authors(
+        &[local],
+        &[remote.clone(), current],
+        Some("fixture-agent"),
+        "",
+        72.0,
+        10.0,
+    );
+    for text in [
+        "Author: alice&lt;&amp;&gt;",
+        "Agent: agent-1",
+        "Agent: fixture-agent",
+        "Session: session-1",
+        "Agent: local",
+        "Repair login\n&lt;script&gt;alert(1)&lt;/script&gt;",
+        "everett relay authors",
+    ] {
         assert!(page.contains(text), "missing {text}");
     }
     assert!(!page.contains("<script>alert(1)</script>"));
-    assert!(!page.contains("--mode inbox</code>"));
-    let unavailable = everett::dashboard::render_with_authors(&[], &[], "Directory unavailable <error>", 72.0, 10.0);
+    let mut cards = page.split(r#"<article class="author-card">"#).skip(1);
+    for (command, label) in [
+        (
+            "everett send &quot;Your message&quot; --to id:agent-1/codex/session-1 --mode inbox",
+            "Copy inbox command",
+        ),
+        (
+            "everett send &quot;Your message&quot; --to session-1",
+            "Copy ping command",
+        ),
+    ] {
+        let card = cards.next().expect("missing author card");
+        assert!(
+            card.contains(&format!(r#"<code>{command}</code><button type="button" data-copy="{command}">{label}</button>"#)),
+            "missing {label} for {command}"
+        );
+    }
+    let unavailable = everett::dashboard::render_with_authors(
+        &[],
+        &[],
+        None,
+        "Directory unavailable <error>",
+        72.0,
+        10.0,
+    );
     assert!(unavailable.contains("Directory unavailable &lt;error&gt;"));
+
+    let fixture = common::fixture();
+    common::native_mcp_account(&fixture.home());
+    let output = fixture.run(&[
+        "send",
+        "Your message",
+        "--to",
+        &remote.target,
+        "--mode",
+        "inbox",
+        "--dry-run",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["target"], remote.target);
+    assert_eq!(receipt["mode"], "inbox");
+    assert_eq!(receipt["transport"], "cloudflare");
+    assert_eq!(receipt["dry_run"], true);
 }
 
 impl Drop for Dashboard {

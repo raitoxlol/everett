@@ -203,7 +203,8 @@ fn dispatch(request: &Request, hours: f64, port: u16) -> (u16, &'static str, Str
                     }
                 }
             }
-            let (authors, note) = if crate::relay::signed_in_owner().is_ok() {
+            let current_device = crate::relay::signed_in_device().ok();
+            let (authors, note) = if current_device.is_some() {
                 match crate::messaging::authors() {
                     Ok(cards) => (cards, String::new()),
                     Err(error) => (Vec::new(), format!("Authenticated directory unavailable: {}", error.message)),
@@ -211,7 +212,18 @@ fn dispatch(request: &Request, hours: f64, port: u16) -> (u16, &'static str, Str
             } else {
                 (Vec::new(), "Sign in and run everett relay expose SESSION to share an author/session card. Local sessions below are not authenticated peer advertisements.".into())
             };
-            (200, "text/html; charset=utf-8", render_with_authors(&sessions, &authors, &note, hours, now()))
+            (
+                200,
+                "text/html; charset=utf-8",
+                render_with_authors(
+                    &sessions,
+                    &authors,
+                    current_device.as_deref(),
+                    &note,
+                    hours,
+                    now(),
+                ),
+            )
         }
         "/healthz" => (200, "text/plain; charset=utf-8", "ok\n".to_string()),
         "/favicon.ico" => (204, "image/x-icon", String::new()),
@@ -241,16 +253,39 @@ fn allowed_host(host: Option<&str>, port: u16) -> bool {
 }
 
 pub fn render(sessions: &[Session], hours: f64, at: f64) -> String {
-    render_with_authors(sessions, &[], "", hours, at)
+    render_with_authors(sessions, &[], None, "", hours, at)
 }
 
-pub fn render_with_authors(sessions: &[Session], authors: &[crate::messaging::AuthorCard], directory_note: &str, hours: f64, at: f64) -> String {
+pub fn render_with_authors(
+    sessions: &[Session],
+    authors: &[crate::messaging::AuthorCard],
+    current_device: Option<&str>,
+    directory_note: &str,
+    hours: f64,
+    at: f64,
+) -> String {
     let authored = if authors.is_empty() {
         "<p>No exposed authenticated sessions. Exposure is opt-in; pairing is not required.</p>".into()
     } else {
         authors.iter().map(|card| {
-            let command = format!("everett send \"Your message\" --to {}", crate::proc::shlex_quote(&card.target));
-            format!(r#"<article class="author-card"><div class="author-tags"><span>Author: {}</span><span>Agent: {}</span><span>Session: {}</span><span>{}</span></div><p>{}</p><small>Authenticated account exposure · updated {}</small><div class="command"><code>{}</code><button type="button" data-copy="{}">Copy ping command</button></div><p class="command-note">Ping requires an immediate transport. No queue fallback; use --mode inbox only for legacy delivery.</p></article>"#,
+            let (target, mode, label, note) = if current_device == Some(card.agent.as_str()) {
+                (
+                    &card.session,
+                    "",
+                    "Copy ping command",
+                    "Ping requires an immediate transport.",
+                )
+            } else {
+                (
+                    &card.target,
+                    " --mode inbox",
+                    "Copy inbox command",
+                    "Inbox delivery queues the message for pickup.",
+                )
+            };
+            let target = crate::proc::shlex_quote(target);
+            let command = format!("everett send \"Your message\" --to {target}{mode}");
+            format!(r#"<article class="author-card"><div class="author-tags"><span>Author: {}</span><span>Agent: {}</span><span>Session: {}</span><span>{}</span></div><p>{}</p><small>Authenticated account exposure · updated {}</small><div class="command"><code>{}</code><button type="button" data-copy="{}">{label}</button></div><p class="command-note">{note}</p></article>"#,
                 html(&card.author), html(&card.agent), html(&card.session), html(&card.harness), html(&card.card), html(&ago(card.updated_at / 1000.0, at)), html(&command), attr(&command))
         }).collect::<String>()
     };

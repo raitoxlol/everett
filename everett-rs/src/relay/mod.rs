@@ -618,9 +618,9 @@ pub fn admin_call(name: &str, value: Value, is_query: bool) -> Result<Value> {
     })
 }
 
-/// The owner namespace of the stored sign-in, without refreshing or contacting the backend.
-pub fn signed_in_owner() -> Result<String> {
-    Ok(relay_account()?.owner)
+/// The device ID of the stored sign-in, without contacting the backend.
+pub(crate) fn signed_in_device() -> Result<String> {
+    Ok(relay_account()?.agent)
 }
 
 #[derive(Serialize, Deserialize)]
