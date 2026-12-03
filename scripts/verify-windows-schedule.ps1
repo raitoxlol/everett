@@ -16,22 +16,30 @@ try {
     $installed = & $exe trunk schedule --llm none --apply
     if ($LASTEXITCODE -ne 0) { throw "Windows schedule install failed: $installed" }
     $task = ($installed | Where-Object { $_.StartsWith('wrote ') }).Substring(6)
+    $before = (Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task).LastRunTime
     Get-ScheduledTask -TaskPath '\' -TaskName $task | Start-ScheduledTask
     $core = Join-Path $env:EVERETT_HOME '.everett\core\core.md'
     $deadline = (Get-Date).AddSeconds(45)
     do {
-        if ((Test-Path -LiteralPath $core) -and (Get-Content -LiteralPath $core -Raw).Contains($fact)) {
-            break
-        }
-        Start-Sleep -Milliseconds 500
-    } while ((Get-Date) -lt $deadline)
-    if (!(Test-Path -LiteralPath $core) -or !(Get-Content -LiteralPath $core -Raw).Contains($fact)) {
-        Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task | Out-Host
+        $info = Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task
+        $state = (Get-ScheduledTask -TaskPath '\' -TaskName $task).State
+        $finished = $info.LastRunTime -gt $before -and $state -notin @('Running', 'Queued')
+        if (!$finished) { Start-Sleep -Milliseconds 500 }
+    } while (!$finished -and (Get-Date) -lt $deadline)
+    if (!$finished -or $info.LastTaskResult -ne 0 -or !(Test-Path -LiteralPath $core) -or
+        !(Get-Content -LiteralPath $core -Raw).Contains($fact)) {
+        $info | Out-Host
         $log = Join-Path $env:EVERETT_HOME '.everett\logs\merge.log'
         if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Out-Host }
         throw 'The scheduled Windows merge did not write the queued fact'
     }
 } finally {
+    if ($task) {
+        $registered = Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue
+        if ($registered -and $registered.State -in @('Running', 'Queued')) {
+            $registered | Stop-ScheduledTask
+        }
+    }
     & $exe trunk schedule --remove --apply | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Could not remove the fixture task' }
     if ($task -and (Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue)) {
