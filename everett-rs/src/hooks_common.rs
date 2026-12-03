@@ -573,6 +573,8 @@ mod tests {
         fs::create_dir_all(&profile).unwrap();
         let db = rusqlite::Connection::open(profile.join("state.db")).unwrap();
         db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+        db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
         db.execute("INSERT INTO sessions VALUES (?), (?)", [sid_a, sid_b]).unwrap();
         assert_eq!(hook_main("hermes_bind", &[sid_a.to_string()]), 0);
         assert_eq!(hook_main("hermes_bind", &[sid_b.to_string()]), 0);

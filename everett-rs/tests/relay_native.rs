@@ -128,7 +128,7 @@ fn status_fixture(posted: bool, state: &str, expired: bool) -> (common::Fixture,
     let envelope = a.seal(&b.device, "status-request", &Payload::Inbox {
         session:"recipient".into(),harness:"codex".into(),text:"status check".into(),
         from:"sender".into(),from_harness:"claude".into(),from_card:String::new(),
-        reply_to:String::new(),hops:1,external_untrusted:false,
+        reply_to:String::new(),hops:1,external_untrusted:false, recipient_generation: None,
     }, if expired { now - 7200000 } else { now }, 3600000, None, None).unwrap();
     let mid = envelope.message_id.clone();
     put(&f.home(), ".everett/relay-cloudflare/outgoing/status.json", &json!({
@@ -292,6 +292,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                     reply_to: String::new(),
                     hops: 1,
                     external_untrusted: false,
+                    recipient_generation: None,
                 },
                 now,
                 3600000,
@@ -427,7 +428,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                     reply_to: request.message_id.clone(),
                     // A local intermediate delivery consumed the second hop.
                     hops: 3,
-                    external_untrusted: external,
+                    external_untrusted: external, recipient_generation: None,
                 },
                 now,
                 3600000,
@@ -479,7 +480,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                     from_card: String::new(),
                     reply_to: request.message_id.clone(),
                     hops: 2,
-                    external_untrusted: external,
+                    external_untrusted: external, recipient_generation: None,
                 },
                 now,
                 3600000,

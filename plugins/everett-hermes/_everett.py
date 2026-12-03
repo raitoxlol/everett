@@ -644,6 +644,12 @@ def resolved_hermes_home() -> Path | None:
     return home.expanduser().absolute() if home is not None else None
 
 
+_INSTALLATION_ENV = "EVERETT_HERMES_INSTALLATION"
+_VERIFIED_INBOX_TOOLS = frozenset({
+    "everett_inbox", "everett_send", "everett_broadcast", "everett_sent", "everett_status", "everett_retry",
+})
+
+
 def build_child_env(
     session_id: str | None = None, *, profile_home: Path | None | object = _CURRENT_HERMES_HOME
 ) -> dict[str, str]:
@@ -664,6 +670,7 @@ def build_child_env(
         profile_home = resolved_hermes_home()
     env.pop("HERMES_HOME", None)
     env.pop("EVERETT_HERMES_PROFILE", None)
+    env.pop(_INSTALLATION_ENV, None)
     if isinstance(profile_home, Path):
         env["HERMES_HOME"] = str(profile_home)
         env["EVERETT_HERMES_PROFILE"] = _profile_name_from_home(profile_home)
@@ -694,7 +701,7 @@ class EverettMcpClient:
 
     def __init__(
         self, binary: str, *, session_id: str | None = None, cwd: str | None = None,
-        profile_home: Path | None | object = _CURRENT_HERMES_HOME,
+        profile_home: Path | None | object = _CURRENT_HERMES_HOME, installation: str | None = None,
     ):
         self.binary = binary
         self.session_id = session_id if valid_session_id(session_id) else None
@@ -707,6 +714,11 @@ class EverettMcpClient:
         self.in_flight = 0
         self.retire_when_idle = False
         self.queue_only_inbox = False
+        self.verified_recipient_inbox = False
+        env = build_child_env(self.session_id, profile_home=profile_home)
+        env["EVERETT_HERMES_QUEUE_ONLY_INBOX"] = "1"
+        if installation is not None:
+            env[_INSTALLATION_ENV] = installation
 
         self._proc = subprocess.Popen(
             [binary, "mcp", "--harness", "hermes"],
@@ -717,7 +729,7 @@ class EverettMcpClient:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            env={**build_child_env(self.session_id, profile_home=profile_home), "EVERETT_HERMES_QUEUE_ONLY_INBOX": "1"},
+            env=env,
             cwd=self.cwd,
         )
         self._reader = threading.Thread(target=self._read_loop, name="everett-mcp-reader", daemon=True)
@@ -751,6 +763,11 @@ class EverettMcpClient:
         experimental = capabilities.get("experimental") if isinstance(capabilities, dict) else None
         queue_only = experimental.get(QUEUE_ONLY_INBOX_CAPABILITY) if isinstance(experimental, dict) else None
         self.queue_only_inbox = isinstance(queue_only, dict) and queue_only.get("enforced") is True
+        verified = experimental.get("everettVerifiedRecipientInbox") if isinstance(experimental, dict) else None
+        self.verified_recipient_inbox = (
+            isinstance(verified, dict) and verified.get("enforced") is True
+            and verified.get("installationGeneration") == 2
+        )
         self.notify("notifications/initialized")
         return result
 
@@ -909,7 +926,7 @@ class McpPool:
         self._max_clients = max(1, min(int(max_clients), 64))
         self._idle_ttl = max(30.0, float(idle_ttl))
         self._lock = threading.Lock()
-        self._clients: OrderedDict[tuple[str, str, str, Path | None], EverettMcpClient] = OrderedDict()
+        self._clients: OrderedDict[tuple[str, str, str, Path | None, str | None], EverettMcpClient] = OrderedDict()
         self._pending_creates = 0
         self._closed = False
         self._generation = 0
@@ -998,12 +1015,13 @@ class McpPool:
         cwd: str | None,
         *,
         profile_home: Path | None,
+        installation: str | None,
         expected_pool_gen: int,
         expected_sid_gen: int,
     ) -> tuple[EverettMcpClient, bool]:
         """Acquire a client with `in_flight` incremented. Second value is True if ephemeral."""
         clean_cwd = _valid_cwd(cwd) or ""
-        key = (binary, session_id, clean_cwd, profile_home)
+        key = (binary, session_id, clean_cwd, profile_home, installation)
         to_close: list[EverettMcpClient] = []
         reserved = False
 
@@ -1045,7 +1063,7 @@ class McpPool:
 
         try:
             created = EverettMcpClient(
-                binary, session_id=session_id, cwd=clean_cwd or None, profile_home=profile_home
+                binary, session_id=session_id, cwd=clean_cwd or None, profile_home=profile_home, installation=installation
             )
             try:
                 created.initialize()
@@ -1131,6 +1149,7 @@ class McpPool:
         session_id: str | None = None,
         cwd: str | None = None,
         generation_ticket: tuple[int, int] | None = None,
+        recipient: tuple[Path, str] | None = None,
     ) -> str:
         # Never invoke `everett mcp --harness hermes` without a validated Hermes session ID;
         # otherwise Everett falls back to host process heuristics and can bind a sibling session.
@@ -1180,7 +1199,10 @@ class McpPool:
 
             attempts = 2 if _is_retryable_call(name, arguments) else 1
             last_error = ""
-            profile_home = resolved_hermes_home()
+            current_home = resolved_hermes_home()
+            profile_home, installation = recipient if recipient else (current_home, None)
+            if recipient is not None and profile_home != current_home:
+                return json.dumps({"error": "The Hermes session's profile changed. Reopen the session.", "isError": True})
             for attempt in range(attempts):
                 client: EverettMcpClient | None = None
                 ephemeral = False
@@ -1191,6 +1213,7 @@ class McpPool:
                         session_id,
                         cwd,
                         profile_home=profile_home,
+                        installation=installation,
                         expected_pool_gen=call_pool_gen,
                         expected_sid_gen=call_sid_gen,
                     )
@@ -1200,6 +1223,18 @@ class McpPool:
                             f"Update the Everett binary at {binary} before using mode=inbox for new sends.",
                             "isError": True,
                         })
+                    if name in _VERIFIED_INBOX_TOOLS:
+                        if not client.verified_recipient_inbox:
+                            return json.dumps({
+                                "error": "This Everett runtime lacks verified Hermes inbox support. "
+                                f"Update the Everett binary at {binary}.",
+                                "isError": True,
+                            })
+                        if installation is None:
+                            return json.dumps({
+                                "error": "Cannot verify this Hermes session's installation. Reopen the session.",
+                                "isError": True,
+                            })
                     result = client.call_tool(name, arguments, timeout=timeout)
                     return normalize_tool_result(name, result)
                 except (EverettBridgeError, OSError) as exc:
@@ -1377,7 +1412,7 @@ def recipient_installation(binary: str | None, session_id: str, profile_home: Pa
     try:
         data = json.loads(result.stdout)
         token = data.get("installation") if isinstance(data, dict) else None
-        return token if isinstance(token, str) and re.fullmatch(r"v1-[0-9a-f]{64}", token) else None
+        return token if isinstance(token, str) and re.fullmatch(r"v2-[0-9a-f]{64}", token) else None
     except (ValueError, TypeError):
         return None
 

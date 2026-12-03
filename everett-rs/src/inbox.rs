@@ -208,10 +208,33 @@ impl<'a> Recipient<'a> {
         if let Some(known) = self.installation {
             return Ok(Some(known.clone()));
         }
-        hermes::inbox_profile(self.id)?
+        self.current_installation(pickup).map(Some)
+    }
+
+    fn current_installation(self, pickup: bool) -> Result<Installation> {
+        let unavailable = || EverettError::new(4, format!("Cannot verify the Hermes installation for inbox {:?}.", self.id));
+        let current = hermes::inbox_profile(self.id)?
             .filter(|profile| !pickup || profile.permits_pickup())
-            .map(|profile| Some(profile.installation))
-            .ok_or_else(|| EverettError::new(4, format!("Cannot verify the Hermes installation for inbox {:?}.", self.id)))
+            .ok_or_else(unavailable)?
+            .installation()?;
+        let expected = if pickup && std::env::var("EVERETT_SESSION_ID").as_deref() == Ok(self.id) {
+            std::env::var_os(hermes::INSTALLATION_ENV)
+        } else {
+            None
+        };
+        if expected.as_ref().is_some_and(|value| value != current.as_str())
+            || self.installation.is_some_and(|value| value != &current)
+        {
+            return Err(unavailable());
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn verify_current(self, pickup: bool) -> Result<()> {
+        if self.harness == "hermes" {
+            self.current_installation(pickup)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn reply_destination(self, installation: Option<&'a Installation>) -> Result<Self> {
@@ -402,6 +425,46 @@ fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installa
     }
 }
 
+/// A direct-terminal owner can split a restored copy from its prior generation.
+/// Ordinary delivery keeps the Hermes database read-only.
+pub(crate) fn rotate_hermes_installation(id: &str) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+    let owner = || hermes::inbox_profile(id)?.filter(hermes::InboxProfile::permits_pickup)
+        .ok_or_else(|| EverettError::new(4, "Cannot verify a Hermes database generation to rotate."));
+    let profile = owner()?;
+    let expected = profile.existing_installation();
+    let failed = |error| EverettError::new(4, format!("Cannot rotate the Hermes delivery generation: {error}"));
+    let mut db = Connection::open_with_flags(profile.database(), OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(failed)?;
+    db.busy_timeout(Duration::ZERO).map_err(failed)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    if Installation::read_database(&tx).map_err(failed)? != expected {
+        return Err(EverettError::new(4, "The Hermes database changed before rotation."));
+    }
+    if expected.is_none() {
+        let app_id: u32 = tx.pragma_query_value(None, "application_id", |row| row.get(0)).map_err(failed)?;
+        if app_id != 0 {
+            return Err(EverettError::new(4, "Cannot initialize the generation of a Hermes database with an existing application ID."));
+        }
+        // Older Hermes releases have state_meta but do not initialize this key.
+        // Use the same stamp format so a later Hermes upgrade preserves it.
+        let stamp = uuid::Uuid::new_v4().simple().to_string();
+        tx.execute("INSERT INTO state_meta (key, value) VALUES ('db_file_generation', ?1)", [&stamp]).map_err(failed)?;
+        tx.pragma_update(None, "application_id", hermes::application_id(&stamp)).map_err(failed)?;
+    }
+    tx.execute(
+        "INSERT INTO state_meta (key, value) VALUES ('everett_delivery_epoch', ?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [uuid::Uuid::new_v4().simple().to_string()],
+    ).map_err(failed)?;
+    let rotated = Installation::read_database(&tx).map_err(failed)?;
+    tx.commit().map_err(failed)?;
+    drop(db);
+    if rotated.as_ref() != Some(&owner()?.installation()?) {
+        return Err(EverettError::new(4, "The Hermes database changed during rotation."));
+    }
+    Ok(())
+}
+
 pub(crate) fn rebind(recipient: Recipient<'_>, message_id: &str) -> Result<()> {
     let unavailable = || EverettError::new(2, "The specified pending legacy row cannot be rebound to this recipient.");
     if !valid_id(message_id) || recipient.id == HUMAN || recipient.harness.is_empty()
@@ -413,7 +476,7 @@ pub(crate) fn rebind(recipient: Recipient<'_>, message_id: &str) -> Result<()> {
     let installation = recipient.installation(true)?;
     let target = path(recipient.id)?;
     let _guard = lock_file(&target)?;
-    if done_ids(recipient.id).contains(message_id) {
+    if read_acknowledgments(&done_path(recipient.id))?.split_whitespace().any(|id| id == message_id) {
         return Err(unavailable());
     }
     let mut raw = String::new();
@@ -441,6 +504,7 @@ pub(crate) fn rebind(recipient: Recipient<'_>, message_id: &str) -> Result<()> {
     if !found {
         return Err(unavailable());
     }
+    recipient.pinned(installation.as_ref()).verify_current(true)?;
     crate::storage::save(&target, (lines.join("\n") + "\n").as_bytes())
 }
 
@@ -507,11 +571,11 @@ fn read_done_ids_at(path: &Path) -> Result<HashSet<String>> {
 pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
     let at = at.unwrap_or_else(now);
     let seen = done_ids(session_id);
-    select_pending(read(session_id), seen, at, |item| item.get("to").and_then(Value::as_str) == Some(session_id))
+    eligible_pending(read(session_id), seen, at, |item| item.get("to").and_then(Value::as_str) == Some(session_id))
 }
 
 pub(crate) fn pending_for(recipient: Recipient<'_>, at: Option<f64>) -> Vec<Map<String, Value>> {
-    select_pending(read(recipient.id), done_ids(recipient.id), at.unwrap_or_else(now), recipient.matching())
+    eligible_pending(read(recipient.id), done_ids(recipient.id), at.unwrap_or_else(now), recipient.matching())
 }
 
 #[cfg(test)]
@@ -541,7 +605,7 @@ pub(crate) fn read_pending_snapshot(recipient: Recipient<'_>) -> Result<PendingI
         after_read(session_id);
     }
     Ok(match messages {
-        Some(messages) => PendingInbox::Present(select_pending(messages, seen, at, recipient.matching())),
+        Some(messages) => PendingInbox::Present(eligible_pending(messages, seen, at, recipient.matching())),
         None => PendingInbox::Missing { acknowledged: seen },
     })
 }
@@ -569,11 +633,11 @@ pub(crate) fn snapshot_ids(recipient: Recipient<'_>, snapshot: &Path) -> Result<
     let source = path_in(snapshot, recipient.id);
     let rows = read_inbox_at(&source, recipient.id, false)?.unwrap_or_default();
     let seen = read_done_ids_at(&source.with_extension("done"))?;
-    let items = select_pending(rows, seen, now(), recipient.matching());
+    let items = eligible_pending(rows, seen, now(), recipient.matching());
     Ok(items.into_iter().map(|item| json!({"id":item["id"],"to":recipient.id})).collect())
 }
 
-fn select_pending(
+fn eligible_pending(
     messages: Vec<Map<String, Value>>,
     mut seen: HashSet<String>,
     at: f64,
@@ -593,63 +657,71 @@ pub fn mark_done(session_id: &str, ids: &[&str]) {
     let _ = claim_pending(Recipient::new(session_id, ""), ids);
 }
 
-pub(crate) fn pending_matching(
-    recipient: Recipient<'_>,
-    message_id: Option<&str>,
-    reply_to: Option<&str>,
-) -> Result<Vec<Map<String, Value>>> {
-    let mut items = read_pending_for(recipient)?;
-    if let Some(id) = message_id {
-        items.retain(|item| item.get("id").and_then(Value::as_str) == Some(id));
-    }
-    if let Some(original) = reply_to {
-        items.retain(|item| is_reply_to(item, original));
-    }
-    Ok(items)
+/// Holds one inbox snapshot and the verified owner until the caller selects
+/// the rows that fit its response.
+pub(crate) struct PendingSelection<'a> {
+    id: &'a str,
+    harness: String,
+    installation: Option<Installation>,
+    acknowledgments: String,
+    _lock: fs::File,
+    pub(crate) items: Vec<Map<String, Value>>,
 }
 
-/// Call after selecting the rows that fit the response. Peek records provenance without claiming.
-pub(crate) fn reveal_pending(recipient: Recipient<'_>, ids: &[&str], peek: bool) -> Result<Option<HashSet<String>>> {
-    if peek {
-        persist_relay_context_for(recipient, ids)?;
-        Ok(None)
-    } else {
-        claim_pending(recipient, ids).map(Some)
+impl<'a> PendingSelection<'a> {
+    pub(crate) fn recipient(&self) -> Recipient<'_> {
+        Recipient::new(self.id, &self.harness).pinned(self.installation.as_ref())
     }
+
+    pub(crate) fn reveal(&self, ids: &[&str], peek: bool) -> Result<HashSet<String>> {
+        let recipient = self.recipient();
+        recipient.verify_current(true)?;
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let rows: Vec<_> = self.items.iter().filter(|item| {
+            item["id"].as_str().is_some_and(|id| selected.contains(id))
+        }).collect();
+        persist_selected_context(recipient, &rows)?;
+        let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        if !peek && !ids.is_empty() {
+            acknowledge_locked(self.id, self.acknowledgments.clone(), &ids)?;
+        }
+        Ok(ids.into_iter().map(str::to_owned).collect())
+    }
+}
+
+pub(crate) fn select_pending<'a>(
+    recipient: Recipient<'a>,
+    message_id: Option<&str>,
+    reply_to: Option<&str>,
+) -> Result<PendingSelection<'a>> {
+    let target = path(recipient.id)?;
+    let lock = lock_file(&target)?;
+    let (harness, installation) = state_owner(recipient)?;
+    let bound = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
+    let rows = read_inbox_at(&target, recipient.id, false)?.unwrap_or_default();
+    let acknowledgments = read_acknowledgments(&done_path(recipient.id))?;
+    let seen = acknowledgments.split_whitespace().map(str::to_owned).collect();
+    let items = eligible_pending(rows, seen, now(), bound.matching())
+        .into_iter()
+        .filter(|item| message_id.is_none_or(|id| item["id"].as_str() == Some(id)))
+        .filter(|item| reply_to.is_none_or(|id| is_reply_to(item, id)))
+        .collect();
+    Ok(PendingSelection { id: recipient.id, harness, installation, acknowledgments, _lock: lock, items })
 }
 
 pub(crate) fn claim_pending(recipient: Recipient<'_>, selected: &[&str]) -> Result<HashSet<String>> {
-    let target = path(recipient.id)?;
     if selected.is_empty() {
         return Ok(HashSet::new());
     }
-    let selected: HashSet<&str> = selected.iter().copied().collect();
-    let _guard = lock_file(&target)?;
-    let eligible = read_pending_for(recipient)?;
-    let ids: Vec<_> = eligible.iter().filter_map(|item| item["id"].as_str())
-        .filter(|id| selected.contains(id))
-        .collect();
-    acknowledge_locked(recipient, &ids)?;
-    Ok(ids.into_iter().map(str::to_owned).collect())
+    select_pending(recipient, None, None)?.reveal(selected, false)
 }
 
-fn acknowledge_locked(recipient: Recipient<'_>, ids: &[&str]) -> Result<()> {
-    let session_id = recipient.id;
-    if ids.is_empty() {
-        return Ok(());
-    }
+fn acknowledge_locked(session_id: &str, mut body: String, ids: &[&str]) -> Result<()> {
     let done = done_path(session_id);
-    let mut body = read_acknowledgments(&done)?;
-    let mut existing: HashSet<&str> = body.split_whitespace().collect();
-    let ids: Vec<_> = ids.iter().copied().filter(|id| valid_id(id) && existing.insert(id)).collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    persist_relay_context_for(recipient, &ids)?;
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
     }
-    for id in &ids {
+    for id in ids {
         body.push_str(id);
         body.push('\n');
     }
@@ -657,7 +729,7 @@ fn acknowledge_locked(recipient: Recipient<'_>, ids: &[&str]) -> Result<()> {
         .map_err(|error| EverettError::new(2, format!("cannot save inbox acknowledgements: {error}")))?;
     if let Some(at) = crate::delivery_status::unix_ms(now()) {
         let mut times = pickup_times(session_id);
-        times.extend(ids.into_iter().map(|id| (id.to_owned(), at)));
+        times.extend(ids.iter().map(|id| ((*id).to_owned(), at)));
         save_pickup_times(session_id, &times);
     }
     Ok(())
@@ -836,7 +908,9 @@ pub(crate) fn queued_local_request(sender: Recipient<'_>, message_id: &str) -> R
     Ok((target, request))
 }
 
-pub(crate) fn sent_status(sender: Recipient<'_>, message_id: &str) -> Result<Value> {
+pub(crate) fn sent_status(sender: Recipient<'_>, message_id: &str) -> Result<(Value, Option<Map<String, Value>>)> {
+    let (harness, installation) = state_owner(sender)?;
+    let sender = Recipient::new(sender.id, &harness).pinned(installation.as_ref());
     let (target, request) = sent_request(sender, message_id)?;
     let picked_up = done_ids(&target).contains(message_id);
     let reply = sent_reply(read(sender.id), sender, &target, message_id);
@@ -864,21 +938,24 @@ pub(crate) fn sent_status(sender: Recipient<'_>, message_id: &str) -> Result<Val
         _ => state,
     };
     let agent = crate::cards::status(&target, at);
-    Ok(with_status(json!({
+    sender.verify_current(true)?;
+    let status = with_status(json!({
         "message_id": message_id,
         "to": target,
         "state": state,
         "picked_up": picked_up,
-        "reply": reply.map(consumption_message),
-    }), delivery, evidence, agent))
+        "reply": reply.clone().map(consumption_message),
+    }), delivery, evidence, agent);
+    Ok((status, reply))
 }
 
-pub(crate) fn reveal_status_reply(sender: Recipient<'_>, status: &Value) -> Result<()> {
-    let reply = &status["reply"];
-    if reply.get("relay_message_id").is_some() || reply.get("relay_lineage").is_some() {
-        if let Some(id) = reply["id"].as_str() {
-            persist_relay_context_for(sender, &[id])?;
-        }
+pub(crate) fn reveal_status_reply(sender: Recipient<'_>, reply: Option<&Map<String, Value>>) -> Result<()> {
+    if let Some(reply) = reply {
+        let installation = reply.get("to_hermes_profile").and_then(Value::as_str).and_then(Installation::parse);
+        let harness = reply.get("to_harness").and_then(Value::as_str).unwrap_or(sender.harness);
+        let bound = Recipient::new(sender.id, harness).pinned(installation.as_ref());
+        bound.verify_current(true)?;
+        persist_selected_context(bound, &[reply])?;
     }
     Ok(())
 }
@@ -1019,6 +1096,8 @@ fn wait_reply_with_recipient(
     clock: impl Fn() -> f64,
     sleep: impl Fn(f64),
 ) -> Option<Map<String, Value>> {
+    let (harness, installation) = state_owner(sender).ok()?;
+    let sender = Recipient::new(sender.id, &harness).pinned(installation.as_ref());
     let deadline = clock() + wait.max(0.0);
     loop {
         let done = done_ids(sender.id);
@@ -1033,11 +1112,13 @@ fn wait_reply_with_recipient(
             .min_by_key(|item| item.get("id").and_then(Value::as_str).is_some_and(|id| done.contains(id)));
         if let Some(item) = reply {
             let id = item["id"].as_str()?;
+            sender.verify_current(true).ok()?;
             if done.contains(id) {
-                persist_relay_context_for(sender, &[id]).ok()?;
+                persist_selected_context(sender, &[&item]).ok()?;
                 return Some(item);
             }
-            if claim_pending(sender, &[id]).ok()?.contains(id) {
+            let selection = select_pending(sender, Some(id), None).ok()?;
+            if selection.items.first() == Some(&item) && selection.reveal(&[id], false).ok()?.contains(id) {
                 return Some(item);
             }
         }
@@ -1314,30 +1395,28 @@ fn persist_relay_context_for(recipient: Recipient<'_>, ids: &[&str]) -> Result<(
     if ids.is_empty() {
         return Ok(());
     }
-    let session_id = recipient.id;
-    if !valid_id(session_id) {
-        return Err(EverettError::new(2, "invalid session id for relay context"));
-    }
-    let ids: HashSet<_> = ids.iter().copied().collect();
-    let received: Vec<_> = read_inbox(session_id, false)?
-        .into_iter()
-        .filter(recipient.matching())
-        .filter(|m| {
-            m.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| ids.contains(&id))
-                && (m.contains_key("relay_message_id") || m.contains_key("relay_lineage"))
-        })
-        .collect();
-    let Some(message) = received
-        .iter()
-        .max_by_key(|message| context_hops(message))
-        .cloned()
-    else {
-        return Ok(());
-    };
     let (harness, installation) = state_owner(recipient)?;
     let bound = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
+    let rows = read_inbox(recipient.id, false)?;
+    let addressed = bound.matching();
+    let selected: Vec<_> = rows.iter().filter(|row| {
+        row["id"].as_str().is_some_and(|id| ids.contains(&id)) && addressed(row)
+    }).collect();
+    if selected.is_empty() {
+        return Err(EverettError::new(4, "Cannot verify selected inbox rows for relay lineage."));
+    }
+    bound.verify_current(true)?;
+    persist_selected_context(bound, &selected)
+}
+
+fn persist_selected_context(bound: Recipient<'_>, rows: &[&Map<String, Value>]) -> Result<()> {
+    let received: Vec<_> = rows.iter().copied().filter(|row| {
+        row.contains_key("relay_message_id") || row.contains_key("relay_lineage")
+    }).collect();
+    let Some(message) = received.iter().copied().max_by_key(|message| context_hops(message)) else {
+        return Ok(());
+    };
+    let session_id = bound.id;
     let target = recipient_state_path("relay-context", bound);
     let parent = target.parent().unwrap();
     crate::storage::private_dir(parent)?;
@@ -1345,21 +1424,21 @@ fn persist_relay_context_for(recipient: Recipient<'_>, ids: &[&str]) -> Result<(
     // The per-ID lock serializes migration and merges across all recipients.
     let _provenance_guard = crate::storage::lock(&legacy.with_extension("lock"))?;
     let old = context_locked(bound, &target, &legacy)?;
-    let prior_more_hops = old.as_ref().is_some_and(|old| context_hops(old) > context_hops(&message));
+    let prior_more_hops = old.as_ref().is_some_and(|old| context_hops(old) > context_hops(message));
     let source = if prior_more_hops {
         old.as_ref().unwrap()
     } else {
         message
             .get("relay_lineage")
             .and_then(Value::as_object)
-            .unwrap_or(&message)
+            .unwrap_or(message)
     };
     let hops = if prior_more_hops {
         source.get("hops")
     } else {
         message.get("hops")
     };
-    let external = received.iter().any(external) || old.as_ref().is_some_and(external);
+    let external = received.into_iter().any(external) || old.as_ref().is_some_and(external);
     let context = json!({"relay_sender_owner":source.get("relay_sender_owner"),"relay_message_id":source.get("relay_message_id"),"relay_owner":source.get("relay_owner"),"relay_device":source.get("relay_device"),"relay_recipient_device":source.get("relay_recipient_device"),"relay_grant_id":source.get("relay_grant_id"),"hops":hops,"external":external,"untrusted":external});
     crate::storage::save(&target, context.to_string().as_bytes())?;
     sync_lineage_dir(parent)
@@ -1569,31 +1648,23 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
     let Ok(target) = path(session_id) else {
         return String::new();
     };
-    let Ok(_guard) = lock_file(&target) else {
-        return String::new();
-    };
-    let Ok(mut pending_msgs) = read_pending_for(recipient) else {
+    let Ok(selection) = select_pending(recipient, None, None) else {
         reap_stale(now());
         return String::new();
     };
-    pending_msgs.retain(|m| !m.get("id").and_then(Value::as_str).is_some_and(|id| excluded.contains(id)));
-    let (text, ids) = render_for(&pending_msgs, None, Some(recipient));
+    let pending: Vec<_> = selection.items.iter()
+        .filter(|m| !m["id"].as_str().is_some_and(|id| excluded.contains(id)))
+        .cloned().collect();
+    let (text, ids) = render_for(&pending, None, Some(selection.recipient()));
     if !ids.is_empty() {
-        let acknowledged: Vec<&str> = ids.iter().map(String::as_str).collect();
-        if acknowledge_locked(recipient, &acknowledged).is_err() {
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        let Ok(acknowledged) = selection.reveal(&ids, false) else {
             return String::new();
-        }
-        let max_hops = ids
-            .iter()
-            .filter_map(|id| {
-                pending_msgs
-                    .iter()
-                    .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-            })
-            .filter_map(|m| m.get("hops").and_then(|v| v.as_i64()))
-            .max()
-            .unwrap_or(0);
-        record_hops_for(recipient, max_hops);
+        };
+        let max_hops = pending.iter().filter(|row| {
+            row["id"].as_str().is_some_and(|id| acknowledged.contains(id))
+        }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max().unwrap_or(0);
+        record_hops_for(selection.recipient(), max_hops);
     }
     compact(session_id, &target);
     reap_stale(now());
@@ -2101,6 +2172,8 @@ mod reply_filter_tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             let db = rusqlite::Connection::open(&path).unwrap();
             db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+            db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+            db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
             db.execute("INSERT INTO sessions (id) VALUES (?)", [recipient.id]).unwrap();
             path
         };
@@ -2127,7 +2200,7 @@ mod reply_filter_tests {
             std::env::set_var("HERMES_HOME", home.path().join(".hermes/profiles").join(name));
             std::env::set_var("EVERETT_HERMES_PROFILE", name);
             assert!(pending_for(recipient, None).is_empty());
-            assert!(claim_pending(recipient, &[id]).unwrap().is_empty());
+            assert!(claim_pending(recipient, &[id]).is_err());
             assert!(find_for(recipient, id).is_none());
         }
         assert!(!done_path(recipient.id).exists());
@@ -2140,7 +2213,7 @@ mod reply_filter_tests {
         assert_eq!(unavailable.code, 4);
         assert!(unavailable.message.contains("Retry when the profile store is readable"));
         assert!(pending_for(recipient, None).is_empty(), "a locked sibling cannot be excluded");
-        assert!(claim_pending(recipient, &[id]).unwrap().is_empty());
+        assert_eq!(claim_pending(recipient, &[id]).unwrap_err().code, 4);
         assert!(find_for(recipient, id).is_none());
         assert!(!done_path(recipient.id).exists());
         drop(locked);
@@ -2165,6 +2238,8 @@ mod reply_filter_tests {
             fs::create_dir(root).unwrap();
             let db = rusqlite::Connection::open(root.join("state.db")).unwrap();
             db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+            db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+            db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
             db.execute("INSERT INTO sessions (id) VALUES (?)", [recipient.id]).unwrap();
         }
         std::env::set_var("HERMES_HOME", &default);
@@ -2231,4 +2306,28 @@ mod reply_filter_tests {
             "target-session"
         ));
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn hermes_peek_fails_if_verification_becomes_unavailable_after_selection() {
+    if !crate::test_support::isolated("inbox::hermes_peek_fails_if_verification_becomes_unavailable_after_selection") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("HERMES_HOME", home.path());
+    let db = rusqlite::Connection::open(home.path().join("state.db")).unwrap();
+    db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('recipient');
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO state_meta VALUES ('db_file_generation', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');").unwrap();
+    let to = Recipient::new("recipient", "hermes");
+    post_to(to, "sealed", HUMAN, "message", "", 1, "", "", Some(Map::from_iter([
+        ("relay_message_id".into(), json!("signed-parent"))
+    ]))).unwrap();
+    let selected = select_pending(to, None, None).unwrap();
+    assert_eq!(selected.items.len(), 1);
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(selected.reveal(&[selected.items[0]["id"].as_str().unwrap()], true).is_err());
 }

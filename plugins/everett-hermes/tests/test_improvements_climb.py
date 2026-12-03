@@ -260,7 +260,7 @@ class HermesPluginImprovementSpecs(unittest.TestCase):
             ctx = _FakeCtx(settings={"binary": str(fake_bin), "auto_cards": False}, cwd=str(root))
             watcher = WAKE_MOD.InboxWakeWatcher(
                 ctx, poll_seconds=60.0,
-                profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: "v1-" + "1" * 64),
+                profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: "v2-" + "1" * 64),
             )
             self.addCleanup(watcher.stop)
             pool = EVERETT_MOD.McpPool(lambda: str(fake_bin), max_clients=4)

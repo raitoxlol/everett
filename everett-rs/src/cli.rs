@@ -1056,8 +1056,8 @@ pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
 pub fn cmd_status(message_id: &str, json: bool) -> i32 {
     let identity = crate::host::caller_identity();
     let sender = crate::inbox::Recipient::caller(&identity);
-    match crate::inbox::sent_status(sender, message_id).and_then(|status| {
-        crate::inbox::reveal_status_reply(sender, &status)?;
+    match crate::inbox::sent_status(sender, message_id).and_then(|(status, reply)| {
+        crate::inbox::reveal_status_reply(sender, reply.as_ref())?;
         Ok(status)
     }) {
         Ok(status) => {
@@ -1088,6 +1088,7 @@ pub fn cmd_inbox(
     snapshot: Option<&std::path::Path>,
     rebind: Option<&str>,
     recipient_installation: bool,
+    rotate_installation: bool,
 ) -> i32 {
     let identity = crate::host::caller_identity();
     let caller = identity.get("session_id").and_then(Value::as_str).unwrap_or("");
@@ -1110,12 +1111,26 @@ pub fn cmd_inbox(
         String::new()
     };
     let recipient = crate::inbox::Recipient::new(sid, &harness);
-    if let Some(message_id) = rebind {
+    if rebind.is_some() || rotate_installation {
         use std::io::IsTerminal;
         if !caller.is_empty() || !std::io::stdin().is_terminal() {
-            eprintln!("everett: inbox rebind requires a direct local terminal.");
+            eprintln!("everett: inbox ownership changes require a direct local terminal.");
             return 2;
         }
+        if rotate_installation {
+            return match crate::inbox::rotate_hermes_installation(sid) {
+                Ok(()) => {
+                    println!("ROTATED  Hermes installation for {sid}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("everett: {error}");
+                    error.code
+                }
+            };
+        }
+    }
+    if let Some(message_id) = rebind {
         return match crate::inbox::rebind(recipient, message_id) {
             Ok(()) => {
                 if args.json {
@@ -1152,27 +1167,23 @@ pub fn cmd_inbox(
             }
         };
     }
-    let mut items = match crate::inbox::pending_matching(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
-        Ok(items) => items,
+    let selection = match crate::inbox::select_pending(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
+        Ok(selection) => selection,
         Err(error) => {
             eprintln!("everett: {error}");
             return error.code;
         }
     };
-    let viewed_ids: Vec<&str> = items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
-    let read = crate::inbox::reveal_pending(recipient, &viewed_ids, args.peek);
-    let claimed = match read {
-        Ok(claimed) => claimed,
-        Err(error) => {
-            eprintln!("everett: {error}");
-            return error.code;
-        }
-    };
-    if let Some(claimed) = claimed {
-        items.retain(|item| item["id"].as_str().is_some_and(|id| claimed.contains(id)));
+    let items = &selection.items;
+    let viewed_ids: Vec<_> = items.iter().filter_map(|row| row["id"].as_str()).collect();
+    if let Err(error) = selection.reveal(&viewed_ids, args.peek) {
+        eprintln!("everett: {error}");
+        return error.code;
+    }
+    if !args.peek {
         if let Some(hops) = items.iter().filter(|m| m.contains_key("peer_client") || m.contains_key("peer_reply_id") || m.contains_key("relay_device"))
             .filter_map(|m| m.get("hops").and_then(Value::as_i64)).max() {
-            crate::inbox::record_hops_for(recipient, hops);
+            crate::inbox::record_hops_for(selection.recipient(), hops);
         }
     }
     if args.json {
@@ -1186,7 +1197,7 @@ pub fn cmd_inbox(
         println!("inbox {}: empty", sid);
         return 0;
     }
-    for m in &items {
+    for m in items {
         let kind = match m.get("kind").and_then(|v| v.as_str()) {
             Some("reply") => format!("reply to {}", m.get("reply_to").and_then(|v| v.as_str()).unwrap_or("")),
             Some("event") => "event".to_string(),

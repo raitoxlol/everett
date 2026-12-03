@@ -859,7 +859,7 @@ pub fn sender_info_as(caller: Option<&str>, caller_harness: Option<&str>) -> Map
     } else {
         caller.harness
     };
-    let card = if sid != inbox::HUMAN {
+    let card = if sid != inbox::HUMAN && !harness.is_empty() && harness != "hermes" {
         cards::read_card(sid).map(|(body, _)| body).unwrap_or_default()
     } else {
         String::new()
@@ -1082,12 +1082,14 @@ pub fn reply_as(
     let caller_id = caller.map(str::trim).unwrap_or("");
     let message_id = message_id.trim();
     let who = sender_info_as(caller, caller_harness);
+    let sender = Recipient::sender(&who);
+    let installation = sender.installation(true)?;
+    let sender = sender.pinned(installation.as_ref());
     let original = if caller_id.is_empty() {
         inbox::find(message_id).filter(|item| item.get("to").and_then(Value::as_str)
             .is_some_and(|id| Recipient::new(id, "").matches(item)))
     } else {
-        let recipient = inbox::Recipient::new(caller_id, who["from_harness"].as_str().unwrap_or(""));
-        inbox::find_for(recipient, message_id)
+        inbox::find_for(sender, message_id)
     };
     let Some(original) = original else {
         return Err(EverettError::new(
@@ -1102,16 +1104,23 @@ pub fn reply_as(
             },
         ));
     };
-    let env_hops = caller_hops_for_recipient(Recipient::sender(&who))?;
+    if original.get("to_harness").and_then(Value::as_str) == Some("hermes") {
+        let installation = original["to_hermes_profile"].as_str()
+            .and_then(crate::adapters::hermes::Installation::parse);
+        Recipient::new(original["to"].as_str().unwrap_or(""), "hermes")
+            .reply_destination(installation.as_ref())?.verify_current(true)?;
+    }
+    sender.verify_current(true)?;
+    let env_hops = caller_hops_for_recipient(sender)?;
     if original.contains_key("relay_device") {
         let hops = inbox::remote_reply_hops(&original, env_hops)?;
-        return crate::relay::retain_reply(&original, text, &who, hops);
+        return crate::relay::retain_reply(&original, text, &who, sender, hops);
     }
     if original.contains_key("peer_client") {
         let hops = inbox::remote_reply_hops(&original, env_hops)?;
-        return crate::peer::retain_reply(&original, text, &who, hops);
+        return crate::peer::retain_reply(&original, text, &who, sender, hops);
     }
-    post_local_reply(&original, text, caller_id, &who, env_hops)
+    post_local_reply(&original, text, caller_id, &who, sender, env_hops)
 }
 
 // The gateway passes the exact local message its binding authorized. Re-reading
@@ -1123,7 +1132,10 @@ pub(crate) fn reply_to_authorized_local_message(
     caller_harness: &str,
 ) -> Result<Map<String, Value>> {
     let who = sender_info_as(Some(caller_id), Some(caller_harness));
-    post_local_reply(original, text, caller_id, &who, caller_hops_for_recipient(Recipient::sender(&who))?)
+    let sender = Recipient::sender(&who);
+    let installation = sender.installation(true)?;
+    let sender = sender.pinned(installation.as_ref());
+    post_local_reply(original, text, caller_id, &who, sender, caller_hops_for_recipient(sender)?)
 }
 
 fn post_local_reply(
@@ -1131,9 +1143,10 @@ fn post_local_reply(
     text: &str,
     caller_id: &str,
     who: &Map<String, Value>,
+    sender: Recipient<'_>,
     env_hops: i64,
 ) -> Result<Map<String, Value>> {
-    let context = inbox::relay_context_for(Recipient::sender(who))?;
+    let context = inbox::relay_context_for(sender)?;
     let (mut hops, depth) = inbox::local_reply_hops(original, env_hops)?;
     if context.as_ref().is_some_and(inbox::external) {
         // Remote-derived answers get no free hop: untrusted lineage keeps spending the budget.
@@ -1150,7 +1163,7 @@ fn post_local_reply(
         .and_then(crate::adapters::hermes::Installation::parse);
     let recipient = inbox::Recipient::new(to, original.get("from_harness").and_then(Value::as_str).unwrap_or(""))
         .reply_destination(installation.as_ref())?;
-    if let Some(installation) = Recipient::sender(who).installation(true)? {
+    if let Some(installation) = sender.installation(true)? {
         provenance.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
     }
     let message = inbox::post_to(
@@ -1166,8 +1179,7 @@ fn post_local_reply(
     )?;
     if !caller_id.is_empty() {
         if let Some(id) = original.get("id").and_then(Value::as_str) {
-            let recipient = inbox::Recipient::new(caller_id, who["from_harness"].as_str().unwrap_or(""));
-            let _ = inbox::claim_pending(recipient, &[id]);
+            let _ = inbox::claim_pending(sender, &[id]);
         }
     }
     let mut out = Map::new();

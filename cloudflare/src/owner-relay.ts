@@ -31,6 +31,7 @@ type RpcResult<T> = { ok: true; value: T } | { ok: false; error: string; status:
 const empty = z.strictObject({});
 // Matches the local inbox ID grammar used by peer::target for both address components.
 const addressPart = identifier.max(128).refine(value => value !== '.' && value !== '..');
+const recipientGeneration = z.string().regex(/^v2-[0-9a-f]{64}$/);
 const deviceIdArgs = z.strictObject({ deviceId: identifier });
 const stateRank: Record<MessageState, number> = { queued: 0, expired: 0, delivered: 1, claimed: 2, replied: 3 };
 const watcherSchema = principalSchema.pick({ agentId: true, expiresAt: true }).extend({
@@ -56,6 +57,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       CREATE TABLE IF NOT EXISTS devices (agent_id TEXT PRIMARY KEY, bundle TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS session_cards (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, session TEXT NOT NULL, harness TEXT NOT NULL, card TEXT NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(agent_id,session));
       CREATE TABLE IF NOT EXISTS inbox_addresses (address TEXT PRIMARY KEY, agent_id TEXT NOT NULL, harness TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS inbox_generations (address TEXT PRIMARY KEY, generation TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS inbox_grants (grant_id TEXT PRIMARY KEY, address TEXT NOT NULL, recipient_agent_id TEXT NOT NULL, harness TEXT NOT NULL, session TEXT NOT NULL, sender_owner TEXT NOT NULL, sender_agent_id TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
       CREATE INDEX IF NOT EXISTS inbox_grant_lookup ON inbox_grants(address, sender_owner, sender_agent_id, status);
       CREATE TABLE IF NOT EXISTS threads (thread_id TEXT PRIMARY KEY, creator_device TEXT NOT NULL, create_key TEXT NOT NULL, create_digest TEXT NOT NULL, members TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(creator_device,create_key));
@@ -332,6 +334,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
 
   async resolveCrossOwnerInbox(senderOwnerInput: string, senderDeviceIdInput: string, addressInput: string): Promise<RpcResult<{
     address: string; owner: string; device: Device; harness: string; session: string; grantId: string;
+    recipientGeneration?: string;
   }>> {
     try {
       const senderOwner = z.string().min(1).max(4096).parse(senderOwnerInput);
@@ -346,7 +349,9 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       if (!grant) throw new RelayError('inbox_not_allowed', 403);
       const { inbox } = this.#activeGrant(grant.grant_id, senderOwner, senderDeviceId, grant.recipient_agent_id);
       const device = this.#activeDevice(inbox.agent_id);
-      return { ok: true, value: { address, owner, device, harness: inbox.harness, session: inbox.session, grantId: grant.grant_id } };
+      return { ok: true, value: {
+        address, owner, device, ...this.#inboxRoute(inbox), grantId: grant.grant_id,
+      } };
     } catch (error) {
       if (error instanceof RelayError) return { ok: false, error: error.code === 'device_unavailable' ? 'inbox_not_allowed' : error.code, status: error.status };
       if (error instanceof ZodError) return { ok: false, error: 'invalid_request', status: 400 };
@@ -512,6 +517,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       harness: addressPart,
       session: addressPart,
       remove: z.boolean().optional(),
+      recipientGeneration: recipientGeneration.optional(),
     }).parse(args);
     const targetDevice = a.deviceId ?? p.agentId;
     if (targetDevice !== p.agentId && !auth.admin) throw new RelayError('admin_required');
@@ -528,12 +534,18 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
         if (existing) {
           this.ctx.storage.sql.exec("UPDATE inbox_addresses SET status='removed', updated_at=? WHERE address=?", now, a.address);
           this.ctx.storage.sql.exec("UPDATE inbox_grants SET status='revoked', revoked_at=? WHERE address=? AND status='active'", now, a.address);
+          this.ctx.storage.sql.exec("DELETE FROM inbox_generations WHERE address=?", a.address);
         }
         this.#touchSeen(p.agentId);
       });
       return { address: a.address, owner, deviceId: targetDevice, harness: a.harness, session: a.session, status: 'removed' as const };
     }
     this.#activeDevice(targetDevice);
+    if (a.harness === 'hermes') {
+      if (targetDevice !== p.agentId || !a.recipientGeneration) throw new RelayError('inbox_generation_required');
+    } else if (a.recipientGeneration) {
+      throw new RelayError('invalid_request');
+    }
     const existing = this.#row<InboxAddress>('SELECT * FROM inbox_addresses WHERE address=?', a.address);
     if (existing?.status === 'active' && (existing.agent_id !== targetDevice || existing.harness !== a.harness || existing.session !== a.session)) {
       throw new RelayError('inbox_binding_immutable', 409);
@@ -549,9 +561,23 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
         "INSERT INTO inbox_addresses(address,agent_id,harness,session,status,created_at,updated_at) VALUES(?,?,?,?,'active',?,?) ON CONFLICT(address) DO UPDATE SET agent_id=excluded.agent_id,harness=excluded.harness,session=excluded.session,status='active',updated_at=excluded.updated_at",
         a.address, targetDevice, a.harness, a.session, now, now,
       );
+      if (a.recipientGeneration) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO inbox_generations(address,generation) VALUES(?,?) ON CONFLICT(address) DO UPDATE SET generation=excluded.generation",
+          a.address, a.recipientGeneration,
+        );
+      }
       this.#touchSeen(p.agentId);
     });
     return { address: a.address, owner, deviceId: targetDevice, harness: a.harness, session: a.session, status: 'active' as const };
+  }
+
+  #inboxRoute(inbox: InboxAddress) {
+    const route = { harness: inbox.harness, session: inbox.session };
+    if (inbox.harness !== 'hermes') return route;
+    const stored = this.#row<{ generation: string }>('SELECT generation FROM inbox_generations WHERE address=?', inbox.address);
+    if (!stored) throw new RelayError('inbox_generation_required', 409);
+    return { ...route, recipientGeneration: recipientGeneration.parse(stored.generation) };
   }
 
   async #resolveInbox(p: Principal, args: unknown) {
@@ -566,7 +592,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       if (!inbox || inbox.status !== 'active') throw new RelayError('inbox_not_allowed', 403);
       const device = this.#activeDevice(inbox.agent_id);
       this.#touchSeen(p.agentId);
-      return { address, owner, device, harness: inbox.harness, session: inbox.session, grantId: null };
+      return { address, owner, device, ...this.#inboxRoute(inbox), grantId: null };
     }
     const resolved = await this.#ownerStub(targetOwner).resolveCrossOwnerInbox(owner, p.agentId, address);
     if (!resolved.ok) throw new RelayError(resolved.error, resolved.status);

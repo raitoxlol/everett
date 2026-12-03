@@ -119,6 +119,8 @@ fn native_hermes_inbox_queues_without_consulting_local_webhook_policy() {
     std::fs::create_dir_all(&hermes).unwrap();
     let db = rusqlite::Connection::open(hermes.join("state.db")).unwrap();
     db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('hermes-source');").unwrap();
+    db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+    db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
     let now = everett::session::now();
     fx.write(
         ".everett/external/local-agent.json",

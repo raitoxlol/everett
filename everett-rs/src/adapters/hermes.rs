@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::error::EverettError;
@@ -290,8 +290,11 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
     out
 }
 
-// The token names the database installation. Hashing keeps machine-local file
-// identifiers and paths out of messages and preference files.
+/// Expected by the plugin's session-bound MCP child.
+pub(crate) const INSTALLATION_ENV: &str = "EVERETT_HERMES_INSTALLATION";
+
+// Hermes owns the database stamp. Everett derives an opaque delivery binding
+// and can revoke it locally without modifying Hermes's state database.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "String")]
 pub(crate) struct Installation(String);
@@ -306,7 +309,7 @@ impl TryFrom<String> for Installation {
 
 impl Installation {
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let digest = value.strip_prefix("v1-")?;
+        let digest = value.strip_prefix("v2-")?;
         (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
             .then(|| Self(value.to_owned()))
     }
@@ -315,55 +318,120 @@ impl Installation {
         &self.0
     }
 
-    fn for_database(path: &Path) -> io::Result<Self> {
-        let file = crate::storage::open_regular_read(path)?;
-        let metadata = file.metadata()?;
-        let birth = metadata.created()?.duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?;
-        #[cfg(unix)]
-        let (volume, file_id) = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
-        };
-        #[cfg(windows)]
-        let (volume, file_id) = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-            };
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            (u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
-        };
-        if file_id == 0 {
-            return Err(io::Error::other("database filesystem has no stable file identity"));
-        }
+    pub(crate) fn route_token(&self, session: &str) -> String {
         let mut hash = Sha256::new();
-        hash.update(b"everett-hermes-installation-v1");
-        hash.update(volume.to_be_bytes());
-        hash.update(file_id.to_be_bytes());
-        hash.update(birth.as_secs().to_be_bytes());
-        hash.update(birth.subsec_nanos().to_be_bytes());
-        Ok(Self(format!("v1-{:x}", hash.finalize())))
+        hash.update(b"everett-hermes-relay-route-v2");
+        hash.update(self.as_str().as_bytes());
+        hash.update(session.as_bytes());
+        format!("v2-{:x}", hash.finalize())
     }
+
+    fn from_generation(generation: &DatabaseGeneration) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"everett-hermes-installation-v2");
+        hash.update(generation.hermes.as_bytes());
+        if let Some(epoch) = &generation.everett_epoch {
+            hash.update(epoch.as_bytes());
+        }
+        Self(format!("v2-{:x}", hash.finalize()))
+    }
+
+    pub(crate) fn read_database(db: &Connection) -> rusqlite::Result<Option<Self>> {
+        Ok(generation(db)?.as_ref().map(Self::from_generation))
+    }
+}
+
+pub(crate) fn deserialize_stored_installation<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Installation>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::{de::Error, Deserialize};
+    let Some(token) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
+    if token.starts_with("v1-") {
+        return Ok(None);
+    }
+    Installation::parse(&token).map(Some).ok_or_else(|| D::Error::custom("invalid Hermes installation"))
+}
+
+fn valid_generation(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DatabaseGeneration {
+    hermes: String,
+    everett_epoch: Option<String>,
+}
+
+fn generation(db: &Connection) -> rusqlite::Result<Option<DatabaseGeneration>> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta')",
+        [], |row| row.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    let read_meta = |key| db.query_row("SELECT value FROM state_meta WHERE key=?1",
+        [key], |row| row.get::<_, String>(0)).optional();
+    let Some(hermes) = read_meta("db_file_generation")?.filter(|value| valid_generation(value)) else {
+        return Ok(None);
+    };
+    let everett_epoch = read_meta("everett_delivery_epoch")?;
+    if everett_epoch.as_ref().is_some_and(|value| !valid_generation(value)) {
+        return Ok(None);
+    }
+    Ok(Some(DatabaseGeneration { hermes, everett_epoch }))
+}
+
+// A stale WAL can otherwise overlay the old generation on a replacement file.
+// Hermes checkpoints a generation witness into SQLite's application ID.
+fn check_wal_generation(database: &Path, generation: &str) -> crate::error::Result<()> {
+    let wal = database.with_extension("db-wal");
+    match fs::symlink_metadata(&wal) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(ownership_unavailable(&wal, error)),
+    }
+    let mut header = [0; 72];
+    crate::storage::open_regular_read(database).and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|error| ownership_unavailable(database, error))?;
+    if u32::from_be_bytes(header[68..72].try_into().unwrap()) != application_id(generation) {
+        return Err(ownership_unavailable(database, "database and WAL generation differ or Hermes has not checkpointed its generation"));
+    }
+    Ok(())
+}
+
+pub(crate) fn application_id(generation: &str) -> u32 {
+    (u32::from_str_radix(&generation[..8], 16).unwrap_or_default() & 0x7fff_ffff).max(1)
 }
 
 pub(crate) struct InboxProfile {
     database: PathBuf,
-    name: String,
-    pub(crate) installation: Installation,
+    generation: Option<DatabaseGeneration>,
 }
 
 impl InboxProfile {
     pub(crate) fn permits_pickup(&self) -> bool {
         let configured = profile_home(&home());
         let Ok(resolved) = configured.canonicalize() else { return false; };
-        if named_profile_root(&configured).is_some() || named_profile_root(&resolved).is_some() {
+        if calling_profile().is_some() || named_profile_root(&configured).is_some() || named_profile_root(&resolved).is_some() {
             return resolved.join("state.db").canonicalize().is_ok_and(|db| db == self.database);
         }
-        calling_profile().is_none_or(|name| name == self.name)
+        true
+    }
+
+    pub(crate) fn installation(&self) -> crate::error::Result<Installation> {
+        self.existing_installation().ok_or_else(|| ownership_unavailable(
+            &self.database, "Hermes has not stamped this database generation",
+        ))
+    }
+
+    pub(crate) fn existing_installation(&self) -> Option<Installation> {
+        self.generation.as_ref().map(Installation::from_generation)
+    }
+
+    pub(crate) fn database(&self) -> &Path {
+        &self.database
     }
 }
 
@@ -388,7 +456,7 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
         Err(error) => return Err(ownership_unavailable(&configured, error)),
     };
     let root = named_profile_root(&configured).or_else(|| named_profile_root(&resolved)).unwrap_or(&resolved);
-    let mut paths = vec![("default".to_owned(), root.join("state.db"))];
+    let mut paths = vec![root.join("state.db")];
     let profiles = root.join("profiles");
     match fs::read_dir(&profiles) {
         Ok(entries) => {
@@ -396,7 +464,7 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
                 let entry = entry.map_err(|error| ownership_unavailable(&profiles, error))?;
                 let kind = entry.file_type().map_err(|error| ownership_unavailable(&entry.path(), error))?;
                 if kind.is_dir() || kind.is_symlink() {
-                    paths.push((entry.file_name().to_string_lossy().into_owned(), entry.path().join("state.db")));
+                    paths.push(entry.path().join("state.db"));
                 }
             }
         }
@@ -405,31 +473,38 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
     }
 
     let mut owner = None;
-    for (name, path) in paths {
+    for path in paths {
         let database = match path.canonicalize() {
             Ok(database) => database,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(ownership_unavailable(&path, error)),
         };
-        let installation = Installation::for_database(&database);
-        let count = connect(&database).and_then(|con| {
-            con.busy_timeout(std::time::Duration::ZERO)?;
-            con.query_row(
+        let inspect = || -> rusqlite::Result<(usize, Option<DatabaseGeneration>)> {
+            let mut db = connect(&database)?;
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            let tx = db.transaction()?;
+            let count = tx.query_row(
                 "SELECT SUM(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
                  FROM sessions WHERE id COLLATE NOCASE = ?1",
                 [id], |row| row.get::<_, Option<usize>>(0),
-            )
-        }).map_err(|error| ownership_unavailable(&database, error))?.unwrap_or(0);
+            )?.unwrap_or(0);
+            let stamp = if count == 1 { generation(&tx)? } else { None };
+            Ok((count, stamp))
+        };
+        crate::storage::open_regular_read(&database)
+            .map_err(|error| ownership_unavailable(&database, error))?;
+        let inspect = || inspect().map_err(|error| ownership_unavailable(&database, error));
+        let (count, stamp) = inspect()?;
         match count {
             0 => {}
             1 if owner.is_none() => {
-                let installation = installation.map_err(|error| ownership_unavailable(&database, error))?;
-                if Installation::for_database(&database)
-                    .map_err(|error| ownership_unavailable(&database, error))? != installation
-                {
+                if path.canonicalize().as_ref().ok() != Some(&database) || inspect()? != (count, stamp.clone()) {
                     return Err(ownership_unavailable(&database, "database changed during verification"));
                 }
-                owner = Some(InboxProfile { database, name, installation });
+                if let Some(stamp) = &stamp {
+                    check_wal_generation(&database, &stamp.hermes)?;
+                }
+                owner = Some(InboxProfile { database, generation: stamp });
             }
             _ => return Err(crate::inbox::owner_conflict(id)),
         }

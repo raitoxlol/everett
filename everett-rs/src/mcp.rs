@@ -1326,15 +1326,16 @@ pub(crate) fn tool_inbox(
     } else {
         caller
     };
-    let items = crate::inbox::pending_matching(
+    let selection = crate::inbox::select_pending(
         recipient,
         args.contains_key("message_id").then_some(message_id.as_str()),
         args.contains_key("reply_to").then_some(reply_to.as_str()),
     )?;
+    let items = &selection.items;
     let overhead = inbox_batch_overhead(&sid);
     let mut size = overhead;
     let mut messages = Vec::new();
-    for m in &items {
+    for m in items {
         let mut msg = Map::new();
         for k in [
             "id",
@@ -1412,8 +1413,8 @@ pub(crate) fn tool_inbox(
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str))
         .collect();
-    if let Some(claimed) = crate::inbox::reveal_pending(recipient, &ids, peek)? {
-        messages.retain(|message| message["id"].as_str().is_some_and(|id| claimed.contains(id)));
+    let claimed = selection.reveal(&ids, peek)?;
+    if !peek {
         if let Some(hops) = items
             .iter()
             .filter(|m| {
@@ -1424,7 +1425,7 @@ pub(crate) fn tool_inbox(
             .filter_map(|m| m.get("hops").and_then(Value::as_i64))
             .max()
         {
-            crate::inbox::record_hops_for(recipient, hops);
+            crate::inbox::record_hops_for(selection.recipient(), hops);
         }
     }
     Ok(inbox_result(&sid, &messages))
@@ -1480,7 +1481,7 @@ fn tool_status(
     }
     let id = str_arg(args, "message_id", true)?;
     let recipient = crate::inbox::Recipient::caller(identity);
-    let status = crate::inbox::sent_status(recipient, &id)?;
+    let (status, reply) = crate::inbox::sent_status(recipient, &id)?;
     let mut out = status.as_object().expect("sent_status returns an object").clone();
     if serde_json::to_vec(&tool_result(out.clone(), false))
         .map_or(true, |bytes| bytes.len() > MAX_TOOL_RESULT)
@@ -1493,7 +1494,7 @@ fn tool_status(
         out.insert("recovery_command".into(), json!(crate::proc::shlex_join(&argv)));
         out.insert("note".into(), json!("The reply exceeds the MCP response limit. Run the recovery command in the same Everett profile to read it."));
     } else {
-        crate::inbox::reveal_status_reply(recipient, &status)?;
+        crate::inbox::reveal_status_reply(recipient, reply.as_ref())?;
     }
     Ok(out)
 }
@@ -2082,6 +2083,11 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
         }
     }
     let identity = call_identity(params, launch);
+    if std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV).is_some() {
+        if let Err(error) = crate::inbox::Recipient::caller(&identity).verify_current(true) {
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true));
+        }
+    }
     let started = now();
     let mut log_fields = Map::new();
     log_fields.insert("tool".into(), json!(name));
@@ -2256,11 +2262,12 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
                 capabilities["experimental"] = json!({
                     (EXACT_DESTINATION_IDS): {"enforced": true},
                     (EXACT_INBOX_PICKUP): {"enforced": true},
-                    (RECIPIENT_BOUND_INBOX): {"enforced": true},
+                    (RECIPIENT_BOUND_INBOX): {"enforced": true, "installationGeneration": 2},
                 });
             }
             if hermes_queue_only_inbox(launch) {
                 capabilities["experimental"][HERMES_QUEUE_ONLY_INBOX] = json!({"enforced": true});
+                capabilities["experimental"][RECIPIENT_BOUND_INBOX] = json!({"enforced": true, "installationGeneration": 2});
             }
             if crate::gateway::scoped_worker_enabled() {
                 capabilities["experimental"][crate::gateway::WORKER_CAPABILITY] =

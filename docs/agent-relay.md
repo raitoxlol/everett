@@ -26,6 +26,13 @@ Manual SSH pairing remains separate.
 
 ## Cross-account addressed inboxes
 
+Register Hermes addresses on the recipient device with the intended `HERMES_HOME`.
+The address publishes an opaque generation scoped to the session. New Cloudflare
+relay requests to Hermes use a registered address so the sender can bind the
+generation before enqueueing. After a generation change, register the address
+again. Requests already encrypted for the previous generation remain queued until
+expiry and need a fresh send.
+
 Cross-account delivery is available through a private `LOCAL@SCOPE` inbox and an explicit
 grant from the receiving inbox device or an account admin. Each account enrolls and uses its
 own Cloudflare device credentials. The recipient registers an address against one device and

@@ -249,6 +249,7 @@ fn cached_message_counts_preserve_replies_after_request_expiry() {
         reply_to: String::new(),
         hops: 1,
         external_untrusted: false,
+        recipient_generation: None,
     };
     for (index, (state, posted, age)) in [
         ("queued", false, 0),

@@ -283,6 +283,8 @@ fn make_db(path: &Path, rows: &[SessionRow<'_>], messages: &[MessageRow<'_>]) {
            content TEXT, timestamp REAL NOT NULL);",
     )
     .unwrap();
+    con.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+    con.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
     for r in rows {
         con.execute("INSERT INTO sessions (id, source, started_at, cwd, title, profile_name, parent_session_id, hidden, last_activity_at)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", rusqlite::params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8]).unwrap();
@@ -1353,6 +1355,97 @@ fn hermes_profile_rename_keeps_binding_and_replacement_loses_it() {
     let replacement = hermes_installation(&f, "hermes-original", "same");
     assert_eq!(picked_up(&f, &replacement, "same"), json!([]));
     assert_eq!(picked_up(&f, &moved, "same")[0]["text"], "sealed");
+}
+
+#[test]
+fn hermes_in_place_overwrite_does_not_inherit_inbox() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let b = hermes_installation(&f, "hermes-b", "same");
+    let queued = f.run_stdin(&["send", "only for A", "--to", "same", "--mode", "inbox"], "",
+        &[("HERMES_HOME", a.to_str().unwrap())]);
+    assert!(queued.status.success(), "{queued:?}");
+    std::fs::copy(b.join("state.db"), a.join("state.db")).unwrap();
+    assert_eq!(picked_up(&f, &a, "same"), json!([]));
+}
+
+#[test]
+fn hermes_send_omits_card_with_no_installation_owner() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    f.write(".everett/cards/same.md", "private card from another installation");
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let sent = installation_cli(&f, &a, "same", &["send", "new work", "--to", "target", "--mode", "inbox"]);
+    assert!(sent.status.success(), "{sent:?}");
+    let row: Value = serde_json::from_str(&std::fs::read_to_string(
+        f.home().join(".everett/inbox/target.jsonl")).unwrap()).unwrap();
+    assert_eq!(row["from_card"], "");
+}
+
+#[test]
+fn rebind_refuses_unreadable_acknowledgements() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let row = f.write(".everett/inbox/same.jsonl", &common::jsonl(&[json!({
+        "id":"mlegacy","to":"same","from":"human","text":"legacy content","ts":now(),"kind":"message"
+    })]));
+    std::fs::write(row.with_extension("done"), b"mlegacy\n\xff").unwrap();
+    let mut command = common::fixture_command(&f.home());
+    command.args(["inbox", "--session", "same", "--rebind", "mlegacy"]).env("HERMES_HOME", &a);
+    let mut tty = expectrl::Session::spawn(command).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect("cannot read inbox acknowledgements").unwrap();
+    tty.expect(expectrl::Eof).unwrap();
+    assert!(!std::fs::read_to_string(row).unwrap().contains("to_harness"));
+}
+
+#[test]
+fn direct_terminal_can_initialize_older_hermes_state() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let database = a.join("state.db");
+    rusqlite::Connection::open(&database).unwrap().execute(
+        "DELETE FROM state_meta WHERE key='db_file_generation'", [],
+    ).unwrap();
+    let blocked = installation_cli(&f, &a, "same", &["inbox", "--recipient-installation"]);
+    assert_eq!(blocked.status.code(), Some(4), "{blocked:?}");
+    let mut command = common::fixture_command(&f.home());
+    command.args(["inbox", "--session", "same", "--rotate-installation"]).env("HERMES_HOME", &a);
+    let mut tty = expectrl::Session::spawn(command).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect("ROTATED  Hermes installation for same").unwrap();
+    tty.expect(expectrl::Eof).unwrap();
+    let ready = installation_cli(&f, &a, "same", &["inbox", "--recipient-installation"]);
+    assert!(ready.status.success(), "{ready:?}");
+}
+
+#[test]
+fn hermes_rotation_splits_a_restored_database_from_its_source() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let backup = f.home().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::copy(a.join("state.db"), backup.join("state.db")).unwrap();
+    let send = |body| f.run_stdin(&["send", body, "--to", "same", "--mode", "inbox"], "",
+        &[("HERMES_HOME", a.to_str().unwrap())]);
+    assert!(send("before rotation").status.success());
+    let command = || {
+        let mut command = common::fixture_command(&f.home());
+        command.args(["inbox", "--session", "same", "--rotate-installation"]).env("HERMES_HOME", &a);
+        command
+    };
+    assert!(!command().output().unwrap().status.success());
+    let mut tty = expectrl::Session::spawn(command()).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect("ROTATED  Hermes installation for same").unwrap();
+    tty.expect(expectrl::Eof).unwrap();
+    assert_eq!(picked_up(&f, &backup, "same")[0]["text"], "before rotation");
+    assert_eq!(picked_up(&f, &a, "same"), json!([]));
+    assert!(send("after rotation").status.success());
+    let items = picked_up(&f, &a, "same");
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["text"], "after rotation");
+    assert_eq!(picked_up(&f, &backup, "same").as_array().unwrap().len(), 1);
 }
 
 #[test]

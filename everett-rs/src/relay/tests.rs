@@ -148,6 +148,7 @@ fn payload(hops: i64) -> Payload {
         reply_to: String::new(),
         hops,
         external_untrusted: false,
+        recipient_generation: None,
     }
 }
 
@@ -964,6 +965,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: false,
+                recipient_generation: None,
             },
             milliseconds(),
             TTL,
@@ -1112,6 +1114,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
         reply_to: blocked.message_id.clone(),
         hops: 2,
         external_untrusted: false,
+        recipient_generation: None,
     };
     let (path, outgoing) = prepare(
         "peer",
@@ -1191,6 +1194,7 @@ fn relay_import_refuses_a_shared_local_inbox_before_publication() {
         reply_to: String::new(),
         hops: 1,
         external_untrusted: false,
+        recipient_generation: None,
     }, milliseconds(), TTL, None, None).unwrap();
 
     for publish in [false, true] {
@@ -1246,6 +1250,7 @@ fn relay_import_refuses_a_shared_local_inbox_before_publication() {
         reply_to: String::new(),
         hops: 1,
         external_untrusted: false,
+        recipient_generation: None,
     }, milliseconds(), TTL, None, None).unwrap();
     for publish in [false, true] {
         let error = import_inner(&recipient, &envelope, &Attestation::default(), milliseconds(), publish)
@@ -1290,6 +1295,7 @@ fn legacy_correlated_reply_stays_dormant_unless_already_published() {
         reply_to: parent.message_id.clone(),
         hops: 2,
         external_untrusted: false,
+        recipient_generation: None,
     }, milliseconds(), TTL, None, Some(parent)).unwrap();
 
     let duplicate = home.path().join(".codex/archived_sessions/rollout-sender.jsonl");
@@ -1395,6 +1401,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: false,
+                recipient_generation: None,
             },
             now,
             TTL,
@@ -3167,6 +3174,7 @@ fn imported_external_inbox_posts_one_webhook_without_the_message_text() {
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: false,
+                recipient_generation: None,
             },
             now,
             TTL,
@@ -3197,6 +3205,7 @@ fn imported_external_inbox_posts_one_webhook_without_the_message_text() {
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: true,
+                recipient_generation: None,
             },
             now,
             TTL,
@@ -3412,6 +3421,7 @@ fn cross_org_envelope(sender: &Keys, recipient: &Keys, session: &str, grant_id: 
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: true,
+                recipient_generation: None,
             },
             milliseconds(),
             TTL,
@@ -3844,6 +3854,7 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
         reply_to: envelope.message_id.clone(),
         hops: 2,
         external_untrusted: true,
+        recipient_generation: None,
     };
     let (reply_path, _) = prepare_for(
         address,
@@ -3893,7 +3904,7 @@ fn missing_attested_hermes_installation_is_retryable_before_delivery() {
     *harness = "hermes".into();
     let envelope = alice.seal(&bob.device, "missing-profile", &request, milliseconds(), TTL, Some(grant_id), None).unwrap();
     let attestation = Attestation {
-        sender_device: Some(alice.device),
+        sender_device: Some(alice.device.clone()),
         inbox: Some(InboxBinding { address: address.into(), harness: "hermes".into(), session: "recipient".into() }),
     };
     for publish in [false, true] {
@@ -3916,7 +3927,24 @@ fn missing_attested_hermes_installation_is_retryable_before_delivery() {
     assert!(path.exists());
 
     let mut installation = None;
-    import_with_installation(&bob, &envelope, &attestation, milliseconds(), false, &mut installation).unwrap();
+    let error = import_with_installation(&bob, &envelope, &attestation, milliseconds(), false, &mut installation).unwrap_err();
+    assert_eq!(error.code, INBOX_UNAVAILABLE);
+    assert!(installation.is_none());
+    assert!(inbox::read("recipient").is_empty());
+    let recipient = inbox::Recipient::new("recipient", "hermes");
+    let original_generation = recipient.installation(false).unwrap().unwrap();
+    let Payload::Inbox { recipient_generation, .. } = &mut request else { unreachable!() };
+    *recipient_generation = Some(original_generation.route_token("recipient"));
+    let bound = alice.seal(&bob.device, "bound-profile", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let original = home.path().join("original");
+    fs::rename(&profile, &original).unwrap();
+    fixture_hermes_db(&profile, "recipient");
+    assert_eq!(import_with_installation(&bob, &bound, &attestation, milliseconds(), false, &mut installation).unwrap_err().code, INBOX_UNAVAILABLE);
+    assert!(installation.is_none());
+    assert!(inbox::read("recipient").is_empty());
+    fs::remove_dir_all(&profile).unwrap();
+    fs::rename(&original, &profile).unwrap();
+    import_with_installation(&bob, &bound, &attestation, milliseconds(), false, &mut installation).unwrap();
     assert!(installation.is_some());
     let original = home.path().join("original");
     fs::rename(&profile, &original).unwrap();
@@ -3924,12 +3952,12 @@ fn missing_attested_hermes_installation_is_retryable_before_delivery() {
         if replacement {
             fixture_hermes_db(&profile, "recipient");
         }
-        assert_eq!(import_with_installation(&bob, &envelope, &attestation, milliseconds(), true, &mut installation).unwrap_err().code, INBOX_UNAVAILABLE);
+        assert_eq!(import_with_installation(&bob, &bound, &attestation, milliseconds(), true, &mut installation).unwrap_err().code, INBOX_UNAVAILABLE);
         assert!(inbox::read("recipient").is_empty());
     }
     fs::remove_dir_all(&profile).unwrap();
     fs::rename(&original, &profile).unwrap();
-    import_with_installation(&bob, &envelope, &attestation, milliseconds(), true, &mut installation).unwrap();
+    import_with_installation(&bob, &bound, &attestation, milliseconds(), true, &mut installation).unwrap();
     assert_eq!(inbox::read("recipient").len(), 1);
 }
 
@@ -3937,6 +3965,8 @@ fn fixture_hermes_db(home: &Path, session: &str) {
     fs::create_dir_all(home).unwrap();
     let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
     db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+    db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+    db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
     db.execute("INSERT INTO sessions VALUES (?)", [session]).unwrap();
 }
 
@@ -3977,6 +4007,7 @@ fn hermes_relay_reply_keeps_request_installation_and_protects_idempotency() {
         reply_to: parent.message_id.clone(),
         hops: 2,
         external_untrusted: false,
+        recipient_generation: None,
     }, milliseconds(), TTL, None, Some(parent)).unwrap();
 
     import(&local, &reply, milliseconds()).unwrap();

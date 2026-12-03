@@ -95,14 +95,17 @@ class InboxWakeWatcher:
 
     def track(
         self, session_id: str, *, session_key: str | None = None, platform: str = "",
-        profile_home: Path | None = None,
+        profile_home: Path | None = None, installation: str | None = None,
     ) -> None:
         if not valid_session_id(session_id):
             return
         with self._lock:
             previous = self._sessions.get(session_id)
-        existing = previous if previous is not None and previous.profile_home == profile_home else None
-        installation = existing.installation if existing else None
+        if previous is not None and previous.profile_home != profile_home:
+            return
+        existing = previous
+        if existing is not None and existing.installation is not None:
+            installation = existing.installation
         if installation is None:
             installation = self._profile_trackers.installation(session_id, profile_home)
         key = session_key if session_key else (existing.session_key if existing else None)

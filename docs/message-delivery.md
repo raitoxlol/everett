@@ -202,13 +202,31 @@ New messages queued for a resolved session record the recipient's harness and
 exact session ID. Everett checks both when peeking, claiming, and replying.
 When binding a manual MCP launch with `EVERETT_SESSION_ID`, also provide
 `EVERETT_HARNESS_NAME` or launch with `everett mcp --harness HARNESS`. Local
-inbox names reserve ASCII case variants across platforms. Session messages with
-only a legacy recipient ID remain available once that ID has a unique owner.
-The human inbox keeps ID-only pickup. Event subscriptions retain their subscriber
-harness, so notifications go to the same session if another harness later uses
-its ID. If an older subscription has no verifiable owner, resubscribe from the
-intended session to reactivate it. Relay lineage and hop memory follow the
-receiving session and harness.
+inbox names reserve ASCII case variants across platforms. Legacy ID-only rows
+stay dormant in session inboxes even after Everett discovers a unique owner.
+The human inbox keeps ID-only pickup. For a pending local legacy row whose
+intended recipient you know, run
+`everett inbox --session SESSION_ID --rebind MESSAGE_ID` in a direct terminal
+using the intended profile. Everett requires independent discovery and readable
+acknowledgements. The command binds one pending row and prints a receipt. Ask the
+sender to resend if the row has expired, belongs to a different verified
+installation, or exists only as an unbound relay request.
+
+Hermes delivery and replies also require the database generation. A database
+move or a restore of the same database carries its generation. To treat a restored
+copy as a new installation, stop Hermes for that profile and run
+`everett inbox --session SESSION_ID --rotate-installation` from a direct terminal
+with the intended `HERMES_HOME`. Restart Hermes, register its relay addresses
+again, and ask senders to resend work queued for the old generation. Rotation
+writes an Everett-specific epoch into the selected database. Copies made before
+rotation retain their old generation. Rotate again if an older backup should
+start with a fresh inbox. The same direct-terminal command initializes a
+generation for older Hermes databases that have `state_meta` and no generation
+stamp. Stop Hermes for that profile before running it.
+
+Subscriptions, relay lineage, and hop memory follow the receiving session,
+harness, and Hermes generation where applicable. Resubscribe from the intended
+session to activate an older or rotated subscription.
 
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 

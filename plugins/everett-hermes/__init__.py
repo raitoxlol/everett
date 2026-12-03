@@ -127,13 +127,28 @@ def register(ctx: Any) -> None:
 
     inbox_tracker = ProfileInboxTrackers(verify_installation)
 
+    def pinned_recipient(session_id: str) -> tuple[Path, str] | None:
+        with session_meta_lock:
+            meta = session_meta.get(session_id, {})
+            installation = meta.get("installation")
+            home = meta.get("hermes_home")
+        return (Path(home), installation) if home and installation else None
+
+    def notice_tracker(session_id: str):
+        recipient = pinned_recipient(session_id)
+        if recipient is None or recipient[0] != resolved_hermes_home():
+            return None
+        home, installation = recipient
+        return inbox_tracker.for_session(session_id, home, expected_installation=installation)
+
     def claim_inbox_ids(session_id: str) -> list[str]:
-        tracker = inbox_tracker.for_session(session_id, resolved_hermes_home())
+        tracker = notice_tracker(session_id)
         return tracker.claim_new_ids(session_id) if tracker else []
 
     def peek_inbox_ids(session_id: str) -> list[str]:
-        tracker = inbox_tracker.for_session(session_id, resolved_hermes_home())
+        tracker = notice_tracker(session_id)
         return tracker.peek_ids(session_id) if tracker else []
+
     session_meta_lock = threading.Lock()
     session_meta: dict[str, dict[str, str]] = {}
     last_live_bind: dict[str, float] = {}
@@ -249,8 +264,11 @@ def register(ctx: Any) -> None:
                 if expected_gen is not None and _current_session_gen_locked(session_id) != expected_gen:
                     return False
                 meta = session_meta.setdefault(session_id, {})
-                if meta.get("hermes_home") != profile_key:
-                    meta.clear()
+                existing_home = meta.get("hermes_home")
+                if existing_home is not None and existing_home != profile_key:
+                    return False
+                needs_pin = "installation" not in meta
+                if needs_pin:
                     meta["hermes_home"] = profile_key
                 if cwd:
                     meta["cwd"] = cwd
@@ -260,9 +278,16 @@ def register(ctx: Any) -> None:
                     meta["session_key"] = resolved_key
                 effective_key = meta.get("session_key") or None
                 effective_platform = meta.get("platform") or ""
-            if wake_watcher is not None:
+            if needs_pin:
+                installation = inbox_tracker.installation(session_id, profile_home)
+                with session_meta_lock:
+                    meta["installation"] = installation or ""
+            else:
+                installation = meta.get("installation")
+            if wake_watcher is not None and installation:
                 wake_watcher.track(
-                    session_id, session_key=effective_key, platform=effective_platform, profile_home=profile_home
+                    session_id, session_key=effective_key, platform=effective_platform,
+                    profile_home=profile_home, installation=installation,
                 )
             return True
 
@@ -313,6 +338,7 @@ def register(ctx: Any) -> None:
                         session_id=sid,
                         cwd=cwd or None,
                         generation_ticket=ticket,
+                        recipient=pinned_recipient(sid),
                     )
 
             return _handler
@@ -353,7 +379,8 @@ def register(ctx: Any) -> None:
             deleted_sessions.pop(session_id, None)
         with _pin_session_generation(session_id) as gen:
             cwd = _session_cwd(ctx)
-            _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen)
+            if not _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen):
+                return
             _ensure_live_bound(session_id, cwd=cwd, force=True, expected_gen=gen)
 
     def _turn_state(completed: bool | None, failed: bool | None, interrupted: bool | None) -> str:
@@ -548,7 +575,8 @@ def register(ctx: Any) -> None:
             return None
         with _pin_session_generation(session_id) as gen:
             cwd = _session_cwd(ctx)
-            _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen)
+            if not _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen):
+                return None
             # Resumed Hermes sessions reuse their saved prompt and skip on_session_start,
             # so restore/refresh Everett live binding here as well.
             _ensure_live_bound(session_id, cwd=cwd, expected_gen=gen)
@@ -586,7 +614,8 @@ def register(ctx: Any) -> None:
         except json.JSONDecodeError:
             is_plain_text = True
 
-        fresh = claim_inbox_ids(session_id)
+        with _live_bind_lock(session_id):
+            fresh = claim_inbox_ids(session_id)
         if not fresh:
             return None
         notice = format_inbox_notice(session_id, fresh)
@@ -603,7 +632,8 @@ def register(ctx: Any) -> None:
     def _pre_verify(session_id: str = "", **_kw: Any) -> Any:
         if _in_everett_send() or not valid_session_id(session_id) or not _setting(ctx, "inbox_hooks", True):
             return None
-        fresh = claim_inbox_ids(session_id)
+        with _live_bind_lock(session_id):
+            fresh = claim_inbox_ids(session_id)
         if not fresh:
             return None
         notice = format_inbox_notice(session_id, fresh)

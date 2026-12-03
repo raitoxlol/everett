@@ -402,7 +402,7 @@ fn push_retries_first_receipt_after_local_inbox_collision_without_another_hint()
     let envelope = sender.seal(&receiver_keys.device, "inbox-collision", &Payload::Inbox {
         session: "x-1".into(), harness: "codex".into(), text: "retry after repair".into(),
         from: "source".into(), from_harness: "claude".into(), from_card: String::new(),
-        reply_to: String::new(), hops: 1, external_untrusted: false,
+        reply_to: String::new(), hops: 1, external_untrusted: false, recipient_generation: None,
     }, (everett::session::now()*1000.0) as i64, 60_000, None, None).unwrap();
     *server.shared.pending.lock().unwrap() = Some(json!({"envelope": envelope}));
 

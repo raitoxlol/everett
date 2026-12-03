@@ -77,7 +77,8 @@ struct Receipt {
     sender: String,
     #[serde(default)]
     sender_harness: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::adapters::hermes::deserialize_stored_installation")]
     sender_installation: Option<crate::adapters::hermes::Installation>,
     harness: String,
     session: String,
@@ -843,13 +844,13 @@ fn remote_status(client: &str, message_id: &str) -> Result<Value> {
     )
 }
 
-pub fn retain_reply(
+pub(crate) fn retain_reply(
     original: &Map<String, Value>,
     text: &str,
     who: &Map<String, Value>,
+    sender: inbox::Recipient<'_>,
     hops: i64,
 ) -> Result<Map<String, Value>> {
-    let sender = inbox::Recipient::sender(who);
     if inbox::external(original)
         || inbox::relay_context_for(sender)?
             .as_ref()

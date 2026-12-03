@@ -91,6 +91,8 @@ pub enum Payload {
         hops: i64,
         #[serde(default)]
         external_untrusted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient_generation: Option<String>,
     },
     Delivered {
         message_id: String,
@@ -109,6 +111,7 @@ impl Payload {
                 from_card,
                 reply_to,
                 hops,
+                recipient_generation,
                 ..
             } => {
                 for id in [session, from] {
@@ -128,6 +131,11 @@ impl Payload {
                         7,
                         "cross-device hop count out of range",
                     ));
+                }
+                if let Some(token) = recipient_generation {
+                    if harness != "hermes" || !reply_to.is_empty() || Installation::parse(token).is_none() {
+                        return Err(bad("invalid Hermes relay recipient generation"));
+                    }
                 }
                 if text.trim().is_empty() || text.len() > peer::BODY_CAP || from_card.len() > 640 {
                     return Err(bad("empty or oversized message"));
@@ -154,7 +162,8 @@ struct Outgoing {
     digest: String,
     session: String,
     harness: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::adapters::hermes::deserialize_stored_installation")]
     sender_installation: Option<Installation>,
     posted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -635,6 +644,8 @@ struct ResolvedInbox {
     harness: String,
     session: String,
     grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_generation: Option<String>,
 }
 
 fn resolved_inbox(requested: &str, value: Value, own_owner: &str, own_device: &str) -> Result<ResolvedInbox> {
@@ -645,6 +656,11 @@ fn resolved_inbox(requested: &str, value: Value, own_owner: &str, own_device: &s
     }
     valid(&resolved.harness)?;
     valid(&resolved.session)?;
+    if resolved.harness == "hermes" && !resolved.recipient_generation.as_deref()
+        .is_some_and(|token| Installation::parse(token).is_some())
+    {
+        return Err(EverettError::new(INBOX_UNAVAILABLE, "Hermes relay address has no verified generation. Register it again from the recipient device."));
+    }
     if resolved.owner == own_owner {
         if resolved.grant_id.is_some() {
             return Err(bad("same-org inbox must not carry a grant"));
@@ -680,6 +696,16 @@ pub fn register_inbox(
     }
     if remove {
         args["remove"] = json!(true);
+    } else if harness == "hermes" {
+        if let Some(device) = device {
+            if device != signed_in_device()? {
+                return Err(bad("Register a Hermes relay address from the recipient device."));
+            }
+        }
+        crate::registry::validate_inbox_owner(harness, session)?;
+        let installation = inbox::Recipient::new(session, harness).installation(true)?
+            .ok_or_else(|| bad("Cannot verify the Hermes recipient generation."))?;
+        args["recipientGeneration"] = json!(installation.route_token(session));
     }
     admin_call("relay:registerInbox", args, false)
 }
@@ -1066,6 +1092,7 @@ pub fn send_address_as(
             reply_to: String::new(),
             hops: 1,
             external_untrusted: cross_owner || external_context,
+            recipient_generation: resolved.recipient_generation,
         };
         let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None, sender_installation)?;
         if outgoing.envelope.expires_at <= milliseconds() {
@@ -1330,6 +1357,11 @@ fn prepare_for(
 ) -> Result<(PathBuf, Outgoing)> {
     valid(key)?;
     payload.validate()?;
+    if matches!(payload, Payload::Inbox { harness, reply_to, recipient_generation: None, .. }
+        if harness == "hermes" && reply_to.is_empty())
+    {
+        return Err(EverettError::new(INBOX_UNAVAILABLE, "Send new remote Hermes inbox requests to a registered inbox address."));
+    }
     let (session, harness) = match payload {
         Payload::Inbox { from, from_harness, .. } => (from.clone(), from_harness.clone()),
         _ => (String::new(), String::new()),
@@ -1497,6 +1529,7 @@ pub fn send_as(
             .collect(),
         reply_to: String::new(),
         hops,
+        recipient_generation: None,
         // An external client (a Dot or bot behind a gateway) is untrusted wherever it lands.
         external_untrusted: external_context
             || crate::adapters::external::is_external(who["from_harness"].as_str().unwrap_or("")),
@@ -1517,10 +1550,11 @@ pub fn send_as(
     }).map_err(|e| EverettError::new(e.code, format!("{}; idempotency key {key}. A local retry record exists, but relay queueing is not confirmed.",e.message)))
 }
 
-pub fn retain_reply(
+pub(crate) fn retain_reply(
     original: &Map<String, Value>,
     text: &str,
     who: &Map<String, Value>,
+    sender: inbox::Recipient<'_>,
     hops: i64,
 ) -> Result<Map<String, Value>> {
     let owner = relay_account()?.owner;
@@ -1592,9 +1626,10 @@ pub fn retain_reply(
             .take(160)
             .collect(),
         reply_to: mid.into(),
+        recipient_generation: None,
         hops,
         external_untrusted: inbox::external(original)
-            || inbox::relay_context_for(inbox::Recipient::sender(who))?
+            || inbox::relay_context_for(sender)?
                 .as_ref()
                 .is_some_and(inbox::external),
     };
@@ -1609,7 +1644,7 @@ pub fn retain_reply(
         "reply-{:x}",
         Sha256::digest(json!([parent.owner, mid]).to_string())
     );
-    let sender_installation = inbox::Recipient::sender(who).installation(true)?;
+    let sender_installation = sender.installation(true)?;
     let (path, outgoing) = match direct_pin {
         Some(pin) => prepare_for(&name, pin, true, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
         None => prepare(&name, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
@@ -1838,6 +1873,7 @@ fn import_with_installation(
             reply_to,
             hops,
             external_untrusted,
+            recipient_generation,
         } => {
             if envelope.owner != keys.device.owner {
                 crate::access::check_incoming_cross_org(
@@ -1922,9 +1958,14 @@ fn import_with_installation(
             } else {
                 crate::registry::validate_inbox_owner(&harness, &session)
                     .map_err(|error| unavailable(error.message))?;
+                if harness == "hermes" && recipient_generation.is_none() {
+                    return Err(unavailable("The original Hermes relay route has no bound generation.".into()));
+                }
                 let verified = recipient.installation(false).map_err(|error| unavailable(error.message))?;
-                if installation.as_ref().is_some_and(|expected| Some(expected) != verified.as_ref()) {
-                    return Err(unavailable("Recipient's Hermes installation changed after staging.".into()));
+                if verified.as_ref().is_some_and(|current| {
+                    recipient_generation.as_deref() != Some(&current.route_token(&session))
+                }) || installation.as_ref().is_some_and(|expected| Some(expected) != verified.as_ref()) {
+                    return Err(unavailable("The original Hermes relay route points to a different generation.".into()));
                 }
                 *installation = verified;
                 recipient.pinned(installation.as_ref())
@@ -2788,7 +2829,8 @@ struct PendingRow {
 #[serde(deny_unknown_fields)]
 struct Staged {
     envelope: Envelope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::adapters::hermes::deserialize_stored_installation")]
     installation: Option<Installation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox: Option<InboxBinding>,
