@@ -193,6 +193,34 @@ fn cli_route_stays_ambiguous_when_title_repeats_unrelated_opening_terms() {
 }
 
 #[test]
+fn cli_route_stays_ambiguous_when_title_adds_opening_match() {
+    let fx = fixture();
+    let opening = ["zirconium", "the"];
+    for id in ["c-1", "c-2"] {
+        write_claude_session(
+            &fx,
+            id,
+            &opening,
+            Some("Maintenance dashboard provisioning"),
+        );
+    }
+    let args = ["route", "zirconium", "--router", "local", "--json"];
+    let baseline = parse(&fx.run(&args));
+    assert_eq!(baseline["decision"], "ASK", "{baseline}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    write_claude_session(
+        &fx,
+        "c-1",
+        &opening,
+        Some("Zirconium dashboard provisioning"),
+    );
+    let route = parse(&fx.run(&args));
+    assert_eq!(route["decision"], "ASK", "{route}");
+    assert_eq!(route["confidence"], baseline["confidence"], "{route}");
+}
+
+#[test]
 fn cli_route_preserves_untitled_single_request_match() {
     let fx = fixture();
     write_claude_session(&fx, "c-1", &["zirconium"], None);

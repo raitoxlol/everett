@@ -258,29 +258,17 @@ fn document(session: &Session) -> String {
     format!("{} {} {} {}", session.card, headline, session.last_user, project)
 }
 
-#[derive(Default)]
-struct Opening {
-    terms: Vec<String>,
-    original_length: usize,
-}
-
-fn opening_document(session: &Session, base: &[String]) -> Opening {
-    if session.title.is_empty()
-        || session.first_user == session.title
-        || session.first_user == session.last_user
-    {
-        return Opening::default();
+fn opening_document(session: &Session) -> Vec<String> {
+    if session.title.is_empty() {
+        return Vec::new();
     }
-    let mut terms = tokens(&session.first_user);
-    let original_length = terms.len();
-    terms.retain(|term| !base.contains(term));
-    Opening { terms, original_length }
+    tokens(&session.first_user)
 }
 
 fn document_frequencies(
     query: &HashSet<String>,
     docs: &[Vec<String>],
-    openings: &[Opening],
+    openings: &[Vec<String>],
 ) -> HashMap<String, usize> {
     query
         .iter()
@@ -288,58 +276,36 @@ fn document_frequencies(
             let frequency = docs
                 .iter()
                 .zip(openings)
-                .filter(|(doc, opening)| doc.contains(term) || opening.terms.contains(term))
+                .filter(|(doc, opening)| doc.contains(term) || opening.contains(term))
                 .count();
             (term.clone(), frequency)
         })
         .collect()
 }
 
-fn bm25(
-    query: &[String],
-    doc: &[String],
-    length: usize,
-    df: &HashMap<String, usize>,
-    count: usize,
-    average_length: f64,
-) -> f64 {
-    if query.is_empty() || doc.is_empty() {
+fn bm25_term(term: &str, doc: &[String], inverse: f64, average_length: f64) -> f64 {
+    let frequency = doc.iter().filter(|token| *token == term).count() as f64;
+    if frequency == 0.0 {
         return 0.0;
     }
     let k1 = 1.2;
     let b = 0.75;
-    let mut score = 0.0;
-    let unique: HashSet<&String> = query.iter().collect();
-    for token in unique {
-        let frequency = doc.iter().filter(|t| *t == token).count() as f64;
-        if frequency == 0.0 {
-            continue;
-        }
-        let df = *df.get(token).unwrap_or(&0) as f64;
-        let inverse = (1.0 + (count as f64 - df + 0.5) / (df + 0.5)).ln();
-        score += inverse * frequency * (k1 + 1.0)
-            / (frequency + k1 * (1.0 - b + b * length as f64 / average_length));
-    }
-    score
+    inverse * frequency * (k1 + 1.0)
+        / (frequency + k1 * (1.0 - b + b * doc.len() as f64 / average_length))
 }
 
 const PROJECT_BOOST: f64 = 3.0;
 
 /// [(score, option key, coverage)] best first; empty when the request has no terms and names no project.
 pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, String, f64)> {
-    let query = tokens(text);
+    let query_set: HashSet<String> = tokens(text).into_iter().collect();
     let request = words(text);
-    if query.is_empty() && !sessions.iter().any(|s| names_project(&request, s)) {
+    if query_set.is_empty() && !sessions.iter().any(|s| names_project(&request, s)) {
         return Vec::new();
     }
-    let query_set: HashSet<String> = query.iter().cloned().collect();
     let terms = query_set.len().max(1) as f64;
     let docs: Vec<_> = sessions.iter().map(|s| tokens(&document(s))).collect();
-    let openings: Vec<_> = sessions
-        .iter()
-        .zip(&docs)
-        .map(|(session, doc)| opening_document(session, doc))
-        .collect();
+    let openings: Vec<_> = sessions.iter().map(opening_document).collect();
     let df = document_frequencies(&query_set, &docs, &openings);
     // Use base document lengths so opening text does not change the corpus average.
     let average_length = (docs.iter().map(Vec::len).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
@@ -348,20 +314,21 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
     for (idx, session) in sessions.iter().enumerate() {
         let doc = &docs[idx];
         let opening = &openings[idx];
-        let mut raw_score = bm25(&query, doc, doc.len(), &df, docs.len(), average_length);
-        raw_score += bm25(
-            &query,
-            &opening.terms,
-            opening.original_length,
-            &df,
-            docs.len(),
-            average_length,
-        );
+        let mut raw_score = query_set
+            .iter()
+            .map(|term| {
+                let df = df[term] as f64;
+                let inverse = (1.0 + (docs.len() as f64 - df + 0.5) / (df + 0.5)).ln();
+                let base_score = bm25_term(term, doc, inverse, average_length);
+                let opening_score = bm25_term(term, opening, inverse, average_length);
+                base_score.max(opening_score)
+            })
+            .sum::<f64>();
         let age_hours = ((current - session.last_active) / 3600.0).max(0.0);
         let recency = 1.0 / (1.0 + age_hours / 72.0);
         let mut coverage = query_set
             .iter()
-            .filter(|t| doc.contains(*t) || opening.terms.contains(*t))
+            .filter(|t| doc.contains(*t) || opening.contains(*t))
             .count() as f64 / terms;
         if names_project(&request, session) {
             raw_score = raw_score * PROJECT_BOOST + PROJECT_BOOST;
