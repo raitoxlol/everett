@@ -179,29 +179,45 @@ pub fn record(
 }
 
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum Subscription {
+    Legacy(Vec<String>),
+    Bound(HashMap<String, Vec<String>>),
+}
+
+impl Subscription {
+    fn into_bindings(self) -> HashMap<String, Vec<String>> {
+        match self {
+            Self::Legacy(targets) => HashMap::from([(String::new(), targets)]),
+            Self::Bound(bindings) => bindings,
+        }
+    }
+}
+
+fn subscription_records() -> HashMap<String, Subscription> {
+    let Ok(data) = fs::read(subs_path()) else { return HashMap::new() };
+    serde_json::from_slice::<Map<String, Value>>(&data).unwrap_or_default()
+        .into_iter().filter_map(|(id, value)| {
+            serde_json::from_value(value).ok().map(|record| (id, record))
+        }).collect()
+}
+
 pub fn subscriptions() -> HashMap<String, Vec<String>> {
-    let Ok(text) = fs::read_to_string(subs_path()) else {
-        return HashMap::new();
-    };
-    let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&text) else {
-        return HashMap::new();
-    };
-    data.iter()
-        .filter(|(_, v)| v.is_array())
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                v.as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|t| t.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
+    subscription_records().into_iter().map(|(id, record)| {
+        let mut targets: Vec<_> = record.into_bindings().into_values().flatten().collect();
+        targets.sort();
+        targets.dedup();
+        (id, targets)
+    }).collect()
 }
 
 pub fn subscribe(subscriber: &str, target: &str, remove: bool) -> Result<Vec<String>> {
+    subscribe_for(inbox::Recipient::new(subscriber, ""), target, remove)
+}
+
+pub(crate) fn subscribe_for(recipient: inbox::Recipient<'_>, target: &str, remove: bool) -> Result<Vec<String>> {
+    let subscriber = recipient.id;
     if !valid_sid(subscriber) {
         return Err(EverettError::new(
             2,
@@ -227,17 +243,38 @@ pub fn subscribe(subscriber: &str, target: &str, remove: bool) -> Result<Vec<Str
     use fs2::FileExt;
     lock.lock_exclusive()
         .map_err(|e| EverettError::new(2, format!("cannot lock subscriptions: {e}")))?;
-    let mut subs = subscriptions();
-    let mut current = subs.get(subscriber).cloned().unwrap_or_default();
+    let mut subs = subscription_records();
+    let harness = if recipient.harness.is_empty() {
+        recipient.owner()?.unwrap_or_default()
+    } else {
+        recipient.harness.to_owned()
+    };
+    let mut bindings = subs.remove(subscriber).map(Subscription::into_bindings).unwrap_or_default();
+    let mut current = bindings.remove(&harness).unwrap_or_default();
+    if !harness.is_empty() && inbox::Recipient::new(subscriber, &harness).owner().is_ok() {
+        if let Some(legacy) = bindings.remove("") {
+            for old_target in legacy {
+                if !current.contains(&old_target) {
+                    current.push(old_target);
+                }
+            }
+        }
+    }
     if remove {
         current.retain(|t| t != target);
-    } else if !current.contains(&target.to_string()) {
-        current.push(target.to_string());
+    } else if !current.iter().any(|t| t == target) {
+        current.push(target.to_owned());
     }
-    if current.is_empty() {
-        subs.remove(subscriber);
-    } else {
-        subs.insert(subscriber.to_string(), current.clone());
+    if !current.is_empty() {
+        bindings.insert(harness, current.clone());
+    }
+    if !bindings.is_empty() {
+        let record = if bindings.len() == 1 && bindings.contains_key("") {
+            Subscription::Legacy(bindings.remove("").unwrap())
+        } else {
+            Subscription::Bound(bindings)
+        };
+        subs.insert(subscriber.to_owned(), record);
     }
     write_json(&subs_path(), &serde_json::to_value(&subs).unwrap_or(Value::Null))?;
     Ok(current)
@@ -304,26 +341,35 @@ pub fn render(event: &Map<String, Value>) -> String {
 pub fn route(event: &Map<String, Value>) -> Vec<String> {
     let mut delivered = Vec::new();
     let session = event.get("session").and_then(|v| v.as_str()).unwrap_or("");
-    for (subscriber, targets) in subscriptions() {
-        if subscriber == session || !targets.iter().any(|t| matches(t, event)) {
-            continue;
+    let source_harness = event.get("harness").and_then(Value::as_str).unwrap_or("");
+    for (subscriber, record) in subscription_records() {
+        let mut bindings = record.into_bindings();
+        if let Some(legacy) = bindings.remove("") {
+            if let Some(harness) = crate::registry::inbox_harness(&subscriber) {
+                bindings.entry(harness).or_default().extend(legacy);
+            }
         }
-        let mut extra = Map::new();
-        extra.insert("event".into(), event.get("id").cloned().unwrap_or(Value::Null));
-        if inbox::post(
-            &subscriber,
-            &render(event),
-            if session.is_empty() { inbox::HUMAN } else { session },
-            "event",
-            "",
-            1,
-            event.get("harness").and_then(|v| v.as_str()).unwrap_or(""),
-            "",
-            Some(extra),
-        )
-        .is_ok()
-        {
-            delivered.push(subscriber);
+        for (harness, targets) in bindings {
+            if (subscriber == session && (source_harness.is_empty() || source_harness == harness))
+                || !targets.iter().any(|t| matches(t, event))
+            {
+                continue;
+            }
+            let mut extra = Map::new();
+            extra.insert("event".into(), event.get("id").cloned().unwrap_or(Value::Null));
+            if inbox::post_to(
+                inbox::Recipient::new(&subscriber, &harness),
+                &render(event),
+                if session.is_empty() { inbox::HUMAN } else { session },
+                "event",
+                "",
+                1,
+                source_harness,
+                "",
+                Some(extra),
+            ).is_ok() {
+                delivered.push(subscriber.clone());
+            }
         }
     }
     delivered

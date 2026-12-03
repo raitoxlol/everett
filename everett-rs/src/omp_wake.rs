@@ -97,7 +97,10 @@ pub fn pending_ids(session_id: &str) -> Vec<String> {
             !inbox::external(m)
                 && !m.contains_key("relay_message_id")
                 && !m.contains_key("relay_lineage")
-                && m.get("from").and_then(Value::as_str).and_then(inbox::relay_context).is_none()
+                && m.get("from").and_then(Value::as_str).and_then(|id| {
+                    let harness = m.get("from_harness").and_then(Value::as_str).unwrap_or("");
+                    inbox::relay_context_for(inbox::Recipient::new(id, harness))
+                }).is_none()
                 && m.get("to").and_then(Value::as_str) == Some(session_id)
         })
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
@@ -158,8 +161,6 @@ mod tests {
             assert!(heartbeat.join().unwrap().is_some());
             if let Some(writer) = writer { writer.join().unwrap(); }
             let live: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(live["hops"], 3, "heartbeat must not restore its old hop snapshot");
-            assert!(live["hops_ts"].as_f64().unwrap() > 0.0);
             assert_eq!(live["state"], if activity { "idle" } else { "turn" });
             assert_eq!(inbox::session_hops(sid), 3);
             assert!(serialized, "heartbeat must hold the shared live-record lock after reading");

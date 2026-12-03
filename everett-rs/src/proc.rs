@@ -145,14 +145,34 @@ pub fn which(bin: &str, path_env: &str) -> Option<String> {
     })
 }
 
+/// Resolve PATH entries relative to the directory where the child will run.
+pub(crate) fn which_in(
+    bin: &str,
+    path_env: &str,
+    cwd: &std::path::Path,
+    pathext: Option<&str>,
+) -> Option<String> {
+    std::env::split_paths(path_env).find_map(|dir| {
+        resolve_executable_with(&cwd.join(dir).join(bin), pathext)
+    })
+}
+
 fn resolve_executable(path: &std::path::Path) -> Option<String> {
+    #[cfg(windows)]
+    let pathext = std::env::var("PATHEXT").ok();
+    #[cfg(not(windows))]
+    let pathext: Option<String> = None;
+    resolve_executable_with(path, pathext.as_deref())
+}
+
+fn resolve_executable_with(path: &std::path::Path, _pathext: Option<&str>) -> Option<String> {
     let name = path.to_str()?;
     if is_executable(name) {
         return Some(name.to_string());
     }
     #[cfg(windows)]
     if path.extension().is_none() {
-        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let extensions = _pathext.unwrap_or(".COM;.EXE;.BAT;.CMD");
         return extensions
             .split(';')
             .filter_map(|extension| extension.strip_prefix('.'))

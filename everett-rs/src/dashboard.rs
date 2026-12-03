@@ -273,7 +273,7 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         };
         let inbox = crate::adapters::external::is_external(&session.harness);
         let mode = if inbox { "inbox" } else { "ping" };
-        let eligible = crate::send::delivery_for(&session, mode, None, None)
+        let eligible = crate::send::delivery_for(&session, mode, None, crate::inbox::Recipient::caller(&crate::host::caller_identity()))
             .and_then(|delivery| {
                 delivery.validate_inbox_target(&session)?;
                 delivery.preview_command(&session, text)

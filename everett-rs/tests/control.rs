@@ -232,9 +232,9 @@ fn t3_send_carries_hops_to_the_receiving_session() {
         &[("everett_control", json!({"action":"send","thread":THREAD,"text":"go"}))])[0].clone();
     let invalid = call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"must not send","timeout":0}));
     assert_eq!(invalid["isError"], true, "{invalid}");
-    assert!(!fx.home().join(".everett/inbox/live/recv-session.json").exists(), "invalid arguments must not taint the receiver");
+    assert!(!fx.home().join(".everett/inbox/hops/codex/recv-session.json").exists(), "invalid arguments must not taint the receiver");
     // The fake t3 snapshots the receiver's hop record while it is still running.
-    fs::write(&t3, format!("#!/bin/sh\ncat \"$HOME/.everett/inbox/live/recv-session.json\" > \"$HOME/hops-during-send\" 2>/dev/null\nprintf '%s\\n' '{}'\n", common::t3_send_receipt(THREAD))).unwrap();
+    fs::write(&t3, format!("#!/bin/sh\ncat \"$HOME/.everett/inbox/hops/codex/recv-session.json\" > \"$HOME/hops-during-send\" 2>/dev/null\nprintf '%s\\n' '{}'\n", common::t3_send_receipt(THREAD))).unwrap();
     assert_ne!(send("caller", "2")["isError"], true);
     let during: Value = serde_json::from_str(&fs::read_to_string(fx.home().join("hops-during-send")).unwrap()).unwrap();
     assert_eq!(during["hops"], 3, "hop state must exist before the receiver runs");

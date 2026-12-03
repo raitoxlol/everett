@@ -333,6 +333,9 @@ pub fn deliver_output(raw: &str, harness: &str) -> String {
         return String::new();
     }
     let harness = if harness.is_empty() && is_grok { "grok" } else { harness };
+    if is_grok && event == "UserPromptSubmit" && harness != "grok" {
+        return String::new();
+    }
     crate::inbox::touch_live(session_id, harness, "turn");
     crate::events::maybe_escalate(None);
     if is_grok && event == "UserPromptSubmit" {
@@ -582,16 +585,17 @@ mod tests {
         assert!(crate::inbox::live(sid_b).is_some());
 
         // Releasing session A drops only session A's liveness, preserves sibling B, and keeps unexpired hop memory.
-        crate::inbox::record_hops(sid_a, 7);
+        let recipient = crate::inbox::Recipient::new(sid_a, "hermes");
+        crate::inbox::record_hops_for(recipient, 7);
         assert_eq!(hook_main("hermes_release", &[sid_a.to_string()]), 0);
         assert!(crate::inbox::live(sid_a).is_none());
-        assert_eq!(crate::inbox::session_hops(sid_a), 7);
+        assert_eq!(crate::inbox::session_hops_for(recipient), 7);
         assert!(crate::inbox::live(sid_b).is_some());
 
         // Reopening session A preserves the 7-hop count.
         assert_eq!(hook_main("hermes_bind", &[sid_a.to_string()]), 0);
         assert!(crate::inbox::live(sid_a).is_some());
-        assert_eq!(crate::inbox::session_hops(sid_a), 7);
+        assert_eq!(crate::inbox::session_hops_for(recipient), 7);
 
         let ctx = session_start_context(sid_b, &home.path().to_string_lossy());
         assert!(ctx.contains(&format!("{sid_b}.md")), "expected card path in context: {ctx}");

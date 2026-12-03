@@ -10,6 +10,7 @@ use crate::error::{EverettError, Result};
 use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
+use crate::inbox::Recipient;
 use crate::execution::{child_env, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
@@ -175,11 +176,27 @@ pub(crate) fn resume_command(
     text: &str,
     env: Option<&ChildEnv>,
 ) -> Result<Vec<String>> {
-    let command = command_for(session, text)?;
-    require_harness(&command[0], env)?;
-    if !session.cwd.is_empty() && !Path::new(&session.cwd).is_dir() {
-        return Err(EverettError::new(2, "Resume requires the existing working directory recorded for this session."));
-    }
+    let child;
+    let env = match env {
+        Some(env) => env,
+        None => {
+            child = child_env(&HashMap::new());
+            &child
+        }
+    };
+    let mut command = command_for(session, text)?;
+    let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
+        .ok()
+        .filter(|cwd| cwd.is_dir())
+        .ok_or_else(|| EverettError::new(2, "Resume requires the existing working directory recorded for this session."))?;
+    command[0] = crate::proc::which_in(
+        &command[0],
+        env.get("PATH").and_then(|value| value.to_str()).unwrap_or(if cfg!(windows) { "" } else { "/bin:/usr/bin" }),
+        &cwd,
+        env.get("PATHEXT").and_then(|value| value.to_str()),
+    ).ok_or_else(|| EverettError::new(5, format!(
+        "`{}` is not on PATH in the session working directory. Install its CLI, then run `everett doctor`.", command[0]
+    )))?;
     Ok(command)
 }
 
@@ -204,7 +221,7 @@ pub fn send_with(
     env: Option<&ChildEnv>,
     runner: &Runner,
 ) -> Result<SendResult> {
-    send_with_for(session, text, timeout, wait, env, runner, None)
+    send_with_for(session, text, timeout, wait, env, runner, Recipient::caller(&caller_identity()))
 }
 
 pub fn send_for(
@@ -214,6 +231,17 @@ pub fn send_for(
     wait: f64,
     env: Option<&ChildEnv>,
     caller: Option<&str>,
+) -> Result<SendResult> {
+    send_for_recipient(session, text, timeout, wait, env, Recipient::caller_as(&caller_identity(), caller, None))
+}
+
+pub(crate) fn send_for_recipient(
+    session: &Session,
+    text: &str,
+    timeout: f64,
+    wait: f64,
+    env: Option<&ChildEnv>,
+    caller: Recipient<'_>,
 ) -> Result<SendResult> {
     send_with_for(
         session,
@@ -233,10 +261,11 @@ fn send_with_for(
     wait: f64,
     env: Option<&ChildEnv>,
     runner: &Runner,
-    caller: Option<&str>,
+    caller: Recipient<'_>,
 ) -> Result<SendResult> {
-    require_local_prompt(caller)?;
-    let command = resume_command(session, text, env)?;
+    require_local_prompt_for(caller)?;
+    let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
+    let command = resume_command(session, text, Some(&child))?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
@@ -250,7 +279,6 @@ fn send_with_for(
             ),
         ));
     }
-    let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
     if let Some(home) = &session.codex_home {
         child.insert("CODEX_HOME".into(), home.as_os_str().to_owned());
     }
@@ -304,7 +332,12 @@ pub fn hop_env() -> Result<ChildEnv> {
 }
 
 pub fn hop_env_for(caller: Option<&str>) -> Result<ChildEnv> {
-    let hops = caller_hops_for(caller);
+    hop_env_for_recipient(Recipient::caller_as(&caller_identity(), caller, None))
+}
+
+pub(crate) fn hop_env_for_recipient(caller: Recipient<'_>) -> Result<ChildEnv> {
+    caller.require_sender()?;
+    let hops = caller_hops_for_recipient(caller);
     if let Some(limit) = inbox::hop_limit().filter(|l| hops >= *l) {
         return Err(EverettError::new(
             7,
@@ -334,25 +367,25 @@ pub fn caller_hops() -> i64 {
 }
 
 pub fn caller_hops_for(caller: Option<&str>) -> i64 {
-    let mut hops = current_hops();
-    let sid = caller.map(str::to_string).unwrap_or_else(caller_session_id);
-    if !sid.is_empty() {
-        hops = hops.max(inbox::session_hops(&sid));
-        hops = hops.max(
-            inbox::relay_context(&sid)
-                .as_ref()
-                .and_then(|m| m.get("hops").and_then(Value::as_i64))
-                .unwrap_or(0),
-        );
-    }
-    hops
+    caller_hops_for_recipient(Recipient::caller_as(&caller_identity(), caller, None))
 }
 
-/// Never promote remote agent data into a harness's owner prompt, including
-/// local intermediate deliveries and callers whose transient hop memory expired.
+pub(crate) fn caller_hops_for_recipient(caller: Recipient<'_>) -> i64 {
+    current_hops().max(inbox::session_hops_for(caller)).max(
+        inbox::relay_context_for(caller).as_ref()
+            .and_then(|message| message.get("hops").and_then(Value::as_i64))
+            .unwrap_or(0),
+    )
+}
+
+/// Never promote remote agent data into a harness's owner prompt.
 pub fn require_local_prompt(caller: Option<&str>) -> Result<()> {
-    let sid = caller.map(str::to_string).unwrap_or_else(caller_session_id);
-    if inbox::relay_context(&sid).is_some() {
+    require_local_prompt_for(Recipient::caller_as(&caller_identity(), caller, None))
+}
+
+pub(crate) fn require_local_prompt_for(caller: Recipient<'_>) -> Result<()> {
+    caller.require_sender()?;
+    if inbox::relay_context_for(caller).is_some() {
         return Err(EverettError::new(2,
             "Remote-derived callers are inbox-only; resume/spawn would promote agent data to an owner prompt."));
     }
@@ -360,8 +393,12 @@ pub fn require_local_prompt(caller: Option<&str>) -> Result<()> {
 }
 
 pub fn guard_delivery(mode: &str, spawn: bool, caller: Option<&str>) -> Result<()> {
+    guard_delivery_for(mode, spawn, Recipient::caller_as(&caller_identity(), caller, None))
+}
+
+pub(crate) fn guard_delivery_for(mode: &str, spawn: bool, caller: Recipient<'_>) -> Result<()> {
     if spawn || mode == "resume" {
-        require_local_prompt(caller)?;
+        require_local_prompt_for(caller)?;
     }
     Ok(())
 }
@@ -419,7 +456,18 @@ pub fn spawn_for(
     env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SpawnResult> {
-    require_local_prompt(caller)?;
+    spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None))
+}
+
+pub(crate) fn spawn_for_recipient(
+    harness: &str,
+    text: &str,
+    cwd: &str,
+    timeout: f64,
+    env: Option<&ChildEnv>,
+    caller: Recipient<'_>,
+) -> Result<SpawnResult> {
+    require_local_prompt_for(caller)?;
     if !Path::new(cwd).is_dir() {
         return Err(EverettError::new(2, format!("Directory does not exist: {}", cwd)));
     }
@@ -553,7 +601,7 @@ pub fn delivery_mode_for(
     ps_out: Option<&str>,
     caller: Option<&str>,
 ) -> Result<String> {
-    Ok(delivery_for(session, mode, ps_out, caller)?.mode().to_owned())
+    Ok(delivery_for(session, mode, ps_out, Recipient::caller_as(&caller_identity(), caller, None))?.mode().to_owned())
 }
 
 pub(crate) enum Delivery {
@@ -599,24 +647,23 @@ impl Delivery {
 }
 
 pub(crate) fn delivery_for(
-    session: &Session, mode: &str, ps_out: Option<&str>, caller: Option<&str>,
+    session: &Session, mode: &str, ps_out: Option<&str>, caller: Recipient<'_>,
 ) -> Result<Delivery> {
     if !MODES.contains(&mode) {
         return Err(EverettError::new(2, format!("--mode must be one of {}.", MODES.join(", "))));
     }
-    guard_delivery(mode, false, caller)?;
-    let sid = caller.map(str::to_string).unwrap_or_else(caller_session_id);
-    let remote_derived = inbox::relay_context(&sid).is_some();
+    guard_delivery_for(mode, false, caller)?;
+    let remote_derived = inbox::relay_context_for(caller).is_some();
     let transport = ping_transport(session, ps_out);
     if transport == PingTransport::T3 && matches!(mode, "ping" | "auto")
         && !remote_derived
     {
-        require_local_prompt(caller)?;
+        require_local_prompt_for(caller)?;
         let binding = crate::t3_wake::validate_binding(session)?;
         return Ok(Delivery::Ping { transport, binding: Some(binding) });
     }
     if mode == "ping" {
-        require_local_prompt(caller)?;
+        require_local_prompt_for(caller)?;
         if matches!(transport, PingTransport::InboxOnly | PingTransport::T3)
             || (session.harness != "claude" && transport == PingTransport::Attached) {
             return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
@@ -693,7 +740,9 @@ pub(crate) fn ping_with_binding(
     session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
     binding: Option<&inbox::t3_dispatch::Binding>,
 ) -> std::result::Result<Map<String, Value>, PingFailure> {
-    require_local_prompt(caller)?;
+    let identity = caller_identity();
+    let caller_recipient = Recipient::caller_as(&identity, caller, caller_harness);
+    require_local_prompt_for(caller_recipient)?;
     refuse_self(session, caller)?;
     validate_ping(text, timeout)?;
     let transport = ping_transport(session, None);
@@ -738,7 +787,7 @@ pub(crate) fn ping_with_binding(
         out.insert("note".into(), json!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; consumption and reply are not confirmed."));
         return Ok(out);
     }
-    delivery_mode_for(session, "ping", None, caller)?;
+    delivery_for(session, "ping", None, caller_recipient)?;
     if transport == PingTransport::OmpExtension {
         if caller_harness.is_some_and(external::is_external) {
             return Err(EverettError::new(2, "External callers are inbox-only.").into());
@@ -752,12 +801,10 @@ pub(crate) fn ping_with_binding(
         return Ok(out);
     }
     if transport == PingTransport::Attached {
-        crate::claude_wake::validate_target(session).map_err(|error| EverettError::new(4,
-            format!("Ping unavailable for {}: {}. Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
+        let prepared = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
+            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
-        let prepared = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
-            format!("Immediate ping unavailable for {}: {}. Inbox message {mid} remains recorded; no native nudge was sent. Check `everett status {mid}` before retrying. Do not blindly retry.", session.id, error.message)))?;
         match crate::claude_wake::wake(&prepared, mid) {
             crate::claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } => {
                 out.insert("wake".into(), json!({"state":"prompt_sent","client_pid":client_pid,"target_pid":target_pid}));
@@ -766,14 +813,17 @@ pub(crate) fn ping_with_binding(
                 out.insert("note".into(), json!("Immediate native nudge sent. The durable inbox is retained; consumption and reply are not confirmed."));
                 Ok(out)
             }
-            outcome => Err(EverettError::new(
-                if matches!(outcome, crate::claude_wake::WakeOutcome::Cancelled { .. }) { 130 } else { 4 },
-                format!("Immediate ping not confirmed ({outcome:?}); inbox message {mid} remains recorded and may have been read. Check `everett status {mid}` before retrying. Do not blindly retry."),
-            ).into()),
+            outcome => Err(PingFailure {
+                error: EverettError::new(
+                    if matches!(outcome, crate::claude_wake::WakeOutcome::Cancelled { .. }) { 130 } else { 4 },
+                    format!("Immediate ping not confirmed ({outcome:?}); inbox message {mid} remains recorded and may have been read. Check `everett status {mid}` before retrying. Do not blindly retry."),
+                ),
+                retained_message_id: Some(mid.to_owned()),
+            }),
         }
     } else {
-        let env = hop_env_for(caller)?;
-        let result = send_for(session, text, timeout, 0.0, Some(&env), caller)?;
+        let env = hop_env_for_recipient(caller_recipient)?;
+        let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
         Ok(serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
             "delivered":true,"command":result.command,"reply":result.reply})).unwrap())
     }
@@ -786,28 +836,23 @@ pub fn sender_info(caller: Option<&str>) -> Map<String, Value> {
 
 pub fn sender_info_as(caller: Option<&str>, caller_harness: Option<&str>) -> Map<String, Value> {
     let ident = caller_identity();
-    let sid = caller
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| ident.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string());
-    let card = if !sid.is_empty() {
-        cards::read_card(&sid).map(|(body, _)| body).unwrap_or_default()
+    let caller = Recipient::caller_as(&ident, caller, caller_harness);
+    let sid = caller.id;
+    let inferred;
+    let harness = if caller.harness.is_empty() && sid != inbox::HUMAN {
+        inferred = crate::registry::inbox_harness(sid);
+        inferred.as_deref().unwrap_or("")
+    } else {
+        caller.harness
+    };
+    let card = if sid != inbox::HUMAN {
+        cards::read_card(sid).map(|(body, _)| body).unwrap_or_default()
     } else {
         String::new()
     };
     let mut out = Map::new();
-    out.insert("sender".into(), json!(if sid.is_empty() { inbox::HUMAN.to_string() } else { sid.clone() }));
-    out.insert(
-        "from_harness".into(),
-        json!(if sid.is_empty() {
-            String::new()
-        } else {
-            caller_harness
-                .filter(|h| !h.is_empty())
-                .or_else(|| ident.get("harness").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .to_string()
-        }),
-    );
+    out.insert("sender".into(), json!(sid));
+    out.insert("from_harness".into(), json!(harness));
     out.insert("from_card".into(), json!(card));
     out
 }
@@ -974,26 +1019,27 @@ fn post_inbox_message(
     who: &Map<String, Value>,
     t3_ping: Option<&inbox::t3_dispatch::Binding>,
 ) -> Result<Map<String, Value>> {
-    let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
-    let hops = caller_hops_for(Some(sender));
+    let sender = Recipient::sender(who);
+    sender.require_sender()?;
+    let hops = caller_hops_for_recipient(sender);
     if let Some(limit) = inbox::hop_limit().filter(|limit| hops >= *limit) {
         return Err(EverettError::new(
             7,
             format!("Hop limit reached ({}/{}): answer here instead of forwarding again.", hops, limit),
         ));
     }
-    let mut metadata = inbox::relay_context(sender).as_ref().and_then(inbox::forward_provenance);
+    let mut metadata = inbox::relay_context_for(sender).as_ref().and_then(inbox::forward_provenance);
     if let Some(ping) = t3_ping {
         ping.store(metadata.get_or_insert_with(Map::new));
     }
     inbox::post_to(
         to,
         text,
-        sender,
+        sender.id,
         "message",
         "",
         hops + 1,
-        who.get("from_harness").and_then(|v| v.as_str()).unwrap_or(""),
+        sender.harness,
         who.get("from_card").and_then(|v| v.as_str()).unwrap_or(""),
         metadata,
     )
@@ -1034,7 +1080,7 @@ pub fn reply_as(
             },
         ));
     };
-    let env_hops = caller_hops_for(Some(who["sender"].as_str().unwrap_or(inbox::HUMAN)));
+    let env_hops = caller_hops_for_recipient(Recipient::sender(&who));
     if original.contains_key("relay_device") {
         let hops = inbox::remote_reply_hops(&original, env_hops)?;
         return crate::relay::retain_reply(&original, text, &who, hops);
@@ -1055,7 +1101,7 @@ pub(crate) fn reply_to_authorized_local_message(
     caller_harness: &str,
 ) -> Result<Map<String, Value>> {
     let who = sender_info_as(Some(caller_id), Some(caller_harness));
-    post_local_reply(original, text, caller_id, &who, caller_hops_for(Some(caller_id)))
+    post_local_reply(original, text, caller_id, &who, caller_hops_for_recipient(Recipient::sender(&who)))
 }
 
 fn post_local_reply(
@@ -1065,7 +1111,7 @@ fn post_local_reply(
     who: &Map<String, Value>,
     env_hops: i64,
 ) -> Result<Map<String, Value>> {
-    let context = inbox::relay_context(who["sender"].as_str().unwrap_or(inbox::HUMAN));
+    let context = inbox::relay_context_for(Recipient::sender(who));
     let (mut hops, depth) = inbox::local_reply_hops(original, env_hops)?;
     if context.as_ref().is_some_and(inbox::external) {
         // Remote-derived answers get no free hop: untrusted lineage keeps spending the budget.

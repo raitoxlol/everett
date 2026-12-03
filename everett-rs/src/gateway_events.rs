@@ -676,6 +676,7 @@ impl Events {
             )
             .map_err(|_| storage())?;
         let mut remaining = 10000 - count;
+        let addressed = recipient.matching();
         let capacity = loop {
             let mut line = Vec::new();
             let size = (&mut reader)
@@ -699,7 +700,7 @@ impl Events {
             };
             let ms = (ts * 1000.) as i64;
             if ms < created || ms > now() + 60_000
-                || !m.as_object().is_some_and(|message| recipient.matches(message))
+                || !m.as_object().is_some_and(&addressed)
             {
                 continue;
             }
@@ -743,7 +744,7 @@ impl Events {
 
     #[cfg(test)]
     pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
-        self.deliver_for(lease, "")
+        self.deliver_for(lease, "openai-dot")
     }
 
     pub fn deliver_for(&self, lease: &Lease, harness: &str) -> Result<(), Failure> {
@@ -997,7 +998,7 @@ mod tests {
         writeln!(
             f,
             "{}",
-            json!({"id":id,"to":agent,"ts":ts as f64/1000.,"text":"untrusted test input"})
+            json!({"id":id,"to":agent,"to_harness":"openai-dot","ts":ts as f64/1000.,"text":"untrusted test input"})
         )
         .unwrap();
     }

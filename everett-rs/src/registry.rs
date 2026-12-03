@@ -84,47 +84,62 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
     sessions
 }
 
-/// ID-only inboxes remain readable after their sessions leave the send window.
-/// T3 bindings and live records describe existing sessions, not additional owners.
-pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {
+/// Resolve an inbox across every owner source, including sessions outside the
+/// send window. Live and T3 records corroborate ownership by harness and ID.
+pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<String>> {
+    use crate::inbox::{self, same_name};
+
     let conflict = || EverettError::new(2, format!(
         "Session ID {id:?} matches multiple sessions that share a local inbox."
     ));
-    use crate::inbox::{self, same_name};
-    let other_live = crate::paths::glob(&inbox::inbox_dir().join("live"), "*.json")
-        .iter()
-        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
-        .filter(|session| same_name(session, id))
-        .any(|session| inbox::live(session).is_some_and(|record| {
-            record.get("harness").and_then(|value| value.as_str())
-                .is_some_and(|owner| !owner.is_empty() && (owner != harness || session != id))
-        }));
-    if other_live || t3code::has_other_inbox_owner(harness, id) {
-        return Err(conflict());
+    let mut owner = claimed.map(str::to_owned);
+    let mut add = |harness: &str, session: &str| {
+        if session != id || owner.as_deref().is_some_and(|current| current != harness) {
+            return Err(conflict());
+        }
+        if owner.is_none() {
+            owner = Some(harness.into());
+        }
+        Ok(())
+    };
+
+    for path in crate::paths::glob(&inbox::inbox_dir().join("live"), "*.json") {
+        if let Some(session) = path.file_stem().and_then(|stem| stem.to_str()).filter(|session| same_name(session, id)) {
+            if let Some(record) = inbox::live(session) {
+                if let Some(harness) = record.get("harness").and_then(serde_json::Value::as_str).filter(|harness| !harness.is_empty()) {
+                    add(harness, session)?;
+                }
+            }
+        }
+    }
+    for (harness, session) in t3code::inbox_owners(id) {
+        add(&harness, &session)?;
     }
     let registrations = external::records();
     let mut registered = registrations.iter().filter(|session| same_name(&session.id, id));
-    if registered.next().is_some_and(|session| session.harness != harness || session.id != id)
-        || registered.next().is_some()
-    {
-        return Err(conflict());
-    }
-    for name in crate::harness::NATIVE {
-        let allowed = usize::from(*name == harness);
-        if crate::adapters::inbox_owner_count(name, id) > allowed {
+    if let Some(session) = registered.next() {
+        add(&session.harness, &session.id)?;
+        if registered.next().is_some() {
             return Err(conflict());
         }
     }
-    Ok(())
+    for name in crate::harness::NATIVE {
+        match crate::adapters::inbox_owner_count(name, id) {
+            0 => {}
+            1 => add(name, id)?,
+            _ => return Err(conflict()),
+        }
+    }
+    Ok(owner)
+}
+
+pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {
+    inbox_owner(id, Some(harness)).map(|_| ())
 }
 
 /// Resolve an explicit local inbox ID for a terminal caller outside a harness.
 pub(crate) fn inbox_harness(id: &str) -> Option<String> {
-    let sessions = scan(f64::INFINITY, true, None, "");
-    let mut matches = sessions.iter().filter(|session| session.id == id);
-    let session = matches.next()?;
-    (matches.next().is_none() && validate_inbox_owner(&session.harness, id).is_ok())
-        .then(|| session.harness.clone())
+    inbox_owner(id, None).ok().flatten()
 }
 
 fn name(s: &Session) -> String {

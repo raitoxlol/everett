@@ -36,8 +36,8 @@ fn historical_inbox_over_eight_mib_still_delivers_fresh_message() {
     events.subscribe(&p,&args).unwrap();
     fs::create_dir_all(home.path().join(".everett/inbox")).unwrap();
     let mut file=File::create(home.path().join(".everett/inbox/dot-a.jsonl")).unwrap();
-    for n in 0..600 { writeln!(file,"{}",json!({"id":format!("old{n}"),"to":"dot-a","ts":1,"text":"x".repeat(16000)})).unwrap(); }
-    writeln!(file,"{}",json!({"id":"fresh","to":"dot-a","ts":now() as f64/1000.})).unwrap();
+    for n in 0..600 { writeln!(file,"{}",json!({"id":format!("old{n}"),"to":"dot-a","to_harness":"openai-dot","ts":1,"text":"x".repeat(16000)})).unwrap(); }
+    writeln!(file,"{}",json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64/1000.})).unwrap();
     events.deliver(&events.leases().unwrap()[0]).unwrap();
     assert_eq!(transport.0.lock().unwrap()[1]["data"]["message_id"],"fresh");
 }

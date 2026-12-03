@@ -649,7 +649,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, None) {
+    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, crate::inbox::Recipient::caller(&crate::host::caller_identity())) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("everett: {}", e.message);
@@ -1084,7 +1084,7 @@ pub fn cmd_status(message_id: &str, json: bool) -> i32 {
 
 pub fn cmd_inbox(args: &Args) -> i32 {
     let identity = crate::host::caller_identity();
-    let caller = identity["session_id"].as_str().unwrap_or("");
+    let caller = identity.get("session_id").and_then(Value::as_str).unwrap_or("");
     let sid = args.session.as_deref().unwrap_or(if caller.is_empty() { crate::inbox::HUMAN } else { caller });
     if !caller.is_empty() && sid != caller {
         eprintln!("everett: --session conflicts with the host-detected caller session.");
@@ -1093,7 +1093,13 @@ pub fn cmd_inbox(args: &Args) -> i32 {
     let harness = if !caller.is_empty() {
         identity["harness"].as_str().unwrap_or("").to_owned()
     } else if args.session.is_some() && sid != crate::inbox::HUMAN {
-        crate::registry::inbox_harness(sid).unwrap_or_default()
+        match crate::registry::inbox_owner(sid, None) {
+            Ok(harness) => harness.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("everett: {error}");
+                return error.code;
+            }
+        }
     } else {
         String::new()
     };
@@ -1118,7 +1124,7 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         items.retain(|item| item["id"].as_str().is_some_and(|id| claimed.contains(id)));
         if let Some(hops) = items.iter().filter(|m| m.contains_key("peer_client") || m.contains_key("peer_reply_id") || m.contains_key("relay_device"))
             .filter_map(|m| m.get("hops").and_then(Value::as_i64)).max() {
-            crate::inbox::record_hops(sid, hops);
+            crate::inbox::record_hops_for(recipient, hops);
         }
     }
     if args.json {
@@ -1247,10 +1253,13 @@ pub fn cmd_events(args: &Args) -> i32 {
 }
 
 pub fn cmd_subscribe(args: &Args) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let subscriber = args.as_.clone().unwrap_or(caller);
+    let identity = crate::host::caller_identity();
+    let caller = crate::inbox::Recipient::caller(&identity);
+    let subscriber = args.as_.as_deref().unwrap_or_else(|| identity.get("session_id").and_then(Value::as_str).unwrap_or(""));
+    let harness = if subscriber == caller.id { caller.harness } else { "" };
+    let recipient = crate::inbox::Recipient::new(subscriber, harness);
     let target = crate::events::resolve_target(args.target.as_deref().unwrap_or(""));
-    match crate::events::subscribe(&subscriber, &target, args.remove) {
+    match crate::events::subscribe_for(recipient, &target, args.remove) {
         Ok(current) => {
             let verb = if args.remove { "unsubscribed from" } else { "subscribed to" };
             println!(

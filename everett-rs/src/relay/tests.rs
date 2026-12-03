@@ -1198,6 +1198,37 @@ fn relay_import_refuses_a_shared_local_inbox_before_publication() {
     }
     assert!(!inbox::path("x-1").unwrap().exists());
 
+    let parked = claude.with_extension("parked");
+    fs::rename(&claude, &parked).unwrap();
+    let attestation = Attestation::default();
+    import_inner(&recipient, &envelope, &attestation, milliseconds(), false).unwrap();
+    let stage = StagedFile::Bare(envelope.clone());
+    let stage_path = root().join("ingress/shared-inbox.json");
+    crate::storage::private_dir(stage_path.parent().unwrap()).unwrap();
+    write(&stage_path, &stage).unwrap();
+    // The backend committed delivery before a new local owner made publication fail.
+    fs::rename(parked, &claude).unwrap();
+    assert!(finish_staged(&recipient, &stage_path, &stage, &envelope, &attestation, Ok(())).is_err());
+    assert!(stage_path.exists());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut blocked = TestClient::fake(vec![]);
+    rt.block_on(publish_staged(&mut blocked, &recipient, &stage_path, &stage, &envelope, &attestation)).unwrap();
+    assert!(blocked.calls.is_empty());
+    assert!(stage_path.exists(), "the only copy after backend acknowledgment must survive");
+    assert!(inbox::read("x-1").is_empty());
+
+    fs::remove_file(&claude).unwrap();
+    let mut retry = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    rt.block_on(publish_staged(&mut retry, &recipient, &stage_path, &stage, &envelope, &attestation)).unwrap();
+    assert_eq!(retry.calls.len(), 1);
+    assert!(!stage_path.exists());
+    let rows = inbox::read("x-1");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["to_harness"], "codex");
+    assert_eq!(rows[0]["text"], "for Codex only");
+    fs::remove_file(inbox::path("x-1").unwrap()).unwrap();
+    fs::write(&claude, r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Claude session"}"#).unwrap();
+
     let archived = home.path().join(".codex/archived_sessions/rollout-x.jsonl");
     fs::create_dir_all(archived.parent().unwrap()).unwrap();
     fs::rename(codex, archived).unwrap();

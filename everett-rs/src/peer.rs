@@ -847,9 +847,9 @@ pub fn retain_reply(
     who: &Map<String, Value>,
     hops: i64,
 ) -> Result<Map<String, Value>> {
-    let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
+    let sender = inbox::Recipient::sender(who);
     if inbox::external(original)
-        || inbox::relay_context(sender)
+        || inbox::relay_context_for(sender)
             .as_ref()
             .is_some_and(inbox::external)
     {
@@ -994,14 +994,15 @@ pub fn send_as(
         return crate::relay::send_as(value, text, key, caller, caller_harness);
     }
     let who = send::sender_info_as(caller, caller_harness);
-    let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
-    if inbox::relay_context(sender)
+    let sender = inbox::Recipient::sender(&who);
+    sender.require_sender()?;
+    if inbox::relay_context_for(sender)
         .as_ref()
         .is_some_and(inbox::external)
     {
         return Err(bad("external/untrusted forwarding requires relay or local inbox; the independent SSH wire cannot preserve this provenance"));
     }
-    let hops = send::caller_hops_for(Some(sender));
+    let hops = send::caller_hops_for_recipient(sender);
     let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
     if hops >= cap {
         return Err(EverettError::new(
@@ -1019,7 +1020,7 @@ pub fn send_as(
             harness: harness.into(),
             text: text.into(),
             from: Sender {
-                session: sender.into(),
+                session: sender.id.into(),
                 harness: who["from_harness"].as_str().unwrap_or("").into(),
                 card: who["from_card"].as_str().unwrap_or("").into(),
             },
@@ -1031,7 +1032,7 @@ pub fn send_as(
         .as_str()
         .ok_or_else(|| bad("peer did not return a message id"))?;
     let receipt = Receipt {
-        sender: sender.into(),
+        sender: sender.id.into(),
         sender_harness: who["from_harness"].as_str().unwrap_or("").into(),
         harness: harness.into(),
         session: session.into(),

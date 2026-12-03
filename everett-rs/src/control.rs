@@ -98,8 +98,13 @@ pub struct StartRequest<'a> {
 }
 
 pub fn start(req: &StartRequest, caller: Option<&str>) -> Result<Value> {
-    crate::send::require_local_prompt(caller)?;
-    crate::send::hop_env_for(caller)?;
+    let identity = crate::host::caller_identity();
+    start_for(req, crate::inbox::Recipient::caller_as(&identity, caller, None))
+}
+
+pub(crate) fn start_for(req: &StartRequest, caller: crate::inbox::Recipient<'_>) -> Result<Value> {
+    crate::send::require_local_prompt_for(caller)?;
+    let env = crate::send::hop_env_for_recipient(caller)?;
     if req.text.trim().is_empty() {
         return Err(EverettError::new(2, "text must not be empty."));
     }
@@ -130,15 +135,14 @@ pub fn start(req: &StartRequest, caller: Option<&str>) -> Result<Value> {
     }
     let cwd = if req.cwd.is_empty() { "." } else { req.cwd };
     let timeout = clamp_timeout(req.timeout, true)?;
-    let env = crate::send::hop_env_for(caller)?;
-    let r = crate::send::spawn_for(req.harness, req.text, cwd, timeout, Some(&env), caller)?;
+    let r = crate::send::spawn_for_recipient(req.harness, req.text, cwd, timeout, Some(&env), caller)?;
     Ok(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
               "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}))
 }
 
 /// The hop count a delivery from `caller` carries; errors at the hop limit.
-fn next_hops(caller: Option<&str>) -> Result<i64> {
-    let env = crate::send::hop_env_for(caller)?;
+fn next_hops(caller: crate::inbox::Recipient<'_>) -> Result<i64> {
+    let env = crate::send::hop_env_for_recipient(caller)?;
     Ok(env.get("EVERETT_HOPS").and_then(|h| h.to_str()?.parse().ok()).unwrap_or(1))
 }
 
@@ -146,7 +150,13 @@ fn next_hops(caller: Option<&str>) -> Result<i64> {
 /// `everett_send`, which owns ping/resume delivery and its receipts.
 pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, timeout: Option<f64>,
                caller: Option<&str>) -> Result<Value> {
-    crate::send::require_local_prompt(caller)?;
+    let identity = crate::host::caller_identity();
+    send_t3_for(thread, session, text, wait, timeout, crate::inbox::Recipient::caller_as(&identity, caller, None))
+}
+
+pub(crate) fn send_t3_for(thread: &str, session: Option<&Session>, text: &str, wait: bool, timeout: Option<f64>,
+                         caller: crate::inbox::Recipient<'_>) -> Result<Value> {
+    crate::send::require_local_prompt_for(caller)?;
     let hops = next_hops(caller)?;
     if text.trim().is_empty() {
         return Err(EverettError::new(2, "text must not be empty."));
@@ -159,7 +169,7 @@ pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, 
     // before dispatch: with wait=true the receiver runs while t3 is still open.
     for (key, (id, _)) in crate::adapters::t3code::threads(&crate::adapters::t3code::db_path()) {
         if id == thread {
-            crate::inbox::record_hops(&key.1, hops);
+            crate::inbox::record_hops_for(crate::inbox::Recipient::new(&key.1, &key.0), hops);
         }
     }
     let mut args = vec!["thread", "send", "--json"];
@@ -172,7 +182,12 @@ pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, 
 }
 
 pub fn read(thread: &str, session: Option<&Session>, messages: usize, caller: Option<&str>) -> Result<Value> {
-    crate::send::require_local_prompt(caller)?;
+    let identity = crate::host::caller_identity();
+    read_for(thread, session, messages, crate::inbox::Recipient::caller_as(&identity, caller, None))
+}
+
+pub(crate) fn read_for(thread: &str, session: Option<&Session>, messages: usize, caller: crate::inbox::Recipient<'_>) -> Result<Value> {
+    crate::send::require_local_prompt_for(caller)?;
     let messages = messages.clamp(1, MAX_MESSAGES);
     if let Some(thread) = thread_for(thread, session) {
         let n = messages.to_string();

@@ -1011,7 +1011,9 @@ pub fn send_address_as(
         .chars()
         .take(160)
         .collect();
-    let context = inbox::relay_context(&from);
+    let caller = inbox::Recipient::sender(&who);
+    caller.require_sender()?;
+    let context = inbox::relay_context_for(caller);
     if context.as_ref().is_some_and(|m| {
         m["relay_owner"] != owner || m["relay_recipient_device"] != keys.device.device_id
     }) {
@@ -1022,7 +1024,7 @@ pub fn send_address_as(
         .and_then(|m| m["hops"].as_i64())
         .unwrap_or(0)
         .max(send::current_hops())
-        .max(inbox::session_hops(&from))
+        .max(inbox::session_hops_for(caller))
         .max(0)
         + 1;
     if hops != 1 {
@@ -1451,7 +1453,9 @@ pub fn send_as(
     let keys = verified_keys(&owner)?;
     let who = send::sender_info_as(caller, caller_harness);
     let from = who["sender"].as_str().unwrap_or(inbox::HUMAN);
-    let context = inbox::relay_context(from);
+    let caller = inbox::Recipient::sender(&who);
+    caller.require_sender()?;
+    let context = inbox::relay_context_for(caller);
     if context.as_ref().is_some_and(|m| {
         m["relay_owner"] != owner || m["relay_recipient_device"] != keys.device.device_id
     }) {
@@ -1466,7 +1470,7 @@ pub fn send_as(
         .and_then(|m| m["hops"].as_i64())
         .unwrap_or(0)
         .max(send::current_hops())
-        .max(inbox::session_hops(from))
+        .max(inbox::session_hops_for(caller))
         .max(0)
         + 1;
     let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
@@ -1591,7 +1595,7 @@ pub fn retain_reply(
         reply_to: mid.into(),
         hops,
         external_untrusted: inbox::external(original)
-            || inbox::relay_context(who["sender"].as_str().unwrap_or(inbox::HUMAN))
+            || inbox::relay_context_for(inbox::Recipient::sender(who))
                 .as_ref()
                 .is_some_and(inbox::external),
     };
@@ -1773,6 +1777,9 @@ pub fn import(keys: &Keys, envelope: &Envelope, now: i64) -> Result<()> {
     import_inner(keys, envelope, &Attestation::default(), now, true)
 }
 
+// Local inbox availability can change after the backend commits delivery.
+const INBOX_UNAVAILABLE: i32 = 4;
+
 fn import_inner(
     keys: &Keys,
     envelope: &Envelope,
@@ -1864,11 +1871,12 @@ fn import_inner(
                 .any(|s| s.id == session && s.harness == harness)
                 && !receiver_policy_allows(envelope, keys, &session, &harness)
             {
-                return Err(bad(
+                return Err(EverettError::new(INBOX_UNAVAILABLE,
                     "recipient session not found; row remains queued until TTL",
                 ));
             }
-            crate::registry::validate_inbox_owner(&harness, &session)?;
+            crate::registry::validate_inbox_owner(&harness, &session)
+                .map_err(|error| EverettError::new(INBOX_UNAVAILABLE, error.message))?;
             if !publish {
                 return Ok(());
             }
@@ -2804,7 +2812,7 @@ async fn publish_staged(
         // A stale sender pin or invalid destination is specific to this row,
         // not evidence that our own agent has been revoked.
         eprintln!("everett relay: staged row not published: {}", error.message);
-        if error.code == 6 { return Ok(()); }
+        if matches!(error.code, INBOX_UNAVAILABLE | 6) { return Ok(()); }
         remove_stage(path, staged)?;
         return Ok(());
     }
@@ -2829,7 +2837,13 @@ async fn publish_staged(
         // stage, but continue handling independently authorized envelopes.
         return Ok(());
     }
-    finish_staged(keys, path, staged, envelope, attestation, authorization)
+    match finish_staged(keys, path, staged, envelope, attestation, authorization) {
+        Err(error) if error.code == INBOX_UNAVAILABLE => {
+            eprintln!("everett relay: staged publication deferred: {}", error.message);
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn remove_stage(path: &Path, staged: &impl Serialize) -> Result<()> {

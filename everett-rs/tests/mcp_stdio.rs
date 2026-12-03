@@ -494,7 +494,11 @@ fn self_send_refused() {
 
 #[test]
 fn codex_call_metadata_binds_identity_without_process_environment() {
-    let fx = home_with_claude_session();
+    let fx = fixture();
+    fx.write(
+        ".codex/sessions/2026/10/01/c-1.jsonl",
+        &include_str!("fixtures/codex.jsonl").replace("x-1", "c-1"),
+    );
     plant(
         &fx,
         "codex.jsonl",

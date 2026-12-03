@@ -627,9 +627,9 @@ fn tool_control(
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     use crate::control;
     let action = str_arg(args, "action", true)?;
-    let caller = identity.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let caller = crate::inbox::Recipient::caller(identity);
     // Owner-local only: every action, including listing, refuses remote-derived callers.
-    crate::send::require_local_prompt(caller).map_err(ToolFailure::Tool)?;
+    crate::send::require_local_prompt_for(caller).map_err(ToolFailure::Tool)?;
     let target = str_arg(args, "session", false)?;
     let thread = str_arg(args, "thread", false)?;
     let text = str_arg(args, "text", false)?;
@@ -657,7 +657,7 @@ fn tool_control(
                 str_arg(args, "cwd", false)?, str_arg(args, "title", false)?);
             let (provider, model, worktree, branch) = (str_arg(args, "provider", false)?, str_arg(args, "model", false)?,
                 str_arg(args, "worktree", false)?, str_arg(args, "branch", false)?);
-            control::start(&control::StartRequest {
+            control::start_for(&control::StartRequest {
                 text: &text, harness: &harness, project: &project, cwd: &cwd, title: &title,
                 provider: &provider, model: &model, worktree: &worktree, branch: &branch, wait, timeout,
             }, caller)
@@ -670,7 +670,7 @@ fn tool_control(
                 text
             };
             if is_t3 {
-                control::send_t3(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
+                control::send_t3_for(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
             } else {
                 let s = session.as_ref().ok_or_else(|| ToolFailure::Params("send needs session or thread".into()))?;
                 let mut forward = Map::new();
@@ -682,7 +682,7 @@ fn tool_control(
                 return tool_send(&forward, identity, false, false);
             }
         }
-        "read" => control::read(&thread, session.as_ref(), messages, caller),
+        "read" => control::read_for(&thread, session.as_ref(), messages, caller),
         "stop" => control::stop(&thread, session.as_ref()),
         other => return Err(ToolFailure::Params(format!("unknown action {other:?}"))),
     };
@@ -695,7 +695,7 @@ pub(crate) fn tool_send(
     exact_ids: bool,
     queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
-    use crate::send::{send_for, send_inbox_with_options, spawn_for, InboxOptions};
+    use crate::send::{send_for_recipient, send_inbox_with_options, spawn_for_recipient, InboxOptions};
     let text = str_arg(args, "text", true)?;
     let to = str_arg(args, "to", false)?;
     let hours = hours_arg(args)?;
@@ -843,8 +843,9 @@ pub(crate) fn tool_send(
     } else {
         Some(caller.as_str())
     };
-    crate::send::guard_delivery(&mode, spawn_ok, caller).map_err(ToolFailure::Tool)?;
-    let env = crate::send::hop_env_for(caller).map_err(ToolFailure::Tool)?;
+    let caller_recipient = crate::inbox::Recipient::caller(identity);
+    crate::send::guard_delivery_for(&mode, spawn_ok, caller_recipient).map_err(ToolFailure::Tool)?;
+    let env = crate::send::hop_env_for_recipient(caller_recipient).map_err(ToolFailure::Tool)?;
     let mut decision = Map::new();
     let session;
     if !to.is_empty() {
@@ -952,7 +953,7 @@ pub(crate) fn tool_send(
                     }
                 }
             };
-            let result = spawn_for(&harness, &text, &cwd, timeout, Some(&env), caller)
+            let result = spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient)
                 .map_err(ToolFailure::Tool)?;
             let mut out = decision.clone();
             out.insert("delivered".into(), json!(true));
@@ -983,7 +984,7 @@ pub(crate) fn tool_send(
         session = selected;
     }
     refuse_self(&session, caller).map_err(ToolFailure::Tool)?;
-    let delivery = crate::send::delivery_for(&session, &mode, None, caller)?;
+    let delivery = crate::send::delivery_for(&session, &mode, None, caller_recipient)?;
     if !caller_bound {
         return Err(err2(
             2,
@@ -1040,13 +1041,13 @@ pub(crate) fn tool_send(
         return Ok(out);
     }
     crate::send::command_for(&session, &text).map_err(ToolFailure::Tool)?;
-    let result = send_for(
+    let result = send_for_recipient(
         &session,
         &text,
         timeout,
         crate::send::IDLE_WAIT,
         Some(&env),
-        caller,
+        caller_recipient,
     )
     .map_err(ToolFailure::Tool)?;
     let mut out = decision;
@@ -1416,7 +1417,7 @@ pub(crate) fn tool_inbox(
             .filter_map(|m| m.get("hops").and_then(Value::as_i64))
             .max()
         {
-            crate::inbox::record_hops(&sid, hops);
+            crate::inbox::record_hops_for(recipient, hops);
         }
     }
     Ok(inbox_result(&sid, &messages))
@@ -1553,7 +1554,8 @@ fn tool_subscribe(
         ));
     }
     let target = crate::events::resolve_target(&str_arg(args, "target", true)?);
-    let current = crate::events::subscribe(&sid, &target, remove).map_err(ToolFailure::Tool)?;
+    let recipient = crate::inbox::Recipient::new(&sid, identity.get("harness").and_then(Value::as_str).unwrap_or(""));
+    let current = crate::events::subscribe_for(recipient, &target, remove).map_err(ToolFailure::Tool)?;
     let mut out = Map::new();
     out.insert("subscriber".into(), json!(sid));
     out.insert("following".into(), json!(current));

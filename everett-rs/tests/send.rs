@@ -192,11 +192,18 @@ fn native_ping_call(f: &common::Fixture, mcp: bool) -> (bool, Value) {
     if mcp {
         let results = common::mcp_calls(f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
             &[("everett_send", json!({"to":NATIVE_SESSION,"text":"private native request"}))]);
-        (results[0]["isError"] != true, common::tool_json(&results[0]))
+        let value = results[0].get("structuredContent").cloned().unwrap_or_else(|| common::tool_json(&results[0]));
+        (results[0]["isError"] != true, value)
     } else {
         let out = f.run_stdin(&["send", "private native request", "--to", NATIVE_SESSION, "--json"], "", &[("PATH", &path)]);
-        let value = if out.status.success() { serde_json::from_slice(&out.stdout).unwrap() }
-            else { assert_eq!(out.status.code(), Some(4)); json!(String::from_utf8_lossy(&out.stderr)) };
+        if !out.status.success() {
+            assert_eq!(out.status.code(), Some(4));
+        }
+        let value = if out.stdout.is_empty() {
+            json!(String::from_utf8_lossy(&out.stderr))
+        } else {
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
         (out.status.success(), value)
     }
 }
@@ -229,16 +236,13 @@ fn native_ping_cli_and_mcp_prompt_sent_without_interactive_stdin() {
 }
 
 #[test]
-fn native_ping_cli_and_mcp_prepare_failure_retains_inbox() {
+fn native_ping_cli_and_mcp_prepare_failure_queues_nothing() {
     for mcp in [false, true] {
         let f = native_ping_fixture("prepare-failure");
         let (ok, result) = native_ping_call(&f, mcp);
         assert!(!ok, "{result}");
-        let inbox = native_ping_inbox(&f);
-        assert_eq!(inbox.len(), 1);
-        assert!(result.to_string().contains(inbox[0]["id"].as_str().unwrap()));
-        assert!(result.to_string().contains("remains recorded"));
-        assert!(!result.to_string().contains("Nothing was queued"));
+        assert!(!f.home().join(format!(".everett/inbox/{NATIVE_SESSION}.jsonl")).exists(), "{result}");
+        assert!(result.to_string().contains("Nothing was queued"), "{result}");
         assert!(!f.home().join("attach-args").exists());
     }
 }
@@ -251,7 +255,8 @@ fn native_ping_cli_and_mcp_attach_failure_retains_inbox() {
         assert!(!ok, "{result}");
         let inbox = native_ping_inbox(&f);
         assert_eq!(inbox.len(), 1);
-        assert!(result.to_string().contains(inbox[0]["id"].as_str().unwrap()));
+        assert_eq!(result["message_id"], inbox[0]["id"], "{result}");
+        assert_eq!(result["state"], "dispatch_unconfirmed", "{result}");
         assert!(result.to_string().contains("remains recorded"));
         assert!(f.home().join("attach-args").exists());
     }
@@ -999,4 +1004,186 @@ fn hop_limit_is_off_by_default_and_context_is_attached() {
     assert!(text.contains("hop 9)"), "{text}");
     std::env::set_var("EVERETT_HOP_LIMIT", "on");
     assert_eq!(inbox::hop_limit(), Some(MAX_HOPS));
+}
+
+
+fn exact_id_collision(f: &common::Fixture) -> (std::path::PathBuf, std::path::PathBuf) {
+    let claude = f.write(".claude/projects/app/x-1.jsonl", &common::jsonl(&[
+        json!({"sessionId":"x-1","type":"ai-title","aiTitle":"Claude session"}),
+    ]));
+    let codex = common::plant(f, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
+    (claude, codex)
+}
+
+#[test]
+fn legacy_pickup_waits_for_a_unique_owner() {
+    let f = fixture();
+    let (_, codex) = exact_id_collision(&f);
+    f.write(".everett/inbox/x-1.jsonl", &common::jsonl(&[
+        json!({"id":"mlegacy","to":"x-1","from":"human","kind":"message","text":"legacy private row","ts":now()}),
+        json!({"id":"mbound","to":"x-1","to_harness":"claude","from":"human","kind":"message","text":"bound private row","ts":now()}),
+    ]));
+    let read = |harness| {
+        let out = f.run_stdin(&["inbox", "--json"], "", &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["messages"].clone()
+    };
+    assert_eq!(read("codex"), json!([]));
+    let unresolved = f.run(&["inbox", "--session", "x-1", "--json"]);
+    assert_eq!(unresolved.status.code(), Some(2), "{unresolved:?}");
+    let claude = read("claude");
+    assert_eq!(claude.as_array().unwrap().len(), 1);
+    assert_eq!(claude[0]["id"], "mbound");
+
+    let reply = f.run_stdin(&["reply", "mlegacy", "no"], "", &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", "claude")]);
+    assert_eq!(reply.status.code(), Some(2), "{reply:?}");
+    std::fs::remove_file(codex).unwrap();
+    assert_eq!(read("claude")[0]["id"], "mlegacy");
+}
+
+#[test]
+fn hook_cannot_replace_a_live_owner_to_pick_up_legacy_rows() {
+    let f = fixture();
+    f.write(".everett/inbox/x-1.jsonl", &common::jsonl(&[
+        json!({"id":"mlegacy","to":"x-1","from":"human","kind":"message","text":"legacy private row","ts":now()}),
+    ]));
+    let owner = f.write(".everett/inbox/live/x-1.json", &json!({
+        "pid":std::process::id(), "harness":"codex", "state":"idle", "ts":now()
+    }).to_string());
+    let hook = f.run_stdin(&["hook", "claude_inbox"], &json!({
+        "session_id":"x-1", "hook_event_name":"PostToolUse"
+    }).to_string(), &[]);
+    assert!(hook.stdout.is_empty(), "{hook:?}");
+    assert!(!f.home().join(".everett/inbox/x-1.done").exists());
+    let owner: Value = serde_json::from_slice(&std::fs::read(owner).unwrap()).unwrap();
+    assert_eq!(owner["harness"], "codex");
+}
+
+#[test]
+fn hook_reply_command_runs_with_the_recipient_harness() {
+    let f = fixture();
+    f.write(".claude/projects/app/receiver.jsonl", &common::jsonl(&[
+        json!({"sessionId":"receiver","type":"ai-title","aiTitle":"Recipient"}),
+    ]));
+    let sent = f.run(&["send", "Question", "--to", "local:claude/receiver", "--mode", "inbox", "--json"]);
+    assert!(sent.status.success(), "{sent:?}");
+    let out = f.run_stdin(&["hook", "claude_inbox"], &json!({
+        "session_id":"receiver", "hook_event_name":"PostToolUse"
+    }).to_string(), &[]);
+    let hook: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = hook["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    let reply = context.split('`').find(|part| part.contains("everett reply ")).unwrap()
+        .replace("<text>", "Answer");
+    f.write(
+        ".codex/archived_sessions/rollout-receiver.jsonl",
+        &include_str!("fixtures/codex.jsonl").replace("x-1", "receiver"),
+    );
+    let bin = Path::new(env!("CARGO_BIN_EXE_everett")).parent().unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let output = std::process::Command::new("/bin/sh").args(["-c", &reply])
+        .env_clear().current_dir(f.home()).env("HOME", f.home()).env("EVERETT_HOME", f.home())
+        .env("PATH", path).output().unwrap();
+    assert!(output.status.success(), "{reply}: {output:?}");
+    let inbox = f.run(&["inbox", "--json"]);
+    let result: Value = serde_json::from_slice(&inbox.stdout).unwrap();
+    assert_eq!(result["messages"][0]["text"], "Answer");
+    assert_eq!(result["messages"][0]["from_harness"], "claude");
+}
+
+#[test]
+fn headless_preflight_and_execution_resolve_path_in_the_session_directory() {
+    let f = fixture();
+    let cwd = f.home().join("project");
+    fake_bin(&cwd.join("bin"), "claude", "printf 'ran in %s\\n' \"$PWD\"");
+    let transcript = f.write(".claude/projects/app/relative-path.jsonl", &common::jsonl(&[json!({
+        "type":"user","sessionId":"relative-path","cwd":cwd,"message":{"role":"user","content":"fixture"}
+    })]));
+    std::fs::File::options().write(true).open(transcript).unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(300)).unwrap();
+    let args = ["send", "--to", "relative-path", "--mode", "ping", "hello", "--json"];
+    let preview = f.run_stdin(&[args.as_slice(), &["--dry-run"]].concat(), "", &[("PATH", "bin:/usr/bin:/bin")]);
+    assert!(preview.status.success(), "{preview:?}");
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["command"][0], json!(cwd.join("bin/claude")));
+
+    fake_bin(&f.home().join("bin"), "claude", "echo wrong-directory; exit 91");
+    let sent = f.run_stdin(&args, "", &[("PATH", "bin:/usr/bin:/bin")]);
+    assert!(sent.status.success(), "{sent:?}");
+    let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent["reply"], format!("ran in {}", cwd.display()));
+    assert_eq!(sent["command"][0], preview["command"][0]);
+}
+
+#[test]
+fn delivered_lineage_and_hops_belong_to_the_receiving_harness() {
+    let f = fixture();
+    exact_id_collision(&f);
+    f.write(".claude/projects/app/destination.jsonl", &common::jsonl(&[
+        json!({"sessionId":"destination","type":"ai-title","aiTitle":"Destination"}),
+    ]));
+    f.write(".everett/inbox/x-1.jsonl", &common::jsonl(&[
+        json!({"id":"mrelay","to":"x-1","to_harness":"claude","from":"remote","kind":"message",
+            "text":"bound relay row","ts":now(),"hops":3,"relay_message_id":"remote-parent","relay_device":"remote-device"}),
+    ]));
+    let hook = f.run_stdin(&["hook", "claude_inbox"], &json!({
+        "session_id":"x-1", "hook_event_name":"PostToolUse"
+    }).to_string(), &[]);
+    assert!(f.stdout(&hook).contains("bound relay row"), "{hook:?}");
+    let forward = |harness| f.run_stdin(&["send", "local work", "--to", "destination", "--mode", "inbox", "--json"], "",
+        &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)]);
+    let claude = forward("claude");
+    assert_eq!(claude.status.code(), Some(7), "{claude:?}");
+    let codex = forward("codex");
+    assert!(codex.status.success(), "{codex:?}");
+    let inbox = f.home().join(".everett/inbox/destination.jsonl");
+    let row: Value = serde_json::from_str(&std::fs::read_to_string(inbox).unwrap()).unwrap();
+    assert_eq!(row["hops"], 1);
+    assert!(row["relay_lineage"].is_null());
+}
+
+
+#[test]
+fn legacy_lineage_and_hops_migrate_only_to_the_unique_owner() {
+    for lineage in [false, true] {
+        let f = fixture();
+        let (claude_transcript, codex_transcript) = exact_id_collision(&f);
+        f.write(".claude/projects/app/destination.jsonl", &common::jsonl(&[
+            json!({"sessionId":"destination","type":"ai-title","aiTitle":"Destination"}),
+        ]));
+        let legacy = if lineage {
+            f.write(".everett/inbox/relay-context/x-1.json", &json!({
+                "hops":2, "relay_message_id":"legacy-parent"
+            }).to_string())
+        } else {
+            f.write(".everett/inbox/live/x-1.json", &json!({"hops":2,"hops_ts":now()}).to_string())
+        };
+        let forward = |harness, text| {
+            let sent = f.run_stdin(&["send", text, "--to", "destination", "--mode", "inbox", "--json"], "",
+                &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)]);
+            assert!(sent.status.success(), "{sent:?}");
+            let inbox = std::fs::read_to_string(f.home().join(".everett/inbox/destination.jsonl")).unwrap();
+            serde_json::from_str::<Value>(inbox.lines().last().unwrap()).unwrap()
+        };
+        for harness in ["claude", "codex"] {
+            let ambiguous = forward(harness, "during collision");
+            assert_eq!(ambiguous["hops"], 1);
+            assert!(ambiguous["relay_lineage"].is_null());
+        }
+        assert!(legacy.exists());
+
+        std::fs::remove_file(codex_transcript).unwrap();
+        let owned = forward("claude", "after resolution");
+        assert_eq!(owned["hops"], 3);
+        if lineage {
+            assert_eq!(owned["relay_lineage"]["relay_message_id"], "legacy-parent");
+        }
+
+        std::fs::remove_file(claude_transcript).unwrap();
+        common::plant(&f, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
+        let replacement = forward("codex", "another owner");
+        assert_eq!(replacement["hops"], 1);
+        assert!(replacement["relay_lineage"].is_null());
+        let original = forward("claude", "original binding");
+        assert_eq!(original["hops"], 3);
+    }
 }

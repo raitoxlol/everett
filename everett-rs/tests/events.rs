@@ -223,6 +223,11 @@ fn escalation_once_after_threshold_with_reason() {
 fn session_and_project_subscribers_get_inbox_events() {
     let h = lib_home();
     let cwd = project(&h);
+    for id in ["watcher", "pm", "other", "s1"] {
+        let transcript = h.path().join(format!(".claude/projects/atlas/{id}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(transcript, common::jsonl(&[json!({"sessionId":id,"type":"ai-title","aiTitle":id})])).unwrap();
+    }
     events::subscribe("watcher", "s1", false).unwrap();
     events::subscribe("pm", "project:atlas", false).unwrap();
     events::subscribe("other", "project:web", false).unwrap();
@@ -337,4 +342,31 @@ fn event_state_and_subscriptions_are_owner_only_whatever_the_umask() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{rel} readable by others");
     }
+}
+
+
+#[test]
+fn subscription_notifications_keep_the_subscriber_harness_after_an_id_collision() {
+    let fx = fixture();
+    fx.write(".claude/projects/app/x-1.jsonl", &common::jsonl(&[
+        json!({"sessionId":"x-1","type":"ai-title","aiTitle":"Subscriber"}),
+    ]));
+    let subscribed = fx.run_stdin(&["subscribe", "*"], "", &[
+        ("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", "claude")
+    ]);
+    assert!(subscribed.status.success(), "{subscribed:?}");
+    common::plant(&fx, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
+    let event = fx.run(&["event", "done", "private project update", "--session", "sender"]);
+    assert!(event.status.success(), "{event:?}");
+    let read = |harness| {
+        let out = fx.run_stdin(&["inbox", "--json"], "", &[
+            ("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["messages"].clone()
+    };
+    assert_eq!(read("codex"), json!([]));
+    let events = read("claude");
+    assert_eq!(events[0]["to_harness"], "claude");
+    assert!(events[0]["text"].as_str().unwrap().contains("private project update"));
 }

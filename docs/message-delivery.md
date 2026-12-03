@@ -147,19 +147,22 @@ local MCP sends can use it. The older `--wake` compatibility command retains its
 exact-target, interactive-human restrictions. Neither path allows remote-derived
 callers to promote agent data into owner prompts.
 
-Default ping does not require an interactive stdin: CLI automation and local MCP
-callers use the same private PTY connector. After target validation, the request is
-recorded before native preflight/attach. A preflight or attach failure returns an
-explicit error with the retained message ID, not a successful ping; do not blindly
-retry. Invalid or unsupported targets are rejected before an inbox item is created.
+CLI automation and local MCP use the same private PTY connector for default
+Claude ping. Everett verifies that the target is a supported, live background
+agent before it queues the request. If attachment fails after verification, the
+queued request stays in the inbox and the error includes its message ID. Check
+that ID with `everett status` before retrying.
+
+Headless ping and resume resolve relative `PATH` entries against the session's
+working directory. The dry run shows the executable Everett will launch.
 
 ## Local send receipts
 
 Recover a lost local request ID with `everett sent [--to EXACT_RECIPIENT_ID] [--json]`
 or `everett_sent(to=...)`: both return up to 50 recent requests for the current sender,
 newest first. Use `everett status MESSAGE_ID` / `everett_status` before retrying.
-If T3 dispatch fails after Everett writes the inbox request, JSON CLI output and MCP
-tool errors include the retained `message_id` for recovery.
+If T3 dispatch or Claude attachment fails after Everett writes the inbox request,
+JSON CLI output and MCP tool errors include the retained `message_id` for recovery.
 For a still-queued T3 request, `everett retry MESSAGE_ID` / `everett_retry` reuses that
 request rather than creating another inbox item. Everett reuses confirmed dispatch receipts.
 If dispatch is unconfirmed, follow the error's recovery instructions. Some failures direct you
@@ -199,8 +202,11 @@ New messages queued for a resolved session record the recipient's harness and
 exact session ID. Everett checks both when peeking, claiming, and replying.
 When binding a manual MCP launch with `EVERETT_SESSION_ID`, also provide
 `EVERETT_HARNESS_NAME` or launch with `everett mcp --harness HARNESS`. Local
-inbox names reserve ASCII case variants across platforms. Older records and
-ID-only destinations, such as the human inbox, keep exact-ID pickup.
+inbox names reserve ASCII case variants across platforms. Session messages with
+only a legacy recipient ID remain available once that ID has a unique owner.
+The human inbox keeps ID-only pickup. Event subscriptions retain their subscriber
+harness, so notifications go to the same session if another harness later uses
+its ID. Relay lineage and hop memory follow the receiving session and harness.
 
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 
