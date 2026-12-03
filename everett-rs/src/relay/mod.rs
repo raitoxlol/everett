@@ -2033,7 +2033,7 @@ const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
 #[derive(Default)]
 struct ReceiverWakeDrain {
     sender_order: VecDeque<String>,
-    next_inbox_job: Option<String>,
+    inbox_cursor: Option<String>,
 }
 
 fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()> {
@@ -2060,7 +2060,7 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             && imported.harness == "claude"
             && receiver_job_allowed(&policy, imported)
     });
-    retire_consumed_receiver_wakes(&receiver_root, &mut jobs, &mut drain.next_inbox_job, now)?;
+    retire_consumed_receiver_wakes(&receiver_root, &mut jobs, &mut drain.inbox_cursor, now)?;
 
     // Keep the senders that missed a lookup ahead of those already checked.
     let sender_order = &mut drain.sender_order;
@@ -2190,25 +2190,29 @@ fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate:
 fn retire_consumed_receiver_wakes(
     root: &Path,
     jobs: &mut Vec<crate::receiver_wake::Job>,
-    next_inbox_job: &mut Option<String>,
+    inbox_cursor: &mut Option<String>,
     now: i64,
 ) -> Result<()> {
-    // Advance independently of trust so a revoked sender's pending jobs cannot
-    // pin the cleanup pass. Leave checked_at in the wake scheduler's control.
-    let start = next_inbox_job.as_ref()
-        .and_then(|id| jobs.iter().position(|job| &job.imported.local_id == id))
-        .unwrap_or(0);
-    let mut scan = jobs[start..].iter().chain(&jobs[..start]);
+    // Scan in ID order so retries that update checked_at cannot move the cursor.
+    // Resume after the last scanned ID even if it is no longer eligible.
+    let mut jobs_by_id: Vec<_> = jobs.iter().collect();
+    jobs_by_id.sort_unstable_by_key(|job| job.imported.local_id.as_str());
+    let start = inbox_cursor.as_ref().map_or(0, |id| {
+        jobs_by_id.partition_point(|job| job.imported.local_id <= *id)
+    });
+    let scan = jobs_by_id[start..].iter().chain(&jobs_by_id[..start]);
     let mut retired = HashSet::new();
-    for job in scan.by_ref().take(RECEIVER_WAKE_BATCH_LIMIT) {
+    let mut last_scanned = None;
+    for job in scan.take(RECEIVER_WAKE_BATCH_LIMIT) {
+        let local_id = &job.imported.local_id;
+        last_scanned = Some(local_id);
         // Read errors still follow the existing deferral path after a trust check.
         if matches!(receiver_inbox_pending(job), Ok(false)) {
-            let local_id = &job.imported.local_id;
             skip_receiver_inbox(root, local_id, now)?;
             retired.insert(local_id.clone());
         }
     }
-    *next_inbox_job = scan.next().map(|job| job.imported.local_id.clone());
+    *inbox_cursor = last_scanned.cloned();
     jobs.retain(|job| !retired.contains(&job.imported.local_id));
     Ok(())
 }

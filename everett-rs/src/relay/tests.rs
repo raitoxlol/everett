@@ -1499,6 +1499,55 @@ fn receiver_inbox_cleanup_advances_past_untrusted_pending_jobs() {
 }
 
 #[test]
+fn receiver_inbox_cleanup_reaches_acknowledged_wake_after_allow_rule_restored() {
+    if !crate::test_support::isolated("relay::tests::receiver_inbox_cleanup_reaches_acknowledged_wake_after_allow_rule_restored") {
+        return;
+    }
+    let (_home, receiver, consumed_id) = receiver_wake_batch(64, 0, &["deferring"]);
+    let deferring = Keys::new(receiver.device.owner.clone(), "deferring".into(), [5; 32], [6; 32]);
+    configure(&receiver, vec![deferring.device, receiver.device.clone()]);
+
+    let policy_path = root().join("receiver-wake.json");
+    let mut policy = receiver_wake::load_policy(&root()).unwrap();
+    let restored_rule = policy.allow.remove(1);
+    write(&policy_path, &policy).unwrap();
+    inbox::mark_done(HEALTHY_WAKE_SESSION, &[&consumed_id]);
+    assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&consumed_id));
+
+    // Both batches start older than any retries. The acknowledged wake is the oldest.
+    let now = milliseconds();
+    for job in receiver_wake::pending(&root(), now).unwrap() {
+        let id = job.imported.local_id;
+        let checked_at = if id == consumed_id { now - 2_000 } else { now - 1_000 };
+        receiver_wake::defer(&root(), &id, "new verified import", checked_at).unwrap();
+    }
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), ["deferring"]);
+
+    policy.allow.push(restored_rule);
+    write(&policy_path, &policy).unwrap();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    assert_eq!(
+        std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()),
+        ["deferring", "agent-a"],
+        "the local pass should stop after the next 32 IDs"
+    );
+
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let job: receiver_wake::Job =
+        read(&root().join("receiver-wake/jobs").join(format!("{consumed_id}.json"))).unwrap();
+    let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
+    assert!(
+        matches!(job.state, receiver_wake::State::Skipped { .. }),
+        "cleanup should reach the acknowledged wake even as the other batches keep deferring: {:?}, lookups: {calls:?}",
+        job.state
+    );
+    assert_eq!(calls, ["deferring"]);
+    assert_eq!(receiver_wake::pending(&root(), milliseconds()).unwrap().len(), 64);
+}
+
+#[test]
 fn receiver_rotates_senders_after_reaching_its_lookup_limit() {
     if !crate::test_support::isolated("relay::tests::receiver_rotates_senders_after_reaching_its_lookup_limit") {
         return;
