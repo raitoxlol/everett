@@ -137,25 +137,15 @@ fn lock_file_until(target: &Path, deadline: Instant) -> Result<fs::File> {
     }
 }
 
-fn append_locked(target: &PathBuf, line: &str) -> Result<()> {
+fn append_locked(target: &Path, line: &str) -> Result<()> {
     append_locked_until(target, line, None)
 }
 
-fn append_locked_until(target: &PathBuf, line: &str, deadline: Option<Instant>) -> Result<()> {
+fn append_locked_until(target: &Path, line: &str, deadline: Option<Instant>) -> Result<()> {
     check_deadline(deadline)?;
     if let Some(parent) = target.parent() {
         crate::storage::private_dir(parent)?;
     }
-    #[cfg(unix)]
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(target)
-        .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))?;
-    #[cfg(unix)]
-    let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-    #[cfg(windows)]
     let mut f = crate::storage::open_private_append(target)
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {e}", target.display())))?;
     check_deadline(deadline)?;
@@ -163,7 +153,7 @@ fn append_locked_until(target: &PathBuf, line: &str, deadline: Option<Instant>) 
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))
 }
 
-fn append(target: &PathBuf, line: &str) -> Result<()> {
+fn append(target: &Path, line: &str) -> Result<()> {
     let _guard = lock_file(target)?;
     append_locked(target, line)
 }
@@ -987,9 +977,11 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
 /// ids still on disk, and reap stale live records.
-fn compact(session_id: &str) {
+fn compact(session_id: &str, target: &Path) {
+    let Ok(messages) = read_inbox(session_id, false) else { return };
+    let Ok(done) = read_done_ids(session_id) else { return };
     let now = now();
-    let kept: Vec<Map<String, Value>> = read(session_id)
+    let kept: Vec<Map<String, Value>> = messages
         .into_iter()
         .filter(|m| {
             let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1000,18 +992,15 @@ fn compact(session_id: &str) {
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
         .collect();
-    let done = done_ids(session_id);
-    if let Ok(target) = path(session_id) {
-        let body: String = kept
-            .iter()
-            .filter_map(|m| serde_json::to_string(&Value::Object(m.clone())).ok())
-            .map(|s| s + "\n")
-            .collect();
-        if rewrite_compacted_file(&target, &body).is_err() {
-            return;
-        }
-        let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, &target);
+    let body: String = kept
+        .iter()
+        .filter_map(|m| serde_json::to_string(&Value::Object(m.clone())).ok())
+        .map(|s| s + "\n")
+        .collect();
+    if rewrite_compacted_file(target, &body).is_err() {
+        return;
     }
+    let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, target);
     let live_done: Vec<String> = done.iter().filter(|id| keep_ids.contains(id.as_str())).cloned().collect();
     if live_done.len() != done.len() {
         let done_target = done_path(session_id);
@@ -1086,7 +1075,7 @@ pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
             .unwrap_or(0);
         record_hops(session_id, max_hops);
     }
-    compact(session_id);
+    compact(session_id, &target);
     text
 }
 

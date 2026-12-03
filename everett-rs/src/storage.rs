@@ -22,8 +22,10 @@ fn io_error(error: std::io::Error) -> EverettError {
 }
 
 pub(crate) fn open_regular_read(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
+    open_regular_file(path, OpenOptions::new().read(true))
+}
+
+fn open_regular_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
@@ -144,6 +146,13 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
 #[cfg(windows)]
 pub(crate) fn open_private_lock(path: &Path) -> std::io::Result<File> {
     windows::open_private(path, false)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_private_append(path: &Path) -> std::io::Result<File> {
+    let file = open_regular_file(path, OpenOptions::new().create(true).append(true).mode(0o600))?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(file)
 }
 
 #[cfg(windows)]

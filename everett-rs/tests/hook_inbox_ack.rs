@@ -52,6 +52,68 @@ fn omp_hook_retries_failed_acknowledgment() {
     assert_hook_retries_failed_acknowledgment(&["hook", "omp_inbox", "worker"], "");
 }
 
+fn run_claude_inbox_hook(fx: &common::Fixture) -> String {
+    let out = fx.run_stdin(
+        &["hook", "claude_inbox"],
+        r#"{"session_id":"worker","hook_event_name":"PostToolUse","tool_name":"Bash"}"#,
+        &[("CLAUDE_CODE_ENTRYPOINT", "")],
+    );
+    assert!(out.status.success(), "{out:?}");
+    fx.stdout(&out)
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_hook_preserves_queue_and_acknowledgments_when_queue_read_fails() {
+    use std::os::unix::fs::symlink;
+
+    let fx = fixture();
+    let queue = jsonl(&[
+        json!({"id":"claimed","text":"Already delivered","ts":everett::session::now()}),
+        json!({"id":"pending","text":"Still waiting","ts":everett::session::now()}),
+    ]);
+    let backing = fx.write("backing.jsonl", &queue);
+    let done = fx.write(".everett/inbox/worker.done", "claimed\n");
+    let inbox = fx.home().join(".everett/inbox/worker.jsonl");
+    symlink(&backing, &inbox).unwrap();
+
+    let hook = || run_claude_inbox_hook(&fx);
+    assert!(hook().is_empty());
+    assert_eq!(
+        (fs::read_link(&inbox).ok(), fs::read_to_string(&done).unwrap()),
+        (Some(backing.clone()), "claimed\n".to_owned()),
+    );
+    assert_eq!(fs::read_to_string(&backing).unwrap(), queue);
+
+    fs::remove_file(&inbox).unwrap();
+    fs::rename(&backing, &inbox).unwrap();
+    let delivered = hook();
+    assert!(delivered.contains("Still waiting"), "{delivered}");
+    assert!(!delivered.contains("Already delivered"), "{delivered}");
+    assert!(hook().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_hook_preserves_queue_and_acknowledgments_when_ack_read_fails() {
+    use std::os::unix::fs::symlink;
+
+    let fx = fixture();
+    let queue = jsonl(&[json!({
+        "id":"expired", "text":"Already delivered",
+        "ts":everett::session::now() - everett::inbox::TTL - 60.0
+    })]);
+    let inbox = fx.write(".everett/inbox/worker.jsonl", &queue);
+    let backing = fx.write("backing.done", "expired\n");
+    let done = fx.home().join(".everett/inbox/worker.done");
+    symlink(&backing, &done).unwrap();
+
+    assert!(run_claude_inbox_hook(&fx).is_empty());
+    assert_eq!(fs::read_to_string(&inbox).unwrap(), queue);
+    assert_eq!(fs::read_link(&done).unwrap(), backing);
+    assert_eq!(fs::read_to_string(&backing).unwrap(), "expired\n");
+}
+
 #[test]
 fn claude_hook_compaction_keeps_inbox_files_private() {
     use std::os::unix::fs::PermissionsExt;
@@ -74,15 +136,7 @@ fn claude_hook_compaction_keeps_inbox_files_private() {
             }
         }
 
-        let hook = || {
-            let out = fx.run_stdin(
-                &["hook", "claude_inbox"],
-                r#"{"session_id":"worker","hook_event_name":"PostToolUse","tool_name":"Bash"}"#,
-                &[("CLAUDE_CODE_ENTRYPOINT", "")],
-            );
-            assert!(out.status.success(), "{out:?}");
-            fx.stdout(&out)
-        };
+        let hook = || run_claude_inbox_hook(&fx);
         assert_eq!(hook().matches("Check the build").count(), 1);
         let modes = [inbox, done].map(|path| {
             fs::metadata(fx.home().join(path)).unwrap().permissions().mode() & 0o777
