@@ -172,6 +172,14 @@ class CiTriggerTests(unittest.TestCase):
         cancel = settings.get("cancel-in-progress", "")
         self.assertEqual("${{ ! startsWith(github.ref, 'refs/tags/') }}", cancel)
 
+
+    def test_standalone_relay_dispatch_cannot_supply_caller_run_id(self):
+        text = (ROOT / ".github/workflows/cloudflare.yml").read_text(encoding="utf-8")
+        dispatch = text.split("  workflow_dispatch:\n", 1)[1].split("  workflow_call:\n", 1)[0]
+        self.assertNotIn("caller_run_id", dispatch)
+        call = text.split("  workflow_call:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("caller_run_id", call)
+
     def test_reusable_relay_uses_caller_run_id_not_standalone_key(self):
         settings = concurrency_settings(ROOT / ".github/workflows/cloudflare.yml")
         group = settings.get("group", "")
