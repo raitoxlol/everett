@@ -1054,7 +1054,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     assert!(!blocked_path.exists());
     // Claimed observations use the remote ID and remote sender owner, not the
     // independently generated local inbox ID. Reconcile retries idempotently.
-    inbox::take("x-1");
+    inbox::take_for(inbox::Recipient::new("x-1", "codex"), &Default::default());
     let mut claims = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert!(rt.block_on(reconcile(&mut claims, &b, &mut RejectedCache::new())).unwrap());
     assert_eq!(claims.calls[0].1["state"], "claimed");
@@ -1172,11 +1172,11 @@ fn relay_import_refuses_a_shared_local_inbox_before_publication() {
 
     let codex = home.path().join(".codex/sessions/2026/10/12/x.jsonl");
     fs::create_dir_all(codex.parent().unwrap()).unwrap();
-    fs::write(codex, include_str!("../../tests/fixtures/codex.jsonl")).unwrap();
+    fs::write(&codex, include_str!("../../tests/fixtures/codex.jsonl")).unwrap();
     let claude = home.path().join(".claude/projects/app/x-1.jsonl");
     fs::create_dir_all(claude.parent().unwrap()).unwrap();
     fs::write(&claude, r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Old Claude session"}"#).unwrap();
-    File::open(claude).unwrap()
+    File::open(&claude).unwrap()
         .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(400 * 24 * 3600)))
         .unwrap();
     let envelope = sender.seal(&recipient.device, "shared-inbox", &Payload::Inbox {
@@ -1194,6 +1194,29 @@ fn relay_import_refuses_a_shared_local_inbox_before_publication() {
     for publish in [false, true] {
         let error = import_inner(&recipient, &envelope, &Attestation::default(), milliseconds(), publish)
             .expect_err("the requested harness exists, but the inbox ID is shared");
+        assert!(error.message.contains("share a local inbox"), "{error}");
+    }
+    assert!(!inbox::path("x-1").unwrap().exists());
+
+    let archived = home.path().join(".codex/archived_sessions/rollout-x.jsonl");
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::rename(codex, archived).unwrap();
+    File::options().write(true).open(&claude).unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now())).unwrap();
+    let envelope = sender.seal(&recipient.device, "archived-inbox", &Payload::Inbox {
+        session: "x-1".into(),
+        harness: "claude".into(),
+        text: "for Claude only".into(),
+        from: "remote-session".into(),
+        from_harness: "codex".into(),
+        from_card: String::new(),
+        reply_to: String::new(),
+        hops: 1,
+        external_untrusted: false,
+    }, milliseconds(), TTL, None, None).unwrap();
+    for publish in [false, true] {
+        let error = import_inner(&recipient, &envelope, &Attestation::default(), milliseconds(), publish)
+            .expect_err("archived Codex still owns the inbox ID");
         assert!(error.message.contains("share a local inbox"), "{error}");
     }
     assert!(!inbox::path("x-1").unwrap().exists());
@@ -2931,7 +2954,7 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
     let mut changed_digest = job.clone();
     changed_digest.imported.digest = "e".repeat(64);
     assert!(matches!(receiver_inbox_pending(&changed_digest).unwrap(), ReceiverInboxStatus::NotPending));
-    inbox::take(session_id);
+    inbox::take_for(inbox::Recipient::new(session_id, "claude"), &Default::default());
     assert!(matches!(receiver_inbox_pending(&job).unwrap(), ReceiverInboxStatus::NotPending));
     receiver_wake::skip(
         &root(),

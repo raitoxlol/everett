@@ -15,7 +15,7 @@ fn local_mcp_sender_can_follow_pickup_and_recover_a_consumed_reply() {
         })]),
     );
     let sender = [("EVERETT_SESSION_ID", "sender")];
-    let worker = [("EVERETT_SESSION_ID", "worker")];
+    let worker = [("CLAUDE_SESSION_ID", "worker")];
     let call = |identity: &[(&str, &str)], name, args| {
         mcp_calls(&fx, &[], identity, &[(name, args)]).remove(0)
     };

@@ -152,6 +152,7 @@ impl Pair {
         let mut cmd = self.command(true);
         cmd.arg("mcp")
             .env("EVERETT_SESSION_ID", "worker")
+            .env("EVERETT_HARNESS_NAME", "openai-dot")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

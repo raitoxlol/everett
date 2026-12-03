@@ -1003,8 +1003,8 @@ pub fn cmd_reply(args: &Args) -> i32 {
 }
 
 pub fn cmd_sent(to: Option<&str>, json: bool) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sender = if caller.is_empty() { crate::inbox::HUMAN } else { &caller };
+    let identity = crate::host::caller_identity();
+    let sender = crate::inbox::Recipient::caller(&identity);
     let requests = match crate::inbox::recent_sent_requests(sender, to) {
         Ok(requests) => requests,
         Err(error) => {
@@ -1027,8 +1027,8 @@ pub fn cmd_sent(to: Option<&str>, json: bool) -> i32 {
 }
 
 pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sender = if caller.is_empty() { crate::inbox::HUMAN } else { &caller };
+    let identity = crate::host::caller_identity();
+    let sender = crate::inbox::Recipient::caller(&identity);
     match crate::t3_wake::retry(sender, message_id) {
         Ok(receipt) => {
             if json {
@@ -1053,8 +1053,8 @@ pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
 }
 
 pub fn cmd_status(message_id: &str, json: bool) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sender = if caller.is_empty() { crate::inbox::HUMAN } else { &caller };
+    let identity = crate::host::caller_identity();
+    let sender = crate::inbox::Recipient::caller(&identity);
     match crate::inbox::sent_status(sender, message_id).and_then(|status| {
         crate::inbox::reveal_status_reply(sender, &status)?;
         Ok(status)
@@ -1083,12 +1083,22 @@ pub fn cmd_status(message_id: &str, json: bool) -> i32 {
 }
 
 pub fn cmd_inbox(args: &Args) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sid = args
-        .session
-        .clone()
-        .unwrap_or(if caller.is_empty() { crate::inbox::HUMAN.to_string() } else { caller });
-    let mut items = match crate::inbox::pending_matching(&sid, args.message.as_deref(), args.reply_to.as_deref()) {
+    let identity = crate::host::caller_identity();
+    let caller = identity["session_id"].as_str().unwrap_or("");
+    let sid = args.session.as_deref().unwrap_or(if caller.is_empty() { crate::inbox::HUMAN } else { caller });
+    if !caller.is_empty() && sid != caller {
+        eprintln!("everett: --session conflicts with the host-detected caller session.");
+        return 2;
+    }
+    let harness = if !caller.is_empty() {
+        identity["harness"].as_str().unwrap_or("").to_owned()
+    } else if args.session.is_some() && sid != crate::inbox::HUMAN {
+        crate::registry::inbox_harness(sid).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let recipient = crate::inbox::Recipient::new(sid, &harness);
+    let mut items = match crate::inbox::pending_matching(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
         Ok(items) => items,
         Err(error) => {
             eprintln!("everett: {error}");
@@ -1096,7 +1106,7 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         }
     };
     let viewed_ids: Vec<&str> = items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
-    let read = crate::inbox::reveal_pending(&sid, &viewed_ids, args.peek);
+    let read = crate::inbox::reveal_pending(recipient, &viewed_ids, args.peek);
     let claimed = match read {
         Ok(claimed) => claimed,
         Err(error) => {
@@ -1108,7 +1118,7 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         items.retain(|item| item["id"].as_str().is_some_and(|id| claimed.contains(id)));
         if let Some(hops) = items.iter().filter(|m| m.contains_key("peer_client") || m.contains_key("peer_reply_id") || m.contains_key("relay_device"))
             .filter_map(|m| m.get("hops").and_then(Value::as_i64)).max() {
-            crate::inbox::record_hops(&sid, hops);
+            crate::inbox::record_hops(sid, hops);
         }
     }
     if args.json {

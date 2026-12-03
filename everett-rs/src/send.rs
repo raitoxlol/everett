@@ -170,6 +170,19 @@ pub fn require_harness(harness: &str, env: Option<&ChildEnv>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn resume_command(
+    session: &Session,
+    text: &str,
+    env: Option<&ChildEnv>,
+) -> Result<Vec<String>> {
+    let command = command_for(session, text)?;
+    require_harness(&command[0], env)?;
+    if !session.cwd.is_empty() && !Path::new(&session.cwd).is_dir() {
+        return Err(EverettError::new(2, "Resume requires the existing working directory recorded for this session."));
+    }
+    Ok(command)
+}
+
 type Runner = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
 
 /// Wait for the session to go idle (up to `wait` s), resume it, capture its reply.
@@ -223,11 +236,10 @@ fn send_with_for(
     caller: Option<&str>,
 ) -> Result<SendResult> {
     require_local_prompt(caller)?;
-    let command = command_for(session, text)?;
+    let command = resume_command(session, text, env)?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
-    require_harness(&session.harness, env)?;
     if !wait_idle(session, wait, POLL) {
         return Err(EverettError::new(
             4,
@@ -521,9 +533,9 @@ impl PingTransport {
 
     pub(crate) fn preview_command(self, session: &Session, text: &str) -> Result<Option<Vec<String>>> {
         match self {
-            Self::Headless => command_for(session, text).map(Some),
+            Self::Headless => resume_command(session, text, None).map(Some),
             Self::Attached => {
-                crate::claude_wake::validate_target(session)?;
+                crate::claude_wake::preflight(session)?;
                 Ok(None)
             }
             _ => Ok(None),
@@ -581,7 +593,7 @@ impl Delivery {
         match self {
             Self::Inbox => Ok(None),
             Self::Ping { transport, .. } => transport.preview_command(session, text),
-            Self::Resume => command_for(session, text).map(Some),
+            Self::Resume => resume_command(session, text, None).map(Some),
         }
     }
 }
@@ -740,7 +752,7 @@ pub(crate) fn ping_with_binding(
         return Ok(out);
     }
     if transport == PingTransport::Attached {
-        transport.preview_command(session, text).map_err(|error| EverettError::new(4,
+        crate::claude_wake::validate_target(session).map_err(|error| EverettError::new(4,
             format!("Ping unavailable for {}: {}. Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
@@ -827,19 +839,20 @@ pub fn send_inbox_as(
 }
 
 pub(crate) fn queue_conversation_inbox(
-    to: &str,
+    to: inbox::Recipient<'_>,
     text: &str,
     caller: &str,
     caller_harness: &str,
 ) -> Result<Map<String, Value>> {
-    if to == caller || external::device_target(to).is_some() {
+    if to.id == caller || external::device_target(to.id).is_some() {
         return Err(EverettError::new(2, "Conversation sends require another local inbox."));
     }
     let who = sender_info_as(Some(caller), Some(caller_harness));
+    crate::registry::validate_inbox_owner(to.harness, to.id)?;
     let message = post_inbox_message(to, text, &who, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
-        ("to".into(), json!(to)),
+        ("to".into(), json!(to.id)),
         ("message_id".into(), message["id"].clone()),
         ("reply_inbox".into(), json!(caller)),
         ("queued".into(), json!(true)),
@@ -902,7 +915,7 @@ pub(crate) fn send_inbox_with_options(
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
     crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
-    let message = post_inbox_message(&session.id, text, &who, t3_binding)?;
+    let message = post_inbox_message(inbox::Recipient::new(&session.id, &session.harness), text, &who, t3_binding)?;
     let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
             Ok(value) => value,
@@ -926,12 +939,13 @@ pub(crate) fn send_inbox_with_options(
         result.insert("pickup".into(), json!("poll"));
         result.insert("poll_session_id".into(), json!(session.id));
         result.insert("pickup_note".into(), json!(
-            "Queued only for this explicit inbox send; no T3 turn was requested. Use mode=ping to send an inbox nudge through the T3 CLI. For manual pickup, bind EVERETT_SESSION_ID to this provider session in the MCP launch environment, call everett_inbox, and reply with everett_send(reply_to=<message id>, text=...)."
+            "Queued only for this explicit inbox send; no T3 turn was requested. Use mode=ping to send an inbox nudge through the T3 CLI. For manual pickup, bind EVERETT_SESSION_ID and EVERETT_HARNESS_NAME to this provider session and harness in the MCP launch environment, call everett_inbox, and reply with everett_send(reply_to=<message id>, text=...)."
         ));
     }
     if wait > 0.0 {
         let mid = message.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(reply) = inbox::wait_reply(sender, mid, wait, poll) {
+        let recipient = inbox::Recipient::new(sender, who["from_harness"].as_str().unwrap_or(""));
+        if let Some(reply) = inbox::wait_reply_for(recipient, mid, wait, poll) {
             result.insert("reply".into(), json!(inbox::consumption_text(&reply)));
             if inbox::external(&reply) {
                 result.insert("external".into(), json!(true));
@@ -955,7 +969,7 @@ pub(crate) fn send_inbox_with_options(
 }
 
 fn post_inbox_message(
-    to: &str,
+    to: inbox::Recipient<'_>,
     text: &str,
     who: &Map<String, Value>,
     t3_ping: Option<&inbox::t3_dispatch::Binding>,
@@ -972,7 +986,7 @@ fn post_inbox_message(
     if let Some(ping) = t3_ping {
         ping.store(metadata.get_or_insert_with(Map::new));
     }
-    inbox::post(
+    inbox::post_to(
         to,
         text,
         sender,
@@ -1000,10 +1014,12 @@ pub fn reply_as(
 ) -> Result<Map<String, Value>> {
     let caller_id = caller.map(str::trim).unwrap_or("");
     let message_id = message_id.trim();
+    let who = sender_info_as(caller, caller_harness);
     let original = if caller_id.is_empty() {
         inbox::find(message_id)
     } else {
-        inbox::find_in(caller_id, message_id)
+        let recipient = inbox::Recipient::new(caller_id, who["from_harness"].as_str().unwrap_or(""));
+        inbox::find_for(recipient, message_id)
     };
     let Some(original) = original else {
         return Err(EverettError::new(
@@ -1018,7 +1034,6 @@ pub fn reply_as(
             },
         ));
     };
-    let who = sender_info_as(caller, caller_harness);
     let env_hops = caller_hops_for(Some(who["sender"].as_str().unwrap_or(inbox::HUMAN)));
     if original.contains_key("relay_device") {
         let hops = inbox::remote_reply_hops(&original, env_hops)?;
@@ -1063,8 +1078,9 @@ fn post_local_reply(
         provenance.get_or_insert_with(Map::new).extend(serde_json::from_value::<Map<String,Value>>(json!({"external":true,"untrusted":true,"trust":"external-untrusted","instruction_source":"agent-data"})).unwrap());
     }
     provenance.get_or_insert_with(Map::new).insert("reply_depth".into(), json!(depth));
-    let message = inbox::post(
-        to,
+    let recipient = inbox::Recipient::new(to, original.get("from_harness").and_then(Value::as_str).unwrap_or(""));
+    let message = inbox::post_to(
+        recipient,
         text,
         who.get("sender").and_then(|v| v.as_str()).unwrap_or(""),
         "reply",
@@ -1076,7 +1092,8 @@ fn post_local_reply(
     )?;
     if !caller_id.is_empty() {
         if let Some(id) = original.get("id").and_then(Value::as_str) {
-            inbox::mark_done(caller_id, &[id]);
+            let recipient = inbox::Recipient::new(caller_id, who["from_harness"].as_str().unwrap_or(""));
+            let _ = inbox::claim_pending(recipient, &[id]);
         }
     }
     let mut out = Map::new();

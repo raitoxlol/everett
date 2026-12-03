@@ -27,7 +27,13 @@ fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
         target: "id:fixture-agent/codex/session-1".into(),
         ..remote.clone()
     };
-    let local = Session::new("codex", "session-1", "", "local task", "", 0.0);
+    let home = common::lib_home();
+    let local = Session::new("codex", "session-1", home.dir.path().to_str().unwrap(), "local task", "", 0.0);
+    let bin = home.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    common::copy_executable(&bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX)));
+    let path = std::env::join_paths([bin]).unwrap();
+    let _path = lib_path(path.to_str().unwrap());
     let other = Session::new("claude", "session-1", "", "other task", "", 0.0);
     let sessions = [local, other];
     let page = everett::dashboard::render_with_authors(
@@ -192,8 +198,103 @@ fn authored_claude_card_omits_ping_when_the_recorded_project_is_gone() {
     assert!(page.contains(&format!("Session: {}", card.session)));
     assert!(!page.contains("Copy ping command"));
 
-    std::fs::create_dir(fixture.home().join("removed")).unwrap();
-    assert!(render().contains("Copy ping command"));
+}
+
+#[cfg(unix)]
+fn fake_ping_cli(fixture: &common::Fixture, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = fixture.write(&format!("bin/{name}"), body);
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    format!("{}:{}", fixture.home().join("bin").display(), common::HERMETIC_PATH)
+}
+
+fn lib_path(path: &str) -> impl Drop {
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+    let previous = std::env::var_os("PATH");
+    std::env::set_var("PATH", path);
+    RestorePath(previous)
+}
+
+#[cfg(unix)]
+#[test]
+fn authored_claude_card_requires_a_matching_background_agent() {
+    let home = common::lib_home();
+    let fixture = common::Fixture { dir: home.dir };
+    let card = current_author_card("claude", "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea");
+    fixture.write(".claude/projects/app/session.jsonl", &common::jsonl(&[serde_json::json!({
+        "type": "user", "sessionId": card.session, "cwd": fixture.home(),
+        "message": {"role": "user", "content": "Claude task"},
+    })]));
+    fixture.write(&format!(".everett/inbox/live/{}.json", card.session), &serde_json::json!({
+        "pid": std::process::id(), "harness": "claude", "ts": everett::session::now(),
+    }).to_string());
+    let path = fake_ping_cli(&fixture, "claude", r#"#!/bin/sh
+case "$1" in
+  --version) echo '2.1.285 (Claude Code)' ;;
+  agents) cat "$HOME/agents.json" ;;
+  *) exit 99 ;;
+esac
+"#);
+    let _path = lib_path(&path);
+    let sessions = everett::registry::scan(72.0, true, None, "");
+    let target = format!("local:claude/{}", card.session);
+    for (kind, eligible) in [("foreground", false), ("background", true)] {
+        fixture.write("agents.json", &serde_json::json!([{
+            "sessionId": card.session, "kind": kind, "pid": std::process::id(), "cwd": fixture.home(),
+            "state": "done", "status": "busy",
+        }]).to_string());
+        let page = everett::dashboard::render_with_authors(
+            &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
+        );
+        let output = fixture.run_stdin(&["send", "presence", "--to", &target, "--dry-run"], "", &[("PATH", &path)]);
+        assert_eq!((page.contains("Copy ping command"), output.status.success()), (eligible, eligible), "{kind}: {output:?}");
+        assert!(!fixture.home().join(format!(".everett/inbox/{}.jsonl", card.session)).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn authored_headless_card_requires_a_working_directory_and_executable() {
+    let home = common::lib_home();
+    let fixture = common::Fixture { dir: home.dir };
+    let card = current_author_card("codex", "headless-fixture");
+    let cwd = fixture.home().join("removed");
+    fixture.write(".codex/sessions/2026/12/04/session.jsonl", &common::jsonl(&[serde_json::json!({
+        "type": "session_meta", "payload": {"id": card.session, "cwd": cwd},
+    })]));
+    let path = fake_ping_cli(&fixture, "codex", "#!/bin/sh
+exit 0
+");
+    let _path = lib_path(&path);
+    let sessions = everett::registry::scan(72.0, true, None, "");
+    let target = format!("local:codex/{}", card.session);
+    let check = |eligible| {
+        let page = everett::dashboard::render_with_authors(
+            &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
+        );
+        let output = fixture.run_stdin(&["send", "presence", "--to", &target, "--dry-run"], "", &[("PATH", &path)]);
+        assert_eq!((page.contains("Copy ping command"), output.status.success()), (eligible, eligible), "{output:?}");
+    };
+    let execute = || fixture.run_stdin(
+        &["send", "presence", "--to", &target], "", &[("PATH", &path)],
+    );
+    check(false);
+    let result = execute();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("existing working directory"), "{result:?}");
+    std::fs::create_dir(cwd).unwrap();
+    check(true);
+    std::fs::remove_file(fixture.home().join("bin/codex")).unwrap();
+    check(false);
+    let result = execute();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("codex` is not on PATH"), "{result:?}");
 }
 
 #[test]

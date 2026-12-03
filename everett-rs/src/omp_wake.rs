@@ -87,7 +87,7 @@ pub fn nudged_ids(session_id: &str) -> HashSet<String> {
 
 /// Return IDs only. Remote-derived and external messages retain passive pickup.
 pub fn pending_ids(session_id: &str) -> Vec<String> {
-    let Ok(pending) = inbox::read_pending(session_id) else {
+    let Ok(pending) = inbox::read_pending_for(inbox::Recipient::new(session_id, "omp")) else {
         return Vec::new();
     };
     let nudged = nudged_ids(session_id);

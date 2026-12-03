@@ -1062,7 +1062,14 @@ fn route_jev_without_key_is_code_3() {
 #[test]
 fn send_to_dry_run_prints_argv_not_shell() {
     let fx = fixture_with_session();
-    let out = fx.run(&["send", "a request", "--to", "c-1", "--dry-run", "--json"]);
+    let transcript = fx.home().join(".claude/projects/app/claude.jsonl");
+    let body = std::fs::read_to_string(&transcript).unwrap();
+    std::fs::write(transcript, body.replace("/work/app", fx.home().to_str().unwrap())).unwrap();
+    let bin = fx.home().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    common::copy_executable(&bin.join(format!("claude{}", std::env::consts::EXE_SUFFIX)));
+    let path = std::env::join_paths([bin]).unwrap();
+    let out = fx.run_stdin(&["send", "a request", "--to", "c-1", "--dry-run", "--json"], "", &[("PATH", path.to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0));
     let r = parse(&out);
     assert_eq!(r["delivered"], false);

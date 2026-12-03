@@ -31,8 +31,9 @@ pub(crate) fn inbox_owner_count(name: &str, id: &str) -> usize {
     match Native::parse(name) {
         Some(Native::Claude) => claude::inbox_owner_count(id),
         Some(Native::Hermes) => hermes::inbox_owner_count(id),
-        Some(Native::Devin) => usize::from(devin::has_inbox_owner(id)),
+        Some(Native::Devin) => devin::inbox_owner_count(id),
         Some(Native::Muse) => muse::inbox_owner_count(id),
-        _ => scan(name, f64::INFINITY).iter().filter(|session| session.id == id).take(2).count(),
+        Some(Native::Codex) => codex::inbox_owner_count(id),
+        _ => crate::inbox::owner_count(id, scan(name, f64::INFINITY).into_iter().map(|session| session.id)),
     }
 }

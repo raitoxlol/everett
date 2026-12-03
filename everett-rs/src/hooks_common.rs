@@ -332,14 +332,16 @@ pub fn deliver_output(raw: &str, harness: &str) -> String {
     if !crate::inbox::valid_id(session_id) {
         return String::new();
     }
-    crate::inbox::touch_live(session_id, if is_grok { "grok" } else { harness }, "turn");
+    let harness = if harness.is_empty() && is_grok { "grok" } else { harness };
+    crate::inbox::touch_live(session_id, harness, "turn");
     crate::events::maybe_escalate(None);
     if is_grok && event == "UserPromptSubmit" {
         return String::new();
     }
     let mut parts = Vec::new();
     if crate::inbox::path(session_id).map(|p| p.exists()).unwrap_or(false) {
-        parts.push(crate::inbox::take(session_id));
+        let recipient = crate::inbox::Recipient::new(session_id, harness);
+        parts.push(crate::inbox::take_for(recipient, &Default::default()));
     }
     if let (true, Some(prompt)) = (event == "UserPromptSubmit", map.get("prompt").and_then(Value::as_str)) {
         let cwd = map
@@ -466,7 +468,8 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
             if let Some(sid) = args.first() {
                 if crate::inbox::valid_id(sid) {
                     crate::inbox::touch_live(sid, "pi", "turn");
-                    let text = crate::inbox::take(sid);
+                    let recipient = crate::inbox::Recipient::new(sid, "pi");
+                    let text = crate::inbox::take_for(recipient, &Default::default());
                     if !text.is_empty() {
                         emit(&text);
                     }
@@ -487,7 +490,8 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
             if let Some(sid) = args.first() {
                 if crate::inbox::valid_id(sid) {
                     crate::inbox::touch_live(sid, "omp", "turn");
-                    let text = crate::inbox::take_excluding(sid, &crate::omp_wake::nudged_ids(sid));
+                    let recipient = crate::inbox::Recipient::new(sid, "omp");
+                    let text = crate::inbox::take_for(recipient, &crate::omp_wake::nudged_ids(sid));
                     if !text.is_empty() {
                         emit(&text);
                     }

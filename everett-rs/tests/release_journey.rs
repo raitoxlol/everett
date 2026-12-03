@@ -51,7 +51,7 @@ impl Home {
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("EVERETT_NOTIFY", "none").env("EVERETT_ROUTER", "local").env("CI", "1");
         if !caller.is_empty() {
-            cmd.env("EVERETT_SESSION_ID", caller);
+            cmd.env("CLAUDE_SESSION_ID", caller);
         }
         cmd
     }

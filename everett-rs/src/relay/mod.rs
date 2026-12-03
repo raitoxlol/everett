@@ -1888,8 +1888,8 @@ fn import_inner(
                     extra_value["relay_sender_device"] = json!(attestation.sender_device);
                 }
                 let extra = serde_json::from_value(extra_value).map_err(bad)?;
-                inbox::post(
-                    &session,
+                inbox::post_to(
+                    inbox::Recipient::new(&session, &harness),
                     &text,
                     &format!("{}/{from_harness}/{from}", envelope.from_device),
                     if reply_to.is_empty() {
@@ -2510,7 +2510,8 @@ fn read_receiver_inbox(
 fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInboxStatus> {
     use ReceiverInboxStatus::{MissingQueue, NotPending, Pending};
 
-    let snapshot = inbox::read_pending_snapshot(&job.imported.session_id);
+    let recipient = inbox::Recipient::new(&job.imported.session_id, &job.imported.harness);
+    let snapshot = inbox::read_pending_snapshot(recipient);
     #[cfg(test)]
     tests::observe_receiver_inbox_read(job);
     Ok(match snapshot? {

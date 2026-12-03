@@ -75,6 +75,8 @@ struct Install {
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     sender: String,
+    #[serde(default)]
+    sender_harness: String,
     harness: String,
     session: String,
 }
@@ -807,8 +809,9 @@ fn receive(client: &str, request: Request) -> Result<Value> {
     extra.insert("peer_key".into(), json!(idempotency_key));
     extra.insert("peer_digest".into(), json!(digest));
     extra.insert("peer_sender".into(), json!(from.session));
-    let message = inbox::post(
-        &target.id,
+    crate::registry::validate_inbox_owner(&target.harness, &target.id)?;
+    let message = inbox::post_to(
+        inbox::Recipient::new(&target.id, &target.harness),
         &text,
         &format!("{client}/{}/{}", from.harness, from.session),
         "message",
@@ -1029,6 +1032,7 @@ pub fn send_as(
         .ok_or_else(|| bad("peer did not return a message id"))?;
     let receipt = Receipt {
         sender: sender.into(),
+        sender_harness: who["from_harness"].as_str().unwrap_or("").into(),
         harness: harness.into(),
         session: session.into(),
     };
@@ -1084,8 +1088,8 @@ pub fn status(name: &str, message_id: &str) -> Result<Value> {
             let mut extra = Map::new();
             extra.insert("peer_reply_id".into(), json!(id));
             extra.insert("peer".into(), json!(name));
-            inbox::post(
-                &receipt.sender,
+            inbox::post_to(
+                inbox::Recipient::new(&receipt.sender, &receipt.sender_harness),
                 reply
                     .get("text")
                     .and_then(Value::as_str)

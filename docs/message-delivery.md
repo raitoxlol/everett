@@ -195,6 +195,13 @@ Normal inbox reads claim messages under the inbox lock before returning them, an
 hooks persist pickup acknowledgement before returning work. If acknowledgement fails,
 the hook does not return that work. Peek remains non-consuming.
 
+New messages queued for a resolved session record the recipient's harness and
+exact session ID. Everett checks both when peeking, claiming, and replying.
+When binding a manual MCP launch with `EVERETT_SESSION_ID`, also provide
+`EVERETT_HARNESS_NAME` or launch with `everett mcp --harness HARNESS`. Local
+inbox names reserve ASCII case variants across platforms. Older records and
+ID-only destinations, such as the human inbox, keep exact-ID pickup.
+
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 
 ## Wake proofs

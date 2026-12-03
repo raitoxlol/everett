@@ -153,8 +153,12 @@ pub fn assistant_text(_row: &Map<String, Value>, _with_context: bool) -> String 
 
 pub(crate) fn inbox_owner_count(id: &str) -> usize {
     connect(&index_path()).and_then(|con| {
-        con.query_row("SELECT COUNT(*) FROM sessions WHERE session_id = ?1", [id], |row| row.get(0))
-    }).unwrap_or(0)
+        con.query_row(
+            "SELECT SUM(CASE WHEN session_id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
+             FROM sessions WHERE session_id COLLATE NOCASE = ?1",
+            [id], |row| row.get::<_, Option<usize>>(0),
+        )
+    }).ok().flatten().unwrap_or(0)
 }
 
 pub fn scan(since_hours: f64) -> Vec<Session> {

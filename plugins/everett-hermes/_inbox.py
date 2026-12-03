@@ -225,7 +225,7 @@ def _read_unread_entries(
                 continue
             if not isinstance(record, Mapping):
                 continue
-            if record.get("to") != session_id:
+            if record.get("to") != session_id or record.get("to_harness", "hermes") != "hermes":
                 continue
             msg_id = record.get("id")
             if not valid_message_id(msg_id, local_only=local_only):

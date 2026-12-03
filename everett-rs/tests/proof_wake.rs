@@ -142,19 +142,20 @@ fn answer(f: &Fixture, picked_up: bool, reply: Answer) -> JoinHandle<Value> {
             thread::sleep(Duration::from_millis(10));
         };
         let mid = canary["id"].as_str().unwrap();
+        let harness = canary["to_harness"].as_str().unwrap();
         let expected = canary["text"].as_str().unwrap().strip_prefix("Reply through Everett with exactly: ").unwrap();
         let nonce = expected.strip_prefix("WAKE-OK ").unwrap();
         assert_eq!(nonce.len(), 32);
         assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
         if picked_up {
-            let out = command(&home).env("EVERETT_SESSION_ID", &target)
+            let out = command(&home).env("EVERETT_SESSION_ID", &target).env("EVERETT_HARNESS_NAME", harness)
                 .args(["inbox", "--session", &target, "--message", mid, "--json"]).checked_output();
             assert!(out.status.success(), "{out:?}");
         }
         match reply {
             Answer::Exact | Answer::Wrong => {
                 let text = if matches!(reply, Answer::Exact) { expected } else { "WAKE-OK wrong-nonce" };
-                let out = command(&home).env("EVERETT_SESSION_ID", &target)
+                let out = command(&home).env("EVERETT_SESSION_ID", &target).env("EVERETT_HARNESS_NAME", harness)
                     .args(["reply", mid, text]).checked_output();
                 assert!(out.status.success(), "{out:?}");
             }

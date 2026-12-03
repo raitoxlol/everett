@@ -285,9 +285,13 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
 
 pub(crate) fn inbox_owner_count(id: &str) -> usize {
     // Profile visibility and archived status do not restrict access to an inbox file.
-    all_databases().iter().filter(|(_, path)| {
+    all_databases().iter().filter_map(|(_, path)| {
         connect(path).and_then(|con| {
-            con.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", [id], |row| row.get(0))
-        }).unwrap_or(false)
-    }).take(2).count()
+            con.query_row(
+                "SELECT SUM(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
+                 FROM sessions WHERE id COLLATE NOCASE = ?1",
+                [id], |row| row.get::<_, Option<usize>>(0),
+            )
+        }).ok().flatten()
+    }).take(2).sum()
 }

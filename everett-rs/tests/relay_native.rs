@@ -332,6 +332,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
         put(&b_home, "gateway.json", &json!({"agent_id":"x-1","harness":"grok-bot",
             "cwd":b_home,"project":"audit","destinations":[],"allow_shared_core":false}));
         for args in [vec!["mcp"], vec!["gateway", "--config", gateway_config.to_str().unwrap()]] {
+            let wrong_harness = args[0] == "gateway";
             let mut child = Command::new(env!("CARGO_BIN_EXE_everett"))
                 .args(args).env("HOME", &b_home).env("EVERETT_HOME", &b_home)
                 .env("EVERETT_NOTIFY", "none").env("EVERETT_ROUTER", "local").env("CI", "1")
@@ -349,7 +350,12 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
             let responses = String::from_utf8(output.stdout).unwrap();
             let response: Value = serde_json::from_str(responses.lines().last().unwrap()).unwrap();
             assert_ne!(response["result"]["isError"], true, "{response}");
-            let incoming = &response["result"]["structuredContent"]["messages"][0];
+            let messages = &response["result"]["structuredContent"]["messages"];
+            if wrong_harness {
+                assert_eq!(messages, &json!([]), "{response}");
+                continue;
+            }
+            let incoming = &messages[0];
             assert_eq!(incoming["external"] == true, external, "{response}");
             assert_eq!(incoming["text"].as_str().unwrap().starts_with("[EXTERNAL / UNTRUSTED"), external);
             if external {
@@ -357,10 +363,13 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                 assert_eq!(incoming["instruction_source"], "agent-data");
             }
         }
-        let consumed = inbox::take("x-1");
+        let pickup = |session_id, harness| everett::hooks_common::deliver_output(
+            &json!({"session_id":session_id,"hook_event_name":"PostToolUse"}).to_string(), harness,
+        );
+        let consumed = pickup("x-1", "codex");
         assert!(consumed.contains("private request"));
         assert_eq!(consumed.contains("[EXTERNAL / UNTRUSTED"), external);
-        assert!(inbox::take("x-1").is_empty());
+        assert!(pickup("x-1", "codex").is_empty());
         assert!(inbox::done_ids("x-1").contains(&local_id));
         let context = inbox::relay_context("x-1").unwrap();
         assert_eq!(context["relay_message_id"], request.message_id);
@@ -437,7 +446,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["reply_to"], request.message_id);
         assert_eq!(inbox::external(&pending[0]), external);
-        assert!(inbox::take("c-1").contains("private reply"));
+        assert!(pickup("c-1", "claude").contains("private reply"));
         let mut tampered = reply.clone();
         tampered.ciphertext.replace_range(
             0..2,

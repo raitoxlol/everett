@@ -375,7 +375,8 @@ impl Binding {
                 matches.push(message);
             }
         }
-        if matches.len() != 1 || matches[0]["to"] != self.agent_id {
+        let recipient = crate::inbox::Recipient::new(&self.agent_id, &self.harness);
+        if matches.len() != 1 || !matches[0].as_object().is_some_and(|message| recipient.matches(message)) {
             return Err("reply message is not uniquely addressed to this agent".into());
         }
         let sender = matches[0]["from"]

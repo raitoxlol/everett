@@ -626,15 +626,21 @@ impl Events {
         Ok(())
     }
     /// Find work that requires OAuth verification before delivery or capacity blocking.
-    pub fn prepare_delivery(&self, lease: &Lease) -> Result<Option<DeliveryWork>, Failure> {
-        self.stage_delivery(lease, Staging::BeforeAuthorization)
+    pub fn prepare_delivery(
+        &self,
+        lease: &Lease,
+        harness: &str,
+    ) -> Result<Option<DeliveryWork>, Failure> {
+        self.stage_delivery(lease, harness, Staging::BeforeAuthorization)
     }
 
     fn stage_delivery(
         &self,
         lease: &Lease,
+        harness: &str,
         staging: Staging,
     ) -> Result<Option<DeliveryWork>, Failure> {
+        let recipient = crate::inbox::Recipient::new(&lease.principal.agent, harness);
         let mut db = self.db.lock().map_err(|_| storage())?;
         let tx = db.transaction().map_err(|_| storage())?;
         let created: Option<i64> = tx.query_row(
@@ -692,7 +698,9 @@ impl Events {
                 continue;
             };
             let ms = (ts * 1000.) as i64;
-            if ms < created || ms > now() + 60_000 || m["to"] != lease.principal.agent {
+            if ms < created || ms > now() + 60_000
+                || !m.as_object().is_some_and(|message| recipient.matches(message))
+            {
                 continue;
             }
             let event = format!("evt_{}", digest(format!("{}:{mid}", lease.id).as_bytes()));
@@ -733,8 +741,13 @@ impl Events {
         ).map_err(|_| storage())
     }
 
+    #[cfg(test)]
     pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
-        if self.stage_delivery(lease, Staging::Authorized)?.is_some() {
+        self.deliver_for(lease, "")
+    }
+
+    pub fn deliver_for(&self, lease: &Lease, harness: &str) -> Result<(), Failure> {
+        if self.stage_delivery(lease, harness, Staging::Authorized)?.is_some() {
             self.deliver_due(lease)?;
         }
         Ok(())

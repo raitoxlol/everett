@@ -90,15 +90,21 @@ pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {
     let conflict = || EverettError::new(2, format!(
         "Session ID {id:?} matches multiple sessions that share a local inbox."
     ));
-    if crate::inbox::live(id).is_some_and(|record| {
-        record.get("harness").and_then(|value| value.as_str())
-            .is_some_and(|live| !live.is_empty() && live != harness)
-    }) || t3code::has_other_inbox_owner(harness, id) {
+    use crate::inbox::{self, same_name};
+    let other_live = crate::paths::glob(&inbox::inbox_dir().join("live"), "*.json")
+        .iter()
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
+        .filter(|session| same_name(session, id))
+        .any(|session| inbox::live(session).is_some_and(|record| {
+            record.get("harness").and_then(|value| value.as_str())
+                .is_some_and(|owner| !owner.is_empty() && (owner != harness || session != id))
+        }));
+    if other_live || t3code::has_other_inbox_owner(harness, id) {
         return Err(conflict());
     }
     let registrations = external::records();
-    let mut registered = registrations.iter().filter(|session| session.id == id);
-    if registered.next().is_some_and(|session| session.harness != harness)
+    let mut registered = registrations.iter().filter(|session| same_name(&session.id, id));
+    if registered.next().is_some_and(|session| session.harness != harness || session.id != id)
         || registered.next().is_some()
     {
         return Err(conflict());
@@ -110,6 +116,15 @@ pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Resolve an explicit local inbox ID for a terminal caller outside a harness.
+pub(crate) fn inbox_harness(id: &str) -> Option<String> {
+    let sessions = scan(f64::INFINITY, true, None, "");
+    let mut matches = sessions.iter().filter(|session| session.id == id);
+    let session = matches.next()?;
+    (matches.next().is_none() && validate_inbox_owner(&session.harness, id).is_ok())
+        .then(|| session.harness.clone())
 }
 
 fn name(s: &Session) -> String {

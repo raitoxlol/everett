@@ -275,8 +275,8 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         let mode = if inbox { "inbox" } else { "ping" };
         let eligible = crate::send::delivery_for(&session, mode, None, None)
             .and_then(|delivery| {
-                delivery.preview_command(&session, text)?;
-                delivery.validate_inbox_target(&session)
+                delivery.validate_inbox_target(&session)?;
+                delivery.preview_command(&session, text)
             });
         if eligible.is_err() {
             return unavailable.into();

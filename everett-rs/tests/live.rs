@@ -213,7 +213,7 @@ fn inbox_hooks_run_fast_and_silent_as_native_commands() {
     }
     let inbox_file = fx.home().join(".everett/inbox/fast-1.jsonl");
     std::fs::create_dir_all(inbox_file.parent().unwrap()).unwrap();
-    std::fs::write(&inbox_file, json!({"id": "m1", "text": "ping", "ts": now(), "hops": 1, "kind": "message"}).to_string() + "\n").unwrap();
+    std::fs::write(&inbox_file, json!({"id": "m1", "to": "fast-1", "text": "ping", "ts": now(), "hops": 1, "kind": "message"}).to_string() + "\n").unwrap();
     let out = fx.run_stdin(&["hook", "claude_inbox"], &payload, &[("PATH", "/nonexistent")]);
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(parsed["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("ping"));
@@ -246,7 +246,7 @@ fn inbox_round_trip_with_reply() {
     let msg = inbox::pending("target-1", None).remove(0);
     assert_eq!((msg["from"].clone(), msg["hops"].clone()), (json!("sender-1"), json!(1)));
     let id = msg["id"].as_str().unwrap();
-    let out = reply(id, "looks good", Some("target-1")).unwrap();
+    let out = everett::send::reply_as(id, "looks good", Some("target-1"), Some("claude")).unwrap();
     assert_eq!(out["to"], "sender-1");
     let got = inbox::pending("sender-1", None).remove(0);
     assert_eq!((got["kind"].clone(), got["reply_to"].clone(), got["text"].clone(), got["hops"].clone()),
@@ -286,7 +286,7 @@ fn cli_send_inbox_reply_and_human_inbox() {
     let data: Value = serde_json::from_str(&fx.stdout(&out)).unwrap();
     assert_eq!((data["mode"].clone(), data["reply_inbox"].clone()), (json!("inbox"), json!(inbox::HUMAN)));
     let id = data["message_id"].as_str().unwrap();
-    let replied = fx.run_stdin(&["reply", id, "build is green"], "", &[("EVERETT_SESSION_ID", "target-1")]);
+    let replied = fx.run_stdin(&["reply", id, "build is green"], "", &[("CLAUDE_SESSION_ID", "target-1")]);
     assert!(fx.stdout(&replied).contains("REPLIED"), "{}", fx.stdout(&replied));
     assert!(fx.stdout(&fx.run(&["inbox"])).contains("build is green"));
     assert!(fx.stdout(&fx.run(&["inbox"])).contains("empty"));

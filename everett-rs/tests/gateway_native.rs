@@ -1007,9 +1007,13 @@ fn eventually_dead(pid: u64) -> bool {
 fn native_stdio_journey_for_both_external_harnesses() {
     for harness in ["openai-dot", "grok-bot"] {
         let c = ctx();
-        for id in ["agent-two", "dot-one"] {
-            assert!(c.cli(&["external", "add", "--id", id, "--harness", harness]).status.success());
-        }
+        assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", harness]).status.success());
+        let projects = c.home.join(".claude/projects/app");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(projects.join("agent-two.jsonl"), format!("{}\n", json!({
+            "type": "user", "sessionId": "agent-two", "cwd": c.home,
+            "message": {"role": "user", "content": "Native recipient"},
+        }))).unwrap();
         let mut peer = c.peer(&json!({"harness": harness}));
         let tools: Vec<String> = peer.request("tools/list", None)["result"]["tools"].as_array().unwrap()
             .iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
@@ -1032,7 +1036,7 @@ fn native_stdio_journey_for_both_external_harnesses() {
         assert_eq!(reply["to"], "agent-two");
         let direct = success(&peer.call("everett_send", json!({"text": "Synthetic direct", "to": "agent-two"})));
         assert_eq!((direct["session"]["id"].clone(), direct["mode"].clone()), (json!("agent-two"), json!("inbox")));
-        assert_eq!((direct["queued"].clone(), direct["hooked"].clone()), (json!(true), json!(false)));
+        assert_eq!((direct["queued"].clone(), direct["hooked"].clone()), (json!(true), json!(true)));
         let mut recipient = Wire::new({
             let mut command = c.command(&["mcp"]);
             command.env("EVERETT_SESSION_ID", "agent-two").env("EVERETT_HARNESS_NAME", "claude");
@@ -1066,9 +1070,7 @@ fn native_stdio_journey_for_both_external_harnesses() {
         let core = success(&peer.call("everett_core", json!({})));
         assert_eq!(core.as_object().unwrap().keys().collect::<Vec<_>>(), ["core"]);
         drop(peer);
-        for id in ["agent-two", "dot-one"] {
-            assert!(c.cli(&["external", "remove", "--id", id]).status.success());
-        }
+        assert!(c.cli(&["external", "remove", "--id", "dot-one"]).status.success());
     }
 }
 

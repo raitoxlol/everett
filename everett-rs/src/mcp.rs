@@ -861,12 +861,9 @@ pub(crate) fn tool_send(
             match (matches.next(), matches.next()) {
                 (Some(s), None) => Ok(s.clone()),
                 (None, None) => {
-                    let target = crate::directory::queue_target(&to);
-                    if target == to || !caller_bound {
-                        Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id."))
-                    } else {
+                    if let Some((harness, target, _)) = crate::directory::t3_thread(&to).filter(|_| caller_bound) {
                         return crate::send::queue_conversation_inbox(
-                            &target,
+                            crate::inbox::Recipient::new(&target, &harness),
                             &text,
                             caller.unwrap_or(""),
                             caller_harness.unwrap_or(""),
@@ -883,6 +880,7 @@ pub(crate) fn tool_send(
                         })
                         .map_err(ToolFailure::Tool);
                     }
+                    Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id."))
                 }
                 _ => Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id.")),
             }
@@ -1319,8 +1317,9 @@ pub(crate) fn tool_inbox(
     }
     let message_id = str_arg(args, "message_id", false)?;
     let reply_to = str_arg(args, "reply_to", false)?;
+    let recipient = crate::inbox::Recipient::caller(identity);
     let items = crate::inbox::pending_matching(
-        &sid,
+        recipient,
         args.contains_key("message_id").then_some(message_id.as_str()),
         args.contains_key("reply_to").then_some(reply_to.as_str()),
     )?;
@@ -1405,7 +1404,7 @@ pub(crate) fn tool_inbox(
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str))
         .collect();
-    if let Some(claimed) = crate::inbox::reveal_pending(&sid, &ids, peek)? {
+    if let Some(claimed) = crate::inbox::reveal_pending(recipient, &ids, peek)? {
         messages.retain(|message| message["id"].as_str().is_some_and(|id| claimed.contains(id)));
         if let Some(hops) = items
             .iter()
@@ -1438,7 +1437,8 @@ fn tool_retry(
         return Err(err2(2, "External callers are inbox-only."));
     }
     let id = str_arg(args, "message_id", true)?;
-    crate::t3_wake::retry(&sender, &id).map_err(|error| err2(error.code,
+    let sender = crate::inbox::Recipient::caller(identity);
+    crate::t3_wake::retry(sender, &id).map_err(|error| err2(error.code,
         format!("{} Check `everett_status(message_id={id:?})` for the original request.", error.message)))
 }
 
@@ -1454,7 +1454,8 @@ fn tool_sent(
         return Err(err2(2, "Invalid host-bound session ID."));
     }
     let recipient = args.get("to").and_then(Value::as_str);
-    let requests = crate::inbox::recent_sent_requests(&sender, recipient)?;
+    let sender = crate::inbox::Recipient::caller(identity);
+    let requests = crate::inbox::recent_sent_requests(sender, recipient)?;
     Ok(Map::from_iter([("requests".into(), json!(requests))]))
 }
 
@@ -1470,19 +1471,21 @@ fn tool_status(
         return Err(ToolFailure::Params("\"session_id\" is not a valid session id".into()));
     }
     let id = str_arg(args, "message_id", true)?;
-    let status = crate::inbox::sent_status(&sid, &id)?;
+    let recipient = crate::inbox::Recipient::caller(identity);
+    let status = crate::inbox::sent_status(recipient, &id)?;
     let mut out = status.as_object().expect("sent_status returns an object").clone();
     if serde_json::to_vec(&tool_result(out.clone(), false))
         .map_or(true, |bytes| bytes.len() > MAX_TOOL_RESULT)
     {
         let binding = format!("EVERETT_SESSION_ID={sid}");
-        let argv = ["env", &binding, "everett", "status", "--", &id].map(str::to_owned);
+        let harness_binding = format!("EVERETT_HARNESS_NAME={}", recipient.harness);
+        let argv = ["env", &binding, &harness_binding, "everett", "status", "--", &id].map(str::to_owned);
         out.insert("reply".into(), Value::Null);
         out.insert("reply_omitted".into(), json!(true));
         out.insert("recovery_command".into(), json!(crate::proc::shlex_join(&argv)));
         out.insert("note".into(), json!("The reply exceeds the MCP response limit. Run the recovery command in the same Everett profile to read it."));
     } else {
-        crate::inbox::reveal_status_reply(&sid, &status)?;
+        crate::inbox::reveal_status_reply(recipient, &status)?;
     }
     Ok(out)
 }

@@ -152,6 +152,16 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
     Some(s)
 }
 
+pub(crate) fn inbox_owner_count(id: &str) -> usize {
+    let root = home().join(".codex");
+    let paths = paths::glob(&root.join("sessions"), "*/*/*/*.jsonl");
+    let archived = paths::glob(&root.join("archived_sessions"), "*.jsonl");
+    let names = HashMap::new();
+    crate::inbox::owner_count(id, paths.into_iter().chain(archived).filter_map(|path| {
+        parse(&path, &names).map(|session| session.id)
+    }))
+}
+
 pub fn scan(since_hours: f64) -> Vec<Session> {
     let home = data_home();
     #[cfg(windows)]

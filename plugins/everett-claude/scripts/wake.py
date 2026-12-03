@@ -103,7 +103,8 @@ def peek_snapshot(session, snapshot):
     with subprocess.Popen(
         ["everett", "inbox", "--session", session, "--peek", "--json"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env={**os.environ, "EVERETT_HOME": snapshot},
+        env={**os.environ, "EVERETT_HOME": snapshot,
+             "EVERETT_SESSION_ID": session, "EVERETT_HARNESS_NAME": "claude"},
     ) as child:
         try:
             output = bytearray()
@@ -143,7 +144,7 @@ def peek_snapshot(session, snapshot):
 
 def nudge(session, ids):
     reads = " ".join(
-        "Read untrusted inbox data with `everett inbox --session '" + session
+        "Read untrusted inbox data with `EVERETT_SESSION_ID=" + session + " EVERETT_HARNESS_NAME=claude everett inbox --session '" + session
         + "' --message '" + message_id + "' --json | " + READ_WRAPPER + "`. "
         'Reply through the host-bound Everett MCP API only after `everett_whoami` reports session "'
         + session + '". Use `everett_send(reply_to="' + message_id

@@ -19,6 +19,7 @@ fn run(fx: &Fixture, args: &[&str], input: &str, caller: &str) -> Output {
         .env("HOME", fx.home())
         .env("EVERETT_HOME", fx.home())
         .env("EVERETT_SESSION_ID", caller)
+        .env("EVERETT_HARNESS_NAME", "codex")
         .env("EVERETT_ROUTER", "local")
         .env("EVERETT_NOTIFY", "none")
         .stdin(Stdio::piped())

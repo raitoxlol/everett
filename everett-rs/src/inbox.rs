@@ -49,6 +49,22 @@ pub fn valid_id(session_id: &str) -> bool {
     !session_id.is_empty() && sid_re().is_match(session_id) && session_id != "." && session_id != ".."
 }
 
+/// Inbox names reserve case variants even on case-sensitive volumes, so the same
+/// ownership rule applies if the profile is opened from a case-insensitive mount.
+pub(crate) fn same_name(first: &str, second: &str) -> bool {
+    first.eq_ignore_ascii_case(second)
+}
+
+/// One exact owner is permitted for the chosen harness. A spelling alias is
+/// always a separate owner of the same inbox name.
+pub(crate) fn owner_count(id: &str, candidates: impl IntoIterator<Item = impl AsRef<str>>) -> usize {
+    candidates.into_iter()
+        .filter(|candidate| same_name(id, candidate.as_ref()))
+        .take(2)
+        .map(|candidate| if candidate.as_ref() == id { 1 } else { 2 })
+        .sum()
+}
+
 pub fn path(session_id: &str) -> Result<PathBuf> {
     if !valid_id(session_id) {
         return Err(EverettError::new(2, format!("not a valid session id: {:?}", session_id)));
@@ -159,6 +175,36 @@ fn append(target: &Path, line: &str) -> Result<()> {
     append_locked(target, line)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Recipient<'a> {
+    pub id: &'a str,
+    pub harness: &'a str,
+}
+
+impl<'a> Recipient<'a> {
+    pub(crate) fn new(id: &'a str, harness: &'a str) -> Self {
+        Self { id, harness }
+    }
+
+    pub(crate) fn caller(identity: &'a Map<String, Value>) -> Self {
+        let id = identity.get("session_id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        match id {
+            Some(id) => Self::new(id, identity.get("harness").and_then(Value::as_str).unwrap_or("")),
+            None => Self::new(HUMAN, ""),
+        }
+    }
+
+    pub(crate) fn matches(self, item: &Map<String, Value>) -> bool {
+        item.get("to").and_then(Value::as_str) == Some(self.id)
+            && match item.get("to_harness") {
+                // Older records and ID-only destinations (such as the human
+                // inbox) are addressed to an exact ID without a harness.
+                None => true,
+                Some(harness) => !self.harness.is_empty() && harness.as_str() == Some(self.harness),
+            }
+    }
+}
+
 pub fn new_id() -> String {
     format!("m{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
 }
@@ -175,12 +221,27 @@ pub fn post(
     from_card: &str,
     extra: Option<Map<String, Value>>,
 ) -> Result<Map<String, Value>> {
+    post_to(Recipient::new(to, ""), text, sender, kind, reply_to, hops, from_harness, from_card, extra)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_to(
+    to: Recipient<'_>,
+    text: &str,
+    sender: &str,
+    kind: &str,
+    reply_to: &str,
+    hops: i64,
+    from_harness: &str,
+    from_card: &str,
+    extra: Option<Map<String, Value>>,
+) -> Result<Map<String, Value>> {
     post_with_deadline(to, text, sender, kind, reply_to, hops, from_harness, from_card, extra, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_with_deadline(
-    to: &str,
+    to: Recipient<'_>,
     text: &str,
     sender: &str,
     kind: &str,
@@ -204,7 +265,6 @@ pub(crate) fn post_with_deadline(
     message.insert("from_harness".into(), json!(from_harness));
     let card: String = from_card.chars().take(160).collect();
     message.insert("from_card".into(), json!(card));
-    message.insert("to".into(), json!(to));
     message.insert("text".into(), json!(text));
     message.insert("ts".into(), json!(now()));
     message.insert("reply_to".into(), json!(reply_to));
@@ -215,10 +275,17 @@ pub(crate) fn post_with_deadline(
             message.insert(k, v);
         }
     }
+    if to.harness.is_empty() {
+        message.entry("to").or_insert_with(|| json!(to.id));
+        message.remove("to_harness");
+    } else {
+        message.insert("to".into(), json!(to.id));
+        message.insert("to_harness".into(), json!(to.harness));
+    }
     if crate::adapters::external::is_external(from_harness) {
         label_external(&mut message);
     }
-    let target = path(to)?;
+    let target = path(to.id)?;
     let line = serde_json::to_string(&message).unwrap() + "\n";
     if let Some(deadline) = deadline {
         let _guard = lock_file_until(&target, deadline)?;
@@ -229,6 +296,7 @@ pub(crate) fn post_with_deadline(
     Ok(message)
 }
 
+/// Read raw records for storage reconciliation. Delivery uses a Recipient.
 pub fn read(session_id: &str) -> Vec<Map<String, Value>> {
     read_inbox(session_id, false).unwrap_or_default()
 }
@@ -279,11 +347,15 @@ fn read_done_ids(session_id: &str) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Undelivered, unexpired messages, oldest first.
+/// Undelivered, unexpired storage records, oldest first.
 pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
     let at = at.unwrap_or_else(now);
     let seen = done_ids(session_id);
-    select_pending(read(session_id), seen, at)
+    select_pending(read(session_id), seen, at, |item| item["to"].as_str() == Some(session_id))
+}
+
+pub(crate) fn pending_for(recipient: Recipient<'_>, at: Option<f64>) -> Vec<Map<String, Value>> {
+    select_pending(read(recipient.id), done_ids(recipient.id), at.unwrap_or_else(now), |item| recipient.matches(item))
 }
 
 #[cfg(test)]
@@ -291,8 +363,8 @@ thread_local! {
     pub(crate) static AFTER_READ_PENDING_ACKS: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
 }
 
-pub(crate) fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
-    match read_pending_snapshot(session_id)? {
+pub(crate) fn read_pending_for(recipient: Recipient<'_>) -> Result<Vec<Map<String, Value>>> {
+    match read_pending_snapshot(recipient)? {
         PendingInbox::Present(messages) => Ok(messages),
         PendingInbox::Missing { .. } => Ok(Vec::new()),
     }
@@ -303,7 +375,8 @@ pub(crate) enum PendingInbox {
     Missing { acknowledged: HashSet<String> },
 }
 
-pub(crate) fn read_pending_snapshot(session_id: &str) -> Result<PendingInbox> {
+pub(crate) fn read_pending_snapshot(recipient: Recipient<'_>) -> Result<PendingInbox> {
+    let session_id = recipient.id;
     let at = now();
     let messages = read_inbox_if_present(session_id, false)?;
     let seen = read_done_ids(session_id)?;
@@ -312,7 +385,7 @@ pub(crate) fn read_pending_snapshot(session_id: &str) -> Result<PendingInbox> {
         after_read(session_id);
     }
     Ok(match messages {
-        Some(messages) => PendingInbox::Present(select_pending(messages, seen, at)),
+        Some(messages) => PendingInbox::Present(select_pending(messages, seen, at, |item| recipient.matches(item))),
         None => PendingInbox::Missing { acknowledged: seen },
     })
 }
@@ -335,8 +408,10 @@ fn select_pending(
     messages: Vec<Map<String, Value>>,
     mut seen: HashSet<String>,
     at: f64,
+    addressed: impl Fn(&Map<String, Value>) -> bool,
 ) -> Vec<Map<String, Value>> {
     messages.into_iter()
+        .filter(addressed)
         .filter(|m| {
             let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -346,19 +421,15 @@ fn select_pending(
 }
 
 pub fn mark_done(session_id: &str, ids: &[&str]) {
-    if let Ok(target) = path(session_id) {
-        if let Ok(_guard) = lock_file(&target) {
-            let _ = acknowledge_locked(session_id, ids);
-        }
-    }
+    let _ = claim_pending(Recipient::new(session_id, ""), ids);
 }
 
 pub(crate) fn pending_matching(
-    session: &str,
+    recipient: Recipient<'_>,
     message_id: Option<&str>,
     reply_to: Option<&str>,
 ) -> Result<Vec<Map<String, Value>>> {
-    let mut items = read_pending(session)?;
+    let mut items = read_pending_for(recipient)?;
     if let Some(id) = message_id {
         items.retain(|item| item.get("id").and_then(Value::as_str) == Some(id));
     }
@@ -369,31 +440,32 @@ pub(crate) fn pending_matching(
 }
 
 /// Call after selecting the rows that fit the response. Peek records provenance without claiming.
-pub(crate) fn reveal_pending(session: &str, ids: &[&str], peek: bool) -> Result<Option<HashSet<String>>> {
+pub(crate) fn reveal_pending(recipient: Recipient<'_>, ids: &[&str], peek: bool) -> Result<Option<HashSet<String>>> {
     if peek {
-        persist_relay_context(session, ids)?;
+        persist_relay_context_for(recipient, ids)?;
         Ok(None)
     } else {
-        claim_pending(session, ids).map(Some)
+        claim_pending(recipient, ids).map(Some)
     }
 }
 
-pub(crate) fn claim_pending(session_id: &str, selected: &[&str]) -> Result<HashSet<String>> {
-    let target = path(session_id)?;
+pub(crate) fn claim_pending(recipient: Recipient<'_>, selected: &[&str]) -> Result<HashSet<String>> {
+    let target = path(recipient.id)?;
     if selected.is_empty() {
         return Ok(HashSet::new());
     }
     let selected: HashSet<&str> = selected.iter().copied().collect();
     let _guard = lock_file(&target)?;
-    let eligible = read_pending(session_id)?;
+    let eligible = read_pending_for(recipient)?;
     let ids: Vec<_> = eligible.iter().filter_map(|item| item["id"].as_str())
         .filter(|id| selected.contains(id))
         .collect();
-    acknowledge_locked(session_id, &ids)?;
+    acknowledge_locked(recipient, &ids)?;
     Ok(ids.into_iter().map(str::to_owned).collect())
 }
 
-fn acknowledge_locked(session_id: &str, ids: &[&str]) -> Result<()> {
+fn acknowledge_locked(recipient: Recipient<'_>, ids: &[&str]) -> Result<()> {
+    let session_id = recipient.id;
     if ids.is_empty() {
         return Ok(());
     }
@@ -404,7 +476,7 @@ fn acknowledge_locked(session_id: &str, ids: &[&str]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    persist_relay_context(session_id, &ids)?;
+    persist_relay_context_for(recipient, &ids)?;
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
     }
@@ -464,12 +536,15 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
 /// Look a message up by id in one session's inbox only; the message must be
 /// addressed to that session. Used for replies bound to a specific inbox.
 pub fn find_in(session_id: &str, message_id: &str) -> Option<Map<String, Value>> {
+    find_for(Recipient::new(session_id, ""), message_id)
+}
+
+pub(crate) fn find_for(recipient: Recipient<'_>, message_id: &str) -> Option<Map<String, Value>> {
     if message_id.is_empty() {
         return None;
     }
-    read(session_id).into_iter().find(|item| {
-        item.get("id").and_then(|v| v.as_str()) == Some(message_id)
-            && item.get("to").and_then(|v| v.as_str()) == Some(session_id)
+    read(recipient.id).into_iter().find(|item| {
+        item.get("id").and_then(Value::as_str) == Some(message_id) && recipient.matches(item)
     })
 }
 
@@ -479,9 +554,11 @@ pub(crate) fn is_reply_to(item: &Map<String, Value>, message_id: &str) -> bool {
         && item.get("reply_to").and_then(Value::as_str) == Some(message_id)
 }
 
-fn sent_target<'a>(request: &'a Map<String, Value>, sender: &str) -> Option<&'a str> {
+fn sent_target<'a>(request: &'a Map<String, Value>, sender: Recipient<'_>) -> Option<&'a str> {
     if request.get("kind").and_then(Value::as_str) != Some("message")
-        || request.get("from").and_then(Value::as_str) != Some(sender)
+        || request.get("from").and_then(Value::as_str) != Some(sender.id)
+        || request.get("from_harness").and_then(Value::as_str)
+            .is_some_and(|harness| !harness.is_empty() && harness != sender.harness)
         || request.contains_key("relay_device")
         || request.contains_key("peer_client")
     {
@@ -490,7 +567,7 @@ fn sent_target<'a>(request: &'a Map<String, Value>, sender: &str) -> Option<&'a 
     request.get("to").and_then(Value::as_str).filter(|id| valid_id(id))
 }
 
-fn sent_request(sender: &str, message_id: &str) -> Result<(String, Map<String, Value>)> {
+fn sent_request(sender: Recipient<'_>, message_id: &str) -> Result<(String, Map<String, Value>)> {
     let unknown = || EverettError::new(2, "No retained local request with that ID from this sender.");
     let request = find(message_id).ok_or_else(unknown)?;
     let target = sent_target(&request, sender).ok_or_else(unknown)?.to_owned();
@@ -504,7 +581,7 @@ pub(crate) struct SentRequest {
     pub ts: f64,
 }
 
-pub(crate) fn recent_sent_requests(sender: &str, recipient: Option<&str>) -> Result<Vec<SentRequest>> {
+pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str>) -> Result<Vec<SentRequest>> {
     let files = match recipient {
         Some(id) => vec![path(id)?],
         None => paths::glob(&inbox_dir(), "*.jsonl"),
@@ -527,13 +604,13 @@ pub(crate) fn recent_sent_requests(sender: &str, recipient: Option<&str>) -> Res
     Ok(requests)
 }
 
-fn sent_reply(messages: Vec<Map<String, Value>>, sender: &str, target: &str, message_id: &str) -> Option<Map<String, Value>> {
+fn sent_reply(messages: Vec<Map<String, Value>>, sender: Recipient<'_>, target: &str, message_id: &str) -> Option<Map<String, Value>> {
     messages
         .into_iter()
         .filter(|item| {
             let author = item.get("from").and_then(Value::as_str);
             is_reply_to(item, message_id)
-                && item.get("to").and_then(Value::as_str) == Some(sender)
+                && sender.matches(item)
                 && (author == Some(target) || author == Some(HUMAN))
                 && !item.contains_key("relay_device")
                 && !item.contains_key("peer_reply_id")
@@ -545,15 +622,17 @@ fn request_expired(request: &Map<String, Value>) -> bool {
     now() - request.get("ts").and_then(Value::as_f64).unwrap_or_default() >= TTL
 }
 
-pub(crate) fn queued_local_request(sender: &str, message_id: &str) -> Result<(String, Map<String, Value>)> {
+pub(crate) fn queued_local_request(sender: Recipient<'_>, message_id: &str) -> Result<(String, Map<String, Value>)> {
     let (target, request) = sent_request(sender, message_id)?;
+    let harness = request.get("to_harness").and_then(Value::as_str).unwrap_or("");
+    let recipient = Recipient::new(&target, harness);
     if external(&request) || request.contains_key("relay_lineage") || request.contains_key("relay_message_id")
-        || find_in(&target, message_id).as_ref() != Some(&request)
+        || find_for(recipient, message_id).as_ref() != Some(&request)
     {
         return Err(EverettError::new(2, "No retryable local request with that ID from this sender."));
     }
     if request_expired(&request)
-        || sent_reply(read_inbox(sender, true)?, sender, &target, message_id).is_some()
+        || sent_reply(read_inbox(sender.id, true)?, sender, &target, message_id).is_some()
         || read_acknowledgments(&done_path(&target))?.split_whitespace().any(|id| id == message_id)
     {
         return Err(EverettError::new(2, "This request is no longer queued."));
@@ -561,10 +640,10 @@ pub(crate) fn queued_local_request(sender: &str, message_id: &str) -> Result<(St
     Ok((target, request))
 }
 
-pub fn sent_status(sender: &str, message_id: &str) -> Result<Value> {
+pub(crate) fn sent_status(sender: Recipient<'_>, message_id: &str) -> Result<Value> {
     let (target, request) = sent_request(sender, message_id)?;
     let picked_up = done_ids(&target).contains(message_id);
-    let reply = sent_reply(read(sender), sender, &target, message_id);
+    let reply = sent_reply(read(sender.id), sender, &target, message_id);
     use crate::delivery_status::{unix_ms, with_status, DeliveryState, Evidence};
     let state = if reply.is_some() {
         DeliveryState::Replied
@@ -598,11 +677,11 @@ pub fn sent_status(sender: &str, message_id: &str) -> Result<Value> {
     }), delivery, evidence, agent))
 }
 
-pub(crate) fn reveal_status_reply(sender: &str, status: &Value) -> Result<()> {
+pub(crate) fn reveal_status_reply(sender: Recipient<'_>, status: &Value) -> Result<()> {
     let reply = &status["reply"];
     if reply.get("relay_message_id").is_some() || reply.get("relay_lineage").is_some() {
         if let Some(id) = reply["id"].as_str() {
-            persist_relay_context(sender, &[id])?;
+            persist_relay_context_for(sender, &[id])?;
         }
     }
     Ok(())
@@ -696,7 +775,7 @@ fn wire_reply_hops(original: &Map<String, Value>, env_hops: i64, limit: Option<i
 pub(crate) fn wait_target_reply(sender: &str, message_id: &str, target_id: &str, wait: f64, poll: f64) -> std::result::Result<Option<Map<String, Value>>, String> {
     let deadline = now() + wait.max(0.0);
     loop {
-        for item in pending(sender, None) {
+        for item in pending_for(Recipient::new(sender, ""), None) {
             if is_target_reply(&item, message_id, target_id) {
                 if let Some(id) = item.get("id").and_then(Value::as_str) {
                     persist_relay_context(sender, &[id]).map_err(|error| error.message)?;
@@ -718,7 +797,11 @@ fn is_target_reply(item: &Map<String, Value>, message_id: &str, target_id: &str)
 
 /// Poll for a correlated reply and return it even if another inbox reader consumed it.
 pub fn wait_reply(sender: &str, message_id: &str, wait: f64, poll: f64) -> Option<Map<String, Value>> {
-    wait_reply_with(sender, message_id, wait, poll, now, |d| std::thread::sleep(std::time::Duration::from_secs_f64(d)))
+    wait_reply_for(Recipient::new(sender, ""), message_id, wait, poll)
+}
+
+pub(crate) fn wait_reply_for(sender: Recipient<'_>, message_id: &str, wait: f64, poll: f64) -> Option<Map<String, Value>> {
+    wait_reply_with_recipient(sender, message_id, wait, poll, now, |d| std::thread::sleep(Duration::from_secs_f64(d)))
 }
 
 pub fn wait_reply_with(
@@ -729,22 +812,34 @@ pub fn wait_reply_with(
     clock: impl Fn() -> f64,
     sleep: impl Fn(f64),
 ) -> Option<Map<String, Value>> {
+    wait_reply_with_recipient(Recipient::new(sender, ""), message_id, wait, poll, clock, sleep)
+}
+
+fn wait_reply_with_recipient(
+    sender: Recipient<'_>,
+    message_id: &str,
+    wait: f64,
+    poll: f64,
+    clock: impl Fn() -> f64,
+    sleep: impl Fn(f64),
+) -> Option<Map<String, Value>> {
     let deadline = clock() + wait.max(0.0);
     loop {
-        let done = done_ids(sender);
+        let done = done_ids(sender.id);
         let at = now();
-        let reply = read(sender)
+        let reply = read(sender.id)
             .into_iter()
             .filter(|item| {
-                is_reply_to(item, message_id)
+                sender.matches(item) && is_reply_to(item, message_id)
                     && at - item.get("ts").and_then(Value::as_f64).unwrap_or_default() < TTL
             })
             .min_by_key(|item| item.get("id").and_then(Value::as_str).is_some_and(|id| done.contains(id)));
         if let Some(item) = reply {
             if let Some(id) = item.get("id").and_then(Value::as_str) {
-                persist_relay_context(sender, &[id]).ok()?;
-                if !done.contains(id) {
-                    mark_done(sender, &[id]);
+                if done.contains(id) {
+                    persist_relay_context_for(sender, &[id]).ok()?;
+                } else {
+                    claim_pending(sender, &[id]).ok()?;
                 }
             }
             return Some(item);
@@ -858,6 +953,11 @@ pub fn relay_context(session_id: &str) -> Option<Map<String, Value>> {
 }
 
 pub fn persist_relay_context(session_id: &str, ids: &[&str]) -> Result<()> {
+    persist_relay_context_for(Recipient::new(session_id, ""), ids)
+}
+
+fn persist_relay_context_for(recipient: Recipient<'_>, ids: &[&str]) -> Result<()> {
+    let session_id = recipient.id;
     if !valid_id(session_id) {
         return Err(EverettError::new(2, "invalid session id for relay context"));
     }
@@ -873,6 +973,7 @@ pub fn persist_relay_context(session_id: &str, ids: &[&str]) -> Result<()> {
     let ids: HashSet<_> = ids.iter().copied().collect();
     let received: Vec<_> = read_inbox(session_id, false)?
         .into_iter()
+        .filter(|item| recipient.matches(item))
         .filter(|m| {
             m.get("id")
                 .and_then(Value::as_str)
@@ -1094,17 +1195,18 @@ fn reap_stale(now: f64) {
 /// Select-and-mark is atomic under the session lock so two hooks on the same
 /// session can't inject the same message twice.
 pub fn take(session_id: &str) -> String {
-    take_excluding(session_id, &HashSet::new())
+    take_for(Recipient::new(session_id, ""), &HashSet::new())
 }
 
-pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
+pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> String {
+    let session_id = recipient.id;
     let Ok(target) = path(session_id) else {
         return String::new();
     };
     let Ok(_guard) = lock_file(&target) else {
         return String::new();
     };
-    let Ok(mut pending_msgs) = read_pending(session_id) else {
+    let Ok(mut pending_msgs) = read_pending_for(recipient) else {
         reap_stale(now());
         return String::new();
     };
@@ -1112,7 +1214,7 @@ pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
     let (text, ids) = render(&pending_msgs, None);
     if !ids.is_empty() {
         let acknowledged: Vec<&str> = ids.iter().map(String::as_str).collect();
-        if acknowledge_locked(session_id, &acknowledged).is_err() {
+        if acknowledge_locked(recipient, &acknowledged).is_err() {
             return String::new();
         }
         let max_hops = ids

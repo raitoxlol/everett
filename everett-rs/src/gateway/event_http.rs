@@ -255,6 +255,7 @@ pub(super) async fn pump(state: HttpBoundary) {
                         return;
                     }
                     let access = credentials["access"].as_str().map(str::to_owned);
+                    let harness = state.gateway.binding.harness.clone();
                     let (agent, work) = match &state.auth {
                         HttpAuth::Bearer(_) => (None, DeliveryWork::StageInbox),
                         HttpAuth::OAuth(verifier) => {
@@ -264,9 +265,11 @@ pub(super) async fn pump(state: HttpBoundary) {
                             };
                             let store = events.clone();
                             let candidate = lease.clone();
-                            let Ok(Ok(Some(work))) =
-                                tokio::task::spawn_blocking(move || store.prepare_delivery(&candidate))
-                                    .await
+                            let candidate_harness = harness.clone();
+                            let Ok(Ok(Some(work))) = tokio::task::spawn_blocking(move || {
+                                store.prepare_delivery(&candidate, &candidate_harness)
+                            })
+                            .await
                             else {
                                 return;
                             };
@@ -302,7 +305,7 @@ pub(super) async fn pump(state: HttpBoundary) {
                         return;
                     }
                     let _ = tokio::task::spawn_blocking(move || match work {
-                        DeliveryWork::StageInbox => store.deliver(&lease),
+                        DeliveryWork::StageInbox => store.deliver_for(&lease, &harness),
                         DeliveryWork::DeliverDue => store.deliver_due(&lease),
                     })
                     .await;

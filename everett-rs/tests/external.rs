@@ -105,6 +105,48 @@ fn data(result: &Value) -> &Value {
 }
 
 #[test]
+fn inbox_delivery_survives_late_cross_harness_registration() {
+    let fx = fixture();
+    plant(&fx, "claude.jsonl", ".claude/projects/project/c-1.jsonl");
+    let queued = fx.run(&["send", "Claude only", "--to", "local:claude/c-1", "--mode", "inbox", "--json"]);
+    assert!(queued.status.success(), "{queued:?}");
+    let receipt: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    let id = receipt["message_id"].as_str().unwrap();
+    registration(&fx, "c-1", "openai-dot", everett::session::now());
+
+    let intruder = mcp(&fx, &[
+        ("everett_inbox", json!({"peek":true})),
+        ("everett_inbox", json!({"message_id":id})),
+        ("everett_send", json!({"reply_to":id,"text":"wrong recipient"})),
+    ], "c-1", "openai-dot");
+    assert_eq!(data(&intruder[0])["messages"], json!([]), "wrong MCP peek");
+    assert_eq!(data(&intruder[1])["messages"], json!([]), "wrong MCP claim");
+    assert_eq!(intruder[2]["isError"], true, "wrong reply");
+    for (caller, harness) in [("c-1", "openai-dot"), ("C-1", "claude")] {
+        if caller == "C-1" {
+            let original = fx.home().join(".everett/inbox/c-1.jsonl");
+            let alias = original.with_file_name("C-1.jsonl");
+            if !alias.exists() {
+                std::fs::hard_link(original, alias).unwrap();
+            }
+        }
+        for args in [
+            ["inbox", "--peek", "--json"].as_slice(),
+            ["inbox", "--json"].as_slice(),
+        ] {
+            let cli = run(&fx, args, None, caller, harness);
+            assert!(cli.status.success(), "{cli:?}");
+            let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+            assert_eq!(cli["messages"], json!([]), "wrong CLI recipient {caller}");
+        }
+    }
+    assert!(!fx.home().join(".everett/inbox/c-1.done").exists());
+
+    let owner = mcp(&fx, &[("everett_inbox", json!({}))], "c-1", "claude");
+    assert_eq!(data(&owner[0])["messages"][0]["text"], "Claude only");
+}
+
+#[test]
 fn cloud_origin_provenance_survives_reply_without_tainting_unrelated_forward() {
     for harness in ["grok-bot", "openai-dot"] {
         let fx = fixture();

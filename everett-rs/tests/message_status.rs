@@ -4,7 +4,7 @@ use common::{fixture, jsonl, mcp_calls, tool_json, Fixture};
 use serde_json::{json, Value};
 
 fn run(fx: &Fixture, caller: &str, args: &[&str]) -> String {
-    let out = fx.run_stdin(args, "", &[("EVERETT_SESSION_ID", caller)]);
+    let out = fx.run_stdin(args, "", &[("CLAUDE_SESSION_ID", caller)]);
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     fx.stdout(&out)
 }

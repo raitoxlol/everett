@@ -36,7 +36,7 @@ fn qualified_local_send_selects_only_the_exact_harness_and_id_in_the_window() {
         .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(96 * 3600)))
         .unwrap();
 
-    let legacy = f.run(&["send", "test", "--to", "older", "--dry-run", "--json"]);
+    let legacy = f.run(&["send", "test", "--to", "older", "--mode", "inbox", "--dry-run", "--json"]);
     assert!(legacy.status.success(), "{legacy:?}");
     let receipt: Value = serde_json::from_slice(&legacy.stdout).unwrap();
     assert_eq!(receipt["session"]["id"], "recent");
@@ -44,12 +44,12 @@ fn qualified_local_send_selects_only_the_exact_harness_and_id_in_the_window() {
     f.write(".claude/projects/app/qualified-title.jsonl", &common::jsonl(&[
         json!({"sessionId":"another","type":"ai-title","aiTitle":"local:claude/older"}),
     ]));
-    let expired = f.run(&["send", "test", "--to", "local:claude/older", "--dry-run"]);
+    let expired = f.run(&["send", "test", "--to", "local:claude/older", "--mode", "inbox", "--dry-run"]);
     assert_eq!(expired.status.code(), Some(2), "{expired:?}");
     assert!(String::from_utf8_lossy(&expired.stderr).contains("look-back window"));
 
     let widened = f.run(&[
-        "send", "test", "--to", "local:claude/older", "--hours", "120", "--dry-run", "--json",
+        "send", "test", "--to", "local:claude/older", "--hours", "120", "--mode", "inbox", "--dry-run", "--json",
     ]);
     assert!(widened.status.success(), "{widened:?}");
     let receipt: Value = serde_json::from_slice(&widened.stdout).unwrap();
@@ -59,7 +59,7 @@ fn qualified_local_send_selects_only_the_exact_harness_and_id_in_the_window() {
     f.write(".claude/projects/app/duplicate.jsonl", &common::jsonl(&[
         json!({"sessionId":"older","type":"ai-title","aiTitle":"Duplicate session"}),
     ]));
-    let ambiguous = f.run(&["send", "test", "--to", "local:claude/older", "--hours", "120", "--dry-run"]);
+    let ambiguous = f.run(&["send", "test", "--to", "local:claude/older", "--hours", "120", "--mode", "inbox", "--dry-run"]);
     assert_eq!(ambiguous.status.code(), Some(2), "{ambiguous:?}");
     assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("multiple sessions"));
 }
@@ -118,6 +118,38 @@ fn qualified_local_send_rejects_an_inbox_owner_hidden_from_the_registry() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
     assert!(!f.home().join(".everett/inbox/shared.jsonl").exists());
+}
+
+#[test]
+fn qualified_local_send_rejects_an_archived_codex_inbox_owner() {
+    let f = fixture();
+    common::plant(&f, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
+    let registered = f.run(&["external", "add", "--id", "x-1", "--harness", "openai-dot"]);
+    assert!(registered.status.success(), "{registered:?}");
+    assert_eq!(f.ls_json().len(), 1, "archived Codex stays out of the registry");
+
+    let args = ["send", "test", "--to", "local:openai-dot/x-1", "--mode", "inbox"];
+    for output in [f.run(&[args.as_slice(), &["--dry-run"]].concat()), f.run(&args)] {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
+    }
+    assert!(!f.home().join(".everett/inbox/x-1.jsonl").exists());
+}
+
+#[test]
+fn qualified_local_send_reserves_inbox_names_across_ascii_case_variants() {
+    let f = fixture();
+    f.write(".claude/projects/app/shared.jsonl", &common::jsonl(&[
+        json!({"sessionId":"Shared-Id","type":"ai-title","aiTitle":"Native session"}),
+    ]));
+    let registered = f.run(&["external", "add", "--id", "shared-id", "--harness", "openai-dot"]);
+    assert!(registered.status.success(), "{registered:?}");
+    for target in ["local:openai-dot/shared-id", "local:claude/Shared-Id"] {
+        let output = f.run(&["send", "test", "--to", target, "--mode", "inbox"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
+    }
+    assert!(!f.home().join(".everett/inbox").exists());
 }
 
 fn native_ping_fixture(outcome: &str) -> common::Fixture {
@@ -395,7 +427,7 @@ fn hermes_profile_name_selects_unique_session_and_preserves_existing_addresses()
         "Synthetic dry-run only",
         "--to",
         "Max",
-        "--dry-run",
+        "--mode", "inbox", "--dry-run",
         "--json",
     ]);
     assert!(
@@ -415,7 +447,7 @@ fn hermes_profile_name_selects_unique_session_and_preserves_existing_addresses()
             "Synthetic dry-run only",
             "--to",
             target,
-            "--dry-run",
+            "--mode", "inbox", "--dry-run",
             "--json",
         ]);
         assert!(
@@ -620,7 +652,7 @@ fn hermes_profile_lookup_ignores_automated_sessions_hidden_from_listing() {
         "Synthetic dry-run only",
         "--to",
         "Max",
-        "--dry-run",
+        "--mode", "inbox", "--dry-run",
         "--json",
     ]);
     assert!(
@@ -940,7 +972,10 @@ fn local_reply_from_remote_derived_session_preserves_external_context_and_local_
     assert_eq!(reply["hops"], 3, "remote-derived replies still spend a hop");
     assert_eq!(reply["reply_depth"], 1);
     assert_eq!(reply["relay_lineage"]["relay_message_id"], "remote-parent");
-    assert!(everett::inbox::take("recipient").contains("EXTERNAL / UNTRUSTED"));
+    let picked_up = everett::hooks_common::deliver_output(
+        &json!({"session_id":"recipient","hook_event_name":"PostToolUse"}).to_string(), "claude",
+    );
+    assert!(picked_up.contains("EXTERNAL / UNTRUSTED"));
     assert!(everett::inbox::external(
         &everett::inbox::relay_context("recipient").unwrap()
     ));

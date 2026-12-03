@@ -59,8 +59,8 @@ pub(crate) fn wake_bound(binding: &Binding, session: &Session, message_id: &str)
     Ok(receipt)
 }
 
-pub(crate) fn retry(sender: &str, message_id: &str) -> Result<Map<String, Value>> {
-    crate::send::require_local_prompt(Some(sender))?;
+pub(crate) fn retry(sender: crate::inbox::Recipient<'_>, message_id: &str) -> Result<Map<String, Value>> {
+    crate::send::require_local_prompt(Some(sender.id))?;
     let (target, request) = crate::inbox::queued_local_request(sender, message_id)?;
     let missing_binding = || EverettError::new(2, "This request has no original T3 ping binding. Use inbox pickup.");
     let binding = Binding::from_request(&request).ok_or_else(missing_binding)?;
@@ -70,7 +70,7 @@ pub(crate) fn retry(sender: &str, message_id: &str) -> Result<Map<String, Value>
     let session = Session::new(&binding.harness, &target, "", "", "", 0.0);
     let thread = &binding.thread;
     let (receipt, already_dispatched) = dispatch_once(&target, message_id, || wake_checked(thread, &binding.data_home, &session, message_id, SEND_TIMEOUT, || {
-        crate::send::require_local_prompt(Some(sender))?;
+        crate::send::require_local_prompt(Some(sender.id))?;
         let (current_target, current_request) = crate::inbox::queued_local_request(sender, message_id)?;
         if current_target != target || current_request != request {
             return Err(EverettError::new(2, "The original request changed before dispatch."));

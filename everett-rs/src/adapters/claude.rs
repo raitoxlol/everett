@@ -87,8 +87,9 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
 
 pub(crate) fn inbox_owner_count(id: &str) -> usize {
     let root = home().join(".claude").join("projects");
-    paths::glob(&root, "*/*.jsonl").into_iter().filter(|path| {
-        let (head, tail) = read_edges(path);
-        session_id(path, head.iter().chain(&tail)) == id
-    }).take(2).count()
+    let ids = paths::glob(&root, "*/*.jsonl").into_iter().map(|path| {
+        let (head, tail) = read_edges(&path);
+        session_id(&path, head.iter().chain(&tail))
+    });
+    crate::inbox::owner_count(id, ids)
 }
