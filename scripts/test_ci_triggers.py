@@ -113,11 +113,20 @@ class CiTriggerTests(unittest.TestCase):
 
     def test_repeated_ci_events_cancel_only_their_own_ref(self):
         expected = "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
-        for workflow in ["ci.yml", "cloudflare.yml", "rust.yml"]:
+        for workflow in ["ci.yml", "rust.yml"]:
             with self.subTest(workflow=workflow):
                 settings = concurrency_settings(ROOT / ".github/workflows" / workflow)
                 self.assertEqual(expected, settings.get("group"))
                 self.assertEqual("true", settings.get("cancel-in-progress"))
+
+    def test_reusable_cloudflare_group_cannot_inherit_caller_workflow(self):
+        settings = concurrency_settings(ROOT / ".github/workflows/cloudflare.yml")
+        group = settings.get("group", "")
+        self.assertNotIn("github.workflow", group)
+        self.assertTrue(group.startswith("cloudflare-"), group)
+        self.assertIn("${{ github.event_name }}", group)
+        self.assertIn("${{ github.ref }}", group)
+        self.assertEqual("true", settings.get("cancel-in-progress"))
 
 
 if __name__ == "__main__":
