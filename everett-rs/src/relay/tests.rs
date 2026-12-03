@@ -1477,6 +1477,65 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
 }
 
 #[test]
+fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
+    if !crate::test_support::isolated("relay::tests::receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(5, 5, &[]);
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
+    let acknowledged_ids: Vec<_> = jobs[..5]
+        .iter()
+        .map(|job| {
+            let imported = &job.imported;
+            inbox::post(
+                BLOCKED_WAKE_SESSION,
+                "Verified fixture body",
+                "sender-session",
+                "message",
+                "",
+                1,
+                "claude",
+                "",
+                Some(serde_json::from_value(json!({
+                    "id": imported.local_id,
+                    "relay_digest": imported.digest,
+                })).unwrap()),
+            )
+            .unwrap();
+            imported.local_id.as_str()
+        })
+        .collect();
+    inbox::mark_done(BLOCKED_WAKE_SESSION, &acknowledged_ids);
+    assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), 5);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+
+    let jobs_dir = root().join("receiver-wake/jobs");
+    let healthy_path = jobs_dir.join(format!("{healthy_id}.json"));
+    let mut healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    let expires_at = milliseconds() + 5_000;
+    healthy.imported.expires_at = expires_at;
+    write(&healthy_path, &healthy).unwrap();
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    let healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
+    assert!(
+        matches!(healthy.state, receiver_wake::State::PromptSent { at, .. } if at < expires_at),
+        "sixth wake must attach in the first drain before expiry: {:?}, lookups={lookups:?}",
+        healthy.state
+    );
+    assert_eq!(*lookups, ["agent-a", "agent-a"]);
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
+    for id in acknowledged_ids {
+        let job: receiver_wake::Job = read(&jobs_dir.join(format!("{id}.json"))).unwrap();
+        assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
+    }
+}
+
+#[test]
 fn receiver_inbox_cleanup_advances_past_untrusted_pending_jobs() {
     if !crate::test_support::isolated("relay::tests::receiver_inbox_cleanup_advances_past_untrusted_pending_jobs") {
         return;

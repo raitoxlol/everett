@@ -2096,7 +2096,7 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
         let imported = &job.imported;
         let sender = imported.sender_device_id.as_str();
         let inbox_pending = match sender_trust.get(sender) {
-            Some(true) => receiver_inbox_pending(job),
+            Some(true) => inbox_cleanup.pending(job),
             Some(false) => continue,
             None => {
                 // Reserve a lookup for the fresh trust check before attachment.
@@ -2108,10 +2108,14 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                     continue;
                 };
                 if !inbox_cleanup.reserve(&imported.local_id) {
-                    continue;
+                    // Use the cursor's remaining checks before passing over this candidate.
+                    inbox_cleanup.scan(&receiver_root, &jobs, &mut drain.inbox_cursor, now)?;
+                    if !inbox_cleanup.reserve(&imported.local_id) {
+                        continue;
+                    }
                 }
-                let pending = receiver_inbox_pending(job);
-                // A sender that used a candidate check goes behind senders still waiting.
+                let pending = inbox_cleanup.pending(job);
+                // Move the checked sender behind senders still waiting.
                 let sender_id = sender_order.remove(index).expect("sender was found in the queue");
                 sender_order.push_back(sender_id);
                 if matches!(pending, Ok(false)) {
@@ -2214,17 +2218,35 @@ fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate:
 #[derive(Default)]
 struct ReceiverInboxCleanup<'a> {
     candidates: HashSet<&'a str>,
+    scanned: Option<HashMap<&'a str, Result<bool>>>,
     retired: HashSet<&'a str>,
 }
 
 impl<'a> ReceiverInboxCleanup<'a> {
     fn reserve(&mut self, local_id: &'a str) -> bool {
-        // Leave room each drain for the cursor to reach jobs outside the scheduler's order.
         self.candidates.contains(local_id)
-            || (self.candidates.len() < RECEIVER_WAKE_LOOKUP_LIMIT && self.candidates.insert(local_id))
+            || match &self.scanned {
+                Some(scanned) => scanned.contains_key(local_id),
+                // Leave room for the cursor to reach jobs outside the scheduler's order.
+                None => {
+                    self.candidates.len() < RECEIVER_WAKE_LOOKUP_LIMIT
+                        && self.candidates.insert(local_id)
+                }
+            }
+    }
+
+    fn pending(&self, job: &crate::receiver_wake::Job) -> Result<bool> {
+        self.scanned
+            .as_ref()
+            .and_then(|scanned| scanned.get(job.imported.local_id.as_str()))
+            .cloned()
+            .unwrap_or_else(|| receiver_inbox_pending(job))
     }
 
     fn retire(&mut self, root: &Path, local_id: &'a str, now: i64) -> Result<()> {
+        if self.retired.contains(local_id) {
+            return Ok(());
+        }
         crate::receiver_wake::skip(
             root,
             local_id,
@@ -2258,6 +2280,9 @@ impl<'a> ReceiverInboxCleanup<'a> {
         inbox_cursor: &mut Option<String>,
         now: i64,
     ) -> Result<()> {
+        if self.scanned.is_some() {
+            return Ok(());
+        }
         // Resume in ID order even if the last scanned ID is no longer eligible.
         let mut jobs_by_id: Vec<_> = jobs.iter().collect();
         jobs_by_id.sort_unstable_by_key(|job| job.imported.local_id.as_str());
@@ -2267,6 +2292,7 @@ impl<'a> ReceiverInboxCleanup<'a> {
         let scan = jobs_by_id[start..].iter().chain(&jobs_by_id[..start]);
         let mut remaining = RECEIVER_WAKE_BATCH_LIMIT - self.candidates.len();
         let mut last_scanned = None;
+        let mut scanned = HashMap::new();
         for job in scan {
             if remaining == 0 {
                 break;
@@ -2277,12 +2303,15 @@ impl<'a> ReceiverInboxCleanup<'a> {
                 continue;
             }
             remaining -= 1;
+            let pending = receiver_inbox_pending(job);
             // Read errors follow the deferral path after a trust check.
-            if matches!(receiver_inbox_pending(job), Ok(false)) {
+            if matches!(pending, Ok(false)) {
                 self.retire(root, local_id, now)?;
             }
+            scanned.insert(local_id, pending);
         }
         *inbox_cursor = last_scanned.map(str::to_owned);
+        self.scanned = Some(scanned);
         Ok(())
     }
 }
