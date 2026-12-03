@@ -99,19 +99,27 @@ fn rust_code_mask(text: &str) -> String {
         }
         if bytes[i] == b'\'' {
             let char_literal = if bytes.get(i + 1) == Some(&b'\\') {
-                let mut j = i + 2;
-                while j < bytes.len() {
-                    if bytes[j] == b'\\' {
-                        j += 2;
-                        continue;
+                match bytes.get(i + 2).copied() {
+                    Some(b'u') if bytes.get(i + 3) == Some(&b'{') => {
+                        let mut j = i + 4;
+                        while j < bytes.len() && bytes[j] != b'}' {
+                            j += 1;
+                        }
+                        (bytes.get(j) == Some(&b'}') && bytes.get(j + 1) == Some(&b'\''))
+                            .then_some(j + 2)
                     }
-                    if bytes[j] == b'\'' {
-                        j += 1;
-                        break;
+                    Some(b'x') => {
+                        let hex = |b: u8| b.is_ascii_hexdigit();
+                        (bytes.get(i + 3).is_some_and(|b| hex(*b))
+                            && bytes.get(i + 4).is_some_and(|b| hex(*b))
+                            && bytes.get(i + 5) == Some(&b'\''))
+                        .then_some(i + 6)
                     }
-                    j += 1;
+                    Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => {
+                        (bytes.get(i + 3) == Some(&b'\'')).then_some(i + 4)
+                    }
+                    _ => None,
                 }
-                Some(j)
             } else {
                 let width = match bytes.get(i + 1).copied() {
                     Some(0x00..=0x7f) => 1,
@@ -243,6 +251,20 @@ fn baseline() -> BTreeMap<String, usize> {
 
 
 
+
+
+#[test]
+fn escaped_backslash_character_does_not_overmask() {
+    let text = concat!(
+        "#[cfg(test)]\nmod tests {\n",
+        "    fn chars() { let c = '\\\\'; }\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::copy(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
 
 #[test]
 fn multibyte_character_array_does_not_expose_following_quote() {
