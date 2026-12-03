@@ -226,7 +226,14 @@ fn open_browser(url: &str) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn open_browser(url: &str) {
+    if let Err(error) = crate::auth::open_browser(url) {
+        eprintln!("could not open a browser: {error}. Open {url} manually.");
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn open_browser(_url: &str) {}
 
 fn allowed_host(host: Option<&str>, port: u16) -> bool {
