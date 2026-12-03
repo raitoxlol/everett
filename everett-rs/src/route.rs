@@ -250,15 +250,29 @@ pub fn call_jev(text: &str, crit: &Map<String, Value>, key: &str) -> Result<Map<
 
 fn document(session: &Session) -> String {
     let project = project_match_key(session);
-    let first = if session.first_user != session.title && session.first_user != session.last_user {
-        session.first_user.as_str()
+    let headline = if session.title.is_empty() {
+        &session.first_user
     } else {
-        ""
+        &session.title
     };
-    format!(
-        "{} {} {} {} {}",
-        session.card, session.title, first, session.last_user, project
-    )
+    format!("{} {} {} {}", session.card, headline, session.last_user, project)
+}
+
+fn opening_terms(session: &Session) -> Vec<String> {
+    if session.title.is_empty()
+        || session.first_user == session.title
+        || session.first_user == session.last_user
+    {
+        return Vec::new();
+    }
+    tokens(&session.first_user)
+}
+
+fn document_frequencies(query: &HashSet<String>, docs: &[Vec<String>]) -> HashMap<String, usize> {
+    query
+        .iter()
+        .map(|term| (term.clone(), docs.iter().filter(|doc| doc.contains(term)).count()))
+        .collect()
 }
 
 fn bm25(
@@ -299,33 +313,31 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
     }
     let query_set: HashSet<String> = query.iter().cloned().collect();
     let terms = query_set.len().max(1) as f64;
-    let docs: Vec<(String, Vec<String>)> = sessions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (format!("s{}", i), tokens(&document(s))))
-        .collect();
-    let mut df: HashMap<String, usize> = HashMap::new();
-    for token in &query_set {
-        df.insert(
-            token.clone(),
-            docs.iter().filter(|(_, doc)| doc.contains(token)).count(),
-        );
-    }
-    let average_length = (docs.iter().map(|(_, d)| d.len()).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
+    let docs: Vec<_> = sessions.iter().map(|s| tokens(&document(s))).collect();
+    let openings: Vec<_> = sessions.iter().map(opening_terms).collect();
+    let df = document_frequencies(&query_set, &docs);
+    let opening_df = document_frequencies(&query_set, &openings);
+    let average_length = (docs.iter().map(Vec::len).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
     let current = at.unwrap_or_else(now);
     let mut ranked: Vec<(f64, String, f64)> = Vec::new();
-    for (key, doc) in &docs {
-        let idx: usize = key[1..].parse().unwrap_or(0);
-        let session = &sessions[idx];
+    for (idx, session) in sessions.iter().enumerate() {
+        let doc = &docs[idx];
+        let opening = &openings[idx];
         let mut raw_score = bm25(&query, doc, &df, docs.len(), average_length);
+        // Normalize both scores against the base documents so an unrelated
+        // opening request cannot change another session's score.
+        raw_score += bm25(&query, opening, &opening_df, docs.len(), average_length);
         let age_hours = ((current - session.last_active) / 3600.0).max(0.0);
         let recency = 1.0 / (1.0 + age_hours / 72.0);
-        let mut coverage = query_set.iter().filter(|t| doc.contains(*t)).count() as f64 / terms;
+        let mut coverage = query_set
+            .iter()
+            .filter(|t| doc.contains(*t) || opening.contains(*t))
+            .count() as f64 / terms;
         if names_project(&request, session) {
             raw_score = raw_score * PROJECT_BOOST + PROJECT_BOOST;
             coverage = coverage.max(1.0 / terms);
         }
-        ranked.push((raw_score * recency, key.clone(), coverage));
+        ranked.push((raw_score * recency, format!("s{idx}"), coverage));
     }
     ranked.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)

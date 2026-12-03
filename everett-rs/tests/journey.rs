@@ -57,17 +57,27 @@ fn route_local_picks_matching_session() {
     assert_eq!(r["router"], "local");
 }
 
+fn write_claude_session(fx: &common::Fixture, id: &str, requests: &[&str], title: Option<&str>) {
+    let mut rows: Vec<Value> = requests
+        .iter()
+        .map(|request| {
+            json!({"type": "user", "sessionId": id, "cwd": "/work/app",
+                "message": {"role": "user", "content": request}})
+        })
+        .collect();
+    if let Some(title) = title {
+        rows.push(json!({"type": "ai-title", "sessionId": id, "aiTitle": title}));
+    }
+    fx.write(&format!(".claude/projects/app/{id}.jsonl"), &common::jsonl(&rows));
+}
+
 fn fixture_with_titled_session() -> common::Fixture {
     let fx = fixture();
-    fx.write(
-        ".claude/projects/app/c-1.jsonl",
-        &common::jsonl(&[
-            json!({"type": "user", "sessionId": "c-1", "cwd": "/work/app",
-                "message": {"role": "user", "content": "Investigate the zirconium alert"}}),
-            json!({"type": "user", "sessionId": "c-1",
-                "message": {"role": "user", "content": "Add another test"}}),
-            json!({"type": "ai-title", "sessionId": "c-1", "aiTitle": "Telemetry maintenance"}),
-        ]),
+    write_claude_session(
+        &fx,
+        "c-1",
+        &["Investigate the zirconium alert", "Add another test"],
+        Some("Telemetry maintenance"),
     );
     fx
 }
@@ -96,6 +106,39 @@ fn mcp_routes_by_first_request_of_titled_session() {
     assert_eq!(route["decision"], "SESSION", "{route}");
     assert_eq!(route["session"]["id"], "c-1");
     assert_eq!(route["session"]["title"], "Telemetry maintenance");
+}
+
+#[test]
+fn cli_route_keeps_recipient_with_unrelated_opening_request() {
+    let fx = fixture();
+    write_claude_session(&fx, "c-1", &["the"], Some("zirconium"));
+    write_claude_session(&fx, "c-2", &["the"], Some("zirconium telemetry dashboard"));
+    let args = ["route", "zirconium", "--router", "local", "--json"];
+
+    let baseline = parse(&fx.run(&args));
+    assert_eq!(baseline["decision"], "SESSION", "{baseline}");
+    assert_eq!(baseline["session"]["id"], "c-1");
+
+    write_claude_session(
+        &fx,
+        "c-1",
+        &["Review dashboard networking storage imports accounts reports queries settings notifications", "the"],
+        Some("zirconium"),
+    );
+    let route = parse(&fx.run(&args));
+    assert_eq!(route["decision"], "SESSION", "{route}");
+    assert_eq!(route["session"]["id"], "c-1", "{route}");
+    assert_eq!(route["confidence"], baseline["confidence"]);
+}
+
+#[test]
+fn cli_route_preserves_untitled_single_request_match() {
+    let fx = fixture();
+    write_claude_session(&fx, "c-1", &["zirconium"], None);
+    write_claude_session(&fx, "c-2", &["zirconium", "the"], None);
+    let route = parse(&fx.run(&["route", "zirconium", "--router", "local", "--json"]));
+    assert_eq!(route["decision"], "SESSION", "{route}");
+    assert_eq!(route["session"]["id"], "c-1");
 }
 
 #[test]
