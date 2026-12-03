@@ -49,6 +49,12 @@ jobs:
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
       - name: Package the executable
         run: python scripts/package-windows.py everett-rs/target/x86_64-pc-windows-msvc/release/everett.exe dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the native Claude Code verification client
+        shell: pwsh
+        run: npm install --prefix "$env:RUNNER_TEMP/everett-claude" --no-audit --no-fund --ignore-scripts @anthropic-ai/claude-code-win32-x64@2.1.330
       - name: Install from the archive and qualify the installed executable
         shell: pwsh
         run: |
@@ -61,7 +67,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -notcontains "revision: $env:GITHUB_SHA" -or $version -notcontains 'dirty: false') {
             throw "Unexpected Windows release version: $version"
           }
-          python scripts/verify-local-mcp.py $exe
+          $claude = Join-Path $env:RUNNER_TEMP 'everett-claude/node_modules/@anthropic-ai/claude-code-win32-x64/claude.exe'
+          python scripts/verify-local-mcp.py $exe $claude
           if ($LASTEXITCODE -ne 0) { throw 'Windows MCP journey failed' }
           ./scripts/verify-windows-schedule.ps1 -Executable $exe
           python scripts/verify-windows-tunnel.py $exe
