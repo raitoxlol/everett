@@ -133,6 +133,23 @@ def asset_details(asset):
     return tuple(asset.get(field) for field in ("id", "name", "state", "size", "digest"))
 
 
+def assets_match(release, expected_assets):
+    assets = release.get("assets")
+    if not isinstance(assets, list) or len(assets) != len(expected_assets):
+        return False
+    try:
+        return {asset_details(asset) for asset in assets} == expected_assets
+    except (AttributeError, TypeError):
+        return False
+
+
+def require_draft(draft_url, token, draft_id, tag):
+    current = request(draft_url, token)
+    if current.get("id") != draft_id or current.get("draft") is not True or current.get("tag_name") != tag:
+        raise ReleaseError(f"Expected a draft for {tag}")
+    return current
+
+
 def require_no_release(releases, tag, token):
     try:
         existing = request(f"{releases}/tags/{quote(tag, safe='')}", token)
@@ -204,6 +221,7 @@ def publish():
             with asset.open("rb") as data:
                 for chunk in iter(lambda: data.read(1024 * 1024), b""):
                     digest.update(chunk)
+            require_draft(draft_url, token, draft_id, tag)
             uploaded = request(upload_url, token, "POST", status=201, asset=asset)
             asset_id = uploaded.get("id")
             expected = (asset_id, asset.name, "uploaded", asset.stat().st_size, f"sha256:{digest.hexdigest()}")
@@ -213,11 +231,8 @@ def publish():
 
         require_tag_ruleset(graphql, repo, token)
         require_tag_commit(ref, sha)
-        current = request(draft_url, token)
-        if current.get("id") != draft_id or current.get("draft") is not True or current.get("tag_name") != tag:
-            raise ReleaseError(f"Expected a draft for {tag}")
-        current_assets = [asset_details(asset) for asset in current.get("assets", [])]
-        if len(current_assets) != len(expected_assets) or set(current_assets) != expected_assets:
+        current = require_draft(draft_url, token, draft_id, tag)
+        if not assets_match(current, expected_assets):
             raise ReleaseError("Draft assets no longer match the confirmed uploads")
     except Exception as error:
         raise ReleaseError(f"Inspect release {draft_id} before rerunning. {error}") from error
@@ -230,6 +245,11 @@ def publish():
             raise ReleaseError("GitHub did not confirm publication")
     except Exception as error:
         raise ReleaseError(f"Inspect release {draft_id} before rerunning. Publication may have succeeded: {error}") from error
+    if not assets_match(published, expected_assets):
+        raise ReleaseError(
+            f"Release {draft_id} is already public and its assets differ from the confirmed uploads. "
+            "Inspect it before rerunning."
+        )
     print(published["html_url"])
 
 

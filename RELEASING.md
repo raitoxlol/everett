@@ -122,15 +122,20 @@ legacy tag pushes, dispatches, and reruns.
 [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) · [Disabling a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
 
 The publisher verifies the ruleset and exact remote tag commit before creating
-a draft and again after asset uploads. Its final read checks the draft ID, tag,
-and exact uploaded asset inventory, including each asset's ID, name, state,
-size, and SHA-256 digest. It then sends the verified tag and commit with the
-publish request. GitHub ignores the target commit when the tag already exists.
-The API has no conditional publish operation for the draft or tag SHA. A
-concurrent release edit, asset change, or ruleset change between the final
-checks and the publish request can still affect publication. Avoid editing the
-draft, assets, or ruleset while the job is running.
-[GitHub release API](https://docs.github.com/en/rest/releases/releases?apiVersion=2026-03-10#update-a-release)
+a draft and again after asset uploads. Immediately before each upload and
+before publishing, it reads the release to check its ID, draft status, and
+exact tag. The final read and the publish response must both show the confirmed
+asset inventory, including each asset's ID, name, state, size, and SHA-256
+digest. If GitHub confirms publication with a different inventory, the job
+fails and reports the ID of the already-public release for inspection.
+
+The publish request includes the verified tag and commit. GitHub ignores the
+target commit when the tag already exists. The draft checks are separate API
+requests from the uploads and publication. A concurrent release edit can
+still affect an upload between its check and write. Release, asset, or ruleset
+changes between the final checks and the publish request can still affect
+publication. Avoid editing the draft, assets, or ruleset while the job is running.
+[GitHub upload API](https://docs.github.com/en/rest/releases/assets?apiVersion=2026-03-10#upload-a-release-asset) · [GitHub release API](https://docs.github.com/en/rest/releases/releases?apiVersion=2026-03-10#update-a-release)
 
 The publisher checks for a draft or published release for the tag before
 creating a draft. Another publisher can still create a draft between the

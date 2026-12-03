@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -76,7 +77,9 @@ class PublishReleaseTests(unittest.TestCase):
         self.publish_payload = None
         self.draft = dict(DRAFT, assets=[])
         self.fail_upload = False
+        self.after_first_upload = lambda: None
         self.on_upload = lambda: None
+        self.on_publish = lambda draft: None
         self.tag(self.sha)
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {
@@ -143,7 +146,9 @@ class PublishReleaseTests(unittest.TestCase):
                 "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
             }
             self.draft["assets"].append(dict(asset))
-            if name.endswith(".sha256"):
+            if len(self.draft["assets"]) == 1:
+                self.after_first_upload()
+            else:
                 self.on_upload()
             return response(asset, 201)
         if endpoint == "/releases/123":
@@ -156,6 +161,7 @@ class PublishReleaseTests(unittest.TestCase):
                 if self.publish_error:
                     raise TimeoutError("lost PATCH response")
                 self.draft.update(self.publish_payload)
+                self.on_publish(self.draft)
                 return response(self.draft)
         self.fail(f"Unexpected request {method} {endpoint}")
 
@@ -173,7 +179,8 @@ class PublishReleaseTests(unittest.TestCase):
                                  self.publish_payload)
                 self.assertEqual([
                     ("GET", f"/releases/tags/{TAG}"), ("GET", "/releases"), ("POST", "/releases"),
-                    ("POST", "/releases/123/assets"), ("POST", "/releases/123/assets"),
+                    ("GET", "/releases/123"), ("POST", "/releases/123/assets"),
+                    ("GET", "/releases/123"), ("POST", "/releases/123/assets"),
                     ("GET", "/releases/123"), ("PATCH", "/releases/123"),
                 ], self.release_calls())
                 rules_reads = [path for method, path, _ in self.calls if path == "/graphql"]
@@ -233,13 +240,15 @@ class PublishReleaseTests(unittest.TestCase):
         self.on_upload = disable_ruleset
         with self.assertRaisesRegex(PUBLISH.ReleaseError, "Cannot verify release tag protection"):
             PUBLISH.publish()
-        self.assertFalse(any(path == "/releases/123" for _, path in self.release_calls()))
+        self.assertEqual(("POST", "/releases/123/assets"), self.release_calls()[-1])
+        self.assertFalse(any(path == "/releases/123" and method != "GET" for method, path in self.release_calls()))
 
     def test_upload_failure_after_first_asset_leaves_the_release_alone(self):
         self.fail_upload = True
         with self.assertRaisesRegex(PUBLISH.ReleaseError, "Inspect release 123 before rerunning"):
             PUBLISH.publish()
-        self.assertFalse(any(path == "/releases/123" for _, path in self.release_calls()))
+        self.assertEqual(("POST", "/releases/123/assets"), self.release_calls()[-1])
+        self.assertFalse(any(path == "/releases/123" and method != "GET" for method, path in self.release_calls()))
         self.assertEqual(1, self.release_calls().count(("GET", f"/releases/tags/{TAG}")))
 
     def test_rerun_after_failed_upload_stops_on_a_draft_on_a_later_page(self):
@@ -282,8 +291,23 @@ class PublishReleaseTests(unittest.TestCase):
                 self.on_upload = lambda: self.draft.update(change)
                 with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*draft"):
                     PUBLISH.publish()
-                self.assertEqual([("GET", "/releases/123")],
+                self.assertEqual([("GET", "/releases/123")] * 3,
                                  [(method, path) for method, path in self.release_calls() if path == "/releases/123"])
+
+    def test_draft_changed_between_uploads_stops_before_next_upload(self):
+        for change in ({"id": 456}, {"tag_name": "v9.9.9"}, {"draft": False}):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.listed_releases.clear()
+                self.after_first_upload = lambda: self.draft.update(change)
+                with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*draft"):
+                    PUBLISH.publish()
+                writes = [(method, path, query) for method, path, query in self.calls
+                          if path.startswith("/releases") and method != "GET"]
+                self.assertEqual([
+                    ("POST", "/releases", {}),
+                    ("POST", "/releases/123/assets", {"name": ["asset.tar.gz"]}),
+                ], writes)
 
     def test_changed_asset_inventory_stops_before_patch(self):
         changes = {
@@ -302,7 +326,7 @@ class PublishReleaseTests(unittest.TestCase):
                 self.on_upload = lambda: change(self.draft["assets"])
                 with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*assets"):
                     PUBLISH.publish()
-                self.assertEqual([("GET", "/releases/123")],
+                self.assertEqual([("GET", "/releases/123")] * 3,
                                  [(method, path) for method, path in self.release_calls() if path == "/releases/123"])
 
     def test_existing_public_release_is_detected_before_any_write(self):
@@ -317,6 +341,28 @@ class PublishReleaseTests(unittest.TestCase):
             PUBLISH.publish()
         self.assertEqual(("PATCH", "/releases/123"), self.release_calls()[-1])
         self.assertNotIn(("DELETE", "/releases/123"), self.release_calls())
+
+    def test_publication_with_changed_inventory_reports_already_public(self):
+        changes = {
+            "missing asset": lambda draft: draft["assets"].pop(),
+            "extra asset": lambda draft: draft["assets"].append(dict(draft["assets"][0], id=99, name="extra")),
+            "changed digest": lambda draft: draft["assets"][0].update(digest="sha256:" + "0" * 64),
+            "missing inventory": lambda draft: draft.pop("assets"),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                self.calls.clear()
+                self.listed_releases.clear()
+                self.on_publish = change
+                output = io.StringIO()
+                with redirect_stdout(output), self.assertRaisesRegex(
+                    PUBLISH.ReleaseError, "Release 123 is already public.*assets",
+                ):
+                    PUBLISH.publish()
+                self.assertFalse(self.draft["draft"])
+                self.assertNotIn(DRAFT["html_url"], output.getvalue())
+                self.assertEqual(("PATCH", "/releases/123"), self.release_calls()[-1])
+                self.assertNotIn(("DELETE", "/releases/123"), self.release_calls())
 
     def test_manual_dispatch_has_no_side_effects(self):
         with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
