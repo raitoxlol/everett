@@ -272,6 +272,40 @@ fn send_new_route_delivers_nothing() {
 }
 
 #[test]
+fn send_spawn_does_not_plan_a_new_session_when_another_candidate_meets_coverage() {
+    let fx = fixture();
+    write_claude_session(&fx, "retention", &["the", "Retry timeout"], Some("Retry timeout"));
+    write_claude_session(
+        &fx, "dashboard", &["Review charts", "Compare the zirconium screenshot"], Some("Dashboard maintenance"),
+    );
+    write_claude_session(
+        &fx, "catalog", &["the", "retry timeout storage inventory provisioning billing telemetry dashboard documentation"],
+        Some("Retry timeouts inventory"),
+    );
+    write_claude_session(
+        &fx, "billing", &["the", "retry timeout review storage inventory provisioning billing telemetry dashboard documentation"],
+        Some("Retry timeout review"),
+    );
+
+    let query = "repair zirconium retry timeout during migration";
+    let out = fx.run(&["send", query, "--router", "local", "--spawn", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let result = parse(&out);
+    assert_eq!(result["decision"], "ASK", "{result}");
+    assert_eq!(result["delivered"], false);
+    assert!(result.get("spawn").is_none(), "{result}");
+    assert!(result.get("command").is_none(), "{result}");
+
+    let results = common::mcp_calls(
+        &fx, &[], &[], &[("everett_route", json!({"text": query, "router": "local"}))],
+    );
+    let route = common::tool_json(&results[0]);
+    assert_eq!(route["decision"], "ASK", "{route}");
+    assert_eq!(route["confidence"], result["confidence"]);
+    assert_eq!(route["suggested"], result["suggested"]);
+}
+
+#[test]
 fn learn_then_core_shows_fact() {
     let fx = fixture();
     let out = fx.run(&["learn", "the ports are merged in tree mode"]);

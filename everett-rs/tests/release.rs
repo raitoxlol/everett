@@ -40,7 +40,10 @@ fn local_router_decisions() {
     assert_eq!(r["decision"], "ASK");
     assert!(r.get("suggested").map(|s| !s.is_null() && s != "").unwrap_or(false));
     let twins = [session("old", "/w/one", "billing export", "", NOW - 30.0 * 86400.0), session("new", "/w/two", "billing export", "", NOW)];
-    assert_eq!(local_route("billing export", &twins, Some(NOW), None)["session"]["id"], "new");
+    let r = local_route("billing export", &twins, Some(NOW), None);
+    assert_eq!(r["decision"], "ASK");
+    assert_eq!(r["confidence"], 0.55);
+    assert!(r["suggested"].as_str().unwrap().starts_with("id=new "));
     assert_eq!(local_route("anything", &[], Some(NOW), None)["decision"], "NEW");
     assert_eq!(local_route("the and of", &sessions(), Some(NOW), None)["decision"], "ASK");
 }

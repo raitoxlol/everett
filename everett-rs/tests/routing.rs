@@ -298,7 +298,9 @@ fn adding_common_query_terms_to_the_opening_preserves_the_winner() {
     let rare_score = rank("zirconium hafnium", &sessions, at)[0].0;
     assert_eq!((&*baseline[0].1, baseline[0].2), ("s0", 0.2));
     let original = local_route(&query, &sessions, at, None);
-    assert_eq!(original["session"]["id"], "winner", "{original:?}");
+    assert_eq!(original["decision"], "ASK", "{original:?}");
+    assert_eq!(original["confidence"], 0.554);
+    assert!(original["suggested"].as_str().unwrap().starts_with("id=winner "));
 
     sessions[0].first_user.clone_from(&query);
     let updated = rank(&query, &sessions, at);
@@ -313,6 +315,7 @@ fn adding_common_query_terms_to_the_opening_preserves_the_winner() {
     assert_eq!(rank("zirconium hafnium", &sessions, at)[0].0, rare_score);
     assert_eq!(&*updated[0].1, "s0");
     assert_eq!(result["session"]["id"], "winner", "{result:?}");
+    assert_eq!(result["confidence"], 0.803);
 }
 
 #[test]
@@ -346,6 +349,112 @@ fn opening_only_term_can_resolve_a_partial_title_match() {
     let result = local_route("zirconium storage", &sessions, at, None);
     assert_eq!(result["decision"], "SESSION", "{result:?}");
     assert_eq!(result["session"]["id"], "c-1", "{result:?}");
+}
+
+const INCIDENTAL_ZIRCONIUM: &str = "Check dashboard filters, update charts, review layout, permissions, \
+    navigation, telemetry, billing, alerts, settings, caching, and compare the zirconium screenshot.";
+
+#[test]
+fn dedicated_zirconium_session_outranks_fresher_incidental_mention() {
+    let mut sessions = [
+        session("claude", "zirconium", "/work/app", 0.0, "Zirconium", "", "Investigate zirconium", "the"),
+        session("claude", "dashboard", "/work/app", 0.0, "Dashboard maintenance", "", "Review charts", INCIDENTAL_ZIRCONIUM),
+    ];
+    let at = sessions[1].last_active;
+    sessions[0].last_active = at - 24.0 * 3600.0;
+
+    let result = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(result["decision"], "SESSION", "{result:?}");
+    assert_eq!(result["session"]["id"], "zirconium", "{result:?}");
+    assert_eq!(result["confidence"], 0.7);
+
+    sessions[0].last_active = at - 96.0 * 3600.0;
+    let much_older = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(much_older["session"]["id"], "zirconium", "{much_older:?}");
+    assert_eq!(much_older["confidence"], result["confidence"]);
+}
+
+#[test]
+fn focused_corroboration_is_capped_and_normalized_copies_preserve_scores() {
+    let mut sessions = opening_match_pair("Zirconium", "", "");
+    let at = Some(sessions[0].last_active);
+    let baseline = rank("zirconium", &sessions, at);
+
+    sessions[0].first_user = "The zirconium! Zirconium.".into();
+    assert_eq!(rank("zirconium", &sessions, at), baseline);
+
+    sessions[0].first_user = "Investigate zirconium".into();
+    let corroborated = rank("zirconium", &sessions, at);
+    assert_eq!(corroborated[0].0, 1.5 * baseline[0].0);
+    assert_eq!(corroborated[0].2, baseline[0].2);
+    assert_eq!(corroborated[1], baseline[1]);
+
+    sessions[0].last_user = "Zirconium investigate investigate".into();
+    assert_eq!(rank("zirconium", &sessions, at), corroborated);
+    sessions[0].card = "Review zirconium".into();
+    assert_eq!(rank("zirconium", &sessions, at), corroborated);
+}
+
+#[test]
+fn recency_orders_equal_evidence_without_breaking_routing_ambiguity() {
+    let mut sessions = opening_match_pair("Zirconium", "the", "Maintenance");
+    let at = sessions[0].last_active;
+    sessions[0].last_active = at - 24.0 * 3600.0;
+
+    let result = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert_eq!(result["confidence"], 0.55);
+    assert!(result["suggested"].as_str().unwrap().starts_with("id=c-2 "));
+}
+
+#[test]
+fn low_coverage_score_leader_asks_when_another_candidate_qualifies() {
+    let mut sessions = [
+        session("claude", "retention", "/work/app", 0.0, "Retry timeout", "", "the", "Retry timeout"),
+        session("claude", "dashboard", "/work/app", 0.0, "Dashboard maintenance", "", "Review charts", INCIDENTAL_ZIRCONIUM),
+        session("claude", "catalog", "/work/app", 0.0, "Retry timeouts inventory", "", "the",
+            "retry timeout storage inventory provisioning billing telemetry dashboard documentation"),
+        session("claude", "billing", "/work/app", 0.0, "Retry timeout review", "", "the",
+            "retry timeout review storage inventory provisioning billing telemetry dashboard documentation"),
+    ];
+    let at = sessions[0].last_active;
+    sessions[1].last_active = at;
+    sessions[2].last_active = at - 48.0 * 3600.0;
+    sessions[3].last_active = sessions[2].last_active;
+    let query = "repair zirconium retry timeout during migration";
+
+    let ranked = rank(query, &sessions, Some(at));
+    assert_eq!((&*ranked[0].1, ranked[0].2), ("s1", 1.0 / 6.0));
+    let result = local_route(query, &sessions, Some(at), None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert_eq!(result["confidence"], 0.35);
+    assert!(result["suggested"].as_str().unwrap().starts_with("id=retention "));
+    assert!(!result.contains_key("command"));
+}
+
+#[test]
+fn coverage_fallback_searches_beyond_the_first_three_candidates() {
+    let mut sessions = ["zirconium-a", "zirconium-b", "zirconium-c"].map(|id| {
+        session("claude", id, "/work/app", 0.0, "Zirconium", "", "", "")
+    }).to_vec();
+    let at = sessions[0].last_active;
+    sessions.push(session("claude", "retention", "/work/app", 0.0, "Retry timeout", "", "", ""));
+    for i in 0..26 {
+        let title = if i < 13 { "Retry" } else { "Timeout" };
+        sessions.push(session("claude", &format!("background-{i}"), "/work/app", 0.0, title, "", "", ""));
+    }
+    let query = "repair zirconium retry timeout during migration";
+    assert_eq!(rank(query, &sessions, Some(at))[3].1, "s3");
+
+    let result = local_route(query, &sessions, Some(at), None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert!(result["suggested"].as_str().unwrap().starts_with("id=retention "));
+    assert_eq!(result["candidates"][0], result["suggested"]);
+
+    sessions.remove(3);
+    let result = local_route(query, &sessions, Some(at), None);
+    assert_eq!(result["decision"], "NEW", "{result:?}");
+    assert_eq!(result["confidence"], 0.72);
 }
 
 fn choose(option: &str, confidence: f64) -> Map<String, Value> {

@@ -606,8 +606,19 @@ Everett knows what each session is doing, not just what it was about.
 
 Everett has two routers with the same output:
 
-- **local** (default without a key) matches request terms against each session's card, title, first and last request, and project name. Each matching term counts once per session, including when it appears in several fields. Rarer terms and more recent sessions carry more weight. A clear lead gives `SESSION`, a tie gives `ASK`, and no overlap gives `NEW`.
-- **jev** (default when a key is set): the [Jev](https://typesafe.ai) System One model makes a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
+- **local** (default without a key) matches request terms against each session's card, title, first and last request, and project name. A clear lead gives `SESSION`. If the highest-scoring session falls below 20% query coverage but another qualifies, the router gives `ASK` and suggests the strongest qualifying session. With a searchable request and no qualifying session, it gives `NEW`.
+- **jev** (default when a key is set) uses the [Jev](https://typesafe.ai) System One model to make a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
+
+The local router weights each distinct query term by how rarely it appears across
+sessions. A term earns 1.5 times its normal weight when two fields match it and
+corroborate it. Each field must contain at least as many distinct query terms as
+other terms, and the fields must have different sets of non-query terms. The
+bonus is applied once per term. Adding a normalized copy of a field contributes
+no evidence. Repetition and word order leave field evidence unchanged. For a
+fixed request, candidate pool, and project names, adding query terms to a field
+never lowers the session's score or coverage. Coverage counts each queried term
+once. Recency orders equal scores. Confidence comes from coverage and the score
+gap, so a tie gives `ASK`.
 
 Session project names use the repository behind T3 and Claude worktrees, not the
 worktree folder's name; other working folders use their own name. Home directories

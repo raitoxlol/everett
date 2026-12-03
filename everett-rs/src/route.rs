@@ -248,9 +248,13 @@ pub fn call_jev(text: &str, crit: &Map<String, Value>, key: &str) -> Result<Map<
         })
 }
 
-fn document_terms(session: &Session) -> HashSet<String> {
+const PROJECT_BOOST: f64 = 3.0;
+const CORROBORATED_MATCH_WEIGHT: f64 = 1.5;
+const MIN_COVERAGE: f64 = 0.2;
+
+fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, f64> {
     let project = project_match_key(session);
-    [
+    let fields: Vec<(HashSet<String>, HashSet<String>)> = [
         session.card.as_str(),
         &session.title,
         &session.first_user,
@@ -258,13 +262,27 @@ fn document_terms(session: &Session) -> HashSet<String> {
         &project,
     ]
     .into_iter()
-    .flat_map(tokens)
-    .collect()
+    .map(|field| tokens(field).into_iter().partition(|term| query.binary_search(term).is_ok()))
+    .collect();
+
+    query.iter().filter_map(|term| {
+        let mut matching = fields.iter().filter(|(matches, _)| matches.contains(term)).peekable();
+        matching.peek()?;
+        // A focused field has at least as many query terms as other terms.
+        // For a shared term, distinct non-query contexts corroborate the match.
+        // Sets make the bonus invariant to copies, order and repetition. Adding
+        // query terms can only increase focus and leaves the contexts intact.
+        let mut contexts = matching.filter_map(|(matches, context)| {
+            (matches.len() >= context.len()).then_some(context)
+        });
+        let corroborated = contexts.next().is_some_and(|first| contexts.any(|other| first != other));
+        let weight = if corroborated { CORROBORATED_MATCH_WEIGHT } else { 1.0 };
+        Some((term.as_str(), weight))
+    }).collect()
 }
 
-const PROJECT_BOOST: f64 = 3.0;
-
-/// [(score, option key, coverage)] best first; empty when the request has no terms and names no project.
+/// [(lexical/project score, option key, coverage)] best first, with recency breaking score ties.
+/// Empty when the request has no terms and names no project.
 pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, String, f64)> {
     let mut query = tokens(text);
     query.sort_unstable();
@@ -274,42 +292,39 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
         return Vec::new();
     }
     let terms = query.len().max(1) as f64;
-    let docs: Vec<_> = sessions.iter().map(document_terms).collect();
+    let docs: Vec<_> = sessions.iter().map(|session| document_evidence(session, &query)).collect();
     let count = docs.len() as f64;
-    // Each term counts once per session, including across fields. Its weight
-    // depends only on how many sessions contain that term.
+    // Document frequency counts a term once per session, regardless of corroboration.
     let weighted_query: Vec<_> = query
         .iter()
         .map(|term| {
-            let df = docs.iter().filter(|doc| doc.contains(term)).count() as f64;
+            let df = docs.iter().filter(|doc| doc.contains_key(term.as_str())).count() as f64;
             let inverse = (1.0 + (count - df + 0.5) / (df + 0.5)).ln();
-            (term, inverse)
+            (term.as_str(), inverse)
         })
         .collect();
     let current = at.unwrap_or_else(now);
-    let mut ranked: Vec<(f64, String, f64)> = Vec::new();
+    let mut ranked = Vec::with_capacity(sessions.len());
     for (idx, (session, doc)) in sessions.iter().zip(&docs).enumerate() {
-        let (mut raw_score, matches) = weighted_query
-            .iter()
-            .filter(|(term, _)| doc.contains(*term))
-            .fold((0.0, 0), |(score, matches), (_, weight)| {
-                (score + weight, matches + 1)
-            });
-        let age_hours = ((current - session.last_active) / 3600.0).max(0.0);
-        let recency = 1.0 / (1.0 + age_hours / 72.0);
-        let mut coverage = matches as f64 / terms;
+        let mut score = weighted_query.iter()
+            .filter_map(|(term, inverse)| doc.get(term).map(|weight| inverse * weight))
+            .sum::<f64>();
+        let mut coverage = doc.len() as f64 / terms;
         if names_project(&request, session) {
-            raw_score = raw_score * PROJECT_BOOST + PROJECT_BOOST;
+            score = score * PROJECT_BOOST + PROJECT_BOOST;
             coverage = coverage.max(1.0 / terms);
         }
-        ranked.push((raw_score * recency, format!("s{idx}"), coverage));
+        let age = (current - session.last_active).max(0.0);
+        ranked.push((score, age, idx, coverage));
     }
     ranked.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1[1..].parse::<usize>().unwrap_or(0).cmp(&b.1[1..].parse::<usize>().unwrap_or(0)))
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
-    ranked
+    ranked.into_iter()
+        .map(|(score, _, idx, coverage)| (score, format!("s{idx}"), coverage))
+        .collect()
 }
 
 /// Working directory of the best lexical match, for spawning a NEW session nearby.
@@ -355,20 +370,25 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
         );
         return r;
     }
-    let (best_score, best_key, coverage) = &ranked[0];
-    if *best_score <= 0.0 || *coverage < 0.2 {
+    let Some(eligible) = ranked.iter().position(|(score, _, coverage)| {
+        *score > 0.0 && *coverage >= MIN_COVERAGE
+    }) else {
         let mut r = local_route_result(text, "new", 0.72);
         r.insert("decision".into(), json!("NEW"));
         r.insert("command".into(), json!(new_command(text)));
         return r;
-    }
-    let second_score = if ranked.len() > 1 { ranked[1].0 } else { 0.0 };
-    let margin = if *best_score != 0.0 { (best_score - second_score) / best_score } else { 0.0 };
+    };
+    let (best_score, best_key, coverage) = &ranked[eligible];
+    let other_candidates = ranked[..eligible].iter().chain(&ranked[eligible + 1..]);
+    let second_score = other_candidates.clone().next().map_or(0.0, |(score, _, _)| *score);
+    // An ineligible score leader still prevents the suggested session from
+    // having a lexical lead. A zero margin caps confidence at 0.55, so ASK.
+    let margin = ((best_score - second_score) / best_score).max(0.0);
     let confidence = (0.25 + 0.3 * coverage + 0.45 * margin).min(0.99);
     let best_idx: usize = best_key[1..].parse().unwrap_or(0);
-    if confidence < MIN_CONFIDENCE {
-        let candidates: Vec<String> = ranked
-            .iter()
+    if margin == 0.0 || confidence < MIN_CONFIDENCE {
+        let candidates: Vec<String> = std::iter::once(&ranked[eligible])
+            .chain(other_candidates)
             .take(3)
             .map(|(_, key, _)| describe_candidate(&sessions[key[1..].parse::<usize>().unwrap_or(0)]))
             .collect();
