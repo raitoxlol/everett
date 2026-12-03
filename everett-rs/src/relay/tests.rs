@@ -7,12 +7,14 @@ static NATIVE_SCRIPT: Mutex<std::collections::VecDeque<(&'static str, std::resul
     Mutex::new(std::collections::VecDeque::new());
 static NATIVE_CALLS: Mutex<Vec<(String, Value)>> = Mutex::new(vec![]);
 static NATIVE_DEVICE_CALLS: Mutex<Vec<String>> = Mutex::new(vec![]);
+static NATIVE_DENY_DEVICE_RECHECK: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
 
 fn configure(keys: &Keys, devices: Vec<Device>) {
     *NATIVE_DEVICES.lock().unwrap() = devices;
     NATIVE_SCRIPT.lock().unwrap().clear();
     NATIVE_CALLS.lock().unwrap().clear();
     NATIVE_DEVICE_CALLS.lock().unwrap().clear();
+    NATIVE_DENY_DEVICE_RECHECK.lock().unwrap().clear();
     crate::storage::private_dir(crate::cloudflare_auth::credential_path().parent().unwrap()).unwrap();
     write(&crate::cloudflare_auth::credential_path(), &json!({
         "issuer":"https://relay.example", "agent_id":keys.device.device_id,
@@ -593,10 +595,14 @@ impl TestClient {
                 return Ok(json!({"owner":stored.owner,"deviceId":stored.agent_id}));
             }
             if name == "relay:device" {
-                NATIVE_DEVICE_CALLS
-                    .lock()
-                    .unwrap()
-                    .push(value["deviceId"].as_str().unwrap().into());
+                let device = value["deviceId"].as_str().unwrap();
+                let mut calls = NATIVE_DEVICE_CALLS.lock().unwrap();
+                let recheck = calls.iter().any(|id| id == device);
+                calls.push(device.into());
+                drop(calls);
+                if recheck && NATIVE_DENY_DEVICE_RECHECK.lock().unwrap().contains(&device) {
+                    return Err(EverettError::new(1, "Cloudflare relay denied device (HTTP 403)"));
+                }
                 let scripted = NATIVE_SCRIPT
                     .lock()
                     .unwrap()
@@ -1309,6 +1315,7 @@ const BLOCKED_WAKE_SESSION: &str = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
 const HEALTHY_WAKE_SESSION: &str = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
 
 fn receiver_wake_batch(
+    blocked_count: usize,
     healthy_index: usize,
     blocked_senders: &[&str],
 ) -> (tempfile::TempDir, Keys, String) {
@@ -1334,7 +1341,7 @@ fn receiver_wake_batch(
     let digest = "a".repeat(64);
     let healthy_id = format!("relay-{healthy_index:064x}");
     let mut blocked_senders = blocked_senders.iter().copied().cycle();
-    for index in 0..=32 {
+    for index in 0..=blocked_count {
         let (session_id, sender_id, checked_at) = if index == healthy_index {
             (HEALTHY_WAKE_SESSION, sender.device.device_id.as_str(), now - 1)
         } else {
@@ -1395,7 +1402,7 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
     if !crate::test_support::isolated("relay::tests::receiver_retries_later_wakes_when_an_inbox_blocks_a_batch") {
         return;
     }
-    let (_home, receiver, healthy_id) = receiver_wake_batch(32, &[]);
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &[]);
     let mut sender_order = VecDeque::new();
     drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
@@ -1411,7 +1418,7 @@ fn receiver_batch_ignores_queued_wakes_after_allow_rule_removal() {
         return;
     }
     // The healthy job sorts first by filename, but after the older jobs by check time.
-    let (_home, receiver, healthy_id) = receiver_wake_batch(0, &[]);
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, 0, &[]);
     let mut policy = receiver_wake::load_policy(&root()).unwrap();
     policy.allow.remove(0);
     write(&root().join("receiver-wake.json"), &policy).unwrap();
@@ -1435,7 +1442,7 @@ fn receiver_reuses_revoked_sender_lookup_across_consumed_jobs() {
     if !crate::test_support::isolated("relay::tests::receiver_reuses_revoked_sender_lookup_across_consumed_jobs") {
         return;
     }
-    let (_home, receiver, healthy_id) = receiver_wake_batch(32, &["revoked"]);
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &["revoked"]);
     fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
     let consumed_ids: Vec<_> = (0..32).map(|index| format!("relay-{index:064x}")).collect();
     let consumed_ids: Vec<_> = consumed_ids.iter().map(String::as_str).collect();
@@ -1461,7 +1468,7 @@ fn receiver_rotates_senders_after_reaching_its_lookup_limit() {
         "revoked-a", "revoked-b", "revoked-c", "revoked-d",
         "revoked-e", "revoked-f", "revoked-g", "revoked-h",
     ];
-    let (_home, receiver, healthy_id) = receiver_wake_batch(32, &revoked);
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &revoked);
 
     let mut sender_order = VecDeque::new();
     for expected in [&revoked[..4], &revoked[4..]] {
@@ -1474,18 +1481,109 @@ fn receiver_rotates_senders_after_reaching_its_lookup_limit() {
     assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
     assert_eq!(
         *NATIVE_DEVICE_CALLS.lock().unwrap(),
-        ["revoked-a", "revoked-b", "revoked-c", "agent-a"]
+        ["agent-a", "revoked-a", "revoked-b", "revoked-c"]
     );
 }
 
 #[test]
-fn receiver_rechecks_sender_trust_after_claude_preparation() {
+fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
+    if !crate::test_support::isolated("relay::tests::receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures") {
+        return;
+    }
+    let older_senders = ["flaky-a", "flaky-b"];
+    let (home, receiver, healthy_id) = receiver_wake_batch(2, 2, &older_senders);
+    NATIVE_DEVICES.lock().unwrap().extend(older_senders.map(|id| {
+        Keys::new(receiver.device.owner.clone(), id.into(), [5; 32], [6; 32]).device
+    }));
+    *NATIVE_DENY_DEVICE_RECHECK.lock().unwrap() = older_senders.to_vec();
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let before = receiver_wake::pending(&root(), milliseconds()).unwrap();
+    for job in &before[..2] {
+        let imported = &job.imported;
+        inbox::post(
+            &imported.session_id, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+            Some(serde_json::from_value(json!({"id":imported.local_id,"relay_digest":imported.digest})).unwrap()),
+        )
+        .unwrap();
+    }
+    fake_receiver_claude(home.path(), &[BLOCKED_WAKE_SESSION, HEALTHY_WAKE_SESSION]);
+
+    let mut sender_order = VecDeque::new();
+    let mut lookups = Vec::new();
+    let mut waiting = Vec::new();
+    let mut after_first = Vec::new();
+    for drain in 0..6 {
+        drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+        let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
+        assert!(calls.len() <= RECEIVER_WAKE_LOOKUP_LIMIT, "{calls:?}");
+        lookups.push(calls);
+        waiting.push(sender_order.front().cloned());
+        if drain == 0 {
+            after_first = receiver_wake::pending(&root(), milliseconds()).unwrap();
+        }
+    }
+
+    assert_eq!(lookups[0], ["flaky-a", "flaky-a", "flaky-b", "flaky-b"]);
+    assert_eq!(waiting[0].as_deref(), Some("agent-a"));
+    assert_eq!(
+        lookups[1].iter().filter(|id| *id == "agent-a").count(),
+        2,
+        "the first waiting sender must get both lookups on the next drain; lookups={lookups:?}, queue fronts={waiting:?}"
+    );
+    let healthy: receiver_wake::Job =
+        read(&root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"))).unwrap();
+    assert!(matches!(healthy.state, receiver_wake::State::PromptSent { .. }), "{healthy:?}");
+    assert_eq!(after_first[0].imported.local_id, healthy_id);
+    for original in &before[..2] {
+        let updated = after_first.iter().find(|job| job.imported == original.imported).unwrap();
+        assert!(matches!(
+            (&original.state, &updated.state),
+            (
+                receiver_wake::State::Deferred { checked_at: before, .. },
+                receiver_wake::State::Deferred { checked_at: after, .. },
+            ) if after > before
+        ));
+    }
+}
+
+fn fake_receiver_claude(home: &Path, sessions: &[&str]) {
     use std::os::unix::fs::PermissionsExt;
 
+    let claude = home.join("claude");
+    let cwd = fs::canonicalize(home).unwrap();
+    let background: Vec<_> = sessions.iter().map(|id| json!({
+        "sessionId": id,
+        "pid": std::process::id(),
+        "cwd": cwd,
+        "state": "done",
+        "status": "idle",
+        "kind": "background"
+    })).collect();
+    let background = json!(background);
+    fs::write(
+        &claude,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$1" >> claude-invocations
+case "$1" in
+  --version) echo 2.1.285 ;;
+  agents) echo '{background}' ;;
+  --resume) printf 'Sent your prompt to the background session (%s)\n' "${{2%%-*}}" ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn receiver_rechecks_sender_trust_after_claude_preparation() {
     if !crate::test_support::isolated("relay::tests::receiver_rechecks_sender_trust_after_claude_preparation") {
         return;
     }
-    let (home, receiver, healthy_id) = receiver_wake_batch(32, &[]);
+    let (home, receiver, healthy_id) = receiver_wake_batch(32, 32, &[]);
     let mut policy = receiver_wake::load_policy(&root()).unwrap();
     policy.allow.remove(0);
     write(&root().join("receiver-wake.json"), &policy).unwrap();
@@ -1495,31 +1593,7 @@ fn receiver_rechecks_sender_trust_after_claude_preparation() {
         ("relay:device", Err("Cloudflare relay denied device (HTTP 403)")),
     ]
     .into();
-
-    let claude = home.path().join("claude");
-    let background = json!([{
-        "sessionId": HEALTHY_WAKE_SESSION,
-        "pid": std::process::id(),
-        "cwd": fs::canonicalize(home.path()).unwrap(),
-        "state": "done",
-        "status": "idle",
-        "kind": "background"
-    }]);
-    fs::write(
-        &claude,
-        format!(
-            r#"#!/bin/sh
-printf '%s\n' "$1" >> claude-invocations
-case "$1" in
-  --version) echo 2.1.285 ;;
-  agents) echo '{background}' ;;
-  *) exit 1 ;;
-esac
-"#
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
 
     drain_receiver_wakes(&receiver, &mut VecDeque::new()).unwrap();
 
@@ -1527,7 +1601,10 @@ esac
         fs::read_to_string(home.path().join("claude-invocations")).unwrap(),
         "--version\nagents\n"
     );
-    assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
+    assert_eq!(
+        receiver_wake_reason(&healthy_id),
+        "Cloudflare relay denied device (HTTP 403)"
+    );
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert!(NATIVE_SCRIPT.lock().unwrap().is_empty());
 }

@@ -2067,6 +2067,16 @@ fn drain_receiver_wakes(keys: &Keys, sender_order: &mut VecDeque<String>) -> Res
         }
     }
 
+    // Give the first waiting sender's oldest job both lookup slots before later senders
+    // can exhaust the budget. Keep the remaining jobs in least-recently-checked order.
+    let first_waiting_job = sender_order.front().and_then(|sender| {
+        jobs.iter()
+            .position(|job| &job.imported.sender_device_id == sender)
+    });
+    if let Some(index) = first_waiting_job {
+        jobs[..=index].rotate_right(1);
+    }
+
     let mut sender_trust = HashMap::new();
     let mut remaining_jobs = 32;
     let mut remaining_lookups = RECEIVER_WAKE_LOOKUP_LIMIT;
@@ -2123,8 +2133,14 @@ fn drain_receiver_wakes(keys: &Keys, sender_order: &mut VecDeque<String>) -> Res
             continue;
         }
         remaining_lookups -= 1;
-        if trusted(sender, &imported.sender_owner, None).is_err() {
+        if let Err(error) = trusted(sender, &imported.sender_owner, None) {
             sender_trust.insert(sender, false);
+            crate::receiver_wake::defer(
+                &receiver_root,
+                &imported.local_id,
+                &error.message,
+                milliseconds(),
+            )?;
             continue;
         }
         if !check_receiver_inbox(&receiver_root, job, milliseconds())? {
