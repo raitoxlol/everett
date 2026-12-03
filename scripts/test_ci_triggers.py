@@ -64,6 +64,24 @@ def trigger_events(path):
     return events
 
 
+def concurrency_settings(path):
+    """Parse the small top-level concurrency mapping used by workflows."""
+    settings = {}
+    in_block = False
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            in_block = stripped == "concurrency:"
+            continue
+        if in_block and indent == 2:
+            name, _, value = stripped.partition(":")
+            settings[name] = _scalar(value)
+    return settings
+
+
 class CiTriggerTests(unittest.TestCase):
     def test_release_journey_pushes_only_main_and_release_tags(self):
         events = trigger_events(ROOT / ".github/workflows/ci.yml")
@@ -92,6 +110,14 @@ class CiTriggerTests(unittest.TestCase):
             push = trigger_events(fixture)["push"]
             self.assertEqual(["main"], push["branches"])
             self.assertEqual(["v*"], push["tags"])
+
+    def test_repeated_ci_events_cancel_only_their_own_ref(self):
+        expected = "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+        for workflow in ["ci.yml", "cloudflare.yml", "rust.yml"]:
+            with self.subTest(workflow=workflow):
+                settings = concurrency_settings(ROOT / ".github/workflows" / workflow)
+                self.assertEqual(expected, settings.get("group"))
+                self.assertEqual("true", settings.get("cancel-in-progress"))
 
 
 if __name__ == "__main__":
