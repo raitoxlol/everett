@@ -26,6 +26,7 @@ try {
         $finished = $info.LastRunTime -gt $before -and $state -notin @('Running', 'Queued')
         if (!$finished) { Start-Sleep -Milliseconds 500 }
     } while (!$finished -and (Get-Date) -lt $deadline)
+    $info = Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task
     if (!$finished -or $info.LastTaskResult -ne 0 -or !(Test-Path -LiteralPath $core) -or
         !(Get-Content -LiteralPath $core -Raw).Contains($fact)) {
         $info | Out-Host
