@@ -1282,8 +1282,8 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
         (path, backup)
     });
 
-    let mut sender_order = VecDeque::new();
-    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
     let pending_reason = |id: &str| {
         receiver_wake::pending(&root(), milliseconds())
             .unwrap()
@@ -1306,7 +1306,7 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
         fs::remove_dir(&path).unwrap();
         fs::rename(backup, path).unwrap();
     }
-    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
     assert_eq!(pending_reason(&claimed_id), None);
     assert_eq!(pending_reason(&pending_id).as_deref(), Some("Claude Code is not on PATH."));
 }
@@ -1403,11 +1403,11 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
         return;
     }
     let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &[]);
-    let mut sender_order = VecDeque::new();
-    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
     assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), ["agent-a"]);
-    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a"]);
 }
@@ -1432,14 +1432,14 @@ fn receiver_batch_ignores_queued_wakes_after_allow_rule_removal() {
     };
     let before = excluded_jobs();
     assert_eq!(before.len(), 32);
-    drain_receiver_wakes(&receiver, &mut VecDeque::new()).unwrap();
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
     assert_eq!(excluded_jobs(), before);
 }
 
 #[test]
-fn receiver_reuses_revoked_sender_lookup_across_consumed_jobs() {
-    if !crate::test_support::isolated("relay::tests::receiver_reuses_revoked_sender_lookup_across_consumed_jobs") {
+fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
+    if !crate::test_support::isolated("relay::tests::receiver_retires_consumed_jobs_without_looking_up_revoked_sender") {
         return;
     }
     let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &["revoked"]);
@@ -1449,14 +1449,53 @@ fn receiver_reuses_revoked_sender_lookup_across_consumed_jobs() {
     inbox::mark_done(BLOCKED_WAKE_SESSION, &consumed_ids);
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), consumed_ids.len());
 
-    let mut sender_order = VecDeque::new();
+    let mut drain = ReceiverWakeDrain::default();
     for _ in 0..2 {
-        drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+        drain_receiver_wakes(&receiver, &mut drain).unwrap();
 
         assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
         let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
-        assert_eq!(calls, ["revoked", "agent-a"], "expected one lookup per sender per drain");
+        assert_eq!(calls, ["agent-a"], "consumed jobs should use no sender lookups");
+        assert_eq!(drain.sender_order, ["agent-a"]);
+        let pending = receiver_wake::pending(&root(), milliseconds()).unwrap();
+        assert_eq!(pending.len(), 1, "only the healthy wake should remain pending");
+        assert_eq!(pending[0].imported.local_id, healthy_id);
     }
+    for local_id in consumed_ids {
+        let job: receiver_wake::Job =
+            read(&root().join("receiver-wake/jobs").join(format!("{local_id}.json"))).unwrap();
+        assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
+    }
+}
+
+#[test]
+fn receiver_inbox_cleanup_advances_past_untrusted_pending_jobs() {
+    if !crate::test_support::isolated("relay::tests::receiver_inbox_cleanup_advances_past_untrusted_pending_jobs") {
+        return;
+    }
+    let (_home, receiver, healthy_id) = receiver_wake_batch(33, 33, &["revoked"]);
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
+    let consumed_id = format!("relay-{:064x}", 32);
+    for job in jobs.iter().filter(|job| job.imported.session_id == BLOCKED_WAKE_SESSION) {
+        let imported = &job.imported;
+        inbox::post(
+            BLOCKED_WAKE_SESSION, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+            Some(serde_json::from_value(json!({"id":imported.local_id,"relay_digest":imported.digest})).unwrap()),
+        ).unwrap();
+    }
+    inbox::mark_done(BLOCKED_WAKE_SESSION, &[&consumed_id]);
+
+    let mut drain = ReceiverWakeDrain::default();
+    let pending_ids = || receiver_wake::pending(&root(), milliseconds()).unwrap()
+        .into_iter().map(|job| job.imported.local_id).collect::<Vec<_>>();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    assert!(pending_ids().contains(&consumed_id), "cleanup should stop at the batch limit");
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let pending = pending_ids();
+    assert!(!pending.contains(&consumed_id), "cleanup must reach acknowledged jobs after the first batch");
+    assert_eq!(pending.len(), 33, "the other wakes should remain pending");
+    assert!(pending.contains(&healthy_id));
 }
 
 #[test]
@@ -1470,14 +1509,14 @@ fn receiver_rotates_senders_after_reaching_its_lookup_limit() {
     ];
     let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &revoked);
 
-    let mut sender_order = VecDeque::new();
+    let mut drain = ReceiverWakeDrain::default();
     for expected in [&revoked[..4], &revoked[4..]] {
-        drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+        drain_receiver_wakes(&receiver, &mut drain).unwrap();
         assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), expected);
         assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
     }
 
-    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
     assert_eq!(
         *NATIVE_DEVICE_CALLS.lock().unwrap(),
@@ -1508,17 +1547,17 @@ fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
     }
     fake_receiver_claude(home.path(), &[BLOCKED_WAKE_SESSION, HEALTHY_WAKE_SESSION]);
 
-    let mut sender_order = VecDeque::new();
+    let mut drain = ReceiverWakeDrain::default();
     let mut lookups = Vec::new();
     let mut waiting = Vec::new();
     let mut after_first = Vec::new();
-    for drain in 0..6 {
-        drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    for index in 0..6 {
+        drain_receiver_wakes(&receiver, &mut drain).unwrap();
         let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
         assert!(calls.len() <= RECEIVER_WAKE_LOOKUP_LIMIT, "{calls:?}");
         lookups.push(calls);
-        waiting.push(sender_order.front().cloned());
-        if drain == 0 {
+        waiting.push(drain.sender_order.front().cloned());
+        if index == 0 {
             after_first = receiver_wake::pending(&root(), milliseconds()).unwrap();
         }
     }
@@ -1595,7 +1634,7 @@ fn receiver_rechecks_sender_trust_after_claude_preparation() {
     .into();
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
 
-    drain_receiver_wakes(&receiver, &mut VecDeque::new()).unwrap();
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
 
     assert_eq!(
         fs::read_to_string(home.path().join("claude-invocations")).unwrap(),

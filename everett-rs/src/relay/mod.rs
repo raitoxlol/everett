@@ -2027,9 +2027,16 @@ fn record_receiver_import(keys: &Keys, envelope: &Envelope, context: ImportedRec
     Ok(())
 }
 
+const RECEIVER_WAKE_BATCH_LIMIT: usize = 32;
 const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
 
-fn drain_receiver_wakes(keys: &Keys, sender_order: &mut VecDeque<String>) -> Result<()> {
+#[derive(Default)]
+struct ReceiverWakeDrain {
+    sender_order: VecDeque<String>,
+    next_inbox_job: Option<String>,
+}
+
+fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()> {
     let identity = match relay_account() {
         Ok(identity) if identity.owner == keys.device.owner && identity.agent == keys.device.device_id => identity,
         _ => return Ok(()),
@@ -2053,8 +2060,10 @@ fn drain_receiver_wakes(keys: &Keys, sender_order: &mut VecDeque<String>) -> Res
             && imported.harness == "claude"
             && receiver_job_allowed(&policy, imported)
     });
+    retire_consumed_receiver_wakes(&receiver_root, &mut jobs, &mut drain.next_inbox_job, now)?;
 
     // Keep the senders that missed a lookup ahead of those already checked.
+    let sender_order = &mut drain.sender_order;
     let mut new_senders: HashSet<_> = jobs
         .iter()
         .map(|job| job.imported.sender_device_id.as_str())
@@ -2078,7 +2087,7 @@ fn drain_receiver_wakes(keys: &Keys, sender_order: &mut VecDeque<String>) -> Res
     }
 
     let mut sender_trust = HashMap::new();
-    let mut remaining_jobs = 32;
+    let mut remaining_jobs = RECEIVER_WAKE_BATCH_LIMIT;
     let mut remaining_lookups = RECEIVER_WAKE_LOOKUP_LIMIT;
     for job in &jobs {
         if remaining_jobs == 0 || remaining_lookups == 0 {
@@ -2178,19 +2187,49 @@ fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate:
     })
 }
 
+fn retire_consumed_receiver_wakes(
+    root: &Path,
+    jobs: &mut Vec<crate::receiver_wake::Job>,
+    next_inbox_job: &mut Option<String>,
+    now: i64,
+) -> Result<()> {
+    // Advance independently of trust so a revoked sender's pending jobs cannot
+    // pin the cleanup pass. Leave checked_at in the wake scheduler's control.
+    let start = next_inbox_job.as_ref()
+        .and_then(|id| jobs.iter().position(|job| &job.imported.local_id == id))
+        .unwrap_or(0);
+    let mut scan = jobs[start..].iter().chain(&jobs[..start]);
+    let mut retired = HashSet::new();
+    for job in scan.by_ref().take(RECEIVER_WAKE_BATCH_LIMIT) {
+        // Read errors still follow the existing deferral path after a trust check.
+        if matches!(receiver_inbox_pending(job), Ok(false)) {
+            let local_id = &job.imported.local_id;
+            skip_receiver_inbox(root, local_id, now)?;
+            retired.insert(local_id.clone());
+        }
+    }
+    *next_inbox_job = scan.next().map(|job| job.imported.local_id.clone());
+    jobs.retain(|job| !retired.contains(&job.imported.local_id));
+    Ok(())
+}
+
 fn check_receiver_inbox(root: &Path, job: &crate::receiver_wake::Job, now: i64) -> Result<bool> {
     let local_id = &job.imported.local_id;
     match receiver_inbox_pending(job) {
         Ok(true) => return Ok(true),
-        Ok(false) => crate::receiver_wake::skip(
-            root,
-            local_id,
-            "verified inbox row was already consumed or its digest changed",
-            now,
-        )?,
+        Ok(false) => skip_receiver_inbox(root, local_id, now)?,
         Err(error) => crate::receiver_wake::defer(root, local_id, &error.message, now)?,
     }
     Ok(false)
+}
+
+fn skip_receiver_inbox(root: &Path, local_id: &str, now: i64) -> Result<()> {
+    crate::receiver_wake::skip(
+        root,
+        local_id,
+        "verified inbox row was already consumed or its digest changed",
+        now,
+    )
 }
 
 fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<bool> {
@@ -2720,7 +2759,7 @@ async fn run_native(
     let mut registered = false;
     let mut notices: Option<notifications::Listener> = None;
     let mut consumed = 0u64;
-    let mut receiver_senders = VecDeque::new();
+    let mut receiver_wakes = ReceiverWakeDrain::default();
     // Retained encrypted stages retry with backoff (5s doubling to 300s) so a
     // persistently undeliverable row cannot reintroduce steady idle requests.
     let mut retry_delay = Duration::from_secs(5);
@@ -2760,7 +2799,7 @@ async fn run_native(
             if reconcile(&mut client, keys, &mut rejected).await? && !push {
                 polling.activity(tokio::time::Instant::now());
             }
-            drain_receiver_wakes(keys, &mut receiver_senders)?;
+            drain_receiver_wakes(keys, &mut receiver_wakes)?;
             poll_receiver_webhook(&mut client, keys).await?;
             Ok(())
         }
