@@ -239,12 +239,16 @@ fn read_queue_bytes(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
-    let mut out = Vec::new();
+    Ok(read_inbox_if_present(session_id, strict)?.unwrap_or_default())
+}
+
+fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
     let raw = match read_queue_bytes(&path(session_id)?) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
     };
+    let mut out = Vec::new();
     for (index, line) in raw.split(|&byte| byte == b'\n').enumerate() {
         match serde_json::from_slice::<Value>(line) {
             Ok(Value::Object(item)) if ["id", "text"].iter()
@@ -260,7 +264,7 @@ fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>>
             _ => {}
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {
@@ -281,7 +285,7 @@ pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
     select_pending(read(session_id), seen, at)
 }
 
-fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
+pub(crate) fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
     let at = now();
     let messages = read_inbox(session_id, false)?;
     let seen = read_done_ids(session_id)?;
@@ -978,7 +982,8 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 /// delivered records stay so reply_to lookups still resolve — prune .done to
 /// ids still on disk, and reap stale live records.
 fn compact(session_id: &str, target: &Path) {
-    let Ok(messages) = read_inbox(session_id, false) else { return };
+    // An absent queue may be restored with records whose acknowledgements still apply.
+    let Ok(Some(messages)) = read_inbox_if_present(session_id, false) else { return };
     let Ok(done) = read_done_ids(session_id) else { return };
     let now = now();
     let kept: Vec<Map<String, Value>> = messages

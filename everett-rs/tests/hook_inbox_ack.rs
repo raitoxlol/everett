@@ -52,6 +52,35 @@ fn omp_hook_retries_failed_acknowledgment() {
     assert_hook_retries_failed_acknowledgment(&["hook", "omp_inbox", "worker"], "");
 }
 
+#[test]
+fn pi_hook_preserves_acknowledgments_while_queue_is_absent() {
+    let fx = fixture();
+    let queue = fx.write(".everett/inbox/worker.jsonl", &jsonl(&[
+        json!({"id":"claimed","text":"Already delivered","ts":everett::session::now()}),
+        json!({"id":"pending","text":"Still waiting","ts":everett::session::now()}),
+    ]));
+    let done = fx.write(".everett/inbox/worker.done", "claimed\n");
+    let backup = queue.with_extension("backup");
+    let hook = || {
+        let out = fx.run(&["hook", "pi_inbox", "worker"]);
+        assert!(out.status.success(), "{out:?}");
+        fx.stdout(&out)
+    };
+
+    fs::rename(&queue, &backup).unwrap();
+    assert!(hook().is_empty());
+    let queue_was_absent = !queue.exists();
+    let preserved_acknowledgments = fs::read_to_string(&done).unwrap();
+
+    fs::rename(&backup, &queue).unwrap();
+    let delivered = hook();
+    assert!(delivered.contains("Still waiting"), "{delivered}");
+    assert!(!delivered.contains("Already delivered"), "{delivered}");
+    assert_eq!(preserved_acknowledgments, "claimed\n");
+    assert!(queue_was_absent);
+    assert!(hook().is_empty());
+}
+
 fn run_claude_inbox_hook(fx: &common::Fixture) -> String {
     let out = fx.run_stdin(
         &["hook", "claude_inbox"],
