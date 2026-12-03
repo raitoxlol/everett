@@ -479,7 +479,7 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
     let stored_expiry = existing_store.as_ref().map(|store| store.expiry(&scope, &target)).transpose()?.flatten();
     let removed_store = usize::from(stored_expiry.is_some());
     let expires_at = stored_expiry.flatten();
-    let changed = removed_core + removed_pending + removed_store > 0;
+    let mut changed = removed_core + removed_pending + removed_store > 0;
     if let Some(replacement) = replacement.as_ref().filter(|_| changed) {
         let replacement_target = norm(replacement);
         let replacement_expiry = existing_store.as_ref().map(|store| store.expiry(&scope, &replacement_target)).transpose()?.flatten();
@@ -520,7 +520,6 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
     let mirror = if changed && (expires_at.is_none() || removed_core > 0) { write_vault_mirror(&current_core()) } else { None };
     let mut result = Map::new();
     result.insert("action".into(), json!(action));
-    result.insert("changed".into(), json!(changed));
     result.insert("scope".into(), json!(scope.name()));
     result.insert("project".into(), json!(scope.key()));
     result.insert("removed_core".into(), json!(removed_core));
@@ -533,14 +532,24 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
     let scope_name = crate::memory::scope_name(scope.name(), scope.key());
     // A mirror row the core already forgot still counts: retry the mirror write
     // so a previously failed forget/correct completes now.
-    let mirror_pending = crate::memory::db_path().is_some() && crate::memory::has(fact, &scope_name);
-    if changed || mirror_pending {
+    let update_memory = changed || match crate::memory::has(fact, &scope_name) {
+        Ok(mirror_pending) => mirror_pending,
+        Err(e) => {
+            result.insert("memory_error".into(), json!(e.message));
+            false
+        }
+    };
+    if update_memory {
         match replacement {
             None => {
                 if crate::memory::db_path().is_some() {
                     match crate::memory::forget(fact, &scope_name) {
-                        Ok(removed) => {
-                            result.insert("memory_removed".into(), json!(removed));
+                        Ok(outcome) => {
+                            changed |= outcome.removed > 0;
+                            result.insert("memory_removed".into(), json!(outcome.removed));
+                            if let Some(e) = outcome.error {
+                                result.insert("memory_error".into(), json!(e.message));
+                            }
                         }
                         Err(e) => {
                             result.insert("memory_error".into(), json!(e.message));
@@ -563,11 +572,15 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
                     json!({"session": caller_session_id(), "cwd": cwd}),
                 );
                 if !memory.is_null() {
+                    changed |= memory.get("id").is_some()
+                        && (memory["status"] != "duplicate"
+                            || memory["replaced"].as_array().is_some_and(|ids| !ids.is_empty()));
                     result.insert("memory".into(), memory);
                 }
             }
         }
     }
+    result.insert("changed".into(), json!(changed));
     Ok(result)
 }
 

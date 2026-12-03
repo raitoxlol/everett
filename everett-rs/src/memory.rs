@@ -53,7 +53,7 @@ pub fn scope_name(scope: &str, project: &str) -> String {
 }
 
 fn open_existing(path: &Path) -> Result<Option<MemoryStore>> {
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| EverettError::new(2, format!("Memory store: {e}")))? {
         return Ok(None);
     }
     MemoryStore::open(path).map(Some)
@@ -104,43 +104,54 @@ pub fn record(
 
 /// Active memories in `scope_name` matching `text` the way core matches facts:
 /// scrubbed, then normalized (so `cargo_test` and `cargo test` are the same).
-fn matching(store: &MemoryStore, text: &str, scope_name: &str) -> Vec<Memory> {
+fn matching(store: &MemoryStore, text: &str, scope_name: &str) -> Result<Vec<Memory>> {
     let scrubbed = crate::teresis::secrets::redact_secrets(text).0;
     let target = crate::core::norm(&scrubbed);
-    store
-        .active_in_scope(scope_name)
-        .unwrap_or_default()
+    Ok(store
+        .active_in_scope(scope_name)?
         .into_iter()
         .filter(|m| crate::core::norm(&m.content) == target)
-        .collect()
+        .collect())
 }
 
 /// Whether `scope_name` has an active memory whose content matches `text`.
-pub fn has(text: &str, scope_name: &str) -> bool {
+pub fn has(text: &str, scope_name: &str) -> Result<bool> {
     let Some(path) = db_path() else {
-        return false;
+        return Ok(false);
     };
-    let Ok(Some(store)) = open_existing(&path) else {
-        return false;
+    let Some(store) = open_existing(&path)? else {
+        return Ok(false);
     };
-    !matching(&store, text, scope_name).is_empty()
+    Ok(!matching(&store, text, scope_name)?.is_empty())
+}
+
+pub struct ForgetOutcome {
+    pub removed: usize,
+    pub error: Option<EverettError>,
 }
 
 /// Soft-delete every active memory in `scope_name` whose content matches `text`.
-/// Errors propagate so a failed forget can be told apart from a zero-match.
-pub fn forget(text: &str, scope_name: &str) -> Result<usize> {
+/// A failure after an earlier commit keeps that committed count visible.
+pub fn forget(text: &str, scope_name: &str) -> Result<ForgetOutcome> {
     let Some(path) = db_path() else {
-        return Ok(0);
+        return Ok(ForgetOutcome { removed: 0, error: None });
     };
     let mut store = match open_existing(&path)? {
         Some(store) => store,
-        None => return Ok(0),
+        None => return Ok(ForgetOutcome { removed: 0, error: None }),
     };
     let mut removed = 0;
-    for memory in matching(&store, text, scope_name) {
-        removed += store.forget_id(&memory.id, false)?;
+    let mut error = None;
+    for memory in matching(&store, text, scope_name)? {
+        match store.forget_id(&memory.id, false) {
+            Ok(count) => removed += count,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
     }
-    Ok(removed)
+    Ok(ForgetOutcome { removed, error })
 }
 
 /// Replace the memory for `old` in `scope_name` with `new`, or record `new`
@@ -157,32 +168,39 @@ pub fn correct(
     let Some(path) = db_path() else {
         return Value::Null;
     };
-    let mut store = match open_existing(&path) {
-        Ok(Some(store)) => store,
-        _ => {
-            let left = expires_at.map(|e| e - crate::session::now());
-            if left.is_some_and(|l| l <= 0.0) {
-                return json!({"db": path, "status": "expired"});
-            }
-            return record(new, scope_name, None, left.map(|l| l.ceil() as u64), source, meta);
-        }
+    let store = match open_existing(&path) {
+        Ok(store) => store,
+        Err(e) => return json!({"db": path, "error": e.message}),
     };
-    let matches = matching(&store, old, scope_name);
+    let matches = match store.as_ref().map_or_else(
+        || Ok(Vec::new()),
+        |store| matching(store, old, scope_name),
+    ) {
+        Ok(matches) => matches,
+        Err(e) => return json!({"db": path, "error": e.message}),
+    };
     let old_row = matches.first();
     let expiry = old_row.and_then(|m| m.expires_at).or(expires_at);
     let now = crate::session::now();
-    if let Some(e) = expiry {
-        if e <= now {
-            return json!({"db": path, "status": "expired"});
-        }
+    let remaining = expiry.map(|e| e - now);
+    if remaining.is_some_and(|seconds| seconds <= 0.0) {
+        return json!({"db": path, "status": "expired"});
     }
-    let result = match store.remember(
+    let ttl_days = remaining.map(|seconds| {
+        let seconds = if store.is_some() { seconds } else { seconds.ceil() };
+        seconds / 86400.0
+    });
+    let mut store = match store.map_or_else(|| MemoryStore::open(&path), Ok) {
+        Ok(store) => store,
+        Err(e) => return json!({"db": path, "error": e.message}),
+    };
+    let result = match store.remember_preserving_duplicate(
         new,
         &RememberOpts {
             scope: scope_name.to_string(),
             kind: "fact".to_string(),
             key: old_row.and_then(|m| m.key.clone()),
-            ttl_days: expiry.map(|e| (e - now) / 86400.0),
+            ttl_days,
             source: Some(source.to_string()),
             meta: Some(meta),
             replaces: old_row.map(|m| m.id.clone()),
@@ -193,27 +211,31 @@ pub fn correct(
         Ok(result) => result,
         Err(e) => return json!({"db": path, "error": e.message}),
     };
-    let mut replaced = result.replaced.clone();
-    if let Some(old) = old_row {
-        // Python reports a duplicate before applying `replaces`; the old row is
-        // still active, so retire it here.
-        if result.status == "duplicate" && result.id != old.id {
-            let _ = store.forget_id(&old.id, false);
-            replaced.push(old.id.clone());
+    let mut replaced = result.replaced;
+    let mut errors = Vec::new();
+    // Remember can return an existing replacement before applying `replaces`.
+    // Retire any other matches that the remember transaction did not supersede.
+    for old in matches {
+        if old.id == result.id || replaced.contains(&old.id) {
+            continue;
         }
-        for extra in &matches[1..] {
-            if extra.id != result.id {
-                let _ = store.forget_id(&extra.id, false);
-            }
+        match store.forget_id(&old.id, false) {
+            Ok(0) => {}
+            Ok(_) => replaced.push(old.id),
+            Err(e) => errors.push(e.message),
         }
     }
-    json!({
+    let mut receipt = json!({
         "db": path,
         "id": result.id,
         "status": result.status,
         "replaced": replaced,
         "redacted": result.redacted,
-    })
+    });
+    if !errors.is_empty() {
+        receipt["error"] = json!(errors.join("\n"));
+    }
+    receipt
 }
 
 /// Search memory.db. Missing database reads as empty; disabled is an error.

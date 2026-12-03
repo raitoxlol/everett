@@ -1,7 +1,7 @@
 mod common;
 
 use common::{fixture, lib_home};
-use everett::teresis::store::MemoryStore;
+use everett::teresis::store::{MemoryStore, RememberOpts};
 use everett::core;
 use everett::proc::RunOutput;
 use everett::registry;
@@ -624,6 +624,12 @@ fn non_ascii_digits_do_not_crash_recall() {
 fn failed_forget_is_retried() {
     let fx = fixture();
     assert!(fx.run(&["learn", "Quartz builds use ccache"]).status.success());
+    let forget = || {
+        let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
+            json!({"action": "forget", "fact": "Quartz builds use ccache"}))]);
+        assert_eq!(res[0]["isError"], false, "{}", res[0]);
+        common::tool_json(&res[0])
+    };
     let db = db_path(&fx.home());
     // WAL mode keeps memory.db-shm/-wal beside the db; all three share the
     // read-only state, so flip and restore them together.
@@ -634,23 +640,162 @@ fn failed_forget_is_retried() {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
         }
     }
-    let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
-        json!({"action": "forget", "fact": "Quartz builds use ccache"}))]);
-    assert_eq!(res[0]["isError"], false, "{}", res[0]);
-    let body = common::tool_json(&res[0]);
+    let body = forget();
     assert!(body.get("memory_error").is_some() || body["memory_removed"] == json!(0), "{body}");
+    assert_eq!(body["changed"], true, "{body}");
     for suffix in ["", "-shm", "-wal"] {
         let p = db_files(suffix);
         if p.exists() {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
-        json!({"action": "forget", "fact": "Quartz builds use ccache"}))]);
-    assert_eq!(res[0]["isError"], false, "{}", res[0]);
-    assert_eq!(common::tool_json(&res[0])["memory_removed"], json!(1), "{}", res[0]);
+    let body = forget();
+    assert_eq!(body["memory_removed"], 1, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    let body = forget();
+    assert_eq!(body["changed"], false, "{body}");
     let got = recall_json(&fx, &["ccache"]);
     assert!(!memory_contents(&got).iter().any(|c| c.contains("ccache")), "{got}");
+}
+
+
+#[test]
+fn partial_memory_forget_reports_committed_removals_with_error() {
+    let _h = lib_home();
+    let home = _h.path();
+    let fact = "Quartz partial deletion witness";
+    let mut store = MemoryStore::open(&db_path(&home)).unwrap();
+    let opts = RememberOpts { fuzzy_dedupe: false, ..Default::default() };
+    store.remember(fact, &opts).unwrap();
+    drop(store);
+
+    let db = db_path(&home);
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute(
+        "INSERT INTO memories (id,scope,kind,key,content,tags,meta,source,importance,pinned,content_hash,created_at,updated_at,accessed_at,access_count,expires_at,superseded_by,superseded_at,deleted_at) SELECT id||'-copy',scope,kind,key,content,tags,meta,source,importance,pinned,content_hash,created_at,updated_at+0.1,accessed_at,access_count,expires_at,superseded_by,superseded_at,deleted_at FROM memories WHERE content=?",
+        [fact],
+    ).unwrap();
+    con.execute(
+        &format!("CREATE TRIGGER fail_second_forget BEFORE UPDATE OF deleted_at ON memories WHEN (SELECT COUNT(*) FROM memories WHERE content='{}' AND deleted_at IS NULL)=1 BEGIN SELECT RAISE(ABORT,'blocked second delete'); END", fact.replace('\'', "''")),
+        [],
+    )
+    .unwrap();
+    drop(con);
+
+    let outcome = everett::memory::forget(fact, "global").unwrap();
+    assert_eq!(outcome.removed, 1);
+    assert!(outcome.error.is_some());
+}
+
+#[test]
+fn correcting_a_fact_only_in_memory_reports_a_change() {
+    let fx = fixture();
+    let fact = "Atlas uses npm for builds";
+    let replacement = "Atlas uses pnpm for builds";
+    let mut store = MemoryStore::open(&db_path(&fx.home())).unwrap();
+    store.remember(fact, &RememberOpts::default()).unwrap();
+    drop(store);
+
+    let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
+        json!({"action": "correct", "fact": fact, "replacement": replacement}))]);
+    assert_eq!(res[0]["isError"], false, "{}", res[0]);
+    let body = common::tool_json(&res[0]);
+    let got = recall_json(&fx, &["Atlas builds"]);
+    assert_eq!(memory_contents(&got), [replacement], "{got}");
+    assert_eq!(body["changed"], true, "{body}");
+}
+
+#[test]
+fn memory_only_correction_reports_only_committed_retirements() {
+    let fx = fixture();
+    let fact = "Atlas uses npm for builds";
+    let replacement = "Atlas uses pnpm for builds";
+    let db = db_path(&fx.home());
+    let opts = RememberOpts { fuzzy_dedupe: false, ..Default::default() };
+    let mut store = MemoryStore::open(&db).unwrap();
+    let old = store.remember(fact, &opts).unwrap();
+    let replacement_row = store.remember(replacement, &RememberOpts {
+        importance: 0.1,
+        ..opts.clone()
+    }).unwrap();
+    drop(store);
+
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch(
+        "CREATE TRIGGER block_retirement BEFORE UPDATE OF deleted_at ON memories
+         WHEN OLD.content = 'Atlas uses npm for builds'
+         BEGIN SELECT RAISE(ABORT, 'blocked retirement'); END;",
+    ).unwrap();
+    let correct = || {
+        let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
+            json!({"action": "correct", "fact": fact, "replacement": replacement}))]);
+        assert_eq!(res[0]["isError"], false, "{}", res[0]);
+        common::tool_json(&res[0])
+    };
+
+    let replacement_metadata = || {
+        con.query_row(
+            "SELECT importance, access_count, updated_at FROM memories WHERE id = ?",
+            [&replacement_row.id],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?, row.get::<_, f64>(2)?)),
+        ).unwrap()
+    };
+    let before = replacement_metadata();
+
+    let body = correct();
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(body["memory"]["replaced"], json!([]), "{body}");
+    assert!(body["memory"]["error"].as_str().unwrap().contains("blocked retirement"), "{body}");
+    assert_eq!(replacement_metadata(), before);
+
+    let extra = MemoryStore::open(&db).unwrap().remember("Atlas uses npm_for builds", &opts).unwrap();
+    let body = correct();
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["memory"]["replaced"], json!([extra.id]), "{body}");
+    assert!(body["memory"]["error"].as_str().unwrap().contains("blocked retirement"), "{body}");
+    let mut contents = memory_contents(&recall_json(&fx, &["Atlas builds"]));
+    contents.sort();
+    assert_eq!(contents, [fact, replacement]);
+
+    con.execute_batch("DROP TRIGGER block_retirement").unwrap();
+    let body = correct();
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["memory"]["replaced"], json!([old.id]), "{body}");
+    assert!(body["memory"].get("error").is_none(), "{body}");
+    assert_eq!(memory_contents(&recall_json(&fx, &["Atlas builds"])), [replacement]);
+}
+
+#[test]
+fn memory_only_retry_reports_database_open_and_query_errors() {
+    let fx = fixture();
+    let fact = "Atlas uses npm for builds";
+    let db = db_path(&fx.home());
+    let retry = || {
+        common::mcp_calls(&fx, &[], &[], &[
+            ("everett_core", json!({"action": "forget", "fact": fact})),
+            ("everett_core", json!({"action": "correct", "fact": fact, "replacement": "Atlas uses pnpm for builds"})),
+        ])
+    };
+
+    std::fs::create_dir_all(&db).unwrap();
+    let open_errors = retry();
+    std::fs::remove_dir(&db).unwrap();
+
+    MemoryStore::open(&db).unwrap().remember(fact, &RememberOpts::default()).unwrap();
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute("UPDATE memories SET importance = 'invalid' WHERE content = ?", [fact]).unwrap();
+    let query_errors = retry();
+
+    let receipts: Vec<_> = open_errors.iter().chain(&query_errors).map(|res| {
+        assert_eq!(res["isError"], false, "{res}");
+        common::tool_json(res)
+    }).collect();
+    assert!(receipts.iter().all(|body|
+        body["changed"] == false && body["memory_error"].as_str().is_some()
+    ), "{receipts:?}");
+    assert!(receipts[2..].iter().all(|body|
+        body["memory_error"].as_str().unwrap().contains("importance")
+    ), "{receipts:?}");
 }
 
 #[test]

@@ -450,6 +450,24 @@ impl MemoryStore {
     // ------------------------------------------------------------------ write
     /// Store a memory. Dedupes exact/near repeats and supersedes stale values.
     pub fn remember(&mut self, content: &str, opts: &RememberOpts) -> Result<RememberResult> {
+        self.remember_inner(content, opts, true)
+    }
+
+    /// Reuse an active duplicate without updating its metadata.
+    pub(crate) fn remember_preserving_duplicate(
+        &mut self,
+        content: &str,
+        opts: &RememberOpts,
+    ) -> Result<RememberResult> {
+        self.remember_inner(content, opts, false)
+    }
+
+    fn remember_inner(
+        &mut self,
+        content: &str,
+        opts: &RememberOpts,
+        update_duplicate: bool,
+    ) -> Result<RememberResult> {
         let mut content = content.trim().to_string();
         if content.is_empty() {
             return Err(err("content must be non-empty"));
@@ -539,7 +557,7 @@ impl MemoryStore {
                     // A relearn's requested lifetime replaces the stored one,
                     // except that a keyless relearn never stamps an expiry onto
                     // a permanent (NULL) row.
-                    if opts.update_expiry_on_duplicate {
+                    if update_duplicate && opts.update_expiry_on_duplicate {
                         let keep = if key.is_none() && dup_expires.is_none() {
                             None
                         } else {
@@ -560,7 +578,7 @@ impl MemoryStore {
                             ]),
                         )
                         .map_err(err)?;
-                    } else {
+                    } else if update_duplicate {
                         c.execute(
                             "UPDATE memories SET access_count=access_count+1, updated_at=?, importance=max(importance, ?),\
                              pinned=max(pinned, ?) WHERE id=?",
