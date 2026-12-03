@@ -227,8 +227,9 @@ fn cwd() -> PathBuf {
 pub fn cmd_skill_match(task: &str, json: bool) -> i32 {
     let result = crate::skill_match::match_result(task, &cwd());
     if json {
+        let missing = result["skill"].is_null();
         println!("{}", Value::Object(result));
-        return 0;
+        return if missing { 1 } else { 0 };
     }
     match result["skill"]["content"].as_str() {
         Some(content) => {
