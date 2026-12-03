@@ -1068,6 +1068,122 @@ fn daemon_recovers_local_publication_failures_without_restarting() {
     assert_eq!(receiver_wake::pending(&root(), now).unwrap().len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn recovery_requires_stage_directory_sync_before_observing_delivery() {
+    if !crate::test_support::isolated(
+        "relay::tests::recovery_requires_stage_directory_sync_before_observing_delivery",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (a, b) = cross_org_devices();
+    configure(&b, vec![]);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let now = milliseconds();
+    let envelope = a
+        .seal(&b.device, "stage-sync", &payload(1), now, TTL, Some(grant()), None)
+        .unwrap();
+    let stage = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let row = json!({
+        "envelope": envelope,
+        "inbox": {"address":"codex@nuc.10461", "harness":"codex", "session":"recipient"},
+        "senderDevice": a.device,
+    });
+    let mut first = TestClient::fake(vec![("relay:pending", Ok(pending_page(vec![row], now)))]);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut rejected = RejectedCache::new();
+    let mut retry = false;
+    crate::storage::FAIL_SAVE_SYNC.set(true);
+    rt.block_on(receive(&mut first, &b, &ingress, &mut rejected, &mut retry, true)).unwrap();
+    assert!(retry && stage.exists(), "the failed sync follows a visible rename");
+
+    let mut blocked = TestClient::fake(vec![("relay:pending", Ok(pending_page(vec![], now)))]);
+    blocked.on_request = Some(Box::new(|name, _| {
+        assert_ne!(name, "relay:observe", "delivery was acknowledged with an unsynced stage");
+    }));
+    retry = false;
+    crate::storage::FAIL_SAVE_SYNC.set(true);
+    rt.block_on(receive(&mut blocked, &b, &ingress, &mut rejected, &mut retry, true)).unwrap();
+    assert!(retry && stage.exists());
+    assert!(inbox::read("recipient").is_empty());
+
+    let mut ready = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:pending", Ok(pending_page(vec![], now))),
+    ]);
+    retry = false;
+    rt.block_on(receive(&mut ready, &b, &ingress, &mut rejected, &mut retry, true)).unwrap();
+    assert!(!retry && !stage.exists());
+    assert_eq!(inbox::read("recipient").len(), 1);
+}
+
+#[test]
+fn recovery_retains_accepted_stage_while_recipient_transcript_is_unavailable() {
+    if !crate::test_support::isolated(
+        "relay::tests::recovery_retains_accepted_stage_while_recipient_transcript_is_unavailable",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (a, b) = devices();
+    configure(&b, vec![a.device.clone(), b.device.clone()]);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let transcript = home.path().join(".codex/sessions/2026/10/12/recipient.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        &transcript,
+        include_str!("../../tests/fixtures/codex.jsonl").replace("x-1", "recipient"),
+    )
+    .unwrap();
+    let target = inbox::path("recipient").unwrap();
+    crate::storage::private_dir(target.parent().unwrap()).unwrap();
+    fs::create_dir(&target).unwrap();
+
+    let now = milliseconds();
+    let envelope = a
+        .seal(&b.device, "unavailable-recipient", &payload(1), now, TTL, None, None)
+        .unwrap();
+    let stage = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let mut first = TestClient::fake(vec![
+        ("relay:pending", Ok(pending_page(vec![json!({"envelope":envelope})], now))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut rejected = RejectedCache::new();
+    let mut retry = false;
+    rt.block_on(receive(&mut first, &b, &ingress, &mut rejected, &mut retry, true)).unwrap();
+    assert!(first.responses.is_empty(), "the backend must have accepted delivery");
+    assert!(retry && stage.exists() && inbox::read("recipient").is_empty());
+
+    let moved = home.path().join("recipient-inaccessible.jsonl");
+    fs::rename(&transcript, &moved).unwrap();
+    fs::remove_dir(&target).unwrap();
+    retry = false;
+    let mut blocked = TestClient::fake(vec![("relay:pending", Ok(pending_page(vec![], now)))]);
+    rt.block_on(receive(&mut blocked, &b, &ingress, &mut rejected, &mut retry, true)).unwrap();
+    assert!(stage.exists(), "an undiscoverable recipient lost its accepted encrypted stage");
+    assert!(retry && inbox::read("recipient").is_empty());
+
+    fs::rename(&moved, &transcript).unwrap();
+    retry = false;
+    let mut ready = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:pending", Ok(pending_page(vec![], now))),
+    ]);
+    rt.block_on(receive(&mut ready, &b, &ingress, &mut rejected, &mut retry, true)).unwrap();
+    assert!(!retry && !stage.exists());
+    assert_eq!(inbox::pending("recipient", None).len(), 1);
+}
+
 #[test]
 fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     if !crate::test_support::isolated(
@@ -1148,6 +1264,18 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     let target = inbox::path("recipient").unwrap();
     assert!(!fs::read(&target).unwrap().ends_with(b"\n"));
     assert_eq!(inbox::read("recipient"), std::slice::from_ref(&earlier));
+
+    let policy = crate::access::default_path();
+    crate::storage::save_durable(&policy, b"incomplete policy").unwrap();
+    let mut unavailable = TestClient::fake(vec![]);
+    assert_eq!(
+        rt.block_on(publish_staged(&mut unavailable, &b, &stage, &envelope, &attestation)).unwrap(),
+        StageOutcome::Deferred,
+    );
+    assert!(stage.exists(), "unreadable access policy must retain the accepted stage");
+    assert!(unavailable.calls.is_empty());
+    fs::remove_file(policy).unwrap();
+
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     rt.block_on(publish_staged(
         &mut client,
@@ -1173,6 +1301,7 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     let mut corrupt = fs::read(&target).unwrap();
     corrupt.extend_from_slice(b"{\"text\":\"\xe6");
     crate::storage::save_durable(&target, &corrupt).unwrap();
+    assert_eq!(inbox::pending("recipient", None), rows, "a torn tail hid complete pending rows");
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(
         rt.block_on(publish_staged(
@@ -2155,6 +2284,19 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     assert_eq!(jobs[0].imported.sender_session, "mac-session");
     assert_eq!(jobs[0].imported.hops, 1);
     assert_eq!(jobs[0].imported.expires_at, envelope.expires_at);
+
+    let inbox_path = inbox::path(session_id).unwrap();
+    let saved_inbox = inbox_path.with_extension("saved");
+    fs::rename(&inbox_path, &saved_inbox).unwrap();
+    fs::create_dir(&inbox_path).unwrap();
+    drain_receiver_wakes(&b).unwrap();
+    assert_eq!(
+        receiver_wake::pending(&root(), milliseconds()).unwrap().len(),
+        1,
+        "a read error permanently skipped the queued wake",
+    );
+    fs::remove_dir(&inbox_path).unwrap();
+    fs::rename(&saved_inbox, &inbox_path).unwrap();
 
     let mut attaches = 0;
     let result = receiver_wake::attempt(
@@ -4355,7 +4497,17 @@ fn thread_retry_attempts_retire_only_after_backend_success() {
         .contains("fixture lost the send response"));
     assert!(pending.exists());
     #[cfg(windows)]
-    make_thread_attempt_legacy(&pending);
+    {
+        let attempt: ThreadSendAttempt = read(&pending).unwrap();
+        let ciphertext = thread_outbox_path(
+            &sender.device.owner,
+            &sender.device.device_id,
+            &thread_ref,
+            &attempt.idempotency_key,
+        ).unwrap();
+        make_thread_attempt_legacy(&pending);
+        make_thread_attempt_legacy(&ciphertext);
+    }
     assert_eq!(send().unwrap(), posted);
     assert!(!pending.exists());
 
@@ -4440,18 +4592,33 @@ fn generated_thread_retries_reject_unsafe_records_before_mutation() {
         .unwrap();
     let send_path =
         thread_pending_path(&sender.device.owner, &sender.device.device_id, &thread_ref).unwrap();
+    let attempt: ThreadSendAttempt = read(&send_path).unwrap();
+    let ciphertext_path = thread_outbox_path(
+        &sender.device.owner,
+        &sender.device.device_id,
+        &thread_ref,
+        &attempt.idempotency_key,
+    ).unwrap();
     let mut mutations = Vec::new();
     let record_cases = ["shared", "oversized", "symlink"];
-    for (path, retry, mutation) in [
+    for (path, retry, mutation, max_bytes) in [
         (
             create_path,
             &create as &dyn Fn() -> Result<Value>,
             "relay:threadCreate",
+            256 * 1024,
         ),
         (
             send_path,
             &send as &dyn Fn() -> Result<Value>,
             "relay:threadSend",
+            256 * 1024,
+        ),
+        (
+            ciphertext_path,
+            &send as &dyn Fn() -> Result<Value>,
+            "relay:threadSend",
+            128_000,
         ),
     ] {
         let bytes = fs::read(&path).unwrap();
@@ -4471,7 +4638,7 @@ fn generated_thread_retries_reject_unsafe_records_before_mutation() {
                 }
                 "oversized" => {
                     let mut oversized = bytes.clone();
-                    oversized.resize(256 * 1024 + 1, b' ');
+                    oversized.resize(max_bytes + 1, b' ');
                     crate::storage::save_durable(&path, &oversized).unwrap();
                 }
                 #[cfg(unix)]
@@ -4497,7 +4664,7 @@ fn generated_thread_retries_reject_unsafe_records_before_mutation() {
                 .iter()
                 .any(|(name, _)| name == mutation)
             {
-                mutations.push((mutation, case));
+                mutations.push((path.file_name().unwrap().to_owned(), case));
             }
             assert_eq!(
                 fs::read(&path)
@@ -4659,6 +4826,27 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
     assert!(inbox::read("inbox-a").is_empty());
     write(&receipt, &matching).unwrap();
     write(&reply_path, &StagedFile::Row(Staged::new(&reply_envelope, &attestation))).unwrap();
+    #[cfg(unix)]
+    {
+        let mut first = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+        first.on_request = Some(Box::new(|_, _| crate::storage::FAIL_SAVE_SYNC.set(true)));
+        assert_eq!(
+            rt.block_on(publish_staged(&mut first, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+            StageOutcome::Deferred,
+        );
+        assert!(reply_path.exists());
+        assert_eq!(read::<Outgoing>(&receipt).unwrap().state, State::Replied);
+        assert_eq!(inbox::read("inbox-a").len(), 1);
+
+        let mut blocked = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+        blocked.on_request = Some(Box::new(|_, _| crate::storage::FAIL_SAVE_SYNC.set(true)));
+        assert_eq!(
+            rt.block_on(publish_staged(&mut blocked, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+            StageOutcome::Deferred,
+            "stage retired while the already-Replied receipt still could not be synced",
+        );
+        assert!(reply_path.exists());
+    }
     let mut client = TestClient::fake(vec![
         ("relay:observe", Ok(json!({}))),
         ("relay:pending", Ok(pending_page(vec![], milliseconds()))),

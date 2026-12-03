@@ -143,12 +143,24 @@ pub(crate) fn save_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         save(path, bytes)?;
-        parent_directory(path)?.sync_all().map_err(io_error)
+        sync_published_parent(path)
     }
     #[cfg(windows)]
     {
         windows::persist_write_through(prepare_save(path, bytes)?, path).map_err(io_error)
     }
+}
+
+/// Confirm the directory entry for a file whose contents were synced before rename.
+#[cfg(unix)]
+pub(crate) fn sync_published_parent(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_SAVE_SYNC.replace(false) {
+        return Err(io_error(std::io::Error::other(
+            "injected post-rename directory fsync failure",
+        )));
+    }
+    parent_directory(path)?.sync_all().map_err(io_error)
 }
 
 #[cfg(unix)]
@@ -158,6 +170,7 @@ pub(crate) fn parent_directory(path: &Path) -> Result<File> {
 
 #[cfg(all(unix, test))]
 thread_local! {
+    pub(crate) static FAIL_SAVE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FAIL_RETIRE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

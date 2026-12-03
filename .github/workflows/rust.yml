@@ -63,6 +63,7 @@ jobs:
           relay::tests::explicit_send_retry_rejects_shared_receipt_before_enqueue
           relay::tests::thread_retry_attempts_retire_only_after_backend_success
           relay::tests::daemon_recovers_local_publication_failures_without_restarting
+          relay::tests::recovery_retains_accepted_stage_while_recipient_transcript_is_unavailable
           relay::tests::staged_retry_repairs_a_short_inbox_append_before_retirement
           relay::tests::generated_thread_retries_reject_unsafe_records_before_mutation
           relay::thread::tests::private_retry_record_reuses_exact_pair_and_rejects_changed_text

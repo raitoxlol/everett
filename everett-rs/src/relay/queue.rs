@@ -26,7 +26,7 @@ pub(super) fn json_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    read_record_with(path, reject_shared_record).ok().flatten()
+    read_record_with(path, FILE_LIMIT, reject_shared_record).ok().flatten()
 }
 
 pub(super) fn read_outgoing(path: &Path) -> Option<super::Outgoing> {
@@ -34,10 +34,17 @@ pub(super) fn read_outgoing(path: &Path) -> Option<super::Outgoing> {
 }
 
 pub(super) fn read_retry_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    read_retry_record_with_limit(path, FILE_LIMIT)
+}
+
+pub(super) fn read_retry_record_with_limit<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Option<T>> {
     #[cfg(windows)]
-    return read_record_with(path, crate::storage::repair_private_owner);
+    return read_record_with(path, max_bytes, crate::storage::repair_private_owner);
     #[cfg(not(windows))]
-    read_record_with(path, reject_shared_record)
+    read_record_with(path, max_bytes, reject_shared_record)
 }
 
 fn reject_shared_record(_: &File) -> io::Result<()> {
@@ -49,6 +56,7 @@ fn reject_shared_record(_: &File) -> io::Result<()> {
 
 fn read_record_with<T: DeserializeOwned>(
     path: &Path,
+    max_bytes: u64,
     repair: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<Option<T>> {
     let file = match crate::storage::open_regular_read(path) {
@@ -56,7 +64,7 @@ fn read_record_with<T: DeserializeOwned>(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if file.metadata()?.len() > FILE_LIMIT {
+    if file.metadata()?.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "relay record exceeds size limit",
@@ -66,8 +74,8 @@ fn read_record_with<T: DeserializeOwned>(
         repair(&file)?;
     }
     let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > FILE_LIMIT {
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "relay record exceeds size limit",

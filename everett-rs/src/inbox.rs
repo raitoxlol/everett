@@ -771,7 +771,7 @@ thread_local! {
 
 pub(crate) fn read_pending_for(recipient: Recipient<'_>) -> Result<Vec<Map<String, Value>>> {
     let at = now();
-    let snapshot = read_inbox_snapshot(recipient.id)?;
+    let snapshot = read_inbox_snapshot(recipient.id, false)?;
     Ok(eligible_pending(
         snapshot.messages.unwrap_or_default(), snapshot.acknowledged, at, recipient.matching(),
     ))
@@ -782,8 +782,8 @@ pub(crate) struct InboxSnapshot {
     pub(crate) acknowledged: HashSet<String>,
 }
 
-pub(crate) fn read_inbox_snapshot(session_id: &str) -> Result<InboxSnapshot> {
-    let messages = read_inbox_if_present(session_id, false)?;
+pub(crate) fn read_inbox_snapshot(session_id: &str, strict: bool) -> Result<InboxSnapshot> {
+    let messages = read_inbox_if_present(session_id, strict)?;
     let acknowledged = read_done_ids(session_id)?;
     #[cfg(test)]
     if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {

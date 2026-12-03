@@ -331,12 +331,9 @@ pub fn persist_outgoing(
         .ok_or_else(|| bad("missing thread outbox directory"))?;
     crate::storage::private_dir(parent)?;
     let lock = crate::storage::lock(&path.with_extension("lock"))?;
-    let post = if path.exists() {
-        if std::fs::metadata(path).map_err(bad)?.len() > 128_000 {
-            return Err(bad("thread retry record exceeds size limit"));
-        }
-        let record: OutboxRecord =
-            serde_json::from_slice(&std::fs::read(path).map_err(bad)?).map_err(bad)?;
+    let record = super::queue::read_retry_record_with_limit::<OutboxRecord>(path, 128_000)
+        .map_err(|error| bad(format!("cannot read thread ciphertext retry record: {error}")))?;
+    let post = if let Some(record) = record {
         if record.thread_ref != *thread_ref || record.idempotency_key != idempotency_key {
             return Err(bad("thread retry record binding mismatch"));
         }

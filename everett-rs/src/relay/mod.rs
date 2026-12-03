@@ -1820,6 +1820,10 @@ fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str, received_at
         out.state = State::Replied;
         out.replied_at = Some(received_at);
         write(&path, &out)?;
+    } else {
+        // A prior receipt rename can be visible even if its directory sync failed.
+        #[cfg(unix)]
+        crate::storage::sync_published_parent(&path)?;
     }
     Ok(())
 }
@@ -1954,7 +1958,15 @@ fn import_ingress(
                     attestation.inbox.as_ref().map(|inbox| inbox.address.as_str()),
                     envelope.hop,
                     !reply_to.is_empty(),
-                )?;
+                )
+                .map_err(|error| {
+                    // Access policy read and validation errors leave the decision unknown.
+                    if error.code == 2 {
+                        EverettError::new(6, error.message)
+                    } else {
+                        error
+                    }
+                })?;
             }
             let reply_installation = if !reply_to.is_empty() {
                 let (_, out) = find_outgoing(&keys.device.owner, &reply_to)?;
@@ -2718,7 +2730,7 @@ fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInb
     use ReceiverInboxStatus::{MissingQueue, NotPending, Pending, UnverifiedRecipient};
 
     let imported = &job.imported;
-    let snapshot = inbox::read_inbox_snapshot(&imported.session_id);
+    let snapshot = inbox::read_inbox_snapshot(&imported.session_id, true);
     #[cfg(test)]
     tests::observe_receiver_inbox_read(job);
     let snapshot = snapshot?;
@@ -3316,6 +3328,13 @@ async fn receive(
                     if envelope.recipient_owner == keys.device.owner
                         && envelope.to_device == keys.device.device_id
                     {
+                        // The stage may be visible after a failed post-rename directory sync.
+                        #[cfg(unix)]
+                        if crate::storage::sync_published_parent(&path).is_err()
+                        {
+                            *retry = true;
+                            continue;
+                        }
                         match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
                             StagePublication::Published => busy = true,
                             StagePublication::Inactive => {}
