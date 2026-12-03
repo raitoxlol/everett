@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -2027,7 +2027,9 @@ fn record_receiver_import(keys: &Keys, envelope: &Envelope, context: ImportedRec
     Ok(())
 }
 
-fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
+const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
+
+fn drain_receiver_wakes(keys: &Keys, sender_order: &mut VecDeque<String>) -> Result<()> {
     let identity = match relay_account() {
         Ok(identity) if identity.owner == keys.device.owner && identity.agent == keys.device.device_id => identity,
         _ => return Ok(()),
@@ -2039,30 +2041,65 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
         _ => return Ok(()),
     };
     let now = milliseconds();
-    let mut remaining = 32;
-    for job in crate::receiver_wake::pending(&receiver_root, now)? {
-        if remaining == 0 {
+    let mut jobs = crate::receiver_wake::pending(&receiver_root, now)?;
+    jobs.retain(|job| {
+        let imported = &job.imported;
+        imported.owner == owner
+            && imported.recipient_device_id == keys.device.device_id
+            && imported.sender_owner == owner
+            && imported.recipient_owner == owner
+            && imported.grant_id.is_none()
+            && !imported.external
+            && imported.harness == "claude"
+            && receiver_job_allowed(&policy, imported)
+    });
+
+    // Keep the senders that missed a lookup ahead of those already checked.
+    let mut new_senders: HashSet<_> = jobs
+        .iter()
+        .map(|job| job.imported.sender_device_id.as_str())
+        .collect();
+    sender_order.retain(|sender| new_senders.remove(sender.as_str()));
+    for job in &jobs {
+        let sender = &job.imported.sender_device_id;
+        if new_senders.remove(sender.as_str()) {
+            sender_order.push_back(sender.clone());
+        }
+    }
+
+    let mut sender_trust = HashMap::new();
+    let mut remaining_jobs = 32;
+    let mut remaining_lookups = RECEIVER_WAKE_LOOKUP_LIMIT;
+    for job in &jobs {
+        if remaining_jobs == 0 || remaining_lookups == 0 {
             break;
         }
         let imported = &job.imported;
-        if imported.owner != owner
-            || imported.recipient_device_id != keys.device.device_id
-            || imported.sender_owner != owner
-            || imported.recipient_owner != owner
-            || imported.grant_id.is_some()
-            || imported.external
-            || imported.harness != "claude"
-        {
+        let sender = imported.sender_device_id.as_str();
+        let sender_is_trusted = match sender_trust.get(sender) {
+            Some(&is_trusted) => is_trusted,
+            None => {
+                // Reserve a lookup for the fresh trust check before attachment.
+                let Some(index) = sender_order
+                    .iter()
+                    .take(remaining_lookups - 1)
+                    .position(|id| id == sender)
+                else {
+                    continue;
+                };
+                remaining_lookups -= 1;
+                let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
+                sender_trust.insert(sender, is_trusted);
+                let checked = sender_order.remove(index).expect("sender was found in the queue");
+                sender_order.push_back(checked);
+                is_trusted
+            }
+        };
+        if !sender_is_trusted {
             continue;
         }
-        if !receiver_job_allowed(&policy, imported) {
-            continue;
-        }
-        if trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err() {
-            continue;
-        }
-        remaining -= 1;
-        if !check_receiver_inbox(&receiver_root, &job, now)? {
+        remaining_jobs -= 1;
+        if !check_receiver_inbox(&receiver_root, job, now)? {
             continue;
         }
         let session = session::Session::new("claude", &imported.session_id, &imported.cwd, "", "", 0.0);
@@ -2082,12 +2119,15 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
             Ok(policy) if policy.enabled => policy,
             _ => continue,
         };
-        if !receiver_job_allowed(&current_policy, imported) || trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err()
-            || keys.device.owner != owner
-        {
+        if !receiver_job_allowed(&current_policy, imported) || keys.device.owner != owner {
             continue;
         }
-        if !check_receiver_inbox(&receiver_root, &job, milliseconds())? {
+        remaining_lookups -= 1;
+        if trusted(sender, &imported.sender_owner, None).is_err() {
+            sender_trust.insert(sender, false);
+            continue;
+        }
+        if !check_receiver_inbox(&receiver_root, job, milliseconds())? {
             continue;
         }
         let outcome = crate::receiver_wake::attempt(
@@ -2664,6 +2704,7 @@ async fn run_native(
     let mut registered = false;
     let mut notices: Option<notifications::Listener> = None;
     let mut consumed = 0u64;
+    let mut receiver_senders = VecDeque::new();
     // Retained encrypted stages retry with backoff (5s doubling to 300s) so a
     // persistently undeliverable row cannot reintroduce steady idle requests.
     let mut retry_delay = Duration::from_secs(5);
@@ -2703,7 +2744,7 @@ async fn run_native(
             if reconcile(&mut client, keys, &mut rejected).await? && !push {
                 polling.activity(tokio::time::Instant::now());
             }
-            drain_receiver_wakes(keys)?;
+            drain_receiver_wakes(keys, &mut receiver_senders)?;
             poll_receiver_webhook(&mut client, keys).await?;
             Ok(())
         }

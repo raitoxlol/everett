@@ -6,11 +6,13 @@ static NATIVE_DEVICES: Mutex<Vec<Device>> = Mutex::new(vec![]);
 static NATIVE_SCRIPT: Mutex<std::collections::VecDeque<(&'static str, std::result::Result<Value, &'static str>)>> =
     Mutex::new(std::collections::VecDeque::new());
 static NATIVE_CALLS: Mutex<Vec<(String, Value)>> = Mutex::new(vec![]);
+static NATIVE_DEVICE_CALLS: Mutex<Vec<String>> = Mutex::new(vec![]);
 
 fn configure(keys: &Keys, devices: Vec<Device>) {
     *NATIVE_DEVICES.lock().unwrap() = devices;
     NATIVE_SCRIPT.lock().unwrap().clear();
     NATIVE_CALLS.lock().unwrap().clear();
+    NATIVE_DEVICE_CALLS.lock().unwrap().clear();
     crate::storage::private_dir(crate::cloudflare_auth::credential_path().parent().unwrap()).unwrap();
     write(&crate::cloudflare_auth::credential_path(), &json!({
         "issuer":"https://relay.example", "agent_id":keys.device.device_id,
@@ -591,7 +593,18 @@ impl TestClient {
                 return Ok(json!({"owner":stored.owner,"deviceId":stored.agent_id}));
             }
             if name == "relay:device" {
-                return Ok(json!(NATIVE_DEVICES.lock().unwrap().iter().find(|d| value["deviceId"] == d.device_id)));
+                NATIVE_DEVICE_CALLS
+                    .lock()
+                    .unwrap()
+                    .push(value["deviceId"].as_str().unwrap().into());
+                let scripted = NATIVE_SCRIPT
+                    .lock()
+                    .unwrap()
+                    .front()
+                    .is_some_and(|(next, _)| *next == name);
+                if !scripted {
+                    return Ok(json!(NATIVE_DEVICES.lock().unwrap().iter().find(|d| value["deviceId"] == d.device_id)));
+                }
             }
             let (expected, result) = NATIVE_SCRIPT
                 .lock()
@@ -1263,7 +1276,8 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
         (path, backup)
     });
 
-    drain_receiver_wakes(&receiver).unwrap();
+    let mut sender_order = VecDeque::new();
+    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
     let pending_reason = |id: &str| {
         receiver_wake::pending(&root(), milliseconds())
             .unwrap()
@@ -1286,12 +1300,18 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
         fs::remove_dir(&path).unwrap();
         fs::rename(backup, path).unwrap();
     }
-    drain_receiver_wakes(&receiver).unwrap();
+    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
     assert_eq!(pending_reason(&claimed_id), None);
     assert_eq!(pending_reason(&pending_id).as_deref(), Some("Claude Code is not on PATH."));
 }
 
-fn receiver_wake_batch(healthy_index: usize) -> (tempfile::TempDir, Keys, String) {
+const BLOCKED_WAKE_SESSION: &str = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
+const HEALTHY_WAKE_SESSION: &str = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
+
+fn receiver_wake_batch(
+    healthy_index: usize,
+    blocked_senders: &[&str],
+) -> (tempfile::TempDir, Keys, String) {
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("EVERETT_HOME", home.path());
     std::env::set_var("HOME", home.path());
@@ -1300,11 +1320,10 @@ fn receiver_wake_batch(healthy_index: usize) -> (tempfile::TempDir, Keys, String
     configure(&receiver, vec![sender.device.clone(), receiver.device.clone()]);
     crate::storage::private_dir(&root()).unwrap();
     let cwd = fs::canonicalize(home.path()).unwrap().to_str().unwrap().to_owned();
-    let blocked = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
-    let healthy = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
-    let allow = [blocked, healthy].map(|session_id| {
-        json!({"session_id":session_id, "cwd":cwd, "sender_device_id":sender.device.device_id})
-    });
+    let allow = [
+        json!({"session_id":BLOCKED_WAKE_SESSION, "cwd":cwd}),
+        json!({"session_id":HEALTHY_WAKE_SESSION, "cwd":cwd, "sender_device_id":sender.device.device_id}),
+    ];
     write(
         &root().join("receiver-wake.json"),
         &json!({"version":1, "enabled":true, "allow":allow}),
@@ -1314,11 +1333,16 @@ fn receiver_wake_batch(healthy_index: usize) -> (tempfile::TempDir, Keys, String
     let now = milliseconds();
     let digest = "a".repeat(64);
     let healthy_id = format!("relay-{healthy_index:064x}");
+    let mut blocked_senders = blocked_senders.iter().copied().cycle();
     for index in 0..=32 {
-        let (session_id, checked_at) = if index == healthy_index {
-            (healthy, now - 1)
+        let (session_id, sender_id, checked_at) = if index == healthy_index {
+            (HEALTHY_WAKE_SESSION, sender.device.device_id.as_str(), now - 1)
         } else {
-            (blocked, now - 2)
+            (
+                BLOCKED_WAKE_SESSION,
+                blocked_senders.next().unwrap_or(&sender.device.device_id),
+                now - 34 + index as i64,
+            )
         };
         let imported = receiver_wake::Imported {
             local_id: format!("relay-{index:064x}"),
@@ -1332,7 +1356,7 @@ fn receiver_wake_batch(healthy_index: usize) -> (tempfile::TempDir, Keys, String
             owner: receiver.device.owner.clone(),
             sender_owner: sender.device.owner.clone(),
             recipient_owner: receiver.device.owner.clone(),
-            sender_device_id: sender.device.device_id.clone(),
+            sender_device_id: sender_id.into(),
             recipient_device_id: receiver.device.device_id.clone(),
             grant_id: None,
             session_id: session_id.into(),
@@ -1345,11 +1369,11 @@ fn receiver_wake_batch(healthy_index: usize) -> (tempfile::TempDir, Keys, String
         assert!(receiver_wake::schedule(&root(), imported, checked_at).unwrap());
     }
     inbox::post(
-        healthy, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+        HEALTHY_WAKE_SESSION, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
         Some(serde_json::from_value(json!({"id":healthy_id, "relay_digest":digest})).unwrap()),
     )
     .unwrap();
-    fs::create_dir(inbox::path(blocked).unwrap()).unwrap();
+    fs::create_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
 
     (home, receiver, healthy_id)
 }
@@ -1371,11 +1395,14 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
     if !crate::test_support::isolated("relay::tests::receiver_retries_later_wakes_when_an_inbox_blocks_a_batch") {
         return;
     }
-    let (_home, receiver, healthy_id) = receiver_wake_batch(32);
-    drain_receiver_wakes(&receiver).unwrap();
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, &[]);
+    let mut sender_order = VecDeque::new();
+    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
-    drain_receiver_wakes(&receiver).unwrap();
+    assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), ["agent-a"]);
+    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a"]);
 }
 
 #[test]
@@ -1384,7 +1411,7 @@ fn receiver_batch_ignores_queued_wakes_after_allow_rule_removal() {
         return;
     }
     // The healthy job sorts first by filename, but after the older jobs by check time.
-    let (_home, receiver, healthy_id) = receiver_wake_batch(0);
+    let (_home, receiver, healthy_id) = receiver_wake_batch(0, &[]);
     let mut policy = receiver_wake::load_policy(&root()).unwrap();
     policy.allow.remove(0);
     write(&root().join("receiver-wake.json"), &policy).unwrap();
@@ -1398,9 +1425,111 @@ fn receiver_batch_ignores_queued_wakes_after_allow_rule_removal() {
     };
     let before = excluded_jobs();
     assert_eq!(before.len(), 32);
-    drain_receiver_wakes(&receiver).unwrap();
+    drain_receiver_wakes(&receiver, &mut VecDeque::new()).unwrap();
     assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
     assert_eq!(excluded_jobs(), before);
+}
+
+#[test]
+fn receiver_reuses_revoked_sender_lookup_across_consumed_jobs() {
+    if !crate::test_support::isolated("relay::tests::receiver_reuses_revoked_sender_lookup_across_consumed_jobs") {
+        return;
+    }
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, &["revoked"]);
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let consumed_ids: Vec<_> = (0..32).map(|index| format!("relay-{index:064x}")).collect();
+    let consumed_ids: Vec<_> = consumed_ids.iter().map(String::as_str).collect();
+    inbox::mark_done(BLOCKED_WAKE_SESSION, &consumed_ids);
+    assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), consumed_ids.len());
+
+    let mut sender_order = VecDeque::new();
+    for _ in 0..2 {
+        drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+
+        assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
+        let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
+        assert_eq!(calls, ["revoked", "agent-a"], "expected one lookup per sender per drain");
+    }
+}
+
+#[test]
+fn receiver_rotates_senders_after_reaching_its_lookup_limit() {
+    if !crate::test_support::isolated("relay::tests::receiver_rotates_senders_after_reaching_its_lookup_limit") {
+        return;
+    }
+    let revoked = [
+        "revoked-a", "revoked-b", "revoked-c", "revoked-d",
+        "revoked-e", "revoked-f", "revoked-g", "revoked-h",
+    ];
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32, &revoked);
+
+    let mut sender_order = VecDeque::new();
+    for expected in [&revoked[..4], &revoked[4..]] {
+        drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+        assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), expected);
+        assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
+    }
+
+    drain_receiver_wakes(&receiver, &mut sender_order).unwrap();
+    assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
+    assert_eq!(
+        *NATIVE_DEVICE_CALLS.lock().unwrap(),
+        ["revoked-a", "revoked-b", "revoked-c", "agent-a"]
+    );
+}
+
+#[test]
+fn receiver_rechecks_sender_trust_after_claude_preparation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !crate::test_support::isolated("relay::tests::receiver_rechecks_sender_trust_after_claude_preparation") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(32, &[]);
+    let mut policy = receiver_wake::load_policy(&root()).unwrap();
+    policy.allow.remove(0);
+    write(&root().join("receiver-wake.json"), &policy).unwrap();
+    let sender = devices().0.device;
+    *NATIVE_SCRIPT.lock().unwrap() = [
+        ("relay:device", Ok(json!(sender))),
+        ("relay:device", Err("Cloudflare relay denied device (HTTP 403)")),
+    ]
+    .into();
+
+    let claude = home.path().join("claude");
+    let background = json!([{
+        "sessionId": HEALTHY_WAKE_SESSION,
+        "pid": std::process::id(),
+        "cwd": fs::canonicalize(home.path()).unwrap(),
+        "state": "done",
+        "status": "idle",
+        "kind": "background"
+    }]);
+    fs::write(
+        &claude,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$1" >> claude-invocations
+case "$1" in
+  --version) echo 2.1.285 ;;
+  agents) echo '{background}' ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+
+    drain_receiver_wakes(&receiver, &mut VecDeque::new()).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(home.path().join("claude-invocations")).unwrap(),
+        "--version\nagents\n"
+    );
+    assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+    assert!(NATIVE_SCRIPT.lock().unwrap().is_empty());
 }
 
 #[test]
