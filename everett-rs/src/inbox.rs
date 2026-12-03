@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -242,21 +242,31 @@ pub fn read(session_id: &str) -> Vec<Map<String, Value>> {
     read_inbox(session_id, false).unwrap_or_default()
 }
 
+fn read_queue_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    crate::storage::open_regular_read(path)?.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
     let mut out = Vec::new();
-    let raw = match fs::read_to_string(path(session_id)?) {
+    let raw = match read_queue_bytes(&path(session_id)?) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
         Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
     };
-    for (index, line) in raw.lines().enumerate() {
-        match serde_json::from_str::<Value>(line) {
+    for (index, line) in raw.split(|&byte| byte == b'\n').enumerate() {
+        match serde_json::from_slice::<Value>(line) {
             Ok(Value::Object(item)) if ["id", "text"].iter()
                 .all(|key| item.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())) => {
                 out.push(item);
             }
-            _ if strict && !line.trim().is_empty() => return Err(EverettError::new(2,
-                format!("cannot read inbox for {session_id}: malformed record on line {}", index + 1))),
+            _ if strict && !std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) => {
+                return Err(EverettError::new(
+                    2,
+                    format!("cannot read inbox for {session_id}: malformed record on line {}", index + 1),
+                ));
+            }
             _ => {}
         }
     }
@@ -380,9 +390,10 @@ fn acknowledge_locked(session_id: &str, ids: &[&str]) -> Result<()> {
 }
 
 fn read_acknowledgments(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(body) => Ok(body),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+    let mut body = String::new();
+    match crate::storage::open_regular_read(path).and_then(|mut file| file.read_to_string(&mut body)) {
+        Ok(_) => Ok(body),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}"))),
     }
 }
@@ -394,12 +405,12 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
         return None;
     }
     for file in paths::glob(&folder, "*.jsonl") {
-        let Ok(text) = fs::read_to_string(&file) else { continue };
-        if !text.contains(message_id) {
+        let Ok(raw) = read_queue_bytes(&file) else { continue };
+        if std::str::from_utf8(&raw).is_ok_and(|text| !text.contains(message_id)) {
             continue;
         }
-        for line in text.lines() {
-            if let Ok(Value::Object(item)) = serde_json::from_str::<Value>(line) {
+        for line in raw.split(|&byte| byte == b'\n') {
+            if let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(line) {
                 if item.get("id").and_then(|v| v.as_str()) == Some(message_id) {
                     return Some(item);
                 }
@@ -1327,7 +1338,13 @@ mod claim_tests {
         let queue = path(session).unwrap();
         let done = done_path(session);
         let backup = queue.with_extension("backup");
+        let mut body = b" \r\n{\"id\":\"broken\",\"text\":\"\xff\"}\n".to_vec();
+        body.extend(fs::read(&queue).unwrap());
+        fs::write(&queue, body).unwrap();
 
+        let error = read_inbox(session, true).unwrap_err();
+        assert!(error.message.contains("malformed record on line 2"), "{error}");
+        assert_eq!(find(id).unwrap()["id"], id);
         assert_eq!(pending(session, None)[0]["id"], id);
         fs::rename(&queue, &backup).unwrap();
         fs::create_dir(&queue).unwrap();

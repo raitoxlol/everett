@@ -13,6 +13,91 @@ fn inbox_reads_report_unreadable_acknowledgements_and_can_be_retried() {
     check_inbox_read_error("worker.done", "cannot read inbox acknowledgements");
 }
 
+#[test]
+fn inbox_reads_skip_invalid_utf8_rows() {
+    let ts = everett::session::now();
+    let row = |id, text| json!({
+        "id": id, "kind": "message", "from": "caller", "to": "worker", "text": text, "ts": ts
+    });
+    let mut queue_body = jsonl(&[row("broken", "~"), row("request", "Check the build")]).into_bytes();
+    *queue_body.iter_mut().find(|byte| **byte == b'~').unwrap() = 0xff;
+    let worker = [("EVERETT_SESSION_ID", "worker")];
+
+    for use_mcp in [false, true] {
+        let fx = fixture();
+        let queue = fx.write(".everett/inbox/worker.jsonl", "");
+        std::fs::write(&queue, &queue_body).unwrap();
+        let done = queue.with_extension("done");
+        for peek in [true, false] {
+            let inbox = if use_mcp {
+                let response = mcp_calls(&fx, &[], &worker, &[("everett_inbox", json!({"peek": peek}))]).remove(0);
+                assert_eq!(response["isError"], false, "{response}");
+                tool_json(&response)
+            } else {
+                let mut args = vec!["inbox", "--json"];
+                if peek {
+                    args.push("--peek");
+                }
+                let out = fx.run_stdin(&args, "", &worker);
+                assert!(out.status.success(), "{out:?}");
+                serde_json::from_slice(&out.stdout).unwrap()
+            };
+            assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(inbox["messages"][0]["id"], "request");
+            if peek {
+                assert!(!done.exists());
+            }
+        }
+        assert_eq!(std::fs::read_to_string(done).unwrap(), "request\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inbox_reads_reject_queue_fifo() {
+    check_fifo_read_error("worker.jsonl", "cannot read inbox for worker");
+}
+
+#[cfg(unix)]
+#[test]
+fn inbox_reads_reject_acknowledgement_fifo() {
+    check_fifo_read_error("worker.done", "cannot read inbox acknowledgements");
+}
+
+#[cfg(unix)]
+fn check_fifo_read_error(blocked_file: &str, expected_error: &str) {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use wait_timeout::ChildExt;
+
+    let fx = fixture();
+    let queue = fx.write(".everett/inbox/worker.jsonl", &jsonl(&[json!({
+        "id": "request", "text": "Check the build", "ts": everett::session::now()
+    })]));
+    let blocked = queue.with_file_name(blocked_file);
+    if blocked == queue {
+        std::fs::remove_file(&queue).unwrap();
+    }
+    assert!(Command::new("mkfifo").arg(&blocked).status().unwrap().success());
+    for peek in [true, false] {
+        let mut command = common::fixture_command(&fx.home());
+        command.args(["inbox", "--session", "worker", "--json"]);
+        if peek {
+            command.arg("--peek");
+        }
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        if child.wait_timeout(Duration::from_secs(3)).unwrap().is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("inbox blocked on {blocked_file} (peek={peek})");
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected_error), "{output:?}");
+    }
+}
+
 fn check_inbox_read_error(blocked_file: &str, expected_error: &str) {
     let fx = fixture();
     let queue = ".everett/inbox/worker.jsonl";
