@@ -1291,11 +1291,7 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
     assert_eq!(pending_reason(&pending_id).as_deref(), Some("Claude Code is not on PATH."));
 }
 
-#[test]
-fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
-    if !crate::test_support::isolated("relay::tests::receiver_retries_later_wakes_when_an_inbox_blocks_a_batch") {
-        return;
-    }
+fn receiver_wake_batch(healthy_index: usize) -> (tempfile::TempDir, Keys, String) {
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("EVERETT_HOME", home.path());
     std::env::set_var("HOME", home.path());
@@ -1317,9 +1313,13 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
 
     let now = milliseconds();
     let digest = "a".repeat(64);
-    let healthy_id = format!("relay-{:064x}", 32);
+    let healthy_id = format!("relay-{healthy_index:064x}");
     for index in 0..=32 {
-        let session_id = if index == 32 { healthy } else { blocked };
+        let (session_id, checked_at) = if index == healthy_index {
+            (healthy, now - 1)
+        } else {
+            (blocked, now - 2)
+        };
         let imported = receiver_wake::Imported {
             local_id: format!("relay-{index:064x}"),
             digest: digest.clone(),
@@ -1342,7 +1342,7 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
             hops: 1,
             external: false,
         };
-        assert!(receiver_wake::schedule(&root(), imported, now - 1).unwrap());
+        assert!(receiver_wake::schedule(&root(), imported, checked_at).unwrap());
     }
     inbox::post(
         healthy, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
@@ -1351,18 +1351,56 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
     .unwrap();
     fs::create_dir(inbox::path(blocked).unwrap()).unwrap();
 
-    let healthy_reason = || {
-        let job = receiver_wake::pending(&root(), milliseconds()).unwrap()
-            .into_iter().find(|job| job.imported.local_id == healthy_id).unwrap();
-        match job.state {
-            receiver_wake::State::Deferred { reason, .. } => reason,
-            state => panic!("unexpected wake state: {state:?}"),
-        }
+    (home, receiver, healthy_id)
+}
+
+fn receiver_wake_reason(local_id: &str) -> String {
+    let job = receiver_wake::pending(&root(), milliseconds())
+        .unwrap()
+        .into_iter()
+        .find(|job| job.imported.local_id == local_id)
+        .unwrap();
+    match job.state {
+        receiver_wake::State::Deferred { reason, .. } => reason,
+        state => panic!("unexpected wake state: {state:?}"),
+    }
+}
+
+#[test]
+fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
+    if !crate::test_support::isolated("relay::tests::receiver_retries_later_wakes_when_an_inbox_blocks_a_batch") {
+        return;
+    }
+    let (_home, receiver, healthy_id) = receiver_wake_batch(32);
+    drain_receiver_wakes(&receiver).unwrap();
+    assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
+    drain_receiver_wakes(&receiver).unwrap();
+    assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
+}
+
+#[test]
+fn receiver_batch_ignores_queued_wakes_after_allow_rule_removal() {
+    if !crate::test_support::isolated("relay::tests::receiver_batch_ignores_queued_wakes_after_allow_rule_removal") {
+        return;
+    }
+    // The healthy job sorts first by filename, but after the older jobs by check time.
+    let (_home, receiver, healthy_id) = receiver_wake_batch(0);
+    let mut policy = receiver_wake::load_policy(&root()).unwrap();
+    policy.allow.remove(0);
+    write(&root().join("receiver-wake.json"), &policy).unwrap();
+
+    let excluded_jobs = || {
+        receiver_wake::pending(&root(), milliseconds())
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.imported.local_id != healthy_id)
+            .collect::<Vec<_>>()
     };
+    let before = excluded_jobs();
+    assert_eq!(before.len(), 32);
     drain_receiver_wakes(&receiver).unwrap();
-    assert_eq!(healthy_reason(), "new verified import");
-    drain_receiver_wakes(&receiver).unwrap();
-    assert_eq!(healthy_reason(), "Claude Code is not on PATH.");
+    assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
+    assert_eq!(excluded_jobs(), before);
 }
 
 #[test]

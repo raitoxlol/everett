@@ -2039,10 +2039,11 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
         _ => return Ok(()),
     };
     let now = milliseconds();
-    for job in crate::receiver_wake::pending(&receiver_root, now)?
-        .into_iter()
-        .take(32)
-    {
+    let mut remaining = 32;
+    for job in crate::receiver_wake::pending(&receiver_root, now)? {
+        if remaining == 0 {
+            break;
+        }
         let imported = &job.imported;
         if imported.owner != owner
             || imported.recipient_device_id != keys.device.device_id
@@ -2057,10 +2058,11 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
         if !receiver_job_allowed(&policy, imported) {
             continue;
         }
-        if !check_receiver_inbox(&receiver_root, &job, now)? {
+        if trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err() {
             continue;
         }
-        if trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err() {
+        remaining -= 1;
+        if !check_receiver_inbox(&receiver_root, &job, now)? {
             continue;
         }
         let session = session::Session::new("claude", &imported.session_id, &imported.cwd, "", "", 0.0);
