@@ -479,7 +479,7 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
     let stored_expiry = existing_store.as_ref().map(|store| store.expiry(&scope, &target)).transpose()?.flatten();
     let removed_store = usize::from(stored_expiry.is_some());
     let expires_at = stored_expiry.flatten();
-    let changed = removed_core + removed_pending + removed_store > 0;
+    let mut changed = removed_core + removed_pending + removed_store > 0;
     if let Some(replacement) = replacement.as_ref().filter(|_| changed) {
         let replacement_target = norm(replacement);
         let replacement_expiry = existing_store.as_ref().map(|store| store.expiry(&scope, &replacement_target)).transpose()?.flatten();
@@ -520,7 +520,6 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
     let mirror = if changed && (expires_at.is_none() || removed_core > 0) { write_vault_mirror(&current_core()) } else { None };
     let mut result = Map::new();
     result.insert("action".into(), json!(action));
-    result.insert("changed".into(), json!(changed));
     result.insert("scope".into(), json!(scope.name()));
     result.insert("project".into(), json!(scope.key()));
     result.insert("removed_core".into(), json!(removed_core));
@@ -540,6 +539,7 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
                 if crate::memory::db_path().is_some() {
                     match crate::memory::forget(fact, &scope_name) {
                         Ok(removed) => {
+                            changed |= removed > 0;
                             result.insert("memory_removed".into(), json!(removed));
                         }
                         Err(e) => {
@@ -563,11 +563,13 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
                     json!({"session": caller_session_id(), "cwd": cwd}),
                 );
                 if !memory.is_null() {
+                    changed |= memory.get("id").is_some();
                     result.insert("memory".into(), memory);
                 }
             }
         }
     }
+    result.insert("changed".into(), json!(changed));
     Ok(result)
 }
 

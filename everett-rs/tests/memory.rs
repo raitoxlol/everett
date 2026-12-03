@@ -1,7 +1,7 @@
 mod common;
 
 use common::{fixture, lib_home};
-use everett::teresis::store::MemoryStore;
+use everett::teresis::store::{MemoryStore, RememberOpts};
 use everett::core;
 use everett::proc::RunOutput;
 use everett::registry;
@@ -624,6 +624,12 @@ fn non_ascii_digits_do_not_crash_recall() {
 fn failed_forget_is_retried() {
     let fx = fixture();
     assert!(fx.run(&["learn", "Quartz builds use ccache"]).status.success());
+    let forget = || {
+        let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
+            json!({"action": "forget", "fact": "Quartz builds use ccache"}))]);
+        assert_eq!(res[0]["isError"], false, "{}", res[0]);
+        common::tool_json(&res[0])
+    };
     let db = db_path(&fx.home());
     // WAL mode keeps memory.db-shm/-wal beside the db; all three share the
     // read-only state, so flip and restore them together.
@@ -634,23 +640,40 @@ fn failed_forget_is_retried() {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
         }
     }
-    let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
-        json!({"action": "forget", "fact": "Quartz builds use ccache"}))]);
-    assert_eq!(res[0]["isError"], false, "{}", res[0]);
-    let body = common::tool_json(&res[0]);
+    let body = forget();
     assert!(body.get("memory_error").is_some() || body["memory_removed"] == json!(0), "{body}");
+    assert_eq!(body["changed"], true, "{body}");
     for suffix in ["", "-shm", "-wal"] {
         let p = db_files(suffix);
         if p.exists() {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
-        json!({"action": "forget", "fact": "Quartz builds use ccache"}))]);
-    assert_eq!(res[0]["isError"], false, "{}", res[0]);
-    assert_eq!(common::tool_json(&res[0])["memory_removed"], json!(1), "{}", res[0]);
+    let body = forget();
+    assert_eq!(body["memory_removed"], 1, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    let body = forget();
+    assert_eq!(body["changed"], false, "{body}");
     let got = recall_json(&fx, &["ccache"]);
     assert!(!memory_contents(&got).iter().any(|c| c.contains("ccache")), "{got}");
+}
+
+#[test]
+fn correcting_a_fact_only_in_memory_reports_a_change() {
+    let fx = fixture();
+    let fact = "Atlas uses npm for builds";
+    let replacement = "Atlas uses pnpm for builds";
+    let mut store = MemoryStore::open(&db_path(&fx.home())).unwrap();
+    store.remember(fact, &RememberOpts::default()).unwrap();
+    drop(store);
+
+    let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
+        json!({"action": "correct", "fact": fact, "replacement": replacement}))]);
+    assert_eq!(res[0]["isError"], false, "{}", res[0]);
+    let body = common::tool_json(&res[0]);
+    let got = recall_json(&fx, &["Atlas builds"]);
+    assert_eq!(memory_contents(&got), [replacement], "{got}");
+    assert_eq!(body["changed"], true, "{body}");
 }
 
 #[test]
