@@ -766,6 +766,18 @@ impl Gateway {
                 ))
                 .await
                 .map_err(|_| BACKEND_ERROR)?;
+            if name == "everett_inbox" {
+                let enforced = peer.peer_info().is_some_and(|info| {
+                    info.capabilities.experimental.as_ref()
+                        .and_then(|caps| caps.get(crate::mcp::RECIPIENT_BOUND_INBOX))
+                        .and_then(|cap| cap.get("enforced"))
+                        .and_then(Value::as_bool) == Some(true)
+                });
+                if !enforced {
+                    peer.cancellation_token().cancel();
+                    return Err("backend lacks recipient-bound pickup; update the Everett backend or use the gateway's built-in worker".into());
+                }
+            }
             let supports_worker = peer.peer_info().is_some_and(|info| {
                 info.capabilities.experimental.as_ref()
                     .and_then(|caps| caps.get(WORKER_CAPABILITY))

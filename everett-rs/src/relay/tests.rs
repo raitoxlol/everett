@@ -1277,7 +1277,7 @@ fn legacy_correlated_reply_binds_the_discovered_sender() {
     let transcript = home.path().join(".claude/projects/fixture/sender.jsonl");
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     fs::write(&transcript, r#"{"sessionId":"sender","type":"ai-title","aiTitle":"Sender"}"#).unwrap();
-    let parent = Parent { owner: local.device.owner.clone(), message_id: outgoing.envelope.message_id };
+    let parent = Parent { owner: local.device.owner.clone(), message_id: outgoing.envelope.message_id.clone() };
     let reply = remote.seal(&local.device, "legacy-reply", &Payload::Inbox {
         session: "sender".into(),
         harness: String::new(),
@@ -1298,9 +1298,28 @@ fn legacy_correlated_reply_binds_the_discovered_sender() {
     assert!(inbox::read("sender").is_empty());
     fs::remove_file(duplicate).unwrap();
 
-    for _ in 0..2 {
-        import(&local, &reply, milliseconds()).unwrap();
+    import(&local, &reply, milliseconds()).unwrap();
+    // Model a completed append whose outgoing reply receipt has not been saved.
+    write(&request_path, &outgoing).unwrap();
+    fs::remove_file(transcript).unwrap();
+    let attestation = Attestation::default();
+    let staged = StagedFile::Row(Staged::new(&reply, &attestation));
+    let stage_path = request_path.with_file_name("reply-stage.json");
+    write(&stage_path, &staged).unwrap();
+    let inbox_path = inbox::path("sender").unwrap();
+    let mut retained = inbox::read("sender").pop().unwrap();
+    let original_row = json!(retained);
+    for (field, value) in [("relay_digest", json!("wrong")), ("to_harness", Value::Null)] {
+        retained.insert(field.into(), value);
+        fs::write(&inbox_path, format!("{}\n", json!(retained))).unwrap();
+        let error = import_inner(&local, &reply, &attestation, milliseconds(), false).unwrap_err();
+        assert_ne!(error.code, INBOX_UNAVAILABLE, "an invalid retained row cannot authorize recovery");
+        retained = original_row.as_object().unwrap().clone();
     }
+    fs::write(&inbox_path, format!("{original_row}\n")).unwrap();
+    import_inner(&local, &reply, &attestation, milliseconds(), false).unwrap();
+    finish_staged(&local, &stage_path, &staged, &reply, &attestation, Ok(())).unwrap();
+    assert!(!stage_path.exists());
     let rows = inbox::read("sender");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["to_harness"], "claude");

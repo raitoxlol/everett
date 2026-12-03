@@ -1876,9 +1876,33 @@ fn import_inner(
                 ));
             }
             let unavailable = |message| EverettError::new(INBOX_UNAVAILABLE, message);
-            let harness = if !reply_to.is_empty() && harness.is_empty() && session != inbox::HUMAN {
-                // The empty legacy harness must match on the wire. Resolve the
-                // actual inbox owner only after checking the signed correlation.
+            let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
+            let local_id = local_message_id(envelope);
+            let existing = if !reply_to.is_empty() {
+                inbox::retained_in(&session, &local_id).map_err(|error| unavailable(error.message))?
+            } else if publish {
+                inbox::find(&local_id)
+            } else {
+                None
+            };
+            if let Some(existing) = &existing {
+                if existing["relay_digest"] != digest {
+                    return Err(bad("duplicate message id has different ciphertext"));
+                }
+            }
+            let legacy_reply = !reply_to.is_empty() && harness.is_empty() && session != inbox::HUMAN;
+            let harness = if let Some(row) = existing.as_ref().filter(|_| !reply_to.is_empty()) {
+                // The signed correlation and retained ciphertext digest identify an
+                // already-published reply even after its recipient stops being discoverable.
+                let stored = row.get("to_harness").and_then(Value::as_str).unwrap_or("");
+                if row["to"] != session || !inbox::is_reply_to(row, &reply_to)
+                    || (legacy_reply && !crate::harness::ALL.contains(&stored))
+                    || (!legacy_reply && stored != harness)
+                {
+                    return Err(bad("retained reply does not match the original recipient"));
+                }
+                stored.to_owned()
+            } else if legacy_reply {
                 crate::registry::inbox_owner(&session, None)
                     .map_err(|error| unavailable(error.message))?
                     .ok_or_else(|| unavailable("reply recipient session not found; row remains queued until TTL".into()))?
@@ -1890,13 +1914,7 @@ fn import_inner(
             if !publish {
                 return Ok(());
             }
-            let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
-            let local_id = local_message_id(envelope);
-            if let Some(existing) = inbox::find(&local_id) {
-                if existing["relay_digest"] != digest {
-                    return Err(bad("duplicate message id has different ciphertext"));
-                }
-            } else {
+            if existing.is_none() {
                 let external = envelope.owner != envelope.recipient_owner || external_untrusted;
                 let mut extra_value = json!({"id":local_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
                 if attested {

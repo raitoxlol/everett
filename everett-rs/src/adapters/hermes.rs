@@ -1,8 +1,12 @@
 use std::collections::HashSet;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 
+use crate::error::EverettError;
 use crate::paths;
 use crate::session::{home, is_injected, now, warn, IndexedText, Session};
 use crate::timefmt::iso_from_epoch;
@@ -286,19 +290,83 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
     out
 }
 
-pub(crate) fn inbox_owner_count(id: &str) -> usize {
-    // A plugin launched with a named profile home still shares Everett's inbox
-    // with sibling profiles. Include hidden and archived sessions in the count.
-    let home = profile_home(&home());
-    let root = home.parent().filter(|parent| parent.ends_with("profiles"))
-        .and_then(Path::parent).unwrap_or(&home);
-    databases_at(root).iter().filter_map(|(_, path)| {
-        connect(path).and_then(|con| {
+pub(crate) struct InboxProfile {
+    database: PathBuf,
+    name: String,
+}
+
+impl InboxProfile {
+    pub(crate) fn binding(&self) -> String {
+        format!("{:x}", Sha256::digest(self.database.as_os_str().as_encoded_bytes()))
+    }
+
+    pub(crate) fn permits_pickup(&self) -> bool {
+        let configured = profile_home(&home());
+        let Ok(resolved) = configured.canonicalize() else { return false; };
+        if named_profile_root(&configured).is_some() || named_profile_root(&resolved).is_some() {
+            return resolved.join("state.db").canonicalize().is_ok_and(|db| db == self.database);
+        }
+        calling_profile().is_none_or(|name| name == self.name)
+    }
+}
+
+fn named_profile_root(home: &Path) -> Option<&Path> {
+    home.parent().filter(|parent| parent.ends_with("profiles")).and_then(Path::parent)
+}
+
+fn ownership_unavailable(path: &Path, error: impl std::fmt::Display) -> EverettError {
+    EverettError::new(4, format!(
+        "Cannot verify Hermes inbox ownership at {}: {error}. Retry when the profile store is readable.",
+        path.display()
+    ))
+}
+
+/// Inspect the entire configured profile tree, including archived sessions
+/// and siblings hidden from listing. A failed check cannot rule out an owner.
+pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfile>> {
+    let configured = profile_home(&home());
+    let resolved = match configured.canonicalize() {
+        Ok(home) => home,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ownership_unavailable(&configured, error)),
+    };
+    let root = named_profile_root(&configured).or_else(|| named_profile_root(&resolved)).unwrap_or(&resolved);
+    let mut paths = vec![("default".to_owned(), root.join("state.db"))];
+    let profiles = root.join("profiles");
+    match fs::read_dir(&profiles) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| ownership_unavailable(&profiles, error))?;
+                let kind = entry.file_type().map_err(|error| ownership_unavailable(&entry.path(), error))?;
+                if kind.is_dir() || kind.is_symlink() {
+                    paths.push((entry.file_name().to_string_lossy().into_owned(), entry.path().join("state.db")));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(ownership_unavailable(&profiles, error)),
+    }
+
+    let mut owner = None;
+    for (name, path) in paths {
+        let database = match path.canonicalize() {
+            Ok(database) => database,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ownership_unavailable(&path, error)),
+        };
+        let count = connect(&database).and_then(|con| {
+            con.busy_timeout(std::time::Duration::ZERO)?;
             con.query_row(
                 "SELECT SUM(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
                  FROM sessions WHERE id COLLATE NOCASE = ?1",
                 [id], |row| row.get::<_, Option<usize>>(0),
             )
-        }).ok().flatten()
-    }).take(2).sum()
+        }).map_err(|error| ownership_unavailable(&database, error))?.unwrap_or(0);
+        match count {
+            0 => {}
+            1 if owner.is_none() => owner = Some(InboxProfile { database, name }),
+            _ => return Err(crate::inbox::owner_conflict(id)),
+        }
+    }
+    Ok(owner)
 }

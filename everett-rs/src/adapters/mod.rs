@@ -26,14 +26,14 @@ pub(crate) fn scan(name: &str, since_hours: f64) -> Vec<crate::session::Session>
     }
 }
 
-pub(crate) fn inbox_owner_count(name: &str, id: &str) -> usize {
+pub(crate) fn inbox_owner_count(name: &str, id: &str) -> crate::error::Result<usize> {
     use crate::harness::Native;
-    match Native::parse(name) {
+    Ok(match Native::parse(name) {
         Some(Native::Claude) => claude::inbox_owner_count(id),
-        Some(Native::Hermes) => hermes::inbox_owner_count(id),
+        Some(Native::Hermes) => usize::from(hermes::inbox_profile(id)?.is_some()),
         Some(Native::Devin) => devin::inbox_owner_count(id),
         Some(Native::Muse) => muse::inbox_owner_count(id),
         Some(Native::Codex) => codex::inbox_owner_count(id),
         _ => crate::inbox::owner_count(id, scan(name, f64::INFINITY).into_iter().map(|session| session.id)),
-    }
+    })
 }

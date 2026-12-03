@@ -66,6 +66,10 @@ pub(crate) fn owner_count(id: &str, candidates: impl IntoIterator<Item = impl As
         .sum()
 }
 
+pub(crate) fn owner_conflict(id: &str) -> EverettError {
+    EverettError::new(2, format!("Session ID {id:?} matches multiple sessions that share a local inbox."))
+}
+
 pub fn path(session_id: &str) -> Result<PathBuf> {
     if !valid_id(session_id) {
         return Err(EverettError::new(2, format!("not a valid session id: {:?}", session_id)));
@@ -238,6 +242,7 @@ impl<'a> Recipient<'a> {
         let owner = OnceCell::new();
         let legacy_allowed = OnceCell::new();
         let bound_unambiguous = OnceCell::new();
+        let hermes_binding = OnceCell::new();
         move |item| {
             if item.get("to").and_then(Value::as_str) != Some(self.id) {
                 return false;
@@ -250,12 +255,26 @@ impl<'a> Recipient<'a> {
                         crate::adapters::external::Store::new(home).get(self.id).ok().flatten()
                             .is_some_and(|record| record.harness == self.harness)
                     });
-                    verified && owner().is_ok()
+                    // Old Hermes rows lack a profile identity and cannot be
+                    // assigned safely when standalone homes share the inbox.
+                    verified && self.harness != "hermes"
+                        && owner().as_ref().is_ok_and(|owner| owner.as_deref() != Some("hermes"))
                 }),
+                Some(harness) if harness.as_str() == Some("hermes") => {
+                    let is_hermes = self.harness == "hermes" || (self.harness.is_empty()
+                        && owner().as_ref().ok().and_then(|owner| owner.as_deref()) == Some("hermes"));
+                    is_hermes && item.get("to_hermes_profile").and_then(Value::as_str).is_some_and(|expected| {
+                        hermes_binding.get_or_init(|| {
+                            crate::adapters::hermes::inbox_profile(self.id).ok().flatten()
+                                .filter(|profile| profile.permits_pickup())
+                                .map(|profile| profile.binding())
+                        }).as_deref() == Some(expected)
+                    })
+                }
                 Some(harness) if !self.harness.is_empty() => {
                     harness.as_str() == Some(self.harness)
                         && *bound_unambiguous.get_or_init(|| {
-                            crate::adapters::inbox_owner_count(self.harness, self.id) <= 1
+                            crate::adapters::inbox_owner_count(self.harness, self.id).is_ok_and(|count| count <= 1)
                         })
                 }
                 Some(harness) => owner().as_ref().ok().and_then(|h| h.as_deref())
@@ -334,6 +353,12 @@ pub(crate) fn post_with_deadline(
         for (k, v) in extra {
             message.insert(k, v);
         }
+    }
+    message.remove("to_hermes_profile");
+    if to.harness == "hermes" {
+        let profile = crate::adapters::hermes::inbox_profile(to.id)?
+            .ok_or_else(|| EverettError::new(2, format!("Cannot identify the Hermes profile for inbox {:?}.", to.id)))?;
+        message.insert("to_hermes_profile".into(), json!(profile.binding()));
     }
     if to.harness.is_empty() {
         message.entry("to").or_insert_with(|| json!(to.id));
@@ -612,6 +637,10 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
         }
     }
     None
+}
+
+pub(crate) fn retained_in(session_id: &str, message_id: &str) -> Result<Option<Map<String, Value>>> {
+    Ok(read_inbox(session_id, false)?.into_iter().find(|row| row["id"] == message_id))
 }
 
 /// Look a message up by id in one session's inbox only; the message must be
@@ -923,14 +952,14 @@ fn wait_reply_with_recipient(
             })
             .min_by_key(|item| item.get("id").and_then(Value::as_str).is_some_and(|id| done.contains(id)));
         if let Some(item) = reply {
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
-                if done.contains(id) {
-                    persist_relay_context_for(sender, &[id]).ok()?;
-                } else {
-                    claim_pending(sender, &[id]).ok()?;
-                }
+            let id = item["id"].as_str()?;
+            if done.contains(id) {
+                persist_relay_context_for(sender, &[id]).ok()?;
+                return Some(item);
             }
-            return Some(item);
+            if claim_pending(sender, &[id]).ok()?.contains(id) {
+                return Some(item);
+            }
         }
         if clock() >= deadline {
             return None;
@@ -1965,7 +1994,18 @@ mod reply_filter_tests {
         assert_eq!(pending_for(recipient, None).len(), 1);
         assert!(find_for(recipient, id).is_some());
 
+        std::env::set_var("EVERETT_HERMES_PROFILE", "second");
+        assert!(pending_for(recipient, None).is_empty());
+
         let second = profile("second");
+        #[cfg(unix)]
+        {
+            let first_alias = home.path().join("first-alias");
+            std::os::unix::fs::symlink(home.path().join(".hermes/profiles/first"), &first_alias).unwrap();
+            std::env::set_var("HERMES_HOME", first_alias);
+            std::env::set_var("EVERETT_HERMES_PROFILE", "first");
+            assert!(pending_for(recipient, None).is_empty());
+        }
         for name in ["first", "second"] {
             std::env::set_var("HERMES_HOME", home.path().join(".hermes/profiles").join(name));
             std::env::set_var("EVERETT_HERMES_PROFILE", name);
@@ -1975,10 +2015,73 @@ mod reply_filter_tests {
         }
         assert!(!done_path(recipient.id).exists());
 
+        let locked = rusqlite::Connection::open(&second).unwrap();
+        locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        std::env::set_var("HERMES_HOME", home.path().join(".hermes/profiles/first"));
+        std::env::set_var("EVERETT_HERMES_PROFILE", "first");
+        let unavailable = crate::registry::validate_inbox_owner(recipient.harness, recipient.id).unwrap_err();
+        assert_eq!(unavailable.code, 4);
+        assert!(unavailable.message.contains("Retry when the profile store is readable"));
+        assert!(pending_for(recipient, None).is_empty(), "a locked sibling cannot be excluded");
+        assert!(claim_pending(recipient, &[id]).unwrap().is_empty());
+        assert!(find_for(recipient, id).is_none());
+        assert!(!done_path(recipient.id).exists());
+        drop(locked);
+
         fs::remove_file(second).unwrap();
         std::env::set_var("HERMES_HOME", home.path().join(".hermes/profiles/first"));
         std::env::set_var("EVERETT_HERMES_PROFILE", "first");
         assert_eq!(claim_pending(recipient, &[id]).unwrap(), HashSet::from([id.to_owned()]));
+    }
+
+    #[test]
+    fn bound_hermes_pickup_stays_in_the_recipient_home() {
+        if !crate::test_support::isolated("inbox::reply_filter_tests::bound_hermes_pickup_stays_in_the_recipient_home") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let recipient = Recipient::new("shared-hermes-id", "hermes");
+        let default = home.path().join(".hermes");
+        let standalone = home.path().join("standalone");
+        for root in [&default, &standalone] {
+            fs::create_dir(root).unwrap();
+            let db = rusqlite::Connection::open(root.join("state.db")).unwrap();
+            db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+            db.execute("INSERT INTO sessions (id) VALUES (?)", [recipient.id]).unwrap();
+        }
+        std::env::set_var("HERMES_HOME", &default);
+        let row = post_to(recipient, "default profile", "sender", "message", "", 1, "claude", "", None).unwrap();
+        let id = row["id"].as_str().unwrap();
+        assert!(find_for(recipient, id).is_some());
+        let mut legacy = row.clone();
+        legacy.insert("id".into(), json!("legacy-binding"));
+        legacy.remove("to_hermes_profile");
+        let target = path(recipient.id).unwrap();
+        append(&target, &format!("{}\n", json!(legacy))).unwrap();
+        legacy.insert("id".into(), json!("legacy-id-only"));
+        legacy.remove("to_harness");
+        append(&target, &format!("{}\n", json!(legacy))).unwrap();
+        assert_eq!(pending_for(recipient, None).len(), 1);
+
+        std::env::set_var("HERMES_HOME", &standalone);
+        assert!(find_for(recipient, id).is_none(), "a standalone Hermes home cannot select the default home's row");
+        assert!(pending_for(recipient, None).is_empty());
+        assert!(claim_pending(recipient, &[id]).unwrap().is_empty());
+        assert!(!done_path(recipient.id).exists());
+
+        let other = post_to(recipient, "standalone profile", "sender", "message", "", 1, "claude", "", None).unwrap();
+        let other_id = other["id"].as_str().unwrap();
+        assert_eq!(claim_pending(recipient, &[other_id]).unwrap(), HashSet::from([other_id.to_owned()]));
+        std::env::set_var("HERMES_HOME", &default);
+        assert!(find_for(recipient, other_id).is_none());
+        assert_eq!(claim_pending(recipient, &[id]).unwrap(), HashSet::from([id.to_owned()]));
+        for id in ["legacy-binding", "legacy-id-only"] {
+            assert!(find_for(recipient, id).is_none());
+            assert!(find_in(recipient.id, id).is_none());
+            assert!(claim_pending(recipient, &[id]).unwrap().is_empty());
+        }
+        assert_eq!(read(recipient.id).len(), 4, "legacy rows remain on disk");
     }
 
     #[test]

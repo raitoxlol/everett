@@ -309,6 +309,26 @@ echo delivered
     assert!(copied.status.success(), "{copied:?}");
     assert!(fixture.stdout(&copied).contains("delivered"), "{copied:?}");
 
+    for (key, value, code, reason) in [
+        ("CODEX_THREAD_ID", card.session.as_str(), 2, "calling session itself"),
+        ("EVERETT_HOPS", "3", 7, "Hop limit reached"),
+    ] {
+        std::env::set_var(key, value);
+        std::env::set_var("EVERETT_HOP_LIMIT", "on");
+        let page = everett::dashboard::render_with_authors(
+            &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
+        );
+        std::env::remove_var(key);
+        std::env::remove_var("EVERETT_HOP_LIMIT");
+        let output = fixture.run_stdin(
+            &["send", "presence", "--to", &target], "",
+            &[("PATH", &path), (key, value), ("EVERETT_HOP_LIMIT", "on")],
+        );
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason), "{output:?}");
+        assert!(!page.contains("Copy ping command"), "{reason} must suppress the copy action");
+    }
+
     std::fs::remove_file(fixture.home().join("bin/codex")).unwrap();
     assert!(!check(false).contains("Copy ping command"));
     let result = execute();

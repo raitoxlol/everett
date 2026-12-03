@@ -551,11 +551,13 @@ pub fn cmd_send(args: &Args) -> i32 {
         eprintln!("everett: --timeout must be a finite number greater than zero.");
         return 2;
     }
-    if let Err(e) = crate::send::guard_delivery(&args.mode, args.spawn, None) {
+    let identity = crate::host::caller_identity();
+    let caller = crate::inbox::Recipient::caller(&identity);
+    if let Err(e) = crate::send::guard_delivery_for(&args.mode, args.spawn, caller) {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    if let Err(e) = crate::send::hop_env() {
+    if let Err(e) = crate::send::hop_env_for_recipient(caller) {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
@@ -644,12 +646,11 @@ pub fn cmd_send(args: &Args) -> i32 {
             r.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0)
         ))
     };
-    let caller = crate::host::caller_session_id();
-    if let Err(e) = crate::send::refuse_self(&session, if caller.is_empty() { None } else { Some(&caller) }) {
+    if let Err(e) = crate::send::refuse_self(&session, identity["session_id"].as_str()) {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, crate::inbox::Recipient::caller(&crate::host::caller_identity())) {
+    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, caller) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("everett: {}", e.message);

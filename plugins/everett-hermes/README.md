@@ -99,6 +99,12 @@ Profile selection follows Hermes's home settings: a non-empty `HERMES_HOME` over
 
 The plugin passes the active Hermes profile to every Everett child it starts (`EVERETT_HERMES_PROFILE`). Inside Hermes, `everett ls`, session search, routing and `everett_send` therefore see and resume only the calling profile's `state.db`; a resume aimed at a session in another profile is refused with an error naming both profiles. Cross-profile access is an owner decision: set `hermes.cross_profile = true` in `~/.everett/config.toml`, or start Hermes with `EVERETT_HERMES_CROSS_PROFILE=1`. There is no tool argument for it, so a model cannot widen its own scope. With no profile passed (an `everett` binary run outside Hermes), listing keeps its previous all-profiles behaviour.
 
+New inbox records name the recipient's Hermes profile even when different
+`HERMES_HOME` directories share an Everett inbox. Pickup waits until Everett
+can read the profile databases and verify one owner for the session ID. Older
+Hermes rows without a profile binding stay unread until they expire. Resend any
+still-needed message to the intended profile to give it a verified binding.
+
 ## Portable and manual MCP alternatives
 
 Use the portable `plugin.json`/`mcp.json` pair only with a non-Hermes host that accepts Agent

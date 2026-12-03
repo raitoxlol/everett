@@ -56,7 +56,16 @@ fn backend(args: &[String]) {
                     let exact = option(args, "--capability").map(|c| serde_json::from_str(c).unwrap()).unwrap_or(json!({"enforced": true}));
                     capabilities["experimental"] = json!({"everettExactDestinationIds": exact});
                 }
+                if args.iter().any(|a| a == "--previous-pickup") {
+                    capabilities["experimental"]["everettExactInboxPickup"] = json!({"enforced":true});
+                }
+                if args.iter().any(|a| a == "--previous-worker") {
+                    capabilities["experimental"]["everettGatewayWorker"] = json!({"version":1});
+                }
                 json!({"protocolVersion": "2025-06-18", "capabilities": capabilities, "serverInfo": {"name": "synthetic-everett", "version": "0"}})
+            }
+            "everett/gateway/call" if args.iter().any(|a| a == "--previous-worker") => {
+                json!({"everettGatewayResult":{"messages":rows()}})
             }
             "tools/list" => json!({"tools": TOOLS.iter().map(|n| json!({"name": n, "inputSchema": {"type": "object"}})).collect::<Vec<_>>()}),
             "tools/call" => {
@@ -1814,6 +1823,7 @@ const CASES: &[Case] = &[
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
     ("fixed_gateway_legacy_pickup_requires_registration", fixed_gateway_legacy_pickup_requires_registration),
+    ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
     ("events_verified_token_lease", events_acceptance::verified_token_lease),
     ("events_introspects_only_for_delivery_work", events_acceptance::introspects_only_for_delivery_work),
@@ -1886,6 +1896,22 @@ fn fixed_gateway_legacy_pickup_requires_registration() {
     assert_eq!(pick(&mut grok), json!([]));
     assert_eq!(pick(&mut dot)[0]["id"], "legacy-message");
     assert_eq!(pick(&mut dot), json!([]));
+}
+
+fn gateway_rejects_backends_without_recipient_bound_pickup() {
+    let c = ctx();
+    let path = c.inbox("agent-two", "dot-one", "fixture-message");
+    let mut bound: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    bound["to_harness"] = json!("grok-bot");
+    std::fs::write(&path, format!("{bound}\n")).unwrap();
+    for options in [vec!["--previous-pickup"], vec!["--previous-pickup", "--previous-worker"]] {
+        let mut peer = c.peer(&fixture(&options));
+        for arguments in [json!({}), json!({"message_id":"fixture-message","peek":true})] {
+            denied(&peer.call("everett_inbox", arguments));
+        }
+    }
+    assert!(c.records().is_empty(), "an ID-only backend must not receive a pickup call");
+    assert!(!c.home.join(".everett/inbox/dot-one.done").exists());
 }
 
 fn dot_picks_up_only_the_event_message_and_replies() {

@@ -146,6 +146,13 @@ basic OS environment variables such as `PATH` and `USER`. API keys and gateway
 tokens stay in the calling environment. Use only trusted backends because
 they have access to the owner's local stores.
 
+During a gateway-first upgrade, use the built-in worker for inbox pickup or
+upgrade the separate backend that handles it. A separate backend must advertise
+`everettRecipientBoundInbox` with `{"enforced":true}` in its experimental MCP
+capabilities. This applies to both inbox batches and exact-message pickup. The
+capability means the backend enforces the recipient's harness and checks the
+external registration for older rows that lack a harness binding.
+
 The hidden worker and the gateway-scoped stdio method trust their local launcher.
 A local process with the gateway service account's filesystem permissions can
 call them under a chosen external session ID and access that account's Everett

@@ -89,9 +89,7 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
 pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<String>> {
     use crate::inbox::{self, same_name};
 
-    let conflict = || EverettError::new(2, format!(
-        "Session ID {id:?} matches multiple sessions that share a local inbox."
-    ));
+    let conflict = || inbox::owner_conflict(id);
     let mut owner = claimed.map(str::to_owned);
     let mut add = |harness: &str, session: &str| {
         if session != id || owner.as_deref().is_some_and(|current| current != harness) {
@@ -124,7 +122,7 @@ pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<Stri
         }
     }
     for name in crate::harness::NATIVE {
-        match crate::adapters::inbox_owner_count(name, id) {
+        match crate::adapters::inbox_owner_count(name, id)? {
             0 => {}
             1 => add(name, id)?,
             _ => return Err(conflict()),

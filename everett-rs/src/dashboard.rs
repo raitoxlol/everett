@@ -273,7 +273,14 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         };
         let inbox = crate::adapters::external::is_external(&session.harness);
         let mode = if inbox { "inbox" } else { "ping" };
-        let eligible = crate::send::delivery_for(&session, mode, None, crate::inbox::Recipient::caller(&crate::host::caller_identity()))
+        let identity = crate::host::caller_identity();
+        let caller = crate::inbox::Recipient::caller(&identity);
+        if crate::send::hop_env_for_recipient(caller).is_err()
+            || crate::send::refuse_self(&session, identity["session_id"].as_str()).is_err()
+        {
+            return unavailable.into();
+        }
+        let eligible = crate::send::delivery_for(&session, mode, None, caller)
             .is_ok_and(|delivery| {
                 use crate::send::{Delivery, PingTransport};
                 delivery.validate_inbox_target(&session).is_ok()
