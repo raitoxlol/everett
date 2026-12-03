@@ -105,6 +105,13 @@ fn baseline() -> BTreeMap<String, usize> {
         .collect()
 }
 
+
+#[test]
+fn brace_literal_inside_test_module_does_not_swallow_production_code() {
+    let text = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn literal() {\n        let brace = \"{\";\n    }\n}\nfn write(path: &Path) {\n    fs::copy(path, path).unwrap();\n}\n";
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
 #[test]
 fn test_item_on_the_attribute_line_does_not_swallow_the_next_item() {
     let text = "#[cfg(test)] mod tests;\nfn write(path: &Path) {\n    fs::rename(path, path).unwrap();\n}\n";
