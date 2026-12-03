@@ -17,7 +17,7 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        CheckTokenMembership, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
         GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid, TokenUser,
         WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -280,7 +280,10 @@ fn private_temp_file_with(
     }
     let security = file_security(file)?;
     let user = user_sid()?;
-    if sid_string(security.owner)? != user || !security.has_private_dacl(&user)? {
+    if sid_string(security.owner)? != user
+        || !security.has_private_dacl(&user)?
+        || !security.has_protected_dacl()?
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "private temporary file owner or DACL verification failed",
@@ -427,8 +430,8 @@ pub(super) fn repair_private_owner(file: &File) -> io::Result<()> {
         return Ok(());
     }
     // Earlier saves left the token's default owner in place. Migrate only the
-    // protected user/SYSTEM DACL used by those saves and a recognized group owner.
-    if !security.has_protected_dacl()? || !legacy_owner_group(security.owner)? {
+    // protected user/SYSTEM DACL used by those saves and the Administrators owner.
+    if !security.has_protected_dacl()? || !is_legacy_owner(security.owner) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "unexpected legacy owner or DACL",
@@ -478,17 +481,10 @@ pub(super) fn repair_private_owner(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn legacy_owner_group(owner: PSID) -> io::Result<bool> {
+fn is_legacy_owner(owner: PSID) -> bool {
     // Administrators can be the default owner under an elevated token, even
     // when Everett is now running with a filtered token.
-    if unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0 {
-        return Ok(true);
-    }
-    let mut member = 0;
-    if unsafe { CheckTokenMembership(null_mut(), owner, &mut member) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(member != 0)
+    (unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) }) != 0
 }
 
 #[cfg(test)]
@@ -534,5 +530,51 @@ mod tests {
             .expect_err("returned a writable temporary file with an Everyone ACE");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn private_temp_file_rejects_unprotected_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("private");
+        private_dir(&parent).unwrap();
+        let sid = user_sid().unwrap();
+        let descriptor =
+            descriptor_from_sddl(&format!("O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;SY)")).unwrap();
+        let error = private_temp_file_with(&parent, &descriptor, |file| {
+            let security = file_security(file)?;
+            assert_eq!(sid_string(security.owner)?, sid);
+            assert!(security.has_private_dacl(&sid)?);
+            assert!(!security.has_protected_dacl()?);
+            Ok(FILE_PERSISTENT_ACLS)
+        })
+        .expect_err("returned a writable temporary file with an unprotected DACL");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn legacy_owner_repair_rejects_enabled_non_admin_group() {
+        use windows_sys::Win32::Security::CheckTokenMembership;
+
+        let descriptor = descriptor_from_sddl("O:AU").unwrap();
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) },
+            0
+        );
+        let mut member = 0;
+        assert_ne!(
+            unsafe { CheckTokenMembership(null_mut(), owner, &mut member) },
+            0
+        );
+        assert_ne!(
+            member, 0,
+            "Authenticated Users must be enabled in the token"
+        );
+        assert!(
+            !is_legacy_owner(owner),
+            "accepted Authenticated Users as a legacy owner"
+        );
     }
 }
