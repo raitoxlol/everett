@@ -180,11 +180,16 @@ fn append(target: &Path, line: &str) -> Result<()> {
 pub(crate) struct Recipient<'a> {
     pub id: &'a str,
     pub harness: &'a str,
+    gateway_home: Option<&'a Path>,
 }
 
 impl<'a> Recipient<'a> {
     pub(crate) fn new(id: &'a str, harness: &'a str) -> Self {
-        Self { id, harness }
+        Self { id, harness, gateway_home: None }
+    }
+
+    pub(crate) fn gateway(id: &'a str, harness: &'a str, home: &'a Path) -> Self {
+        Self { id, harness, gateway_home: Some(home) }
     }
 
     pub(crate) fn caller(identity: &'a Map<String, Value>) -> Self {
@@ -231,14 +236,28 @@ impl<'a> Recipient<'a> {
 
     pub(crate) fn matching(self) -> impl Fn(&Map<String, Value>) -> bool + 'a {
         let owner = OnceCell::new();
+        let legacy_allowed = OnceCell::new();
+        let bound_unambiguous = OnceCell::new();
         move |item| {
             if item.get("to").and_then(Value::as_str) != Some(self.id) {
                 return false;
             }
             let owner = || owner.get_or_init(|| self.owner());
             match item.get("to_harness") {
-                None => owner().is_ok(),
-                Some(harness) if !self.harness.is_empty() => harness.as_str() == Some(self.harness),
+                None => *legacy_allowed.get_or_init(|| {
+                    // The gateway binding alone cannot identify who owns an ID-only row.
+                    let verified = self.gateway_home.is_none_or(|home| {
+                        crate::adapters::external::Store::new(home).get(self.id).ok().flatten()
+                            .is_some_and(|record| record.harness == self.harness)
+                    });
+                    verified && owner().is_ok()
+                }),
+                Some(harness) if !self.harness.is_empty() => {
+                    harness.as_str() == Some(self.harness)
+                        && *bound_unambiguous.get_or_init(|| {
+                            crate::adapters::inbox_owner_count(self.harness, self.id) <= 1
+                        })
+                }
                 Some(harness) => owner().as_ref().ok().and_then(|h| h.as_deref())
                     .is_some_and(|owner| harness.as_str() == Some(owner)),
             }
@@ -1063,11 +1082,39 @@ pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Result<Option<Map<S
     context_locked(bound, &target, &legacy)
 }
 
+fn has_scoped_lineage(legacy: &Path) -> Result<bool> {
+    fn unreadable(error: std::io::Error) -> EverettError {
+        EverettError::new(2, format!("cannot inspect scoped relay lineage: {error}"))
+    }
+
+    let entries = match fs::read_dir(legacy.parent().unwrap()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unreadable(error)),
+    };
+    let filename = legacy.file_name().unwrap();
+    for entry in entries {
+        let entry = entry.map_err(unreadable)?;
+        let kind = entry.file_type().map_err(unreadable)?;
+        if kind.is_dir() || kind.is_symlink() {
+            match fs::symlink_metadata(entry.path().join(filename)) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(unreadable(error)),
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Result<Option<Map<String, Value>>> {
     let current = read_lineage(target)?;
     if target == legacy {
         if current.as_ref().is_some_and(|context| context.contains_key("migration_harness")) {
             return Err(EverettError::new(2, "cannot resolve the owner of partially migrated relay lineage"));
+        }
+        if has_scoped_lineage(legacy)? {
+            return Err(EverettError::new(2, format!("cannot resolve relay lineage for inbox {:?}", recipient.id)));
         }
         return Ok(current);
     }
@@ -1856,6 +1903,83 @@ mod claim_tests {
 #[cfg(test)]
 mod reply_filter_tests {
     use super::*;
+
+    #[test]
+    fn id_only_lineage_requires_an_owner_after_discovery_disappears() {
+        if !crate::test_support::isolated("inbox::reply_filter_tests::id_only_lineage_requires_an_owner_after_discovery_disappears") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let registry = crate::adapters::external::Store::new(home.path());
+        registry.register("lineage-owner", "openai-dot", "", "", None, false).unwrap();
+        let owner = Recipient::new("lineage-owner", "openai-dot");
+        let row = post_to(owner, "fixture", "sender", "message", "", 2, "claude", "",
+            Some(json!({"relay_message_id":"parent"}).as_object().unwrap().clone())).unwrap();
+        persist_relay_context_for(owner, &[row["id"].as_str().unwrap()]).unwrap();
+
+        assert_eq!(relay_context(owner.id).unwrap().unwrap()["relay_message_id"], "parent");
+        registry.remove(owner.id).unwrap();
+        assert_eq!(relay_context_for(owner).unwrap().unwrap()["relay_message_id"], "parent");
+        assert!(relay_context(owner.id).is_err(), "a scoped context must not disappear");
+        assert!(relay_context("other-fixture").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_external_pickup_requires_a_registered_owner() {
+        if !crate::test_support::isolated("inbox::reply_filter_tests::legacy_external_pickup_requires_a_registered_owner") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let dot = Recipient::gateway("legacy-fixture", "openai-dot", home.path());
+        let grok = Recipient::gateway(dot.id, "grok-bot", home.path());
+        post(dot.id, "fixture", "sender", "message", "", 1, "claude", "", None).unwrap();
+        assert_eq!([dot, grok].map(|recipient| pending_for(recipient, None).len()), [0, 0]);
+
+        crate::adapters::external::Store::new(home.path())
+            .register(dot.id, dot.harness, "", "", None, false).unwrap();
+        assert_eq!([dot, grok].map(|recipient| pending_for(recipient, None).len()), [1, 0]);
+    }
+
+    #[test]
+    fn bound_hermes_pickup_requires_an_unambiguous_profile() {
+        if !crate::test_support::isolated("inbox::reply_filter_tests::bound_hermes_pickup_requires_an_unambiguous_profile") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let recipient = Recipient::new("hermes-fixture", "hermes");
+        let profile = |name: &str| {
+            let path = home.path().join(".hermes/profiles").join(name).join("state.db");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+            db.execute("INSERT INTO sessions (id) VALUES (?)", [recipient.id]).unwrap();
+            path
+        };
+
+        profile("first");
+        let row = post_to(recipient, "fixture", "sender", "message", "", 1, "claude", "", None).unwrap();
+        let id = row["id"].as_str().unwrap();
+        assert_eq!(pending_for(recipient, None).len(), 1);
+        assert!(find_for(recipient, id).is_some());
+
+        let second = profile("second");
+        for name in ["first", "second"] {
+            std::env::set_var("HERMES_HOME", home.path().join(".hermes/profiles").join(name));
+            std::env::set_var("EVERETT_HERMES_PROFILE", name);
+            assert!(pending_for(recipient, None).is_empty());
+            assert!(claim_pending(recipient, &[id]).unwrap().is_empty());
+            assert!(find_for(recipient, id).is_none());
+        }
+        assert!(!done_path(recipient.id).exists());
+
+        fs::remove_file(second).unwrap();
+        std::env::set_var("HERMES_HOME", home.path().join(".hermes/profiles/first"));
+        std::env::set_var("EVERETT_HERMES_PROFILE", "first");
+        assert_eq!(claim_pending(recipient, &[id]).unwrap(), HashSet::from([id.to_owned()]));
+    }
 
     #[test]
     fn wake_reply_must_match_both_message_and_target_session() {

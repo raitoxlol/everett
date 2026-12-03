@@ -1078,6 +1078,7 @@ fn signed_out_gateway_can_use_an_explicit_everett_backend() {
     use std::os::unix::fs::PermissionsExt;
 
     let c = ctx();
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
     let binary = std::env::var_os("EVERETT_VERIFY_BINARY").unwrap_or_else(|| BIN.into());
     let separate = c.home.join("separate-everett");
     std::fs::copy(&binary, &separate).unwrap();
@@ -1343,6 +1344,7 @@ fn core_is_an_explicit_grant() {
 
 fn reply_authorization_fails_closed() {
     let c = ctx();
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
     let mut peer = c.peer(&fixture(&[]));
     for (sender, to) in [("foreign", "dot-one"), ("agent-two", "other")] {
         c.inbox(sender, to, "message-one");
@@ -1380,6 +1382,7 @@ fn reply_rejects_fifo_inbox() {
 
 fn legacy_or_malformed_exact_id_capability_blocks_direct_send_only() {
     let c = ctx();
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
     for options in [vec!["--legacy"], vec!["--capability", "true"], vec!["--capability", r#"{"enforced":"true"}"#],
         vec!["--capability", r#"{"enforced":false}"#]] {
         let mut peer = c.peer(&fixture(&options));
@@ -1706,6 +1709,7 @@ fn native_inbox_batches_encoded_results_before_consuming() {
     let c = ctx();
     let path = c.inbox("agent-two", "dot-one", "oversized-metadata");
     let mut row: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    row["to_harness"] = json!("openai-dot");
     row["from_card"] = json!("x".repeat(300 * 1024));
     std::fs::write(path, format!("{row}\n")).unwrap();
     let mut peer = c.peer(&json!({}));
@@ -1809,6 +1813,7 @@ const CASES: &[Case] = &[
     ("legacy_backend_directory_keeps_the_old_request_shape", legacy_backend_directory_keeps_the_old_request_shape),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
+    ("fixed_gateway_legacy_pickup_requires_registration", fixed_gateway_legacy_pickup_requires_registration),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
     ("events_verified_token_lease", events_acceptance::verified_token_lease),
     ("events_introspects_only_for_delivery_work", events_acceptance::introspects_only_for_delivery_work),
@@ -1863,6 +1868,25 @@ const CASES: &[Case] = &[
     ("oauth_configuration_fails_closed_and_stdio_keeps_fixed_identity", oauth_configuration_fails_closed_and_stdio_keeps_fixed_identity),
     ("events_modern_discovery_and_lifecycle", events_acceptance::modern_discovery_and_lifecycle),
 ];
+
+fn fixed_gateway_legacy_pickup_requires_registration() {
+    let c = ctx();
+    c.inbox("agent-two", "dot-one", "legacy-message");
+    let mut dot = c.peer(&json!({}));
+    let mut grok = c.peer(&json!({"harness":"grok-bot"}));
+    let pick = |peer: &mut Wire| {
+        success(&peer.call("everett_inbox", json!({"message_id":"legacy-message"})))["messages"].clone()
+    };
+    for peer in [&mut dot, &mut grok] {
+        assert_eq!(pick(peer), json!([]));
+    }
+    assert!(!c.home.join(".everett/inbox/dot-one.done").exists());
+
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
+    assert_eq!(pick(&mut grok), json!([]));
+    assert_eq!(pick(&mut dot)[0]["id"], "legacy-message");
+    assert_eq!(pick(&mut dot), json!([]));
+}
 
 fn dot_picks_up_only_the_event_message_and_replies() {
     let c = ctx();

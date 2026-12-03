@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -82,7 +82,10 @@ pub fn databases() -> Vec<(String, PathBuf)> {
 }
 
 fn all_databases() -> Vec<(String, PathBuf)> {
-    let root = profile_home(&home());
+    databases_at(&profile_home(&home()))
+}
+
+fn databases_at(root: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     if root.join("state.db").is_file() {
         let profile = if root.parent().and_then(|p| p.file_name()).is_some_and(|p| p == "profiles") {
@@ -92,7 +95,7 @@ fn all_databases() -> Vec<(String, PathBuf)> {
         };
         found.push((profile.to_owned(), root.join("state.db")));
     }
-    let mut profiles = paths::glob(&root, "profiles/*/state.db");
+    let mut profiles = paths::glob(root, "profiles/*/state.db");
     profiles.sort();
     for p in profiles {
         if p.is_file() {
@@ -284,8 +287,12 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
 }
 
 pub(crate) fn inbox_owner_count(id: &str) -> usize {
-    // Profile visibility and archived status do not restrict access to an inbox file.
-    all_databases().iter().filter_map(|(_, path)| {
+    // A plugin launched with a named profile home still shares Everett's inbox
+    // with sibling profiles. Include hidden and archived sessions in the count.
+    let home = profile_home(&home());
+    let root = home.parent().filter(|parent| parent.ends_with("profiles"))
+        .and_then(Path::parent).unwrap_or(&home);
+    databases_at(root).iter().filter_map(|(_, path)| {
         connect(path).and_then(|con| {
             con.query_row(
                 "SELECT SUM(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)

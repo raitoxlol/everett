@@ -716,7 +716,7 @@ impl Events {
         if pending.is_empty() {
             return Ok(());
         }
-        let recipient = crate::inbox::Recipient::new(&principal.agent, &principal.harness);
+        let recipient = crate::inbox::Recipient::gateway(&principal.agent, &principal.harness, &self.home);
         let capacity = self.scan_inbox(recipient, created, |message, at| {
             if pending.remove(message) {
                 let (event, body) = Self::event(id, recipient.id, message, at);
@@ -753,7 +753,7 @@ impl Events {
         if harness != lease.principal.harness {
             return Ok(None);
         }
-        let recipient = crate::inbox::Recipient::new(&lease.principal.agent, harness);
+        let recipient = crate::inbox::Recipient::gateway(&lease.principal.agent, harness, &self.home);
         let mut db = self.db.lock().map_err(|_| storage())?;
         let tx = db.transaction().map_err(|_| storage())?;
         let created: Option<i64> = tx.query_row(
@@ -1129,18 +1129,25 @@ mod tests {
             db.execute(
                 "INSERT INTO deliveries(subscription,message,event,body,attempts,next,done) VALUES
                  (?1,'matching','evt_matching','{}',7,0,0), (?1,'other','evt_other','{}',2,0,0),
-                 (?1,'missing','evt_missing','{}',1,0,0), (?1,'historic','evt_historic','{}',1,0,1)",
+                 (?1,'missing','evt_missing','{}',1,0,0), (?1,'historic','evt_historic','{}',1,0,1),
+                 (?1,'unbound','evt_unbound','{}',3,0,0)",
                 [&id],
             ).unwrap();
         }
-        message(home.path(), "matching", "dot-a", at);
+        message(home.path(), "other", "dot-a", at);
         let mut file = OpenOptions::new().append(true).open(crate::inbox::path_in(home.path(), "dot-a")).unwrap();
         writeln!(file, "{}", json!({
-            "id":"other", "to":"dot-a", "to_harness":"grok-bot", "ts":at as f64 / 1000.
+            "id":"matching", "to":"dot-a", "to_harness":"grok-bot", "ts":at as f64 / 1000.
+        })).unwrap();
+
+        writeln!(file, "{}", json!({
+            "id":"unbound", "to":"dot-a", "ts":at as f64 / 1000.
         })).unwrap();
 
         assert!(events.leases().unwrap().is_empty(), "unbound leases must not deliver before rebind");
-        events.subscribe(&principal(), &args()).unwrap();
+        let mut refreshed = principal();
+        refreshed.harness = "grok-bot".into();
+        events.subscribe(&refreshed, &args()).unwrap();
         let db = events.db.lock().unwrap();
         assert_eq!(db.query_row(
             "SELECT group_concat(message || ':' || attempts, ',') FROM

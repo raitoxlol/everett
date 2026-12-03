@@ -267,11 +267,11 @@ fn authored_headless_card_requires_a_working_directory_and_executable() {
     let fixture = common::Fixture { dir: home.dir };
     let card = current_author_card("codex", "headless-fixture");
     let cwd = fixture.home().join("removed");
-    fixture.write(".codex/sessions/2026/12/04/session.jsonl", &common::jsonl(&[serde_json::json!({
+    let transcript = fixture.write(".codex/sessions/2026/12/04/session.jsonl", &common::jsonl(&[serde_json::json!({
         "type": "session_meta", "payload": {"id": card.session, "cwd": cwd},
     })]));
     let path = fake_ping_cli(&fixture, "codex", "#!/bin/sh
-exit 0
+echo delivered
 ");
     let _path = lib_path(&path);
     let sessions = everett::registry::scan(72.0, true, None, "");
@@ -281,18 +281,36 @@ exit 0
             &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
         );
         let output = fixture.run_stdin(&["send", "presence", "--to", &target, "--dry-run"], "", &[("PATH", &path)]);
-        assert_eq!((page.contains("Copy ping command"), output.status.success()), (eligible, eligible), "{output:?}");
+        assert_eq!(output.status.success(), eligible, "{output:?}");
+        page
     };
     let execute = || fixture.run_stdin(
         &["send", "presence", "--to", &target], "", &[("PATH", &path)],
     );
-    check(false);
+    assert!(!check(false).contains("Copy ping command"));
     let result = execute();
     assert!(String::from_utf8_lossy(&result.stderr).contains("existing working directory"), "{result:?}");
     std::fs::create_dir(cwd).unwrap();
-    check(true);
+    let fresh = execute();
+    assert_eq!(fresh.status.code(), Some(4), "{fresh:?}");
+    assert!(!check(true).contains("Copy ping command"), "fresh transcript has no immediate ping");
+
+    std::fs::File::options().write(true).open(transcript).unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(90)).unwrap();
+    let page = check(true);
+    let command = page.split_once("data-copy=\"").unwrap().1.split_once('"').unwrap().0
+        .replace("&quot;", "\"");
+    assert_eq!(command, format!(r#"everett send "Your message" --to {target}"#));
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_everett")).parent().unwrap();
+    let copied = std::process::Command::new("/bin/sh").args(["-c", &command])
+        .env_clear().current_dir(fixture.home())
+        .env("HOME", fixture.home()).env("EVERETT_HOME", fixture.home())
+        .env("PATH", format!("{}:{path}", bin.display())).output().unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    assert!(fixture.stdout(&copied).contains("delivered"), "{copied:?}");
+
     std::fs::remove_file(fixture.home().join("bin/codex")).unwrap();
-    check(false);
+    assert!(!check(false).contains("Copy ping command"));
     let result = execute();
     assert!(String::from_utf8_lossy(&result.stderr).contains("codex` is not on PATH"), "{result:?}");
 }

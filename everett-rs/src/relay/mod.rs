@@ -1875,8 +1875,18 @@ fn import_inner(
                     "recipient session not found; row remains queued until TTL",
                 ));
             }
-            crate::registry::validate_inbox_owner(&harness, &session)
-                .map_err(|error| EverettError::new(INBOX_UNAVAILABLE, error.message))?;
+            let unavailable = |message| EverettError::new(INBOX_UNAVAILABLE, message);
+            let harness = if !reply_to.is_empty() && harness.is_empty() && session != inbox::HUMAN {
+                // The empty legacy harness must match on the wire. Resolve the
+                // actual inbox owner only after checking the signed correlation.
+                crate::registry::inbox_owner(&session, None)
+                    .map_err(|error| unavailable(error.message))?
+                    .ok_or_else(|| unavailable("reply recipient session not found; row remains queued until TTL".into()))?
+            } else {
+                crate::registry::validate_inbox_owner(&harness, &session)
+                    .map_err(|error| unavailable(error.message))?;
+                harness
+            };
             if !publish {
                 return Ok(());
             }

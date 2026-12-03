@@ -1254,6 +1254,61 @@ fn relay_import_refuses_a_shared_local_inbox_before_publication() {
 }
 
 #[test]
+fn legacy_correlated_reply_binds_the_discovered_sender() {
+    if !crate::test_support::isolated("relay::tests::legacy_correlated_reply_binds_the_discovered_sender") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (local, remote) = devices();
+    activate(home.path(), &local, ([1; 32], [2; 32]), vec![remote.device.clone()]);
+    crate::storage::private_dir(&root().join("peers")).unwrap();
+    write(&peer_path("remote").unwrap(), &Paired {
+        device: remote.device.clone(),
+        deployment: "https://relay.example".into(),
+        grant_id: None,
+    }).unwrap();
+    let mut request = payload(1);
+    let Payload::Inbox { from_harness, .. } = &mut request else { unreachable!() };
+    from_harness.clear();
+    let (request_path, outgoing) = prepare("remote", "legacy-request", &request, &local, None).unwrap();
+    assert!(outgoing.harness.is_empty());
+
+    let transcript = home.path().join(".claude/projects/fixture/sender.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, r#"{"sessionId":"sender","type":"ai-title","aiTitle":"Sender"}"#).unwrap();
+    let parent = Parent { owner: local.device.owner.clone(), message_id: outgoing.envelope.message_id };
+    let reply = remote.seal(&local.device, "legacy-reply", &Payload::Inbox {
+        session: "sender".into(),
+        harness: String::new(),
+        text: "fixture reply".into(),
+        from: "recipient".into(),
+        from_harness: "codex".into(),
+        from_card: String::new(),
+        reply_to: parent.message_id.clone(),
+        hops: 2,
+        external_untrusted: false,
+    }, milliseconds(), TTL, None, Some(parent)).unwrap();
+
+    let duplicate = home.path().join(".codex/archived_sessions/rollout-sender.jsonl");
+    fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
+    fs::write(&duplicate, include_str!("../../tests/fixtures/codex.jsonl").replace("x-1", "sender")).unwrap();
+    let unavailable = import(&local, &reply, milliseconds()).unwrap_err();
+    assert_eq!(unavailable.code, INBOX_UNAVAILABLE);
+    assert!(inbox::read("sender").is_empty());
+    fs::remove_file(duplicate).unwrap();
+
+    for _ in 0..2 {
+        import(&local, &reply, milliseconds()).unwrap();
+    }
+    let rows = inbox::read("sender");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["to_harness"], "claude");
+    assert_eq!(rows[0]["kind"], "reply");
+    assert_eq!(read::<Outgoing>(&request_path).unwrap().state, State::Replied);
+}
+
+#[test]
 fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     use std::os::unix::fs::PermissionsExt;
 

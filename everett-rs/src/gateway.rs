@@ -375,7 +375,7 @@ impl Binding {
                 matches.push(message);
             }
         }
-        let recipient = crate::inbox::Recipient::new(&self.agent_id, &self.harness);
+        let recipient = crate::inbox::Recipient::gateway(&self.agent_id, &self.harness, &self.home);
         if matches.len() != 1 || !matches[0].as_object().is_some_and(|message| recipient.matches(message)) {
             return Err("reply message is not uniquely addressed to this agent".into());
         }
@@ -1759,6 +1759,9 @@ mod tests {
         let path = folder.join("dot-one.jsonl");
         let own = json!({"id":"one","to":"dot-one","from":"agent-two"}).to_string() + "\n";
         std::fs::write(&path, &own).unwrap();
+        assert!(b.reply_message("one").is_err());
+        crate::adapters::external::Store::new(home.path())
+            .register(&b.agent_id, &b.harness, "", "", None, false).unwrap();
         assert_eq!(b.reply_message("one").unwrap()["from"], "agent-two");
         for invalid in [
             own.clone() + &own,

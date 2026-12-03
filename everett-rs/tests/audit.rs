@@ -358,13 +358,33 @@ fn inbox_take_is_atomic_and_compacts() {
 #[test]
 fn subscribe_writes_under_lock() {
     let fx = fixture();
-    let out = fx.run(&["subscribe", "atlas", "--as", "s-1"]);
-    assert_eq!(out.status.code(), Some(0), "{}", fx.stdout(&out));
+    let subscribe = || {
+        let out = fx.run(&["subscribe", "atlas", "--as", "s-1"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    let subs = || {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(fx.home().join(".everett/subscriptions.json")).unwrap(),
+        ).unwrap()
+    };
+    let publish = || {
+        let out = fx.run(&["event", "done", "project update", "--project", "atlas", "--session", "sender"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    subscribe();
     assert!(fx.home().join(".everett/subscriptions.json.lock").exists());
-    let subs: Value =
-        serde_json::from_str(&std::fs::read_to_string(fx.home().join(".everett/subscriptions.json")).unwrap())
-            .unwrap();
-    assert_eq!(subs["s-1"], json!(["project:atlas"]));
+    assert_eq!(subs()["s-1"], json!({"":["project:atlas"]}));
+
+    fx.write(".claude/projects/atlas/s-1.jsonl", r#"{"sessionId":"s-1","type":"ai-title","aiTitle":"Subscriber"}"#);
+    publish();
+    let inbox = fx.home().join(".everett/inbox/s-1.jsonl");
+    assert!(!inbox.exists(), "discovery alone must leave the subscription dormant");
+
+    subscribe();
+    assert_eq!(subs()["s-1"], json!({"claude":["project:atlas"]}));
+    publish();
+    let row: Value = serde_json::from_slice(&std::fs::read(inbox).unwrap()).unwrap();
+    assert_eq!(row["to_harness"], "claude");
 }
 
 #[test]

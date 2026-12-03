@@ -1318,7 +1318,13 @@ pub(crate) fn tool_inbox(
     }
     let message_id = str_arg(args, "message_id", false)?;
     let reply_to = str_arg(args, "reply_to", false)?;
-    let recipient = crate::inbox::Recipient::caller(identity);
+    let home = crate::session::home();
+    let caller = crate::inbox::Recipient::caller(identity);
+    let recipient = if crate::gateway::scoped_worker_enabled() {
+        crate::inbox::Recipient::gateway(caller.id, caller.harness, &home)
+    } else {
+        caller
+    };
     let items = crate::inbox::pending_matching(
         recipient,
         args.contains_key("message_id").then_some(message_id.as_str()),
