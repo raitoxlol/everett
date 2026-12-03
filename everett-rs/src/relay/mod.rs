@@ -1013,7 +1013,7 @@ pub fn send_address_as(
         .collect();
     let caller = inbox::Recipient::sender(&who);
     caller.require_sender()?;
-    let context = inbox::relay_context_for(caller);
+    let context = inbox::relay_context_for(caller)?;
     if context.as_ref().is_some_and(|m| {
         m["relay_owner"] != owner || m["relay_recipient_device"] != keys.device.device_id
     }) {
@@ -1455,7 +1455,7 @@ pub fn send_as(
     let from = who["sender"].as_str().unwrap_or(inbox::HUMAN);
     let caller = inbox::Recipient::sender(&who);
     caller.require_sender()?;
-    let context = inbox::relay_context_for(caller);
+    let context = inbox::relay_context_for(caller)?;
     if context.as_ref().is_some_and(|m| {
         m["relay_owner"] != owner || m["relay_recipient_device"] != keys.device.device_id
     }) {
@@ -1595,7 +1595,7 @@ pub fn retain_reply(
         reply_to: mid.into(),
         hops,
         external_untrusted: inbox::external(original)
-            || inbox::relay_context_for(inbox::Recipient::sender(who))
+            || inbox::relay_context_for(inbox::Recipient::sender(who))?
                 .as_ref()
                 .is_some_and(inbox::external),
     };
@@ -2952,10 +2952,9 @@ async fn receive(
                 sender_device: row.sender_device,
             };
             if let Err(error) = import_inner(keys, &envelope, &attestation, page.server_now, false) {
-                // Codes 5/6 are transient (timeout, sender-device lookup failure):
-                // leave the row queued and ask the caller to rescan instead of
-                // treating the hint as consumed.
-                if matches!(error.code, 5 | 6) && !denied(&error) {
+                // Leave unavailable inboxes and transient network failures on
+                // the backend and schedule another scan even without a new hint.
+                if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) && !denied(&error) {
                     *retry = true;
                     eprintln!("everett relay: inbox row deferred: {}", error.message);
                     continue;
@@ -3092,9 +3091,8 @@ async fn run_native(
                 let busy = receive(&mut client, keys, ingress, &mut rejected, &mut deferred).await?;
                 polling.complete(tokio::time::Instant::now(), busy);
                 if let Some(epoch) = generation { consumed = epoch; }
-                // A transient failure inside publish_staged keeps the encrypted stage and
-                // still returns Ok; without another hint nothing would retry it. Keep
-                // retrying with backoff until no stage for this device remains.
+                // Retry deferred backend rows and retained local stages with backoff,
+                // even when the receiver gets no further hints.
                 if deferred || has_stage(keys, ingress) {
                     if retry_due { retry_delay = (retry_delay * 2).min(Duration::from_secs(300)); }
                     retry_at = Some(tokio::time::Instant::now() + retry_delay);

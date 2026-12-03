@@ -16,6 +16,12 @@ OAuth credentials and private handles are revalidated before delivery. Temporary
 introspection failures defer delivery; revoked credentials or handles remove the
 subscription.
 
+A subscription keeps the harness selected when it was created. A gateway running
+under another harness skips its deliveries. When upgrading a store that predates
+harness bindings, call `events/subscribe` again to verify the callback and bind
+the lease. Everett keeps completed receipts and retries only pending events whose
+messages still match the selected inbox.
+
 With the top-level binding field `"require_identity_handle": true`,
 `events/list` advertises `identity_handle` as required and both subscription
 methods require it in `params.arguments`. The pump skips handle-free leases

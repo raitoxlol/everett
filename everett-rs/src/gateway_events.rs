@@ -12,6 +12,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -116,7 +117,17 @@ impl Drop for Verification {
 pub(super) struct Principal {
     pub owner: String,
     pub agent: String,
+    pub harness: String,
     pub token: Option<String>,
+}
+
+struct SubscriptionStatus {
+    key: String,
+    created: i64,
+    verified: i64,
+    revision: String,
+    harness: Option<String>,
+    blocked: String,
 }
 
 #[derive(Clone)]
@@ -358,6 +369,7 @@ impl Events {
         let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| storage())?;
         for (table, column, alter) in [
+            ("subscriptions", "harness", "ALTER TABLE subscriptions ADD COLUMN harness TEXT"),
             ("subscriptions", "revision", "ALTER TABLE subscriptions ADD COLUMN revision TEXT NOT NULL DEFAULT ''"),
             ("deliveries", "claim", "ALTER TABLE deliveries ADD COLUMN claim TEXT NOT NULL DEFAULT ''"),
         ] {
@@ -444,14 +456,21 @@ impl Events {
         }
         db.execute("DELETE FROM subscriptions WHERE expires<=?", [at])
             .map_err(|_| storage())?;
-        let old: Option<(String, i64, i64, String)> = db
-            .query_row(
-                "SELECT secret,created,verified,revision FROM subscriptions WHERE id=? AND owner=?",
-                params![id, p.owner],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|_| storage())?;
+        let old = db.query_row(
+            "SELECT secret,created,verified,revision,harness,blocked FROM subscriptions WHERE id=? AND owner=?",
+            params![id, p.owner],
+            |row| Ok(SubscriptionStatus {
+                key: row.get(0)?,
+                created: row.get(1)?,
+                verified: row.get(2)?,
+                revision: row.get(3)?,
+                harness: row.get(4)?,
+                blocked: row.get(5)?,
+            }),
+        ).optional().map_err(|_| storage())?;
+        if old.as_ref().and_then(|status| status.harness.as_deref()).is_some_and(|harness| harness != p.harness) {
+            return Err(invalid("subscription_harness_mismatch"));
+        }
         if old.is_none()
             && db
                 .query_row("SELECT count(*) FROM subscriptions", [], |r| {
@@ -462,20 +481,14 @@ impl Events {
         {
             return Err(invalid("subscription_limit"));
         }
-        let blocked: Option<String> = db
-            .query_row("SELECT blocked FROM subscriptions WHERE id=?", [&id], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(|_| storage())?;
-        if blocked.is_some_and(|b| !b.is_empty()) {
+        if old.as_ref().is_some_and(|status| !status.blocked.is_empty()) {
             return Err(invalid(
                 "event_capacity_exceeded_unsubscribe_and_resubscribe",
             ));
         }
-        let cached = old
-            .as_ref()
-            .is_some_and(|o| o.0 == key && at - o.2 < 300_000);
+        let cached = old.as_ref().is_some_and(|status| {
+            status.harness.is_some() && status.key == key && at - status.verified < 300_000
+        });
         let revision = uuid::Uuid::new_v4().to_string();
         let verification = {
             let mut pending = self.pending.lock().map_err(|_| storage())?;
@@ -516,6 +529,12 @@ impl Events {
         if expires <= clock() {
             return Err(invalid("token_expired"));
         }
+        // A legacy lease has no evidence of its former harness. Bind it only after
+        // a fresh callback challenge and verify its pending events in the same transaction.
+        let migrating = old.as_ref().is_some_and(|status| status.harness.is_none());
+        if migrating {
+            self.flush_acknowledgments(&db, None)?;
+        }
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| storage())?;
@@ -530,7 +549,7 @@ impl Events {
             )
             .optional()
             .map_err(|_| storage())?;
-        if current.as_ref().map(|r| &r.0) != old.as_ref().map(|r| &r.3) {
+        if current.as_ref().map(|r| &r.0) != old.as_ref().map(|status| &status.revision) {
             return Err(invalid("subscription_changed_retry"));
         }
         if current.as_ref().is_some_and(|r| !r.1.is_empty()) {
@@ -548,10 +567,21 @@ impl Events {
         {
             return Err(invalid("subscription_limit"));
         }
-        let verified = if cached { old.as_ref().unwrap().2 } else { at };
-        let created = old.as_ref().map_or(at, |o| o.1);
-        let previous = old.as_ref().filter(|o| o.0 != key).map(|o| o.0.clone());
-        tx.execute("INSERT INTO subscriptions(id,owner,agent,token,url,secret,previous,rotation_until,created,expires,verified,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token,secret=excluded.secret,previous=CASE WHEN excluded.previous IS NULL THEN subscriptions.previous ELSE excluded.previous END,rotation_until=CASE WHEN excluded.previous IS NULL THEN subscriptions.rotation_until ELSE excluded.rotation_until END,expires=excluded.expires,verified=excluded.verified,revision=excluded.revision",params![id,p.owner,p.agent,p.token,url,key,previous,at+300_000,created,expires,verified,revision]).map_err(|_|storage())?;
+        let verified = if cached { old.as_ref().unwrap().verified } else { at };
+        let created = old.as_ref().map_or(at, |status| status.created);
+        if migrating {
+            self.revalidate_legacy_deliveries(&tx, p, &id, created)?;
+        }
+        let previous = old.as_ref().filter(|status| status.key != key).map(|status| &status.key);
+        tx.execute(
+            "INSERT INTO subscriptions(id,owner,agent,harness,token,url,secret,previous,rotation_until,created,expires,verified,revision)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET harness=excluded.harness,token=excluded.token,secret=excluded.secret,
+                previous=CASE WHEN excluded.previous IS NULL THEN subscriptions.previous ELSE excluded.previous END,
+                rotation_until=CASE WHEN excluded.previous IS NULL THEN subscriptions.rotation_until ELSE excluded.rotation_until END,
+                expires=excluded.expires,verified=excluded.verified,revision=excluded.revision",
+            params![id,p.owner,p.agent,p.harness,p.token,url,key,previous,at+300_000,created,expires,verified,revision],
+        ).map_err(|_| storage())?;
         tx.commit().map_err(|_| storage())?;
         Ok(json!({"id":id,"refreshBefore":iso(expires),"cursor":null,"truncated":false}))
     }
@@ -560,8 +590,8 @@ impl Events {
         let db = self.db.lock().map_err(|_| storage())?;
         self.pending.lock().map_err(|_| storage())?.remove(&id);
         db.execute(
-            "DELETE FROM subscriptions WHERE id=? AND owner=?",
-            params![id, p.owner],
+            "DELETE FROM subscriptions WHERE id=? AND owner=? AND (harness=? OR harness IS NULL)",
+            params![id, p.owner, p.harness],
         )
         .map_err(|_| storage())?;
         Ok(json!({}))
@@ -572,7 +602,7 @@ impl Events {
         db.execute("DELETE FROM subscriptions WHERE expires<=?", [now()])
             .map_err(|_| storage())?;
         let mut s = db
-            .prepare("SELECT id,owner,agent,token FROM subscriptions WHERE blocked=''")
+            .prepare("SELECT id,owner,agent,harness,token FROM subscriptions WHERE blocked='' AND harness IS NOT NULL")
             .map_err(|_| storage())?;
         let rows = s
             .query_map([], |r| {
@@ -581,7 +611,8 @@ impl Events {
                     principal: Principal {
                         owner: r.get(1)?,
                         agent: r.get(2)?,
-                        token: r.get(3)?,
+                        harness: r.get(3)?,
+                        token: r.get(4)?,
                     },
                 })
             })
@@ -592,8 +623,8 @@ impl Events {
         if let Ok(db) = self.db.lock() {
             let removed = db
                 .execute(
-                    "DELETE FROM subscriptions WHERE id=? AND token IS ?",
-                    params![lease.id, lease.principal.token],
+                    "DELETE FROM subscriptions WHERE id=? AND token IS ? AND harness=?",
+                    params![lease.id, lease.principal.token, lease.principal.harness],
                 )
                 .unwrap_or(0);
             if removed > 0 {
@@ -625,6 +656,85 @@ impl Events {
         }
         Ok(())
     }
+    fn scan_inbox(
+        &self,
+        recipient: crate::inbox::Recipient<'_>,
+        created: i64,
+        mut visit: impl FnMut(&str, i64) -> Result<ControlFlow<Option<&'static str>>, Failure>,
+    ) -> Result<Option<&'static str>, Failure> {
+        if !crate::inbox::valid_id(recipient.id) {
+            return Err(storage());
+        }
+        let path = crate::inbox::path_in(&self.home, recipient.id);
+        let mut reader = match crate::storage::open_regular_read(&path) {
+            Ok(file) => BufReader::new(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(storage()),
+        };
+        let addressed = recipient.matching();
+        loop {
+            let mut line = Vec::new();
+            let size = (&mut reader).take(8 * 1024 * 1024 + 1).read_until(b'\n', &mut line)
+                .map_err(|_| storage())?;
+            if size == 0 {
+                return Ok(None);
+            }
+            if size > 8 * 1024 * 1024 {
+                return Ok(Some("record_capacity"));
+            }
+            let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
+            let Some(id) = message["id"].as_str().filter(|id| crate::inbox::valid_id(id)) else { continue };
+            let Some(ts) = message["ts"].as_f64().filter(|ts| ts.is_finite() && *ts >= 0.) else { continue };
+            let ms = (ts * 1000.) as i64;
+            if ms >= created && ms <= now() + 60_000 && message.as_object().is_some_and(&addressed) {
+                if let ControlFlow::Break(reason) = visit(id, ms)? {
+                    return Ok(reason);
+                }
+            }
+        }
+    }
+
+    fn event(id: &str, agent: &str, message: &str, at: i64) -> (String, String) {
+        let event = format!("evt_{}", digest(format!("{id}:{message}").as_bytes()));
+        let body = json!({"eventId":event,"name":EVENT,"timestamp":iso(at),
+            "data":{"session_id":agent,"message_id":message},"cursor":null}).to_string();
+        (event, body)
+    }
+
+    fn revalidate_legacy_deliveries(
+        &self,
+        tx: &Connection,
+        principal: &Principal,
+        id: &str,
+        created: i64,
+    ) -> Result<(), Failure> {
+        let mut query = tx.prepare("SELECT message FROM deliveries WHERE subscription=? AND done=0")
+            .map_err(|_| storage())?;
+        let mut pending = query.query_map([id], |row| row.get::<_, String>(0))
+            .map_err(|_| storage())?.collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|_| storage())?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let recipient = crate::inbox::Recipient::new(&principal.agent, &principal.harness);
+        let capacity = self.scan_inbox(recipient, created, |message, at| {
+            if pending.remove(message) {
+                let (event, body) = Self::event(id, recipient.id, message, at);
+                tx.execute("UPDATE deliveries SET event=?,body=? WHERE subscription=? AND message=? AND done=0",
+                    params![event, body, id, message]).map_err(|_| storage())?;
+            }
+            Ok(if pending.is_empty() { ControlFlow::Break(None) } else { ControlFlow::Continue(()) })
+        })?;
+        if capacity.is_some() {
+            return Err(invalid("event_capacity_exceeded_unsubscribe_and_resubscribe"));
+        }
+        for message in pending {
+            tx.execute("DELETE FROM deliveries WHERE subscription=? AND message=? AND done=0", params![id, message])
+                .map_err(|_| storage())?;
+        }
+        Ok(())
+    }
+
     /// Find work that requires OAuth verification before delivery or capacity blocking.
     pub fn prepare_delivery(
         &self,
@@ -640,13 +750,16 @@ impl Events {
         harness: &str,
         staging: Staging,
     ) -> Result<Option<DeliveryWork>, Failure> {
+        if harness != lease.principal.harness {
+            return Ok(None);
+        }
         let recipient = crate::inbox::Recipient::new(&lease.principal.agent, harness);
         let mut db = self.db.lock().map_err(|_| storage())?;
         let tx = db.transaction().map_err(|_| storage())?;
         let created: Option<i64> = tx.query_row(
             "SELECT created FROM subscriptions
-             WHERE id=? AND owner=? AND agent=? AND expires>? AND token IS ? AND blocked=''",
-            params![lease.id, lease.principal.owner, lease.principal.agent, now(), lease.principal.token],
+             WHERE id=? AND owner=? AND agent=? AND harness=? AND expires>? AND token IS ? AND blocked=''",
+            params![lease.id, lease.principal.owner, lease.principal.agent, lease.principal.harness, now(), lease.principal.token],
             |row| row.get(0),
         ).optional().map_err(|_| storage())?;
         let Some(created) = created else {
@@ -657,17 +770,6 @@ impl Events {
         {
             return Ok(Some(DeliveryWork::StageInbox));
         }
-        if !crate::inbox::valid_id(&lease.principal.agent) {
-            return Err(storage());
-        }
-        let inbox = crate::inbox::path_in(&self.home, &lease.principal.agent);
-        let mut reader = match crate::storage::open_regular_read(&inbox) {
-            Ok(file) => BufReader::new(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::has_due_delivery(&tx, &lease.id)?.then_some(DeliveryWork::DeliverDue));
-            }
-            Err(_) => return Err(storage()),
-        };
         let count: i64 = tx
             .query_row(
                 "SELECT count(*) FROM deliveries WHERE subscription=?",
@@ -676,45 +778,21 @@ impl Events {
             )
             .map_err(|_| storage())?;
         let mut remaining = 10000 - count;
-        let addressed = recipient.matching();
-        let capacity = loop {
-            let mut line = Vec::new();
-            let size = (&mut reader)
-                .take(8 * 1024 * 1024 + 1)
-                .read_until(b'\n', &mut line)
-                .map_err(|_| storage())?;
-            if size == 0 {
-                break None;
-            }
-            if size > 8 * 1024 * 1024 {
-                break Some("record_capacity");
-            }
-            let Ok(m) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            let Some(mid) = m["id"].as_str().filter(|id| crate::inbox::valid_id(id)) else {
-                continue;
-            };
-            let Some(ts) = m["ts"].as_f64().filter(|ts| ts.is_finite() && *ts >= 0.) else {
-                continue;
-            };
-            let ms = (ts * 1000.) as i64;
-            if ms < created || ms > now() + 60_000
-                || !m.as_object().is_some_and(&addressed)
-            {
-                continue;
-            }
-            let event = format!("evt_{}", digest(format!("{}:{mid}", lease.id).as_bytes()));
-            let body=serde_json::to_string(&json!({"eventId":event,"name":EVENT,"timestamp":iso(ms),"data":{"session_id":lease.principal.agent,"message_id":mid},"cursor":null})).unwrap();
+        let capacity = self.scan_inbox(recipient, created, |mid, ms| {
             if remaining <= 0 {
-                let known:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM deliveries WHERE subscription=? AND message=?)",params![lease.id,mid],|r|r.get(0)).map_err(|_|storage())?;
-                if known {
-                    continue;
-                }
-                break Some("capacity");
+                let known: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deliveries WHERE subscription=? AND message=?)",
+                    params![lease.id, mid], |row| row.get(0),
+                ).map_err(|_| storage())?;
+                return Ok(if known { ControlFlow::Continue(()) } else { ControlFlow::Break(Some("capacity")) });
             }
-            remaining-=tx.execute("INSERT OR IGNORE INTO deliveries(subscription,message,event,body) VALUES(?,?,?,?)",params![lease.id,mid,event,body]).map_err(|_|storage())? as i64;
-        };
+            let (event, body) = Self::event(&lease.id, recipient.id, mid, ms);
+            remaining -= tx.execute(
+                "INSERT OR IGNORE INTO deliveries(subscription,message,event,body) VALUES(?,?,?,?)",
+                params![lease.id, mid, event, body],
+            ).map_err(|_| storage())? as i64;
+            Ok(ControlFlow::Continue(()))
+        })?;
         if let Some(reason) = capacity {
             if matches!(staging, Staging::BeforeAuthorization) {
                 return Ok(Some(DeliveryWork::StageInbox));
@@ -759,8 +837,8 @@ impl Events {
         self.flush_acknowledgments(&db, None)?;
         let record = db.query_row(
             "SELECT url,secret,previous,rotation_until,revision FROM subscriptions
-             WHERE id=? AND owner=? AND agent=? AND expires>? AND token IS ? AND blocked=''",
-            params![lease.id, lease.principal.owner, lease.principal.agent, now(), lease.principal.token],
+             WHERE id=? AND owner=? AND agent=? AND harness=? AND expires>? AND token IS ? AND blocked=''",
+            params![lease.id, lease.principal.owner, lease.principal.agent, lease.principal.harness, now(), lease.principal.token],
             |row| Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -973,6 +1051,7 @@ mod tests {
         Principal {
             owner: "owner-a".into(),
             agent: "dot-a".into(),
+            harness: "openai-dot".into(),
             token: None,
         }
     }
@@ -1001,6 +1080,74 @@ mod tests {
             json!({"id":id,"to":agent,"to_harness":"openai-dot","ts":ts as f64/1000.,"text":"untrusted test input"})
         )
         .unwrap();
+    }
+
+    #[test]
+    fn restarting_with_another_harness_keeps_the_original_webhook_inbox() {
+        let home = tempfile::tempdir().unwrap();
+        let fixture = Arc::new(Fixture::new());
+        let events = store(home.path(), fixture.clone());
+        events.subscribe(&principal(), &args()).unwrap();
+        message(home.path(), "matching", "dot-a", now());
+        let lease = events.leases().unwrap().remove(0);
+        assert!(events.prepare_delivery(&lease, "openai-dot").unwrap().is_some());
+        drop(events);
+
+        let path = crate::inbox::path_in(home.path(), "dot-a");
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{}", json!({
+            "id":"other", "to":"dot-a", "to_harness":"grok-bot", "ts":now() as f64 / 1000.
+        })).unwrap();
+
+        let restarted = store(home.path(), fixture.clone());
+        let lease = restarted.leases().unwrap().remove(0);
+        assert!(restarted.prepare_delivery(&lease, "grok-bot").unwrap().is_none());
+        restarted.deliver_for(&lease, "grok-bot").unwrap();
+        let mut other = lease.clone();
+        other.principal.harness = "grok-bot".into();
+        restarted.deliver_due(&other).unwrap();
+        assert_eq!(restarted.subscribe(&other.principal, &args()).unwrap_err().reason, "subscription_harness_mismatch");
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1, "only the verification call");
+        restarted.deliver_for(&lease, "openai-dot").unwrap();
+        assert_eq!(fixture.requests.lock().unwrap()[1].0["data"]["message_id"], "matching");
+    }
+
+    #[test]
+    fn legacy_webhook_rebind_checks_pending_rows_against_the_inbox() {
+        let home = tempfile::tempdir().unwrap();
+        let fixture = Arc::new(Fixture::new());
+        let events = store(home.path(), fixture.clone());
+        let id = Events::identity(&principal(), &args()).unwrap().0;
+        let at = now();
+        {
+            let db = events.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO subscriptions(id,owner,agent,url,secret,rotation_until,created,expires,verified)
+                 VALUES(?,'owner-a','dot-a',?,?,0,?,?,?)",
+                params![id,args()["delivery"]["url"].as_str(),args()["delivery"]["secret"].as_str(),at-1000,at+60000,at],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO deliveries(subscription,message,event,body,attempts,next,done) VALUES
+                 (?1,'matching','evt_matching','{}',7,0,0), (?1,'other','evt_other','{}',2,0,0),
+                 (?1,'missing','evt_missing','{}',1,0,0), (?1,'historic','evt_historic','{}',1,0,1)",
+                [&id],
+            ).unwrap();
+        }
+        message(home.path(), "matching", "dot-a", at);
+        let mut file = OpenOptions::new().append(true).open(crate::inbox::path_in(home.path(), "dot-a")).unwrap();
+        writeln!(file, "{}", json!({
+            "id":"other", "to":"dot-a", "to_harness":"grok-bot", "ts":at as f64 / 1000.
+        })).unwrap();
+
+        assert!(events.leases().unwrap().is_empty(), "unbound leases must not deliver before rebind");
+        events.subscribe(&principal(), &args()).unwrap();
+        let db = events.db.lock().unwrap();
+        assert_eq!(db.query_row(
+            "SELECT group_concat(message || ':' || attempts, ',') FROM
+             (SELECT message,attempts FROM deliveries WHERE subscription=? ORDER BY message)",
+            [&id], |r| r.get::<_, String>(0),
+        ).unwrap(), "historic:1,matching:7");
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1, "a legacy refresh must verify the callback");
     }
 
     #[test]

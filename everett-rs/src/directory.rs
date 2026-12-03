@@ -57,7 +57,7 @@ pub(crate) fn queue_target(to: &str) -> (String, Option<String>) {
     if let Some((harness, sid, _)) = t3_thread(to) {
         return (sid, Some(harness));
     }
-    (to.to_string(), crate::registry::inbox_harness(to))
+    (to.to_string(), None)
 }
 
 /// A readable label: the title, else the card's What line, else the request.

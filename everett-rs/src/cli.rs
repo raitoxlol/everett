@@ -1082,7 +1082,7 @@ pub fn cmd_status(message_id: &str, json: bool) -> i32 {
     }
 }
 
-pub fn cmd_inbox(args: &Args) -> i32 {
+pub fn cmd_inbox(args: &Args, snapshot: Option<&std::path::Path>) -> i32 {
     let identity = crate::host::caller_identity();
     let caller = identity.get("session_id").and_then(Value::as_str).unwrap_or("");
     let sid = args.session.as_deref().unwrap_or(if caller.is_empty() { crate::inbox::HUMAN } else { caller });
@@ -1104,6 +1104,18 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         String::new()
     };
     let recipient = crate::inbox::Recipient::new(sid, &harness);
+    if let Some(snapshot) = snapshot {
+        return match crate::inbox::snapshot_ids(recipient, snapshot) {
+            Ok(messages) => {
+                println!("{}", json!({"session":sid,"messages":messages}));
+                0
+            }
+            Err(error) => {
+                eprintln!("everett: {error}");
+                error.code
+            }
+        };
+    }
     let mut items = match crate::inbox::pending_matching(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
         Ok(items) => items,
         Err(error) => {

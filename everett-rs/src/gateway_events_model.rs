@@ -40,7 +40,7 @@ impl Webhook for Gate {
 }
 
 fn principal(token: Option<&str>) -> Principal {
-    Principal { owner: "owner".into(), agent: "dot-a".into(), token: token.map(Into::into) }
+    Principal { owner: "owner".into(), agent: "dot-a".into(), harness: "openai-dot".into(), token: token.map(Into::into) }
 }
 
 fn args() -> Value {

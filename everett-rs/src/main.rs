@@ -309,6 +309,8 @@ enum Cmd {
         reply_to: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, hide = true, requires_all = ["peek", "json"], conflicts_with_all = ["message", "reply_to"])]
+        snapshot: Option<std::path::PathBuf>,
     },
     /// view: write the session list to your vault; merge: distill learnings into the core; schedule: nightly auto-merge via launchd
     Trunk {
@@ -1187,13 +1189,14 @@ fn main() {
             message,
             reply_to,
             json,
+            snapshot,
         } => {
             a.session = session;
             a.peek = peek;
             a.message = message;
             a.reply_to = reply_to;
             a.json = json;
-            cli::cmd_inbox(&a)
+            cli::cmd_inbox(&a, snapshot.as_deref())
         }
         Cmd::Trunk {
             action,

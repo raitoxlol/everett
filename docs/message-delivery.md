@@ -206,7 +206,9 @@ inbox names reserve ASCII case variants across platforms. Session messages with
 only a legacy recipient ID remain available once that ID has a unique owner.
 The human inbox keeps ID-only pickup. Event subscriptions retain their subscriber
 harness, so notifications go to the same session if another harness later uses
-its ID. Relay lineage and hop memory follow the receiving session and harness.
+its ID. If an older subscription has no verifiable owner, resubscribe from the
+intended session to reactivate it. Relay lineage and hop memory follow the
+receiving session and harness.
 
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 

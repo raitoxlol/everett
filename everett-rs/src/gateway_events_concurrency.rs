@@ -40,6 +40,7 @@ fn p() -> Principal {
     Principal {
         owner: "owner".into(),
         agent: "dot-a".into(),
+        harness: "openai-dot".into(),
         token: None,
     }
 }

@@ -85,7 +85,6 @@ def inbox_snapshot(session):
                                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             with os.fdopen(target_fd, "wb") as target:
                 target.write(data)
-        # The CLI may reopen files and write provenance sidecars only in this private copy.
         yield snapshot
 
 
@@ -101,10 +100,9 @@ def peek_ids(session):
 
 def peek_snapshot(session, snapshot):
     with subprocess.Popen(
-        ["everett", "inbox", "--session", session, "--peek", "--json"],
+        ["everett", "inbox", "--session", session, "--peek", "--json", "--snapshot", snapshot],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env={**os.environ, "EVERETT_HOME": snapshot,
-             "EVERETT_SESSION_ID": session, "EVERETT_HARNESS_NAME": "claude"},
+        env={**os.environ, "EVERETT_SESSION_ID": session, "EVERETT_HARNESS_NAME": "claude"},
     ) as child:
         try:
             output = bytearray()

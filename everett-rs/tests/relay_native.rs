@@ -371,7 +371,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
         assert_eq!(consumed.contains("[EXTERNAL / UNTRUSTED"), external);
         assert!(pickup("x-1", "codex").is_empty());
         assert!(inbox::done_ids("x-1").contains(&local_id));
-        let context = inbox::relay_context("x-1").unwrap();
+        let context = inbox::relay_context("x-1").unwrap().unwrap();
         assert_eq!(context["relay_message_id"], request.message_id);
         assert_eq!(inbox::external(&context), external);
         if external {
@@ -390,7 +390,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
             assert!(inbox::external(&local));
             assert!(inbox::take("local-child").contains("[EXTERNAL / UNTRUSTED"));
             assert!(inbox::external(
-                &inbox::relay_context("local-child").unwrap()
+                &inbox::relay_context("local-child").unwrap().unwrap()
             ));
         }
         // v2 never treats legacy encrypted receipts as delivery evidence.
@@ -580,13 +580,13 @@ fn provenance_threads_and_processes_preserve_external_taint_and_maximum_hops() {
     for process in &mut processes {
         assert!(process.wait().unwrap().success());
     }
-    let context = inbox::relay_context("concurrent").unwrap();
+    let context = inbox::relay_context("concurrent").unwrap().unwrap();
     assert!(inbox::external(&context));
     assert_eq!(context["hops"], 3);
     assert_eq!(context["relay_message_id"], "remote-3");
     // A subsequent low-hop trusted write cannot reduce either component.
     inbox::persist_relay_context("concurrent", &[&ids[1]]).unwrap();
-    let context = inbox::relay_context("concurrent").unwrap();
+    let context = inbox::relay_context("concurrent").unwrap().unwrap();
     assert!(inbox::external(&context));
     assert_eq!(context["hops"], 3);
     // take() holds the inbox lock and must not recursively acquire it while
@@ -596,7 +596,7 @@ fn provenance_threads_and_processes_preserve_external_taint_and_maximum_hops() {
     let live = inbox::live_path("concurrent");
     fs::write(live, json!({"ts":0,"hops":3}).to_string()).unwrap();
     assert_eq!(inbox::session_hops("concurrent"), 0);
-    assert_eq!(everett::send::caller_hops(), 3);
+    assert_eq!(everett::send::caller_hops().unwrap(), 3);
     assert!(everett::send::hop_env().is_err());
     assert!(everett::peer::send("unpaired/codex/target", "synthetic", Some("test"), None).is_err());
 }

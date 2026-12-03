@@ -353,7 +353,11 @@ fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>>
 }
 
 fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
-    let raw = match read_queue_bytes(&path(session_id)?) {
+    read_inbox_at(&path(session_id)?, session_id, strict)
+}
+
+fn read_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
+    let raw = match read_queue_bytes(source) {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
@@ -382,7 +386,11 @@ pub fn done_ids(session_id: &str) -> HashSet<String> {
 }
 
 fn read_done_ids(session_id: &str) -> Result<HashSet<String>> {
-    Ok(read_acknowledgments(&done_path(session_id))?
+    read_done_ids_at(&done_path(session_id))
+}
+
+fn read_done_ids_at(path: &Path) -> Result<HashSet<String>> {
+    Ok(read_acknowledgments(path)?
         .split_whitespace()
         .map(str::to_owned)
         .collect())
@@ -443,6 +451,19 @@ pub(crate) fn pending_revision(session_id: &str) -> Option<PendingRevision> {
         queue: FileRevision::read(&path(session_id).ok()?).ok()?,
         done: FileRevision::read(&done_path(session_id)).ok()?,
     })
+}
+
+/// The hook copies only the bounded inbox and acknowledgments. Resolve the
+/// recipient against the real profile and return IDs without exposing content.
+pub(crate) fn snapshot_ids(recipient: Recipient<'_>, snapshot: &Path) -> Result<Vec<Value>> {
+    if !valid_id(recipient.id) {
+        return Err(EverettError::new(2, "invalid session id for inbox snapshot"));
+    }
+    let source = path_in(snapshot, recipient.id);
+    let rows = read_inbox_at(&source, recipient.id, false)?.unwrap_or_default();
+    let seen = read_done_ids_at(&source.with_extension("done"))?;
+    let items = select_pending(rows, seen, now(), recipient.matching());
+    Ok(items.into_iter().map(|item| json!({"id":item["id"],"to":recipient.id})).collect())
 }
 
 fn select_pending(
@@ -1006,40 +1027,60 @@ fn read_state(path: &Path) -> Option<Map<String, Value>> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+fn read_lineage(path: &Path) -> Result<Option<Map<String, Value>>> {
+    let mut file = match crate::storage::open_regular_read(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(EverettError::new(2, format!("cannot read relay lineage: {error}"))),
+    };
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|error| EverettError::new(2, format!("cannot read relay lineage: {error}")))?;
+    serde_json::from_slice(&data).map(Some)
+        .map_err(|error| EverettError::new(2, format!("cannot parse relay lineage: {error}")))
+}
+
 /// Durable remote lineage outlives the transient local hop-memory timer.
-pub fn relay_context(session_id: &str) -> Option<Map<String, Value>> {
+pub fn relay_context(session_id: &str) -> Result<Option<Map<String, Value>>> {
     relay_context_for(Recipient::new(session_id, ""))
 }
 
-pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Option<Map<String, Value>> {
-    let harness = state_owner(recipient)?;
+pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Result<Option<Map<String, Value>>> {
+    let unresolved = || EverettError::new(2, format!("cannot resolve relay lineage for inbox {:?}", recipient.id));
+    let harness = state_owner(recipient).ok_or_else(unresolved)?;
     let bound = Recipient::new(recipient.id, &harness);
     let target = recipient_state_path("relay-context", bound);
     let legacy = recipient_state_path("relay-context", Recipient::new(recipient.id, ""));
     if target == legacy {
-        return read_state(&target).filter(|context| !context.contains_key("migration_harness"));
+        return context_locked(bound, &target, &legacy);
     }
-    if !legacy.is_file() {
-        return read_state(&target);
+    match fs::symlink_metadata(&legacy) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return read_lineage(&target),
+        Err(error) => return Err(EverettError::new(2, format!("cannot find legacy relay lineage: {error}"))),
     }
-    let _guard = crate::storage::lock(&legacy.with_extension("lock")).ok()?;
-    context_locked(bound, &target, &legacy).ok().flatten()
+    let _guard = crate::storage::lock(&legacy.with_extension("lock")).map_err(|_| unresolved())?;
+    context_locked(bound, &target, &legacy)
 }
 
 fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Result<Option<Map<String, Value>>> {
-    let current = read_state(target);
+    let current = read_lineage(target)?;
     if target == legacy {
-        return Ok(current.filter(|context| !context.contains_key("migration_harness")));
-    }
-    if !legacy.is_file() || recipient.owner().is_err() {
+        if current.as_ref().is_some_and(|context| context.contains_key("migration_harness")) {
+            return Err(EverettError::new(2, "cannot resolve the owner of partially migrated relay lineage"));
+        }
         return Ok(current);
     }
-    let Some(mut previous) = read_state(legacy) else { return Ok(current) };
+    let Some(mut previous) = read_lineage(legacy)? else { return Ok(current) };
     if let Some(claimed) = previous.remove("migration_harness") {
-        if claimed.as_str() != Some(recipient.harness) {
+        let harness = claimed.as_str().filter(|harness| valid_id(harness))
+            .ok_or_else(|| EverettError::new(2, "invalid owner of partially migrated relay lineage"))?;
+        if harness != recipient.harness {
             return Ok(current);
         }
     } else {
+        recipient.owner().map_err(|error| EverettError::new(2,
+            format!("cannot resolve relay lineage: {}", error.message)))?;
         // Persist the claim before copying so an interrupted migration can only
         // be resumed by this recipient.
         previous.insert("migration_harness".into(), json!(recipient.harness));

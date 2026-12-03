@@ -339,7 +339,7 @@ pub fn hop_env_for(caller: Option<&str>) -> Result<ChildEnv> {
 
 pub(crate) fn hop_env_for_recipient(caller: Recipient<'_>) -> Result<ChildEnv> {
     caller.require_sender()?;
-    let hops = caller_hops_for_recipient(caller);
+    let hops = caller_hops_for_recipient(caller)?;
     if let Some(limit) = inbox::hop_limit().filter(|l| hops >= *l) {
         return Err(EverettError::new(
             7,
@@ -364,19 +364,22 @@ pub fn current_hops() -> i64 {
 
 /// EVERETT_HOPS plus the highest hop take() delivered to the calling live session,
 /// so a live session can't forward forever just because its env hop count is 0.
-pub fn caller_hops() -> i64 {
+pub fn caller_hops() -> Result<i64> {
     caller_hops_for(None)
 }
 
-pub fn caller_hops_for(caller: Option<&str>) -> i64 {
+pub fn caller_hops_for(caller: Option<&str>) -> Result<i64> {
     caller_hops_for_recipient(Recipient::caller_as(&caller_identity(), caller, None))
 }
 
-pub(crate) fn caller_hops_for_recipient(caller: Recipient<'_>) -> i64 {
+pub(crate) fn caller_hops_for_recipient(caller: Recipient<'_>) -> Result<i64> {
+    let context = inbox::relay_context_for(caller)?;
+    Ok(caller_hops_with_context(caller, context.as_ref()))
+}
+
+fn caller_hops_with_context(caller: Recipient<'_>, context: Option<&Map<String, Value>>) -> i64 {
     current_hops().max(inbox::session_hops_for(caller)).max(
-        inbox::relay_context_for(caller).as_ref()
-            .and_then(|message| message.get("hops").and_then(Value::as_i64))
-            .unwrap_or(0),
+        context.and_then(|message| message.get("hops").and_then(Value::as_i64)).unwrap_or(0),
     )
 }
 
@@ -387,7 +390,7 @@ pub fn require_local_prompt(caller: Option<&str>) -> Result<()> {
 
 pub(crate) fn require_local_prompt_for(caller: Recipient<'_>) -> Result<()> {
     caller.require_sender()?;
-    if inbox::relay_context_for(caller).is_some() {
+    if inbox::relay_context_for(caller)?.is_some() {
         return Err(EverettError::new(2,
             "Remote-derived callers are inbox-only; resume/spawn would promote agent data to an owner prompt."));
     }
@@ -655,7 +658,7 @@ pub(crate) fn delivery_for(
         return Err(EverettError::new(2, format!("--mode must be one of {}.", MODES.join(", "))));
     }
     guard_delivery_for(mode, false, caller)?;
-    let remote_derived = inbox::relay_context_for(caller).is_some();
+    let remote_derived = inbox::relay_context_for(caller)?.is_some();
     let transport = ping_transport(session, ps_out);
     if transport == PingTransport::T3 && matches!(mode, "ping" | "auto")
         && !remote_derived
@@ -895,8 +898,9 @@ pub(crate) fn queue_conversation_inbox(
         return Err(EverettError::new(2, "Conversation sends require another local inbox."));
     }
     let who = sender_info_as(Some(caller), Some(caller_harness));
-    crate::registry::validate_inbox_owner(to.harness, to.id)?;
-    let message = post_inbox_message(to, text, &who, None)?;
+    let owner = to.owner()?;
+    let recipient = inbox::Recipient::new(to.id, owner.as_deref().unwrap_or(""));
+    let message = post_inbox_message(recipient, text, &who, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
         ("to".into(), json!(to.id)),
@@ -1023,14 +1027,15 @@ fn post_inbox_message(
 ) -> Result<Map<String, Value>> {
     let sender = Recipient::sender(who);
     sender.require_sender()?;
-    let hops = caller_hops_for_recipient(sender);
+    let context = inbox::relay_context_for(sender)?;
+    let hops = caller_hops_with_context(sender, context.as_ref());
     if let Some(limit) = inbox::hop_limit().filter(|limit| hops >= *limit) {
         return Err(EverettError::new(
             7,
             format!("Hop limit reached ({}/{}): answer here instead of forwarding again.", hops, limit),
         ));
     }
-    let mut metadata = inbox::relay_context_for(sender).as_ref().and_then(inbox::forward_provenance);
+    let mut metadata = context.as_ref().and_then(inbox::forward_provenance);
     if let Some(ping) = t3_ping {
         ping.store(metadata.get_or_insert_with(Map::new));
     }
@@ -1082,7 +1087,7 @@ pub fn reply_as(
             },
         ));
     };
-    let env_hops = caller_hops_for_recipient(Recipient::sender(&who));
+    let env_hops = caller_hops_for_recipient(Recipient::sender(&who))?;
     if original.contains_key("relay_device") {
         let hops = inbox::remote_reply_hops(&original, env_hops)?;
         return crate::relay::retain_reply(&original, text, &who, hops);
@@ -1103,7 +1108,7 @@ pub(crate) fn reply_to_authorized_local_message(
     caller_harness: &str,
 ) -> Result<Map<String, Value>> {
     let who = sender_info_as(Some(caller_id), Some(caller_harness));
-    post_local_reply(original, text, caller_id, &who, caller_hops_for_recipient(Recipient::sender(&who)))
+    post_local_reply(original, text, caller_id, &who, caller_hops_for_recipient(Recipient::sender(&who))?)
 }
 
 fn post_local_reply(
@@ -1113,7 +1118,7 @@ fn post_local_reply(
     who: &Map<String, Value>,
     env_hops: i64,
 ) -> Result<Map<String, Value>> {
-    let context = inbox::relay_context_for(Recipient::sender(who));
+    let context = inbox::relay_context_for(Recipient::sender(who))?;
     let (mut hops, depth) = inbox::local_reply_hops(original, env_hops)?;
     if context.as_ref().is_some_and(inbox::external) {
         // Remote-derived answers get no free hop: untrusted lineage keeps spending the budget.

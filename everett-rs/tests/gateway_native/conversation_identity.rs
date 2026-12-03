@@ -145,6 +145,22 @@ pub(super) fn address_book() {
     assert!(inbox.contains("Address book handoff"), "{inbox}");
     assert!(inbox.contains(identity["session_id"].as_str().unwrap()), "{inbox}");
 
+    // The allowlisted ID had no owner at queue time. Its first owner can pick it up
+    // even though the sender used a different harness.
+    let transcript = c.home.join(".claude/projects/app/builder-inbox.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, r#"{"sessionId":"builder-inbox","type":"ai-title","aiTitle":"Builder"}"#).unwrap();
+    let picked_up = c.command(&["inbox", "--json"])
+        .env("EVERETT_SESSION_ID", "builder-inbox").env("EVERETT_HARNESS_NAME", "claude")
+        .output().unwrap();
+    assert!(picked_up.status.success(), "{picked_up:?}");
+    let claimed: Value = serde_json::from_slice(&picked_up.stdout).unwrap();
+    assert_eq!(claimed["messages"][0]["id"], sent["message_id"], "{claimed}");
+
+    assert!(c.cli(&["external", "add", "--id", "builder-inbox", "--harness", "grok-bot"]).status.success());
+    denied(&call(port, TOKEN, Some(&handle), "everett_send",
+        json!({"to":"builder-inbox","text":"ambiguous address"})));
+
     // Reconnect: a restarted gateway and a retried registration resolve the same contact.
     let again = c.spawn_http(bearer_command(&c, &binding));
     assert_eq!(registered(again, TOKEN, &create('a'))["identity_handle"], identity["identity_handle"]);

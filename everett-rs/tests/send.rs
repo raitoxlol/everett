@@ -982,7 +982,7 @@ fn local_reply_from_remote_derived_session_preserves_external_context_and_local_
     );
     assert!(picked_up.contains("EXTERNAL / UNTRUSTED"));
     assert!(everett::inbox::external(
-        &everett::inbox::relay_context("recipient").unwrap()
+        &everett::inbox::relay_context("recipient").unwrap().unwrap()
     ));
     assert!(everett::send::hop_env_for(Some("recipient")).is_err());
     assert!(everett::send::require_local_prompt(Some("recipient")).is_err());
@@ -1157,17 +1157,29 @@ fn legacy_lineage_and_hops_migrate_only_to_the_unique_owner() {
         } else {
             f.write(".everett/inbox/live/x-1.json", &json!({"hops":2,"hops_ts":now()}).to_string())
         };
+        let send = |harness, text, mode| {
+            f.run_stdin(&["send", text, "--to", "destination", "--mode", mode, "--json"], "",
+                &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)])
+        };
         let forward = |harness, text| {
-            let sent = f.run_stdin(&["send", text, "--to", "destination", "--mode", "inbox", "--json"], "",
-                &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)]);
+            let sent = send(harness, text, "inbox");
             assert!(sent.status.success(), "{sent:?}");
             let inbox = std::fs::read_to_string(f.home().join(".everett/inbox/destination.jsonl")).unwrap();
             serde_json::from_str::<Value>(inbox.lines().last().unwrap()).unwrap()
         };
         for harness in ["claude", "codex"] {
-            let ambiguous = forward(harness, "during collision");
-            assert_eq!(ambiguous["hops"], 1);
-            assert!(ambiguous["relay_lineage"].is_null());
+            if lineage {
+                for mode in ["inbox", "resume"] {
+                    let blocked = send(harness, "during collision", mode);
+                    assert!(String::from_utf8_lossy(&blocked.stderr).contains("relay lineage"), "{blocked:?}");
+                    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+                }
+                assert!(!f.home().join(".everett/inbox/destination.jsonl").exists());
+            } else {
+                let ambiguous = forward(harness, "during collision");
+                assert_eq!(ambiguous["hops"], 1);
+                assert!(ambiguous["relay_lineage"].is_null());
+            }
         }
         assert!(legacy.exists());
 
@@ -1186,4 +1198,25 @@ fn legacy_lineage_and_hops_migrate_only_to_the_unique_owner() {
         let original = forward("claude", "original binding");
         assert_eq!(original["hops"], 3);
     }
+}
+
+#[test]
+fn an_interrupted_lineage_migration_blocks_forwarding_until_repaired() {
+    let f = fixture();
+    f.write(".claude/projects/app/x-1.jsonl", r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Sender"}"#);
+    f.write(".claude/projects/app/destination.jsonl", r#"{"sessionId":"destination","type":"ai-title","aiTitle":"Destination"}"#);
+    f.write(".everett/inbox/relay-context/x-1.json", r#"{"hops":1,"relay_message_id":"legacy-parent"}"#);
+    let obstruction = f.write(".everett/inbox/relay-context/claude", "blocks the harness directory");
+    let send = || f.run_stdin(&["send", "follow-up", "--to", "destination", "--mode", "inbox"], "",
+        &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", "claude")]);
+    let blocked = send();
+    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+    assert!(!f.home().join(".everett/inbox/destination.jsonl").exists());
+
+    std::fs::remove_file(obstruction).unwrap();
+    let delivered = send();
+    assert!(delivered.status.success(), "{delivered:?}");
+    let row: Value = serde_json::from_str(&std::fs::read_to_string(
+        f.home().join(".everett/inbox/destination.jsonl")).unwrap()).unwrap();
+    assert_eq!(row["relay_lineage"]["relay_message_id"], "legacy-parent");
 }

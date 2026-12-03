@@ -203,6 +203,39 @@ fn subscription_records() -> HashMap<String, Subscription> {
         }).collect()
 }
 
+fn lock_subscriptions() -> Result<fs::File> {
+    let path = subs_path();
+    fs::create_dir_all(path.parent().unwrap())
+        .map_err(|error| EverettError::new(2, format!("cannot lock subscriptions: {error}")))?;
+    crate::storage::lock(&path.with_extension("json.lock"))
+}
+
+fn bind_legacy(id: &str, targets: Vec<String>) -> Subscription {
+    let owner = crate::registry::inbox_harness(id).unwrap_or_default();
+    // An empty key in the new format is dormant until an explicit subscribe.
+    Subscription::Bound(HashMap::from([(owner, targets)]))
+}
+
+fn routing_subscriptions() -> Result<HashMap<String, Subscription>> {
+    let records = subscription_records();
+    if !records.values().any(|record| matches!(record, Subscription::Legacy(_))) {
+        return Ok(records);
+    }
+    let _lock = lock_subscriptions()?;
+    let mut records = subscription_records();
+    let mut changed = false;
+    for (id, record) in &mut records {
+        if let Subscription::Legacy(targets) = record {
+            *record = bind_legacy(id, std::mem::take(targets));
+            changed = true;
+        }
+    }
+    if changed {
+        write_json(&subs_path(), &serde_json::to_value(&records).unwrap())?;
+    }
+    Ok(records)
+}
+
 pub fn subscriptions() -> HashMap<String, Vec<String>> {
     subscription_records().into_iter().map(|(id, record)| {
         let mut targets: Vec<_> = record.into_bindings().into_values().flatten().collect();
@@ -228,35 +261,24 @@ pub(crate) fn subscribe_for(recipient: inbox::Recipient<'_>, target: &str, remov
     if target.is_empty() {
         return Err(EverettError::new(2, "Name a session id, \"project:<name>\", or \"*\"."));
     }
-    // Exclusive lock around the read-modify-write so concurrent subscribers
-    // can't lose each other's changes.
-    let lock_target = subs_path().with_extension("json.lock");
-    if let Some(parent) = lock_target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&lock_target)
-        .map_err(|e| EverettError::new(2, format!("cannot lock subscriptions: {e}")))?;
-    use fs2::FileExt;
-    lock.lock_exclusive()
-        .map_err(|e| EverettError::new(2, format!("cannot lock subscriptions: {e}")))?;
+    let _lock = lock_subscriptions()?;
     let mut subs = subscription_records();
     let harness = if recipient.harness.is_empty() {
         recipient.owner()?.unwrap_or_default()
     } else {
         recipient.harness.to_owned()
     };
-    let mut bindings = subs.remove(subscriber).map(Subscription::into_bindings).unwrap_or_default();
+    let mut bindings = match subs.remove(subscriber) {
+        Some(Subscription::Legacy(targets)) => bind_legacy(subscriber, targets).into_bindings(),
+        Some(bound) => bound.into_bindings(),
+        None => HashMap::new(),
+    };
     let mut current = bindings.remove(&harness).unwrap_or_default();
-    if !harness.is_empty() && inbox::Recipient::new(subscriber, &harness).owner().is_ok() {
-        if let Some(legacy) = bindings.remove("") {
-            for old_target in legacy {
-                if !current.contains(&old_target) {
-                    current.push(old_target);
-                }
+    if !harness.is_empty() {
+        if let Some(dormant) = bindings.get_mut("") {
+            dormant.retain(|old_target| old_target != target);
+            if dormant.is_empty() {
+                bindings.remove("");
             }
         }
     }
@@ -269,12 +291,7 @@ pub(crate) fn subscribe_for(recipient: inbox::Recipient<'_>, target: &str, remov
         bindings.insert(harness, current.clone());
     }
     if !bindings.is_empty() {
-        let record = if bindings.len() == 1 && bindings.contains_key("") {
-            Subscription::Legacy(bindings.remove("").unwrap())
-        } else {
-            Subscription::Bound(bindings)
-        };
-        subs.insert(subscriber.to_owned(), record);
+        subs.insert(subscriber.to_owned(), Subscription::Bound(bindings));
     }
     write_json(&subs_path(), &serde_json::to_value(&subs).unwrap_or(Value::Null))?;
     Ok(current)
@@ -342,15 +359,11 @@ pub fn route(event: &Map<String, Value>) -> Vec<String> {
     let mut delivered = Vec::new();
     let session = event.get("session").and_then(|v| v.as_str()).unwrap_or("");
     let source_harness = event.get("harness").and_then(Value::as_str).unwrap_or("");
-    for (subscriber, record) in subscription_records() {
-        let mut bindings = record.into_bindings();
-        if let Some(legacy) = bindings.remove("") {
-            if let Some(harness) = crate::registry::inbox_harness(&subscriber) {
-                bindings.entry(harness).or_default().extend(legacy);
-            }
-        }
-        for (harness, targets) in bindings {
-            if (subscriber == session && (source_harness.is_empty() || source_harness == harness))
+    let Ok(records) = routing_subscriptions() else { return delivered };
+    for (subscriber, record) in records {
+        for (harness, targets) in record.into_bindings() {
+            if harness.is_empty()
+                || (subscriber == session && (source_harness.is_empty() || source_harness == harness))
                 || !targets.iter().any(|t| matches(t, event))
             {
                 continue;

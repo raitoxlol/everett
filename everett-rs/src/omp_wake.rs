@@ -97,10 +97,11 @@ pub fn pending_ids(session_id: &str) -> Vec<String> {
             !inbox::external(m)
                 && !m.contains_key("relay_message_id")
                 && !m.contains_key("relay_lineage")
-                && m.get("from").and_then(Value::as_str).and_then(|id| {
+                && m.get("from").and_then(Value::as_str).is_none_or(|id| {
                     let harness = m.get("from_harness").and_then(Value::as_str).unwrap_or("");
                     inbox::relay_context_for(inbox::Recipient::new(id, harness))
-                }).is_none()
+                        .is_ok_and(|context| context.is_none())
+                })
                 && m.get("to").and_then(Value::as_str) == Some(session_id)
         })
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))

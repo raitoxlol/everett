@@ -849,7 +849,7 @@ pub fn retain_reply(
 ) -> Result<Map<String, Value>> {
     let sender = inbox::Recipient::sender(who);
     if inbox::external(original)
-        || inbox::relay_context_for(sender)
+        || inbox::relay_context_for(sender)?
             .as_ref()
             .is_some_and(inbox::external)
     {
@@ -996,13 +996,13 @@ pub fn send_as(
     let who = send::sender_info_as(caller, caller_harness);
     let sender = inbox::Recipient::sender(&who);
     sender.require_sender()?;
-    if inbox::relay_context_for(sender)
+    if inbox::relay_context_for(sender)?
         .as_ref()
         .is_some_and(inbox::external)
     {
         return Err(bad("external/untrusted forwarding requires relay or local inbox; the independent SSH wire cannot preserve this provenance"));
     }
-    let hops = send::caller_hops_for_recipient(sender);
+    let hops = send::caller_hops_for_recipient(sender)?;
     let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
     if hops >= cap {
         return Err(EverettError::new(

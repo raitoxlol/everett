@@ -1,6 +1,8 @@
 mod common;
 use common::{fixture, Fixture};
+use everett::relay::{crypto::Keys, Payload};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
@@ -35,6 +37,8 @@ struct Shared {
     revoked: AtomicBool,
     stop: AtomicBool,
     during_scan: AtomicBool,
+    pending: Mutex<Option<Value>>,
+    sender: Mutex<Option<Value>>,
 }
 impl Shared {
     fn signal(&self, signal: Control) {
@@ -254,13 +258,19 @@ fn serve(mut stream: TcpStream, state: Arc<Shared>, push: bool) {
         "/v2/relay/whoami" => {
             json!({"owner":"synthetic-owner","deviceId":"synthetic-agent","role":"member"})
         }
-        "/v2/relay/register" | "/v2/relay/observe" => Value::Null,
+        "/v2/relay/register" => Value::Null,
+        "/v2/relay/observe" => {
+            state.pending.lock().unwrap().take();
+            Value::Null
+        }
+        "/v2/relay/device" => state.sender.lock().unwrap().clone().unwrap(),
         "/v2/relay/pending" => {
             if state.during_scan.swap(false, Ordering::SeqCst) {
                 state.signal(Control::Hint);
                 thread::sleep(Duration::from_millis(250));
             }
-            json!({"serverNow":(everett::session::now()*1000.0) as i64,"envelopes":[],"isDone":true,"continueCursor":"0"})
+            let envelopes: Vec<Value> = state.pending.lock().unwrap().iter().cloned().collect();
+            json!({"serverNow":(everett::session::now()*1000.0) as i64,"envelopes":envelopes,"isDone":true,"continueCursor":"0"})
         }
         _ => panic!("unexpected fixture request {path}"),
     };
@@ -371,6 +381,58 @@ fn notifications_during_a_scan_are_not_lost_and_reconnect_rescans() {
             && server.shared.count("/v2/relay/pending") >= 4
     });
     assert!(child.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn push_retries_first_receipt_after_local_inbox_collision_without_another_hint() {
+    let f = fixture();
+    let server = Server::new(true);
+    server.configure(&f);
+    let owner = "synthetic-owner";
+    let agent = "synthetic-agent";
+    let receiver_keys = Keys::new(owner.into(), agent.into(), [1; 32], [2; 32]);
+    let sender = Keys::new(owner.into(), "synthetic-sender".into(), [3; 32], [4; 32]);
+    let key_id = Sha256::digest(json!([owner, agent]).to_string());
+    f.write(&format!(".everett/relay-cloudflare/keys-{key_id:x}.json"),
+        &json!({"signing":hex::encode([1; 32]),"encryption":hex::encode([2; 32])}).to_string());
+    *server.shared.sender.lock().unwrap() = Some(json!(sender.device));
+    common::plant(&f, "codex.jsonl", ".codex/sessions/2026/09/20/rollout-x.jsonl");
+    let collision = f.write(".claude/projects/app/x-1.jsonl",
+        r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Other owner"}"#);
+    let envelope = sender.seal(&receiver_keys.device, "inbox-collision", &Payload::Inbox {
+        session: "x-1".into(), harness: "codex".into(), text: "retry after repair".into(),
+        from: "source".into(), from_harness: "claude".into(), from_card: String::new(),
+        reply_to: String::new(), hops: 1, external_untrusted: false,
+    }, (everett::session::now()*1000.0) as i64, 60_000, None, None).unwrap();
+    *server.shared.pending.lock().unwrap() = Some(json!({"envelope": envelope}));
+
+    let mut child = receiver(&f);
+    started(&server, &mut child);
+    use std::io::BufRead;
+    let (send, log) = mpsc::channel();
+    let stderr = child.0.stderr.take().unwrap();
+    thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            if send.send(line).is_err() { break; }
+        }
+    });
+    loop {
+        let line = log.recv_timeout(Duration::from_secs(5)).expect("first receipt must report collision");
+        eprintln!("{line}");
+        if line.contains("share a local inbox") { break; }
+    }
+    assert_eq!(server.shared.count("/v2/relay/pending"), 1);
+    assert_eq!(server.shared.count("/v2/relay/observe"), 0);
+    let inbox = f.home().join(".everett/inbox/x-1.jsonl");
+    assert!(!inbox.exists());
+
+    fs::remove_file(collision).unwrap();
+    until(13, || fs::read_to_string(&inbox).is_ok_and(|rows| rows.contains("retry after repair")));
+    let rows = fs::read_to_string(inbox).unwrap();
+    assert_eq!(rows.lines().count(), 1);
+    assert!(rows.contains("retry after repair"), "{rows}");
+    assert_eq!(server.shared.count("/v2/relay/observe"), 1);
+    assert_eq!(server.shared.connections.load(Ordering::SeqCst), 1);
 }
 
 fn local_binding_stops(change: &str) {

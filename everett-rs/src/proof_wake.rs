@@ -131,7 +131,7 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
     send::refuse_self(target, Some(caller))?;
     let who = send::sender_info(Some(caller));
     let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
-    let hops = send::caller_hops_for(Some(sender));
+    let hops = send::caller_hops_for_recipient(inbox::Recipient::sender(&who))?;
     if inbox::hop_limit().is_some_and(|l| hops >= l) {
         return Err(EverettError::new(7, "Hop limit reached; nothing was queued."));
     }
