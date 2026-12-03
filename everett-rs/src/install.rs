@@ -441,6 +441,10 @@ pub fn snippet(harness: &str) -> String {
 }
 
 /// Install for one harness; returns a one-line report.
+fn open_codex_settings(name: &'static str) -> std::result::Result<SettingsFile, String> {
+    SettingsFile::open(&codex::data_home(), name).map_err(|error| format!("CODEX_HOME: {error}"))
+}
+
 pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<String, String> {
     if events.map(|e| e.is_empty()).unwrap_or(false) {
         return Ok(format!("{}: skipped (no hooks selected)", harness));
@@ -467,7 +471,7 @@ pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<St
         ));
     }
     let settings = if harness == "codex" {
-        Some(SettingsFile::open(&codex_home_for_apply()?, "hooks.json")?)
+        Some(open_codex_settings("hooks.json")?)
     } else {
         None
     };
@@ -686,25 +690,25 @@ fn mcp_entry_status(
     if !mcp_launch_matches(command, &args, harness, cfg!(windows)) {
         return ("stale".into(), "registration does not launch Everett stdio MCP".to_string());
     }
-    if let Some(env) = entry.get("env") {
-        if !env.is_object() {
-            return ("invalid".into(), "registration env must be an object".to_string());
-        }
-        for v in env.as_object().unwrap().values() {
-            if !v.is_string() {
-                return ("invalid".into(), "registration env values must be strings".to_string());
-            }
-        }
-    }
+    let env = match entry.get("env") {
+        Some(Value::Object(env)) if env.values().all(Value::is_string) => Some(env),
+        Some(Value::Object(_)) => return ("invalid".into(), "registration env values must be strings".to_string()),
+        Some(_) => return ("invalid".into(), "registration env must be an object".to_string()),
+        None => None,
+    };
     if let Some(selected_home) = codex_home {
-        let configured_home = entry
-            .get("env")
+        let configured_home = env
             .and_then(|env| env.get("CODEX_HOME"))
             .and_then(Value::as_str)
             .map(Path::new);
         // A configured alias can point at the selected directory today and be retargeted later.
         if configured_home != Some(selected_home) {
             return ("stale".into(), "registration does not forward the selected CODEX_HOME".into());
+        }
+        if cfg!(windows) && env.is_some_and(|env| env.keys().any(|key| {
+            key != "CODEX_HOME" && key.eq_ignore_ascii_case("CODEX_HOME")
+        })) {
+            return ("stale".into(), "registration has multiple spellings of CODEX_HOME".into());
         }
     }
     ("ready".into(), "Everett stdio MCP registered".to_string())
@@ -730,6 +734,9 @@ fn repaired_entry(
     };
     let mut env = env.clone();
     env.remove("PYTHONPATH");
+    if cfg!(windows) && codex_home.is_some() {
+        env.retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
+    }
     for (k, v) in mcp_launch_for(codex_home).2 {
         env.insert(k, json!(v));
     }
@@ -810,13 +817,6 @@ fn update_toml_entry(
         .ok_or("Everett MCP entry must be a table")?;
     update_toml_table(entry, old, updated)?;
     Ok(document.to_string())
-}
-
-fn codex_home_for_apply() -> std::result::Result<PathBuf, String> {
-    let home = codex::data_home();
-    fs::create_dir_all(&home)
-        .and_then(|()| home.canonicalize())
-        .map_err(|error| format!("cannot resolve CODEX_HOME {}: {error}", home.display()))
 }
 
 fn canonicalize_for_preview(path: &Path) -> std::io::Result<PathBuf> {
@@ -938,33 +938,23 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     if harness == "hermes" {
         return Err("Install the native plugin with `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes` (or use `everett install-mcp --hermes` for the manual YAML snippet).".into());
     }
-    let codex_home = if harness == "codex" {
-        let canonical = codex_home_for_apply()?;
-        Some(
-            canonical
-                .to_str()
-                .ok_or_else(|| {
-                    format!("canonical path for CODEX_HOME {} is not valid UTF-8", canonical.display())
-                })?
-                .to_owned(),
-        )
+    let settings = if harness == "codex" {
+        Some(open_codex_settings("config.toml")?)
+    } else if TOML_MCP.contains(&harness) {
+        let path = mcp_path(harness);
+        let parent = path.parent().expect("MCP config has a parent directory");
+        Some(SettingsFile::open(parent, "config.toml")?)
     } else {
         None
     };
-    let path = match codex_home.as_deref() {
-        Some(home) => Path::new(home).join("config.toml"),
-        None => mcp_path(harness),
-    };
-    let settings = match codex_home.as_deref() {
-        Some(home) => Some(SettingsFile::open(Path::new(home), "config.toml")?),
-        None if TOML_MCP.contains(&harness) => {
-            let parent = path.parent().expect("MCP config has a parent directory");
-            let directory = fs::create_dir_all(parent)
-                .and_then(|()| parent.canonicalize())
-                .map_err(|error| format!("cannot resolve {}: {error}", parent.display()))?;
-            Some(SettingsFile::open(&directory, "config.toml")?)
-        }
-        None => None,
+    let path = settings.as_ref().map_or_else(|| mcp_path(harness), |file| file.path.clone());
+    let codex_home = if harness == "codex" {
+        let home = path.parent().expect("Codex config has a profile directory");
+        Some(home.to_str().ok_or_else(|| {
+            format!("canonical path for CODEX_HOME {} is not valid UTF-8", home.display())
+        })?)
+    } else {
+        None
     };
     let data = match &settings {
         Some(settings) => parse_mcp_toml(&settings.text)?,
@@ -976,7 +966,7 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     // entry itself is already current, so repair it on any apply path.
     let needs_schema = harness == "muse" && data.get("schema_version").is_none();
     if old.is_some() && !repair && !legacy {
-        let (state, detail) = mcp_entry_status(harness, old.as_ref(), codex_home.as_deref().map(Path::new));
+        let (state, detail) = mcp_entry_status(harness, old.as_ref(), codex_home.map(Path::new));
         if state != "ready" {
             return Err(format!("{}; run `everett install-mcp --{} --repair --apply`", detail, harness));
         }
@@ -998,7 +988,7 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     let mut entry = repaired_entry(
         old_entry.unwrap_or(&empty_entry),
         harness,
-        codex_home.as_deref(),
+        codex_home,
     )
     .map_err(|e| e.message)?;
     if harness == "devin" {
@@ -1440,6 +1430,7 @@ mod mcp_tests {
         assert!(!mcp_launch_matches("everett.cmd", &args, "omp", true));
         assert!(mcp_launch_matches("/usr/bin/everett", &args, "omp", false));
     }
+
 }
 
 #[cfg(test)]

@@ -195,11 +195,39 @@ fn codex_hook_install_refuses_a_symlinked_hooks_file() {
     assert_eq!(fs::read_dir(custom).unwrap().count(), 1);
 }
 
+fn create_raw_byte_profile(
+    profile: &Path,
+    create: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> bool {
+    match create(profile) {
+        Ok(()) => true,
+        // APFS requires valid UTF-8 names. Other filesystems can support this
+        // fixture even on macOS, so use the result of the actual operation.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("{} cannot host the raw-byte test fixture: {error}", profile.display());
+            false
+        }
+        Err(error) => panic!("cannot create raw-byte fixture {profile:?}: {error}"),
+    }
+}
+
 #[test]
 fn codex_mcp_refuses_a_non_utf8_canonical_home() {
     let fx = fixture();
     let target = fx.home().join(OsStr::from_bytes(b"profile-\xff"));
-    fs::create_dir(&target).unwrap();
+    if !create_raw_byte_profile(&target, |profile| fs::create_dir(profile)) {
+        for installer in ["install-hooks", "install-mcp"] {
+            let result = fixture_command(&fx.home())
+                .env("CODEX_HOME", &target)
+                .args([installer, "--codex", "--apply"])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            let detail = String::from_utf8_lossy(&result.stderr);
+            assert!(detail.contains("CODEX_HOME") && detail.contains("UTF-8"), "{detail}");
+        }
+        return;
+    }
     let alias = fx.home().join("profile-alias");
     symlink(&target, &alias).unwrap();
     let config = target.join("config.toml");
@@ -269,7 +297,9 @@ fn control_reads_a_codex_transcript_under_a_non_utf8_home() {
     let fx = fixture();
     seed(&fx);
     let profile = fx.home().join(OsStr::from_bytes(b"profile-\xff"));
-    fs::rename(fx.home().join(CUSTOM_ROOT), &profile).unwrap();
+    if !create_raw_byte_profile(&profile, |path| fs::rename(fx.home().join(CUSTOM_ROOT), path)) {
+        return;
+    }
 
     let listing = run(&fx, Some(&profile), &["ls", "--harness", "codex", "--json"]);
     let sessions: Vec<Value> = serde_json::from_str(&listing).unwrap();
@@ -762,7 +792,9 @@ fn routed_mcp_resume_keeps_the_selected_codex_profile() {
 fn headless_codex_resume_passes_a_non_utf8_home_without_changing_its_bytes() {
     let fx = codex_resume_fixture();
     let profile = fx.home().join(OsStr::from_bytes(b"profile-\xff"));
-    fs::rename(fx.home().join(CUSTOM_ROOT), &profile).unwrap();
+    if !create_raw_byte_profile(&profile, |path| fs::rename(fx.home().join(CUSTOM_ROOT), path)) {
+        return;
+    }
     let codex = fx.write(
         "codex",
         "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > \"$HOME/child-codex-home\"\n",

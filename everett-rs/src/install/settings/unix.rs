@@ -1,16 +1,94 @@
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use rustix::fs::{open, openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+use rustix::fs::{mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
+
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
 
 pub(super) struct Directory(File);
 
 impl Directory {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(Self(open(path, flags, Mode::empty())?.into()))
+    pub(super) fn open_or_create(path: &Path) -> io::Result<Self> {
+        // Resolve existing aliases as part of the open. Work below the returned
+        // handle, even if an ancestor is renamed or replaced later.
+        match open(path, DIRECTORY, Mode::empty()) {
+            Ok(file) => return Ok(Self(file.into())),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.components().next_back()) else {
+            return Err(Errno::NOENT.into());
+        };
+        let parent = Self::open_or_create(parent)?;
+        let name = name.as_os_str();
+        match mkdirat(&parent.0, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let file = openat(&parent.0, name, DIRECTORY | OFlags::NOFOLLOW, Mode::empty())?;
+        Ok(Self(file.into()))
+    }
+
+    pub(super) fn path(&self, requested: &Path) -> io::Result<PathBuf> {
+        let selected = self.0.metadata()?;
+        if selected.nlink() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "profile directory was removed",
+            ));
+        }
+        // If the handle-to-path API is unavailable, verify that the resolved
+        // name still identifies the same directory. Keep using the first handle.
+        if let Ok(path) = self.handle_path() {
+            return Ok(path);
+        }
+        let path = requested.canonicalize()?;
+        let found = path.metadata()?;
+        if (found.dev(), found.ino()) != (selected.dev(), selected.ino()) {
+            return Err(io::Error::other(
+                "profile directory changed while opening it",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn handle_path(&self) -> io::Result<PathBuf> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::ffi::{CStr, OsStr};
+            use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+
+            let mut buffer = [0; libc::MAXPATHLEN as usize];
+            // F_GETPATH writes a NUL-terminated path into a MAXPATHLEN buffer.
+            let result =
+                unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let path = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+            Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot resolve an opened profile directory on this platform",
+            ))
+        }
+    }
+
+    pub(super) fn lock(&mut self) -> io::Result<()> {
+        fs2::FileExt::try_lock_exclusive(&self.0)
     }
 
     pub(super) fn read(&self, name: &str) -> io::Result<File> {
@@ -22,6 +100,10 @@ impl Directory {
         }
     }
 
+    pub(super) fn read_for_move(&self, name: &str) -> io::Result<File> {
+        self.read(name)
+    }
+
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -29,7 +111,35 @@ impl Directory {
     }
 
     pub(super) fn rename(&self, _file: &File, name: &str, destination: &str) -> io::Result<()> {
-        Ok(renameat(&self.0, name, &self.0, destination)?)
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        ))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags};
+            Ok(renameat_with(
+                &self.0,
+                name,
+                &self.0,
+                destination,
+                RenameFlags::NOREPLACE,
+            )?)
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        )))]
+        {
+            let _ = (name, destination);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic no-replace rename is unavailable on this platform",
+            ))
+        }
     }
 
     pub(super) fn discard(&self, _file: &File, name: &str) {

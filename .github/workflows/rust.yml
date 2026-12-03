@@ -52,6 +52,8 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - name: Build Windows x64 release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
+      - name: Check Windows Codex profile installation and resume
+        run: cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --test windows_codex_profile
       - name: Package the executable
         run: python scripts/package-windows.py everett-rs/target/x86_64-pc-windows-msvc/release/everett.exe dist
       - uses: actions/setup-node@v4

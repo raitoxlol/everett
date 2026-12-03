@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -168,6 +169,33 @@ pub fn criteria(sessions: &[Session]) -> (Map<String, Value>, HashMap<String, Se
     (crit, options)
 }
 
+fn powershell_codex_resume(cwd: &str, id: &str, text: &str, home: Option<&str>) -> String {
+    fn literal(value: &str) -> String {
+        let mut quoted = String::from("'");
+        for ch in value.chars() {
+            quoted.push(ch);
+            if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+                quoted.push(ch);
+            }
+        }
+        quoted.push('\'');
+        quoted
+    }
+
+    let resume = format!("& codex resume {} {}", literal(id), literal(text));
+    let resume = match home {
+        Some(home) => format!(
+            "$previousCodexHome = $env:CODEX_HOME; try {{ $env:CODEX_HOME = {}; {resume} }} finally {{ $env:CODEX_HOME = $previousCodexHome }}",
+            literal(home)
+        ),
+        None => resume,
+    };
+    format!(
+        "& {{ Push-Location -LiteralPath {} -ErrorAction Stop; try {{ {resume} }} finally {{ Pop-Location }} }}",
+        literal(cwd)
+    )
+}
+
 pub fn resume_command(session: &Session, text: &str) -> String {
     if crate::adapters::external::is_external(&session.harness) {
         return format!(
@@ -195,22 +223,27 @@ pub fn resume_command(session: &Session, text: &str) -> String {
             let home = session.codex_home.clone().or_else(|| {
                 crate::adapters::codex::home_override().map(|path| crate::paths::realpath(&path))
             });
-            let profile = match home.as_deref() {
-                Some(path) => {
-                    let Some(path) = path.to_str() else {
-                        return "# Cannot generate a Codex resume command for a non-UTF-8 CODEX_HOME.".into();
-                    };
-                    format!("CODEX_HOME={} ", shlex_quote(path))
+            let home = match home.as_deref().map(Path::to_str) {
+                Some(None) => {
+                    return "# Cannot generate a Codex resume command for a non-UTF-8 CODEX_HOME.".into();
                 }
-                None => String::new(),
+                Some(Some(home)) => Some(home),
+                None => None,
             };
-            format!(
-                "{} && {}codex resume {} {}",
-                cd,
-                profile,
-                shlex_quote(&session.id),
-                shlex_quote(text)
-            )
+            if cfg!(windows) {
+                powershell_codex_resume(cwd, &session.id, text, home)
+            } else {
+                let profile = home
+                    .map(|path| format!("CODEX_HOME={} ", shlex_quote(path)))
+                    .unwrap_or_default();
+                format!(
+                    "{} && {}codex resume {} {}",
+                    cd,
+                    profile,
+                    shlex_quote(&session.id),
+                    shlex_quote(text)
+                )
+            }
         }
         "pi" => format!(
             "{} && pi --session {}   # then paste the text",
