@@ -7,7 +7,7 @@ use std::{
 use serde_json::{json, Value};
 use url::{Host, Url};
 
-use super::{valid_receipt_id, DispatchDiagnostic, Policy, Selection, MAX_RESULT};
+use super::{valid_receipt_id, DispatchDiagnostic, Policy, RuntimeMode, Selection, MAX_RESULT};
 
 const UNAVAILABLE: &str = "t3_mcp_unavailable";
 const EFFORT_OPTION: &str = "reasoningEffort";
@@ -117,19 +117,21 @@ pub(super) fn launch(
             .call(4, "t3_thread_read", json!({
                 "threadId":receipt["threadId"], "limit":1, "maxCharsPerItem":1, "runLimit":1
             }))
-            .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
+            .map_err(|_| {
+                LaunchError::Unconfirmed(DispatchDiagnostic::T3RuntimeModeAttestationUnavailable)
+            })?;
         if status["thread"]["threadId"] != receipt["threadId"]
             || status["thread"]["projectId"] != receipt["projectId"]
         {
             return Err(LaunchError::Unconfirmed(DispatchDiagnostic::DestinationMismatchOrMissingRun));
         }
         let observed = &status["thread"]["runtimeMode"];
-        if !observed.is_string() {
+        let Ok(observed_mode) = serde_json::from_value::<RuntimeMode>(observed.clone()) else {
             return Err(LaunchError::Unconfirmed(
                 DispatchDiagnostic::T3RuntimeModeAttestationUnavailable,
             ));
-        }
-        if *observed != expected {
+        };
+        if observed_mode != runtime_mode || *observed != expected {
             return Err(LaunchError::Unconfirmed(DispatchDiagnostic::T3EffectiveRuntimeModeMismatch));
         }
     }

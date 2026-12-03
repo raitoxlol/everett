@@ -553,6 +553,8 @@ fn owner_native_start_is_explicit_isolated_and_durable() {
     assert!(receipt["native_session_id"].is_null());
     assert_eq!(receipt["configured_provider"], "fixed-provider");
     assert_eq!(receipt["receipt_mode"], "legacy");
+    assert!(receipt.get("configured_runtime_mode").is_none());
+    assert!(receipt.get("effective_runtime_mode").is_none());
     let legacy_status = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":args["request_id"]})));
     assert_eq!(legacy_status["reconciliation"]["diagnostic"], "legacy_dispatch_only");
     assert_eq!(success(&native_call(port,'a',"everett_start",args.clone())),receipt);
@@ -2045,6 +2047,8 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                             "spoofed-runtime-thread"
                         } else if args["message"] == "missing runtime attestation" {
                             "missing-runtime-thread"
+                        } else if args["message"] == "unknown runtime attestation" {
+                            "unknown-runtime-thread"
                         } else if project == "fixed-project" {
                             "test-thread"
                         } else {
@@ -2063,10 +2067,12 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                         read_count.fetch_add(1, Ordering::Relaxed);
                         let args = &msg["params"]["arguments"];
                         let second = args["threadId"] == "second-thread";
-                        assert!(second || args["threadId"] == "test-thread" || args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "shared-project-auto-thread" || args["threadId"] == "spoofed-runtime-thread" || args["threadId"] == "missing-runtime-thread");
+                        assert!(second || args["threadId"] == "test-thread" || args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "shared-project-auto-thread" || args["threadId"] == "spoofed-runtime-thread" || args["threadId"] == "missing-runtime-thread" || args["threadId"] == "unknown-runtime-thread");
                         assert!(args.get("message").is_none());
                         let scenario = mode.load(Ordering::Relaxed);
-                        let runtime = if args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "spoofed-runtime-thread" {
+                        let runtime = if args["threadId"] == "unknown-runtime-thread" {
+                            "not-a-runtime-mode"
+                        } else if args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "spoofed-runtime-thread" {
                             "approval-required"
                         } else if second || args["threadId"] == "shared-project-auto-thread" {
                             "auto"
@@ -2171,6 +2177,16 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
+    let mut changed_pin = cfg.clone();
+    changed_pin["native_start"]["runtime_mode"] = json!("auto");
+    let changed_port = c.spawn_http({
+        let mut command = c.oauth_command(&changed_pin);
+        command.env("EVERETT_T3_MCP_TOKEN", "synthetic-model-fixture");
+        command
+    });
+    let historical = success(&native_call(changed_port,'a',"everett_start_status",status_args.clone()));
+    assert_eq!(historical["receipt"]["configured_runtime_mode"], "full-access");
+    assert_eq!(historical["reconciliation"]["pickup_confirmed"], false);
     assert_eq!(queued["reconciliation"]["completion_confirmed"],false);
     for scenario in 1..=6 {
         status_mode.store(scenario, Ordering::Relaxed);
@@ -2240,8 +2256,14 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     let missing = native_outcome(&call(args.clone()));
     assert_eq!(missing["dispatch_confirmed"], false);
     assert_eq!(missing["diagnostic"], "t3_runtime_mode_attestation_unavailable");
-    assert_eq!(native_outcome(&call(args)), missing);
-    assert_eq!(launches.lock().unwrap().len(), 7);
+    assert_eq!(native_outcome(&call(args.clone())), missing);
+    args["request_id"] = json!("native-model-request-id-unknown-rt");
+    args["text"] = json!("unknown runtime attestation");
+    let unknown = native_outcome(&call(args.clone()));
+    assert_eq!(unknown["dispatch_confirmed"], false);
+    assert_eq!(unknown["diagnostic"], "t3_runtime_mode_attestation_unavailable");
+    assert_eq!(native_outcome(&call(args)), unknown);
+    assert_eq!(launches.lock().unwrap().len(), 8);
     let mut second = json!({"identity_handle":identity["identity_handle"],"request_id":"native-second-project-request-123456","text":"second synthetic project","project":"teresis-fixture"});
     let accepted = success(&call(second.clone()));
     assert_eq!(accepted["project_id"],"second-project");
@@ -2271,8 +2293,8 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     second["project"] = json!("everett-fixture");
     denied(&call(second));
     assert_eq!(success(&call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"everett-fixture"}))),response);
-    assert_eq!(launches.lock().unwrap().len(),9);
-    assert_eq!(launches.lock().unwrap()[7]["modelSelection"]["instanceId"],"second-provider");
-    assert_eq!(launches.lock().unwrap()[7]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap().len(),10);
+    assert_eq!(launches.lock().unwrap()[8]["modelSelection"]["instanceId"],"second-provider");
     assert_eq!(launches.lock().unwrap()[8]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap()[9]["runtimeMode"],"auto");
 }

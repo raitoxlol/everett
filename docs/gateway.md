@@ -436,11 +436,13 @@ update receipts, dispatch, grant destinations, wake or control runs.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
-runtime mode (both null for CLI), and `receipt_mode`; effective runtime mode is
-the launch-time thread readback, not a promise about later thread settings. Old
-receipts without these additive metadata fields remain replayable under an
-unchanged owner policy. Adding or changing a pin changes the policy fingerprint
-and can reject replay of an older reserved request ID.
+runtime mode (omitted when no runtime pin is configured), and `receipt_mode`;
+effective runtime mode is the launch-time thread readback, not a promise about
+later thread settings. Old receipts without these additive metadata fields
+remain replayable. Status treats runtime fields as launch-time metadata, so
+changing only the current pin does not orphan an accepted run. Changing the
+fixed model or other launch inputs still changes the policy fingerprint and can
+reject replay of an older reserved request ID.
 `effective` is launch-attested selection, not executed selection. Reconciliation
 reports `executed_model` and `started_at` from the exact T3 run. Both are required
 for `pickup_confirmed`; `terminal_confirmed` includes failed/cancelled/interrupted/
