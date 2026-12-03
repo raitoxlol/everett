@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, GetFileType, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_ALWAYS, SECURITY_SQOS_PRESENT, WRITE_DAC,
     },
     System::{
@@ -100,7 +100,7 @@ fn sid_string(sid: PSID) -> io::Result<String> {
 fn descriptor(directory: bool) -> io::Result<LocalAllocation> {
     let inherit = if directory { "OICI" } else { "" };
     let sid = user_sid()?;
-    let sddl: Vec<u16> = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)")
+    let sddl: Vec<u16> = format!("O:{sid}D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)")
         .encode_utf16()
         .chain([0])
         .collect();
@@ -222,7 +222,7 @@ pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
     let attributes = security_attributes(&descriptor);
     let wide = wide_path(path)?;
     let access = if append {
-        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES
+        FILE_APPEND_DATA | FILE_GENERIC_READ
     } else {
         FILE_GENERIC_READ | FILE_GENERIC_WRITE
     };
@@ -251,7 +251,7 @@ pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::other("expected a regular file"));
     }
-    if !created {
+    if !created && !is_private(&file)? {
         set_private(&file, &descriptor)
             .map_err(|e| io::Error::other(format!("apply private file ACL: {e}")))?;
     }
