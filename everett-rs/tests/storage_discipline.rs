@@ -5,6 +5,7 @@
 //! Each non-test source file may use these calls no more often than the baseline.
 //! New uses fail; removing one fails until the baseline is lowered, so it only shrinks.
 
+use proc_macro2::{Delimiter, Group, Literal, TokenStream, TokenTree};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -23,197 +24,71 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 
-/// Replace comments and string/character literal contents with spaces while
-/// preserving line boundaries. The ratchet only needs item braces and
-/// semicolons; without this, a `"{"` inside a test module changes the brace
-/// depth and hides every production item after the module.
-fn rust_code_mask(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut masked = bytes.to_vec();
-    let mut erase = |start: usize, end: usize| {
-        let limit = end.min(masked.len());
-        for byte in &mut masked[start..limit] {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-    };
-    let raw_start = |i: usize| -> Option<(usize, usize)> {
-        if i > 0
-            && (matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
-                || (bytes[i - 1] == b'#' && i > 1 && bytes[i - 2] == b'r'))
-        {
-            return None;
-        }
-        let prefix = if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'r') {
-            2
-        } else if bytes.get(i) == Some(&b'r') {
-            1
-        } else {
-            return None;
-        };
-        let mut j = i + prefix;
-        let mut hashes = 0usize;
-        while bytes.get(j) == Some(&b'#') {
-            hashes += 1;
-            j += 1;
-        }
-        (bytes.get(j) == Some(&b'"')).then_some((prefix + hashes + 1, hashes))
-    };
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some((prefix, hashes)) = raw_start(i) {
-            let content = i + prefix;
-            let mut end = bytes.len();
-            let mut j = content;
-            while j < bytes.len() {
-                if bytes[j] == b'"'
-                    && bytes.get(j + 1..j + 1 + hashes).is_some_and(|tail| tail.iter().all(|b| *b == b'#'))
-                {
-                    end = j + 1 + hashes;
-                    break;
-                }
-                j += 1;
-            }
-            erase(i, end);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'"' || (bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'"')) {
-            let quote = if bytes[i] == b'"' { i } else { i + 1 };
-            let mut j = quote + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == b'"' {
-                    j += 1;
-                    break;
-                }
-                j += 1;
-            }
-            erase(i, j);
-            i = j;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            let char_literal = if bytes.get(i + 1) == Some(&b'\\') {
-                match bytes.get(i + 2).copied() {
-                    Some(b'u') if bytes.get(i + 3) == Some(&b'{') => {
-                        let mut j = i + 4;
-                        while j < bytes.len() && bytes[j] != b'}' {
-                            j += 1;
-                        }
-                        (bytes.get(j) == Some(&b'}') && bytes.get(j + 1) == Some(&b'\''))
-                            .then_some(j + 2)
-                    }
-                    Some(b'x') => {
-                        let hex = |b: u8| b.is_ascii_hexdigit();
-                        (bytes.get(i + 3).is_some_and(|b| hex(*b))
-                            && bytes.get(i + 4).is_some_and(|b| hex(*b))
-                            && bytes.get(i + 5) == Some(&b'\''))
-                        .then_some(i + 6)
-                    }
-                    Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => {
-                        (bytes.get(i + 3) == Some(&b'\'')).then_some(i + 4)
-                    }
-                    _ => None,
-                }
-            } else {
-                let width = match bytes.get(i + 1).copied() {
-                    Some(0x00..=0x7f) => 1,
-                    Some(0xc0..=0xdf) => 2,
-                    Some(0xe0..=0xef) => 3,
-                    Some(0xf0..=0xf7) => 4,
-                    _ => 0,
-                };
-                (width > 0 && bytes.get(i + 1 + width) == Some(&b'\'')).then_some(i + 2 + width)
-            };
-            if let Some(end) = char_literal {
-                erase(i, end);
-                i = end;
-                continue;
-            }
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            let mut end = i + 2;
-            while end < bytes.len() && bytes[end] != b'\n' {
-                end += 1;
-            }
-            erase(i, end);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth = 1usize;
-            let mut j = i + 2;
-            while j + 1 < bytes.len() && depth > 0 {
-                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
-                    depth += 1;
-                    j += 2;
-                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
-                    depth -= 1;
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            erase(i, j);
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    String::from_utf8(masked).unwrap()
+/// Drop `#[cfg(test)]`-gated items so test code never counts. Tokenize the
+/// source instead of matching braces by hand: literals, comments, suffixes,
+/// arrays, and macro token trees cannot then masquerade as item boundaries.
+fn production_source(text: &str) -> String {
+    let stream: TokenStream = text.parse().expect("source must tokenize as Rust");
+    filter_cfg_test(stream)
+        .to_string()
+        .split_whitespace()
+        .collect()
 }
 
-/// Drop `#[cfg(test)]`-gated items so test code never counts. The attribute's
-/// item ends at the first `;` outside braces (a `use` or `mod` declaration) or
-/// when its braces balance (a `mod tests { ... }` or `fn` body). Splitting at
-/// the first `#[cfg(test)]` would silently skip the rest of a file — gateway.rs
-/// and relay/mod.rs keep almost all of their production code after one.
-fn production_source(text: &str) -> String {
-    let masked = rust_code_mask(text);
-    let bytes = masked.as_bytes();
-    let attr = b"#[cfg(test)]";
-    let mut kept = String::new();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(relative) = bytes[pos..].windows(attr.len()).position(|window| window == attr) else {
-            break;
-        };
-        let start = pos + relative;
-        kept.push_str(&masked[pos..start]);
-        let mut i = start + attr.len();
-        let mut depth = 0usize;
-        let mut opened = false;
-        let mut end = bytes.len();
-        while i < bytes.len() {
-            match bytes[i] {
-                b'{' => {
-                    depth += 1;
-                    opened = true;
-                }
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if opened && depth == 0 {
-                        end = i + 1;
-                        break;
-                    }
-                }
-                b';' if !opened && depth == 0 => {
-                    end = i + 1;
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        pos = end;
+fn is_cfg_test_attr(tokens: &[TokenTree], index: usize) -> bool {
+    let hash_is_attr = matches!(tokens.get(index), Some(TokenTree::Punct(p)) if p.as_char() == '#');
+    let Some(TokenTree::Group(bracket)) = tokens.get(index + 1) else {
+        return false;
+    };
+    if !hash_is_attr || bracket.delimiter() != Delimiter::Bracket {
+        return false;
     }
-    kept.push_str(&masked[pos..]);
-    kept
+    let inner: Vec<TokenTree> = bracket.stream().into_iter().collect();
+    let cfg = matches!(inner.first(), Some(TokenTree::Ident(ident)) if *ident == "cfg");
+    let Some(TokenTree::Group(args)) = inner.get(1) else {
+        return false;
+    };
+    let mut args_tokens = args.stream().into_iter();
+    cfg && inner.len() == 2
+        && args.delimiter() == Delimiter::Parenthesis
+        && matches!(args_tokens.next(), Some(TokenTree::Ident(test)) if test == "test")
+        && args_tokens.next().is_none()
+}
+
+fn skip_attributed_item(tokens: &[TokenTree], mut index: usize) -> usize {
+    while index < tokens.len() {
+        match &tokens[index] {
+            TokenTree::Punct(punct) if matches!(punct.as_char(), ';' | ',') => return index + 1,
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => return index + 1,
+            _ => index += 1,
+        }
+    }
+    index
+}
+
+fn filter_cfg_test(stream: TokenStream) -> TokenStream {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut kept = Vec::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if is_cfg_test_attr(&tokens, index) {
+            index = skip_attributed_item(&tokens, index + 2);
+            continue;
+        }
+        match &tokens[index] {
+            TokenTree::Group(group) => {
+                let mut filtered = Group::new(group.delimiter(), filter_cfg_test(group.stream()));
+                filtered.set_span(group.span());
+                kept.push(TokenTree::Group(filtered));
+            }
+            // Literals are opaque boundaries for the scanner. Replace them so
+            // their contents can never look like a production fs call.
+            TokenTree::Literal(_) => kept.push(TokenTree::Literal(Literal::string(""))),
+            token => kept.push(token.clone()),
+        }
+        index += 1;
+    }
+    kept.into_iter().collect()
 }
 
 fn is_test_file(name: &str) -> bool {
@@ -252,6 +127,70 @@ fn baseline() -> BTreeMap<String, usize> {
 
 
 
+
+
+
+#[test]
+fn string_literals_are_not_counted_as_calls() {
+    let text = "fn write() { let text = \"fs::copy(\"; }\n";
+    assert_eq!(0, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
+#[test]
+fn inline_test_enum_variant_does_not_skip_the_next_function() {
+    let text = concat!(
+        "enum Choice {\n",
+        "    #[cfg(test)]\n",
+        "    Test,\n",
+        "    Production,\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::copy(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
+#[test]
+fn raw_c_string_does_not_change_item_depth() {
+    let text = concat!(
+        "#[cfg(test)]\nmod tests {\n",
+        "    fn c_string() { let c = cr##\"embedded \" quote { \"##; }\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::copy(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
+#[test]
+fn array_return_type_does_not_end_test_function_skip() {
+    let text = concat!(
+        "#[cfg(test)]\n",
+        "fn helper() -> [u8; 1] {\n",
+        "    fs::copy(\"a\", \"b\").unwrap();\n",
+        "    [0]\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::rename(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
+#[test]
+fn string_literal_suffix_does_not_start_raw_string() {
+    let text = concat!(
+        "#[cfg(test)]\nmod tests {\n",
+        "    fn suffix() { m!(\"first\"r\"escaped\\\"}\"); }\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::rename(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
 
 #[test]
 fn escaped_backslash_character_does_not_overmask() {

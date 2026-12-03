@@ -29,9 +29,13 @@ KNOWN_BAD = [
 ]
 
 
-def run(crate: Path, target: Path) -> tuple[int, str]:
+def run(crate: Path, target: Path, locked: bool = True) -> tuple[int, str]:
+    command = ["cargo", "test"]
+    if locked:
+        command.append("--locked")
+    command.extend(["--test", "storage_discipline"])
     done = subprocess.run(
-        ["cargo", "test", "--locked", "--test", "storage_discipline"],
+        command,
         cwd=crate, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
@@ -56,13 +60,29 @@ def main() -> int:
             try:
                 for rel in FILES:
                     shutil.copy(ROOT / rel, tree / rel)
+                manifest = tree / "everett-rs" / "Cargo.toml"
+                manifest_text = manifest.read_text()
+                if "proc-macro2" not in manifest_text:
+                    dependency = "proc-macro2 = \"=1.0.107\"\n"
+                    if "[dev-dependencies]\n" in manifest_text:
+                        manifest_text = manifest_text.replace(
+                            "[dev-dependencies]\n",
+                            "[dev-dependencies]\n" + dependency,
+                            1,
+                        )
+                    else:
+                        manifest_text += "\n[dev-dependencies]\n" + dependency
+                    manifest.write_text(manifest_text)
                 if baseline_overrides:
                     baseline_path = tree / FILES[1]
                     lines = baseline_path.read_text().splitlines()
                     merged = dict(line.split(" ", 1) for line in lines)
                     merged.update(baseline_overrides)
                     baseline_path.write_text("".join(f"{p} {c}\n" for p, c in sorted(merged.items())))
-                code, out = run(tree / "everett-rs", target)
+                # The copied ratchet depends on proc-macro2. Historical manifests did not
+                # name it directly, so the temporary worktree gets that test-only dependency
+                # and may refresh its lockfile; the tree under test remains locked.
+                code, out = run(tree / "everett-rs", target, locked=False)
             finally:
                 subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, check=True)
         named = all(f"{path}:" in out for path in expected)

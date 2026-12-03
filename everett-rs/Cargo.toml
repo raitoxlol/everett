@@ -66,6 +66,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 expectrl = "0.7"
 vt100 = "0.15"
+proc-macro2 = "=1.0.107"
 
 [[test]]
 name = "gateway_native"

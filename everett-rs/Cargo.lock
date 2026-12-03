@@ -784,6 +784,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "proc-macro2",
  "rand 0.8.8",
  "ratatui",
  "regex",
