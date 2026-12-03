@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
@@ -6,8 +7,8 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
-use crate::search_terms::{is_search_term, tokens, word_crosses, words};
-use crate::session::{now, project_match_key, Session};
+use crate::search_terms::{is_search_term, tokens, words};
+use crate::session::{now, project_match_key, IndexedText, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 pub const JEV_MODEL: &str = "jev-1.13.0";
@@ -255,11 +256,11 @@ const CORROBORATED_MATCH_UNITS: usize = 6;
 const MIN_COVERAGE: f64 = 0.2;
 
 // An excerpt contains the complete terms in an initial segment of its opening.
-fn title_is_opening_excerpt(title: &HashSet<String>, opening: &[String]) -> bool {
+fn title_is_opening_excerpt(title: &HashSet<&str>, opening: &[String]) -> bool {
     let mut remaining = title.clone();
     for word in opening {
-        if title.contains(word) {
-            remaining.remove(word);
+        if title.contains(word.as_str()) {
+            remaining.remove(word.as_str());
             if remaining.is_empty() {
                 return true;
             }
@@ -272,32 +273,46 @@ fn title_is_opening_excerpt(title: &HashSet<String>, opening: &[String]) -> bool
     false
 }
 
+fn search_terms(words: &[String]) -> HashSet<&str> {
+    words.iter().map(String::as_str).filter(|word| is_search_term(word)).collect()
+}
+
 fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, usize> {
     let project = project_match_key(session);
-    // Check the original character boundary before lowercasing can change
-    // a fragment's spelling, as with Greek final sigma.
-    let clipped_opening = session.title_clipped_inside_word
-        && session.first_user.starts_with(&session.title)
-        && word_crosses(&session.first_user, session.title.len());
-    let opening = words(&session.first_user);
-    let mut title: HashSet<_> = tokens(&session.title).into_iter().collect();
-    // Use the source's evidence for an excerpt. A clipped term is absent from
-    // coverage and scoring unless another field contains it as a whole word.
-    if clipped_opening || (!title.is_empty() && title_is_opening_excerpt(&title, &opening)) {
-        title.clear();
+    let opening = IndexedText::words_for(&session.first_user, session.indexed_first_user.as_ref());
+    let latest = IndexedText::words_for(&session.last_user, session.indexed_last_user.as_ref());
+    let title = IndexedText::words_for(&session.title, session.indexed_title.as_ref());
+    let project = words(&project);
+    let mut title_terms = search_terms(&title);
+    if !title_terms.is_empty() && title_is_opening_excerpt(&title_terms, &opening) {
+        title_terms.clear();
     }
-    let fields = [
-        tokens(&session.card).into_iter().collect(),
-        title,
-        opening.into_iter().filter(|term| is_search_term(term)).collect(),
-        tokens(&session.last_user).into_iter().collect(),
-        tokens(&project).into_iter().collect(),
-    ].map(|terms: HashSet<String>| -> (HashSet<_>, HashSet<_>) {
-        terms.into_iter().partition(|term| query.binary_search(term).is_ok())
-    });
+    let opening_terms = search_terms(&opening);
+    let latest_terms = search_terms(&latest);
+    let project_terms = search_terms(&project);
+
+    let auto_card = session.card_source.as_deref() == Some("auto");
+    let card = if auto_card {
+        // A display-only auto card has no assistant excerpt with known provenance.
+        Cow::Borrowed(session.indexed_card.as_ref()
+            .and_then(|card| card.preserved_words(&session.card))
+            .unwrap_or_default())
+    } else {
+        IndexedText::words_for(&session.card, session.indexed_card.as_ref())
+    };
+    let mut card_terms = search_terms(&card);
+    if auto_card && [&title_terms, &opening_terms, &latest_terms, &project_terms]
+        .iter().any(|source| card_terms.is_subset(source))
+    {
+        card_terms.clear();
+    }
+    let fields = [title_terms, opening_terms, latest_terms, project_terms, card_terms]
+        .map(|terms| -> (HashSet<_>, HashSet<_>) {
+            terms.into_iter().partition(|term| query.binary_search_by(|q| q.as_str().cmp(term)).is_ok())
+        });
 
     query.iter().filter_map(|term| {
-        let mut matching = fields.iter().filter(|(matches, _)| matches.contains(term)).peekable();
+        let mut matching = fields.iter().filter(|(matches, _)| matches.contains(term.as_str())).peekable();
         matching.peek()?;
         let units = if matching.clone().any(|(matches, context)| {
             matches.len() >= 2 || context.len() <= 1

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,62 @@ pub const PASTEABLE_TAGS: &[&str] = &[
     "canvas", "template", "slot",
 ];
 
+/// Display text and, when the source is longer, its complete words at the same boundary.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IndexedText {
+    pub(crate) display: String,
+    words: Option<Vec<String>>,
+}
+
+impl IndexedText {
+    pub(crate) fn new(text: &str, limit: usize) -> Self {
+        let mut display = clean_text(text);
+        let words = display.char_indices().nth(limit).map(|(end, _)| {
+            let words = crate::search_terms::words_through(&display, end);
+            display.truncate(end);
+            words
+        });
+        Self { display, words }
+    }
+
+    pub(crate) fn request(text: &str) -> Self {
+        Self::new(text, 200)
+    }
+
+    pub(crate) fn from_display(display: String) -> Self {
+        Self { display, words: None }
+    }
+
+    pub(crate) fn into_words(self) -> Vec<String> {
+        self.words.unwrap_or_else(|| crate::search_terms::words(&self.display))
+    }
+
+    pub(crate) fn with_words(mut self, words: Vec<String>) -> Self {
+        self.words = Some(words);
+        self
+    }
+
+    fn assign(self, display: &mut String, indexed: &mut Option<Self>) {
+        if self.words.is_some() {
+            display.clone_from(&self.display);
+            *indexed = Some(self);
+        } else {
+            *display = self.display;
+            *indexed = None;
+        }
+    }
+
+    pub(crate) fn preserved_words(&self, display: &str) -> Option<&[String]> {
+        // Session display fields can also be populated directly by callers.
+        self.words.as_deref().filter(|_| self.display == display)
+    }
+
+    pub(crate) fn words_for<'a>(display: &str, indexed: Option<&'a Self>) -> Cow<'a, [String]> {
+        indexed.and_then(|entry| entry.preserved_words(display))
+            .map_or_else(|| Cow::Owned(crate::search_terms::words(display)), Cow::Borrowed)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub harness: String,
@@ -32,17 +89,23 @@ pub struct Session {
     #[serde(default)]
     pub title: String,
     #[serde(skip)]
-    pub(crate) title_clipped_inside_word: bool,
+    pub(crate) indexed_title: Option<IndexedText>,
     #[serde(default)]
     pub first_user: String,
+    #[serde(skip)]
+    pub(crate) indexed_first_user: Option<IndexedText>,
     #[serde(default)]
     pub last_user: String,
+    #[serde(skip)]
+    pub(crate) indexed_last_user: Option<IndexedText>,
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
     pub auto: bool,
     #[serde(default)]
     pub card: String,
+    #[serde(skip)]
+    pub(crate) indexed_card: Option<IndexedText>,
     #[serde(default)]
     pub card_source: Option<String>,
     #[serde(default)]
@@ -67,12 +130,15 @@ impl Session {
             started: started.into(),
             last_active,
             title: String::new(),
-            title_clipped_inside_word: false,
+            indexed_title: None,
             first_user: String::new(),
+            indexed_first_user: None,
             last_user: String::new(),
+            indexed_last_user: None,
             running: false,
             auto: false,
             card: String::new(),
+            indexed_card: None,
             card_source: None,
             profile: String::new(),
             source: String::new(),
@@ -83,14 +149,16 @@ impl Session {
     }
 
     pub(crate) fn set_title(&mut self, text: &str) {
-        const TITLE_LIMIT: usize = 120;
-        let mut title = clean(text, TITLE_LIMIT + 1);
-        self.title_clipped_inside_word = false;
-        if let Some((offset, _)) = title.char_indices().nth(TITLE_LIMIT) {
-            self.title_clipped_inside_word = crate::search_terms::word_crosses(&title, offset);
-            title.truncate(offset);
-        }
-        self.title = title;
+        IndexedText::new(text, 120).assign(&mut self.title, &mut self.indexed_title);
+    }
+
+    pub(crate) fn set_requests(&mut self, first: IndexedText, last: IndexedText) {
+        first.assign(&mut self.first_user, &mut self.indexed_first_user);
+        last.assign(&mut self.last_user, &mut self.indexed_last_user);
+    }
+
+    pub(crate) fn set_card(&mut self, card: IndexedText) {
+        card.assign(&mut self.card, &mut self.indexed_card);
     }
 
     pub fn to_dict(&self) -> Value {
@@ -187,6 +255,21 @@ pub fn file_mtime(path: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The first usable request in the head and the last usable request in either window.
+pub(crate) fn request_ends(
+    head: &[Map<String, Value>],
+    tail: &[Map<String, Value>],
+    extract: impl Fn(&Map<String, Value>) -> String,
+) -> (IndexedText, IndexedText) {
+    let request = |row| IndexedText::request(&extract(row));
+    let mut head_users = head.iter().map(request).filter(|t| !t.display.is_empty());
+    let first = head_users.next().unwrap_or_default();
+    let last = tail.iter().rev().map(request).find(|t| !t.display.is_empty())
+        .or_else(|| head_users.next_back())
+        .unwrap_or_else(|| first.clone());
+    (first, last)
+}
+
 /// First-window rows, last-window rows.
 pub type EdgeRows = (Vec<Map<String, Value>>, Vec<Map<String, Value>>);
 
@@ -250,13 +333,18 @@ pub(crate) fn strip_tags<'a>(candidates: &Regex, text: &'a str) -> std::borrow::
     })
 }
 
-pub fn clean(text: &str, limit: usize) -> String {
+fn clean_text(text: &str) -> String {
     static TAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = TAG.get_or_init(|| Regex::new(r"<[A-Za-z/!?][^>]{0,79}>").unwrap());
-    let no_tags = strip_tags(re, text);
-    let collapsed: String = no_tags.split_whitespace().collect::<Vec<_>>().join(" ");
-    let take: String = collapsed.chars().take(limit).collect();
-    take
+    strip_tags(re, text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn clean(text: &str, limit: usize) -> String {
+    let mut display = clean_text(text);
+    if let Some((end, _)) = display.char_indices().nth(limit) {
+        display.truncate(end);
+    }
+    display
 }
 
 pub fn is_injected(text: &str) -> bool {

@@ -56,7 +56,8 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
     t3code::overlay(&mut sessions, since_hours, harness);
     for s in sessions.iter_mut() {
         if s.first_user.is_empty() {
-            s.first_user = s.last_user.clone();
+            s.first_user.clone_from(&s.last_user);
+            s.indexed_first_user.clone_from(&s.indexed_last_user);
         }
     }
     if !include_auto {

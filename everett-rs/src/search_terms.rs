@@ -12,12 +12,22 @@ fn token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^\W_]+").unwrap())
 }
 
-pub(crate) fn word_crosses(text: &str, offset: usize) -> bool {
-    token_re().find_iter(text).any(|word| word.start() < offset && offset < word.end())
+pub(crate) fn words(text: &str) -> Vec<String> {
+    normalized_words_through(&text.to_lowercase(), usize::MAX)
 }
 
-pub(crate) fn words(text: &str) -> Vec<String> {
-    token_re().find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
+pub(crate) fn words_through(text: &str, display_end: usize) -> Vec<String> {
+    // Map the display boundary through expansions such as İ to i + combining dot.
+    // Greek final sigma changes spelling with context but occupies the same width.
+    let normalized_end = text[..display_end].to_lowercase().len();
+    normalized_words_through(&text.to_lowercase(), normalized_end)
+}
+
+fn normalized_words_through(text: &str, end: usize) -> Vec<String> {
+    token_re().find_iter(text)
+        .take_while(|word| word.end() <= end)
+        .map(|word| word.as_str().to_string())
+        .collect()
 }
 
 pub(crate) fn is_search_term(term: &str) -> bool {

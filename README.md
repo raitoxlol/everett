@@ -620,9 +620,12 @@ a term when each has a non-query term the other lacks. This raises the term to
 
 A title that matches the distinct terms in the start of its opening request
 uses the opening's evidence. Whole-word excerpts can repeat or reorder terms.
-If an adapter cuts a copy of the opening inside a word, the fragment adds no
-match. For a fixed query and source relationship, adding matching terms
-preserves existing support.
+When Everett caps a title or request for display, local routing uses only complete
+terms from the original text within that limit. Automatic cards use the underlying
+request, title, or project evidence for What and State. An assistant excerpt in
+Next can supply independent evidence. The generated labels add no terms.
+For a fixed query and source relationship, adding matching terms preserves
+existing support.
 
 Coverage counts each queried term once. The router totals integer weights at
 each document frequency before applying rarity, so equal support at every

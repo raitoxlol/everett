@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::cards::card_path;
 use crate::paths;
 use crate::proc::pid_alive;
-use crate::session::{clean, file_mtime, home, is_injected, now, read_edges, Session};
+use crate::session::{clean, file_mtime, home, is_injected, now, read_edges, request_ends, IndexedText, Session};
 
 pub(crate) const HISTORY_FILE: &str = "chat_history.jsonl";
 pub const ACTIVITY_FILES: &[&str] = &["updates.jsonl", HISTORY_FILE, "summary.json"];
@@ -145,7 +145,13 @@ pub fn active_sessions() -> HashSet<String> {
 
 /// {session id: typed prompts, oldest first} from a cwd folder's prompt_history.jsonl.
 pub fn prompt_history(cwd_dir: &Path) -> HashMap<String, Vec<String>> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    indexed_prompt_history(cwd_dir).into_iter()
+        .map(|(id, prompts)| (id, prompts.into_iter().map(|p| p.display).collect()))
+        .collect()
+}
+
+fn indexed_prompt_history(cwd_dir: &Path) -> HashMap<String, Vec<IndexedText>> {
+    let mut out: HashMap<String, Vec<IndexedText>> = HashMap::new();
     let Ok(text) = fs::read_to_string(cwd_dir.join("prompt_history.jsonl")) else {
         return out;
     };
@@ -159,8 +165,8 @@ pub fn prompt_history(cwd_dir: &Path) -> HashMap<String, Vec<String>> {
         let Some(prompt) = d.get("prompt").and_then(|v| v.as_str()) else {
             continue;
         };
-        let text = clean(prompt, 200);
-        if !text.is_empty() {
+        let text = IndexedText::request(prompt);
+        if !text.display.is_empty() {
             if let Some(sid) = d.get("session_id").and_then(|v| v.as_str()) {
                 out.entry(sid.to_string()).or_default().push(text);
             }
@@ -187,6 +193,19 @@ pub fn parse(
     session_dir: &Path,
     live: &HashSet<String>,
     prompts: Option<&HashMap<String, Vec<String>>>,
+) -> Option<Session> {
+    let indexed = prompts.map(|prompts| {
+        prompts.iter().map(|(id, prompts)| {
+            (id.clone(), prompts.iter().cloned().map(IndexedText::from_display).collect())
+        }).collect()
+    });
+    parse_indexed(session_dir, live, indexed.as_ref())
+}
+
+fn parse_indexed(
+    session_dir: &Path,
+    live: &HashSet<String>,
+    prompts: Option<&HashMap<String, Vec<IndexedText>>>,
 ) -> Option<Session> {
     let summary: Map<String, Value> = fs::read_to_string(session_dir.join("summary.json"))
         .ok()
@@ -223,31 +242,25 @@ pub fn parse(
     let prompt_map = match prompts {
         Some(p) => p,
         None => {
-            owned = prompt_history(session_dir.parent().unwrap_or(session_dir));
+            owned = indexed_prompt_history(session_dir.parent().unwrap_or(session_dir));
             &owned
         }
     };
-    let typed = prompt_map.get(&sid).cloned().unwrap_or_default();
-    let users = if !typed.is_empty() {
-        typed.clone()
+    let typed = prompt_map.get(&sid).filter(|p| !p.is_empty());
+    let (first, last) = if let Some(typed) = typed {
+        (typed.first().cloned().unwrap_or_default(), typed.last().cloned().unwrap_or_default())
     } else {
-        head.iter().map(|d| user_text(d, false)).filter(|t| !t.is_empty()).collect::<Vec<_>>()
+        request_ends(&head, &tail, |d| user_text(d, true))
     };
-    let mut last = if !typed.is_empty() {
-        typed
-    } else {
-        tail.iter().map(|d| user_text(d, false)).filter(|t| !t.is_empty()).collect::<Vec<_>>()
-    };
-    if last.is_empty() {
-        last = users.clone();
-    }
     let title = summary
         .get("title")
         .and_then(|v| v.as_str())
         .filter(|t| !t.is_empty())
         .or_else(|| summary.get("generated_title").and_then(|v| v.as_str()))
         .unwrap_or("");
-    if users.is_empty() && title.is_empty() && card_path(&sid).is_none_or(|p| !p.exists()) {
+    if first.display.is_empty() && typed.is_none()
+        && title.is_empty() && card_path(&sid).is_none_or(|p| !p.exists())
+    {
         return None;
     }
     let mut s = Session::new(
@@ -259,8 +272,7 @@ pub fn parse(
         activity(session_dir),
     );
     s.set_title(title);
-    s.first_user = users.first().cloned().unwrap_or_default();
-    s.last_user = last.last().cloned().unwrap_or_default();
+    s.set_requests(first, last);
     s.running = live.contains(&sid);
     s.auto = summary.get("session_kind").and_then(|v| v.as_str()) == Some("headless");
     Some(s)
@@ -270,7 +282,7 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
     let root = sessions_root();
     let cutoff = now() - since_hours * 3600.0;
     let live = active_sessions();
-    let mut histories: HashMap<PathBuf, HashMap<String, Vec<String>>> = HashMap::new();
+    let mut histories: HashMap<PathBuf, HashMap<String, Vec<IndexedText>>> = HashMap::new();
     let mut out = Vec::new();
     for d in paths::glob(&root, "*/*") {
         if !d.is_dir() || activity(&d) < cutoff {
@@ -278,9 +290,9 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
         }
         let parent = d.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         if !histories.contains_key(&parent) {
-            histories.insert(parent.clone(), prompt_history(&parent));
+            histories.insert(parent.clone(), indexed_prompt_history(&parent));
         }
-        if let Some(s) = parse(&d, &live, histories.get(&parent)) {
+        if let Some(s) = parse_indexed(&d, &live, histories.get(&parent)) {
             out.push(s);
         }
     }

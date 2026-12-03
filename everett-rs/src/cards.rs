@@ -5,10 +5,11 @@ pub mod auto;
 
 use regex::Regex;
 
-use crate::session::{clean, file_mtime, home, Session};
+use crate::session::{clean, file_mtime, home, IndexedText, Session};
 
 pub const STALE_AFTER: f64 = 24.0 * 3600.0;
 pub const AUTO_MARKER: &str = "<!-- everett:auto -->";
+const DISPLAY_LIMIT: usize = 300;
 
 pub fn card_dir() -> PathBuf {
     home().join(".everett").join("cards")
@@ -37,7 +38,7 @@ fn read_card_full(path: &PathBuf) -> Option<(String, f64, &'static str)> {
 }
 
 pub fn read_card(session_id: &str) -> Option<(String, f64)> {
-    read_card_full(&card_path(session_id)?).map(|(body, mtime, _)| (clean(&body, 300), mtime))
+    read_card_full(&card_path(session_id)?).map(|(body, mtime, _)| (clean(&body, DISPLAY_LIMIT), mtime))
 }
 
 pub fn read_card_body(session_id: &str) -> Option<(String, f64)> {
@@ -81,6 +82,21 @@ pub fn is_auto_card(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn indexed_card(body: &str, source: &str) -> IndexedText {
+    let card = IndexedText::new(body, DISPLAY_LIMIT);
+    if source != "auto" {
+        return card;
+    }
+    // What and State are excerpts of requests or fall back to the title or project.
+    // Those sources already have their own fields. Only Next comes from the assistant.
+    let words = body.split_once("\nNext: ").map_or_else(Vec::new, |(before, next)| {
+        let used = clean(before, DISPLAY_LIMIT).chars().count() + " Next: ".len();
+        let next = next.lines().next().unwrap_or_default();
+        IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used)).into_words()
+    });
+    card.with_words(words)
+}
+
 /// Prefer the session's own card over extracted text, unless the card went stale.
 pub fn apply(sessions: &mut [Session]) {
     let now = crate::session::now();
@@ -92,7 +108,7 @@ pub fn apply(sessions: &mut [Session]) {
         if now - mtime >= STALE_AFTER {
             continue;
         }
-        s.card = clean(&body, 300);
+        s.set_card(indexed_card(&body, source));
         s.card_source = Some(source.to_string());
     }
 }

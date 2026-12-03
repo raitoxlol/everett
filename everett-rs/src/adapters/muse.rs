@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
-use crate::session::{clean, home, is_injected, now, Session};
+use crate::session::{clean, home, is_injected, now, IndexedText, Session};
 use crate::timefmt::iso_from_epoch;
 
 pub fn data_dir() -> PathBuf {
@@ -86,8 +86,12 @@ fn intent_text(payload: &Map<String, Value>) -> String {
 
 /// Last user prompt recorded in a Muse session log, or "" when unreadable.
 pub fn last_user_text(path: &Path) -> String {
-    let Ok(file) = File::open(path) else { return String::new() };
-    let mut last = String::new();
+    last_user_request(path).display
+}
+
+fn last_user_request(path: &Path) -> IndexedText {
+    let Ok(file) = File::open(path) else { return IndexedText::default() };
+    let mut last = IndexedText::default();
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         if !line.contains("user_intent.accepted") {
@@ -102,9 +106,9 @@ pub fn last_user_text(path: &Path) -> String {
             .and_then(|p| p.as_object())
             .map(intent_text)
             .unwrap_or_default();
-        let text = clean(&text, 200);
-        if !text.is_empty() && !is_injected(&text) {
-            last = text;
+        let excerpt = IndexedText::request(&text);
+        if !excerpt.display.is_empty() && !is_injected(&excerpt.display) {
+            last = excerpt;
         }
     }
     last
@@ -247,8 +251,10 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
             last_active,
         );
         s.set_title(row.get("title").map(String::as_str).unwrap_or_default());
-        s.first_user = clean(&row.get("first_user_prompt").cloned().unwrap_or_default(), 200);
-        s.last_user = last_user_text(&log_path);
+        s.set_requests(
+            IndexedText::request(row.get("first_user_prompt").map(String::as_str).unwrap_or_default()),
+            last_user_request(&log_path),
+        );
         out.push(s);
     }
     out

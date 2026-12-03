@@ -246,6 +246,156 @@ fn cli_route_keeps_the_dedicated_recipient_when_another_title_shortens_its_openi
     }
 }
 
+#[test]
+fn regenerating_an_auto_card_keeps_tied_sessions_ambiguous() {
+    let fx = fixture();
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &["zirconium hafnium"], Some("Audit zirconium hafnium"));
+    }
+    let query = "zirconium hafnium";
+    let args = ["route", query, "--router", "local", "--json"];
+    let baseline = parse(&fx.run(&args));
+    assert_eq!(baseline["decision"], "ASK", "{baseline}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    let card = fx.write(".everett/cards/c-1.md", "<!-- everett:auto -->\n");
+    let regenerated = fx.run(&["cards", "--regenerate-auto"]);
+    assert!(regenerated.status.success(), "{regenerated:?}");
+    let body = std::fs::read_to_string(card).unwrap();
+    assert!(body.contains("What: zirconium hafnium\nState: zirconium hafnium"), "{body}");
+
+    let route = parse(&fx.run(&args));
+    assert_eq!(route["decision"], "ASK", "{route}");
+    assert_eq!(route["confidence"], baseline["confidence"]);
+    let results = common::mcp_calls(
+        &fx, &[], &[], &[("everett_route", json!({"text": query, "router": "local"}))],
+    );
+    let route = common::tool_json(&results[0]);
+    assert_eq!(route["decision"], "ASK", "{route}");
+    assert_eq!(route["confidence"], baseline["confidence"]);
+
+    fx.write(".everett/cards/c-1.md", "Review zirconium hafnium\n");
+    let agent = parse(&fx.run(&args));
+    assert_eq!(agent["session"]["id"], "c-1", "{agent}");
+    assert_eq!(agent["confidence"], 0.70);
+}
+
+#[test]
+fn auto_card_routes_on_its_assistant_excerpt_without_generated_labels() {
+    let fx = fixture();
+    write_claude_session(&fx, "c-1", &["Review filters"], Some("Dashboard layout"));
+    fx.write(
+        ".everett/cards/c-1.md",
+        "<!-- everett:auto -->\nWhat: Review filters\nState: Review filters\nNext: Validate zirconium\n",
+    );
+
+    let route = |query| parse(&fx.run(&["route", query, "--router", "local", "--json"]));
+    let labels = route("what state next");
+    assert_eq!(labels["decision"], "NEW", "{labels}");
+    let assistant = route("zirconium");
+    assert_eq!(assistant["decision"], "SESSION", "{assistant}");
+    assert_eq!(assistant["session"]["id"], "c-1");
+    assert_eq!(assistant["confidence"], 0.99);
+}
+
+#[cfg(unix)]
+fn assert_send_with_cutoff(
+    opening: &str, latest: &str, title: &str, shown: (&str, &str), query: &str, resumes: bool,
+) {
+    const SESSION_ID: &str = "7e837a15-cee0-44ef-827e-0ab26c4c6587";
+    let fx = fixture();
+    let path = claude_argv_stub(&fx);
+    write_claude_session(&fx, SESSION_ID, &[opening, latest], Some(title));
+    set_claude_activity(&fx, SESSION_ID, 3600);
+    let listed = parse(&fx.run(&["ls", "--json"]));
+    assert_eq!(listed[0]["title"], shown.0);
+    assert_eq!(listed[0]["first_user"], shown.1);
+    let args = ["send", query, "--router", "local", "--spawn", "--json"];
+    let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+    assert!(out.status.success(), "{out:?}");
+    let sent = parse(&out);
+    assert_eq!(sent["delivered"], true, "{sent}");
+    let argv = std::fs::read_to_string(fx.home().join("claude-argv")).unwrap();
+    if resumes {
+        assert_eq!(sent["decision"], "SESSION", "{sent}");
+        assert_eq!(sent["confidence"], 0.99, "{sent}");
+        assert_eq!(argv, format!("--resume\n{SESSION_ID}\n--print\n{query}\n"));
+    } else {
+        assert_eq!(sent["decision"], "NEW", "{sent}");
+        assert_eq!(sent["confidence"], 0.72, "{sent}");
+        assert_eq!(sent["spawn"], true, "{sent}");
+        assert_eq!(argv, format!("--session-id\n{}\n--print\n{query}\n",
+            sent["session_id"].as_str().unwrap()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_ignores_a_title_fragment_with_a_different_opening() {
+    let filler = format!("{}x ", "the ".repeat(28));
+    let shown = format!("{filler}TOKENI");
+    let title = format!("{filler}TOKENIZER");
+    assert_eq!(shown.chars().count(), 120);
+    let lower = title.to_lowercase();
+    for opening in [&lower, "Review parser"] {
+        assert_send_with_cutoff(opening, "Review notes", &title, (&shown, opening), "tokeni", false);
+    }
+    // A provider title ending at the same display position can contain a whole term.
+    assert_send_with_cutoff(&lower, "Review notes", &shown, (&shown, &lower), "tokeni", true);
+    assert_send_with_cutoff(&lower, "Review notes", &title, (&shown, &lower), "tokenizer", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_preserves_full_title_casing_at_a_unicode_boundary() {
+    for filler in [format!("{}x ", "the ".repeat(29)), format!("{}İ ", "the ".repeat(29))] {
+        let shown = format!("{filler}ΟΣ");
+        let original = format!("{shown}'Α");
+        assert_eq!(shown.chars().count(), 120);
+        // The apostrophe is a token boundary but still affects the case of sigma.
+        assert_send_with_cutoff(&original, "Review notes", &original, (&shown, &original), "ος", false);
+        assert_send_with_cutoff("Review parser", "Review notes", &original, (&shown, "Review parser"), "οσ", true);
+        assert_send_with_cutoff("Review parser", "Review notes", &shown, (&shown, "Review parser"), "ος", true);
+        assert_send_with_cutoff(&original, "Review notes", &original, (&shown, &original), "οσ", true);
+        assert_send_with_cutoff("Review parser", "Review notes", &original, (&shown, "Review parser"), "οσ", true);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_ignores_adapter_request_fragments() {
+    let filler = format!("{}x ", "the ".repeat(48));
+    let shown = format!("{filler}tokeni");
+    let full = format!("{filler}tokenizer");
+    let title = "Parser maintenance";
+    assert_eq!(shown.chars().count(), 200);
+    assert_send_with_cutoff(&full, "Review notes", title, (title, &shown), "tokeni", false);
+    assert_send_with_cutoff("Review notes", &full, title, (title, "Review notes"), "tokeni", false);
+    assert_send_with_cutoff(&shown, "Review notes", title, (title, &shown), "tokeni", true);
+    assert_send_with_cutoff(&full, "Review tokeni", title, (title, &shown), "tokeni", true);
+}
+
+#[test]
+fn registry_keeps_cutoff_evidence_when_it_uses_the_latest_request_as_the_opening() {
+    let fx = fixture();
+    let request = format!("{}x tokenizer", "the ".repeat(48));
+    let shown: String = request.chars().take(200).collect();
+    assert!(shown.ends_with(" tokeni"));
+    let rows = [
+        json!({"type": "metadata", "padding": "x".repeat(everett::session::CHUNK + 1)}),
+        json!({"type": "user", "sessionId": "late-prompt", "cwd": fx.home(),
+            "message": {"role": "user", "content": request}}),
+    ];
+    fx.write(".claude/projects/app/late-prompt.jsonl", &common::jsonl(&rows));
+    let listed = parse(&fx.run(&["ls", "--json"]));
+    assert_eq!(listed[0]["first_user"], shown);
+    assert_eq!(listed[0]["last_user"], shown);
+
+    let route = parse(&fx.run(&["route", "tokeni", "--router", "local", "--json"]));
+    assert_eq!(route["decision"], "NEW", "{route}");
+    assert_eq!(route["confidence"], 0.72);
+}
+
 fn set_claude_activity(fx: &common::Fixture, id: &str, age_seconds: u64) {
     let path = fx.home().join(format!(".claude/projects/app/{id}.jsonl"));
     std::fs::File::options()
