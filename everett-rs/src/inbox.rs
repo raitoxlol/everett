@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -290,6 +290,61 @@ pub(crate) fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> 
     let messages = read_inbox(session_id, false)?;
     let seen = read_done_ids(session_id)?;
     Ok(select_pending(messages, seen, at))
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct PendingRevision {
+    queue: Option<FileRevision>,
+    done: Option<FileRevision>,
+}
+
+/// A missing file is a revision. Other metadata errors prevent cache reuse.
+pub(crate) fn pending_revision(session_id: &str) -> Option<PendingRevision> {
+    Some(PendingRevision {
+        queue: file_revision(&path(session_id).ok()?).ok()?,
+        done: file_revision(&done_path(session_id)).ok()?,
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct FileRevision {
+    kind: fs::FileType,
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    created: SystemTime,
+    #[cfg(windows)]
+    attributes: u32,
+}
+
+fn file_revision(path: &Path) -> io::Result<Option<FileRevision>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(FileRevision {
+        kind: metadata.file_type(),
+        len: metadata.len(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino()),
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+        #[cfg(windows)]
+        created: metadata.created()?,
+        #[cfg(windows)]
+        attributes: metadata.file_attributes(),
+    }))
 }
 
 fn select_pending(

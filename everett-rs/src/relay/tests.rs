@@ -68,6 +68,15 @@ fn local_activity_brings_idle_poll_forward_without_postponing_a_due_poll() {
 
 thread_local! {
     pub(super) static FAIL_STAGE_DELETE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECEIVER_INBOX_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static AFTER_RECEIVER_INBOX_READ: std::cell::Cell<Option<fn(&receiver_wake::Job)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_receiver_inbox_read(job: &receiver_wake::Job) {
+    RECEIVER_INBOX_READS.with_borrow_mut(|reads| reads.push(job.imported.local_id.clone()));
+    if let Some(after_read) = AFTER_RECEIVER_INBOX_READ.get() {
+        after_read(job);
+    }
 }
 
 #[test]
@@ -1405,6 +1414,13 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
     let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &[]);
     let mut drain = ReceiverWakeDrain::default();
     drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let reads = RECEIVER_INBOX_READS.take();
+    let distinct: HashSet<_> = reads.iter().collect();
+    assert_eq!(
+        (reads.len(), distinct.len()),
+        (RECEIVER_WAKE_BATCH_LIMIT, RECEIVER_WAKE_BATCH_LIMIT),
+        "scheduler and cursor share the verification budget, with no pre-attach reads in this drain",
+    );
     assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
     assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), ["agent-a"]);
     drain_receiver_wakes(&receiver, &mut drain).unwrap();
@@ -1476,11 +1492,7 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
     }
 }
 
-#[test]
-fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
-    if !crate::test_support::isolated("relay::tests::receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements") {
-        return;
-    }
+fn receiver_wake_after_five_acknowledgements() -> (tempfile::TempDir, Keys, String, Vec<String>) {
     let (home, receiver, healthy_id) = receiver_wake_batch(5, 5, &[]);
     fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
     let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
@@ -1503,13 +1515,22 @@ fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
                 })).unwrap()),
             )
             .unwrap();
-            imported.local_id.as_str()
+            imported.local_id.clone()
         })
         .collect();
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &acknowledged_ids);
+    let ids: Vec<_> = acknowledged_ids.iter().map(String::as_str).collect();
+    inbox::mark_done(BLOCKED_WAKE_SESSION, &ids);
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), 5);
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    (home, receiver, healthy_id, acknowledged_ids)
+}
 
+#[test]
+fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
+    if !crate::test_support::isolated("relay::tests::receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements") {
+        return;
+    }
+    let (home, receiver, healthy_id, acknowledged_ids) = receiver_wake_after_five_acknowledgements();
     let jobs_dir = root().join("receiver-wake/jobs");
     let healthy_path = jobs_dir.join(format!("{healthy_id}.json"));
     let mut healthy: receiver_wake::Job = read(&healthy_path).unwrap();
@@ -1527,12 +1548,40 @@ fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
         healthy.state
     );
     assert_eq!(*lookups, ["agent-a", "agent-a"]);
+    let reads = RECEIVER_INBOX_READS.take();
+    assert_eq!(reads.iter().filter(|id| *id == &healthy_id).count(), 2,
+        "the cursor result is reused before trust and read again before attachment");
     let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
     assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
     for id in acknowledged_ids {
         let job: receiver_wake::Job = read(&jobs_dir.join(format!("{id}.json"))).unwrap();
         assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
     }
+}
+
+#[test]
+fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
+    if !crate::test_support::isolated("relay::tests::receiver_rechecks_acknowledgement_after_cursor_read_before_trust") {
+        return;
+    }
+    let (home, receiver, healthy_id, _) = receiver_wake_after_five_acknowledgements();
+    AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
+        if job.imported.session_id == HEALTHY_WAKE_SESSION {
+            AFTER_RECEIVER_INBOX_READ.set(None);
+            inbox::mark_done(HEALTHY_WAKE_SESSION, &[&job.imported.local_id]);
+        }
+    }));
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&healthy_id));
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap_or_default();
+    assert!(!invocations.lines().any(|line| line == "--resume"), "{invocations}");
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let job: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
+    let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
+    assert!(lookups.is_empty(), "acknowledgement must preserve all five trust slots: {lookups:?}");
 }
 
 #[test]
