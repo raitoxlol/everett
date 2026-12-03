@@ -80,7 +80,8 @@ impl PinnedWorker {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::{symlink, MetadataExt}};
