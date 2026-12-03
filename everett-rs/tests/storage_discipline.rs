@@ -22,12 +22,141 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+
+/// Replace comments and string/character literal contents with spaces while
+/// preserving line boundaries. The ratchet only needs item braces and
+/// semicolons; without this, a `"{"` inside a test module changes the brace
+/// depth and hides every production item after the module.
+fn rust_code_mask(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut erase = |start: usize, end: usize| {
+        for byte in &mut masked[start..end.min(masked.len())] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    let raw_start = |i: usize| -> Option<(usize, usize)> {
+        let mut prefix = 0usize;
+        if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'r') {
+            prefix = 2;
+        } else if bytes.get(i) == Some(&b'r') {
+            prefix = 1;
+        } else {
+            return None;
+        }
+        let mut j = i + prefix;
+        let mut hashes = 0usize;
+        while bytes.get(j) == Some(&b'#') {
+            hashes += 1;
+            j += 1;
+        }
+        (bytes.get(j) == Some(&b'"')).then_some((prefix + hashes + 1, hashes))
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some((prefix, hashes)) = raw_start(i) {
+            let content = i + prefix;
+            let mut end = bytes.len();
+            let mut j = content;
+            while j < bytes.len() {
+                if bytes[j] == b'"'
+                    && bytes.get(j + 1..j + 1 + hashes).is_some_and(|tail| tail.iter().all(|b| *b == b'#'))
+                {
+                    end = j + 1 + hashes;
+                    break;
+                }
+                j += 1;
+            }
+            erase(i, end);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"' || (bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'"')) {
+            let quote = if bytes[i] == b'"' { i } else { i + 1 };
+            let mut j = quote + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            erase(i, j);
+            i = j;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let char_literal = if bytes.get(i + 1) == Some(&b'\\') {
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                Some(j)
+            } else if bytes.get(i + 2) == Some(&b'\'') {
+                Some(i + 3)
+            } else {
+                None
+            };
+            if let Some(end) = char_literal {
+                erase(i, end);
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+            erase(i, end);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && depth > 0 {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            erase(i, j);
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(masked).unwrap()
+}
+
 /// Drop `#[cfg(test)]`-gated items so test code never counts. The attribute's
 /// item ends at the first `;` outside braces (a `use` or `mod` declaration) or
 /// when its braces balance (a `mod tests { ... }` or `fn` body). Splitting at
 /// the first `#[cfg(test)]` would silently skip the rest of a file — gateway.rs
 /// and relay/mod.rs keep almost all of their production code after one.
 fn production_source(text: &str) -> String {
+    let masked = rust_code_mask(text);
+    let text = masked.as_str();
     let mut kept = String::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
