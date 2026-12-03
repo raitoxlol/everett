@@ -143,11 +143,14 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
 }
 
 pub fn scan(since_hours: f64) -> Vec<Session> {
-    let root = data_home();
+    let Ok(root) = data_home().canonicalize() else {
+        return Vec::new();
+    };
     let names = thread_names_in(&root);
     let mut out = Vec::new();
     for p in recent_files(paths::glob(&root.join("sessions"), "*/*/*/*.jsonl"), since_hours) {
-        if let Some(s) = parse(&p, &names) {
+        if let Some(mut s) = parse(&p, &names) {
+            s.codex_home = Some(root.clone());
             out.push(s);
         }
     }

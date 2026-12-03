@@ -158,6 +158,8 @@ pub struct Session {
     pub source: String,
     #[serde(skip)]
     pub(crate) t3_thread_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) codex_home: Option<PathBuf>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
@@ -187,6 +189,7 @@ impl Session {
             profile: String::new(),
             source: String::new(),
             t3_thread_id: None,
+            codex_home: None,
             state: String::new(),
             state_kind: String::new(),
         }

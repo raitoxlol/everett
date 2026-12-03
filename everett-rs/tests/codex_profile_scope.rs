@@ -2,8 +2,10 @@ mod common;
 
 use common::{fixture, fixture_command, jsonl, Fixture};
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -165,6 +167,55 @@ fn registration_writes_hooks_and_mcp_to_the_selected_codex_home() {
     assert!(hooks_preview.contains(&custom.join("hooks.json").display().to_string()));
     assert!(hooks_preview.contains(&custom.join("config.toml").display().to_string()));
     assert!(mcp_preview.contains(&custom.join("config.toml").display().to_string()));
+}
+
+#[test]
+fn codex_hook_install_refuses_a_symlinked_hooks_file() {
+    let fx = fixture();
+    let custom = fx.home().join(CUSTOM_ROOT);
+    fs::create_dir(&custom).unwrap();
+    let before = "{\"hooks\":{}}\n";
+    let target = fx.write("shared/hooks.json", before);
+    let hooks = custom.join("hooks.json");
+    symlink(&target, &hooks).unwrap();
+
+    let install = fixture_command(&fx.home())
+        .env("CODEX_HOME", &custom)
+        .args(["install-hooks", "--codex", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!install.status.success(), "{}", fx.stdout(&install));
+    let detail = String::from_utf8_lossy(&install.stderr);
+    assert!(
+        detail.contains("hooks.json") && detail.contains("symlink"),
+        "{detail}"
+    );
+    assert_eq!(fs::read_link(&hooks).unwrap(), target);
+    assert_eq!(fs::read_to_string(target).unwrap(), before);
+    assert_eq!(fs::read_dir(custom).unwrap().count(), 1);
+}
+
+#[test]
+fn codex_mcp_refuses_a_non_utf8_canonical_home() {
+    let fx = fixture();
+    let target = fx.home().join(OsStr::from_bytes(b"profile-\xff"));
+    fs::create_dir(&target).unwrap();
+    let alias = fx.home().join("profile-alias");
+    symlink(&target, &alias).unwrap();
+    let config = target.join("config.toml");
+    let before = "[features]\nhooks = true\n";
+    fs::write(&config, before).unwrap();
+
+    let install = fixture_command(&fx.home())
+        .env("CODEX_HOME", &alias)
+        .args(["install-mcp", "--codex", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!install.status.success(), "{}", fx.stdout(&install));
+    let detail = String::from_utf8_lossy(&install.stderr);
+    assert!(detail.contains("CODEX_HOME") && detail.contains("UTF-8"), "{detail}");
+    assert_eq!(fs::read_to_string(config).unwrap(), before);
+    assert_eq!(fs::read_dir(target).unwrap().count(), 1);
 }
 
 #[test]
@@ -513,16 +564,39 @@ fn manual_codex_resume_keeps_relative_home_after_chdir() {
     );
     let route: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(route["session"]["id"], CUSTOM_ID, "{route}");
+    assert_resume_profile(&fx, &run_manual_resume(&fx, &route, Path::new(CUSTOM_ROOT)));
+}
+
+#[test]
+fn manual_codex_resume_keeps_discovered_home_after_alias_retarget() {
+    let fx = codex_resume_fixture();
+    let alias = fx.home().join("profile-alias");
+    symlink(fx.home().join(CUSTOM_ROOT), &alias).unwrap();
+    let output = run(
+        &fx,
+        Some(&alias),
+        &["route", CUSTOM_TITLE, "--router", "local", "--json"],
+    );
+    let route: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(route["session"]["id"], CUSTOM_ID, "{route}");
+
+    fs::remove_file(&alias).unwrap();
+    symlink(fx.home().join(".codex"), &alias).unwrap();
+
+    assert_resume_profile(&fx, &run_manual_resume(&fx, &route, &alias));
+}
+
+fn run_manual_resume(fx: &Fixture, route: &Value, codex_home: &Path) -> String {
     let resume = Command::new("/bin/sh")
         .args(["-c", route["command"].as_str().unwrap()])
         .env_clear()
         .env("PATH", fx.home())
-        .env("CODEX_HOME", CUSTOM_ROOT)
+        .env("CODEX_HOME", codex_home)
         .current_dir(fx.home())
         .output()
         .unwrap();
     assert!(resume.status.success(), "{resume:?}");
-    assert_resume_profile(&fx, &fx.stdout(&resume));
+    fx.stdout(&resume)
 }
 
 #[test]

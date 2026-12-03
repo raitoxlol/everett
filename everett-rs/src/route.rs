@@ -192,9 +192,18 @@ pub fn resume_command(session: &Session, text: &str) -> String {
             shlex_quote(text)
         ),
         "codex" => {
-            let profile = crate::adapters::codex::home_override()
-                .map(|path| format!("CODEX_HOME={} ", shlex_quote(&path.to_string_lossy())))
-                .unwrap_or_default();
+            let home = session.codex_home.clone().or_else(|| {
+                crate::adapters::codex::home_override().map(|path| crate::paths::realpath(&path))
+            });
+            let profile = match home.as_deref() {
+                Some(path) => {
+                    let Some(path) = path.to_str() else {
+                        return "# Cannot generate a Codex resume command for a non-UTF-8 CODEX_HOME.".into();
+                    };
+                    format!("CODEX_HOME={} ", shlex_quote(path))
+                }
+                None => String::new(),
+            };
             format!(
                 "{} && {}codex resume {} {}",
                 cd,
