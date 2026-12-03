@@ -84,6 +84,11 @@ pub fn child_env(extra: &HashMap<String, String>) -> HashMap<String, String> {
     for (k, v) in extra {
         env.insert(k.clone(), v.clone());
     }
+    if let Some(path) = env.get_mut("CODEX_HOME").filter(|path| !path.is_empty()) {
+        *path = crate::adapters::codex::absolute_home(PathBuf::from(path.as_str()))
+            .to_string_lossy()
+            .into_owned();
+    }
     env
 }
 

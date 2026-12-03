@@ -493,6 +493,18 @@ pub fn mcp_launch() -> (String, Vec<String>, std::collections::HashMap<String, S
     (exe(), vec!["mcp".to_string()], std::collections::HashMap::new())
 }
 
+fn mcp_launch_for(harness: &str) -> (String, Vec<String>, std::collections::HashMap<String, String>) {
+    let (command, args, mut env) = mcp_launch();
+    if harness == "codex" {
+        // Codex omits CODEX_HOME from its default stdio environment.
+        env.insert(
+            "CODEX_HOME".into(),
+            codex::data_home().to_string_lossy().into_owned(),
+        );
+    }
+    (command, args, env)
+}
+
 /// The launch args for `harness`: hosts that cannot pass a session id get `--harness`, so the
 /// server binds callers through the host process instead.
 pub fn mcp_args(harness: &str) -> Vec<String> {
@@ -551,8 +563,8 @@ fn toml_str(value: &str) -> String {
     serde_json::to_string(value).unwrap()
 }
 
-fn codex_block() -> String {
-    let (command, args, env) = mcp_launch();
+fn toml_mcp_block(harness: &str) -> String {
+    let (command, args, env) = mcp_launch_for(harness);
     let mut lines = vec![
         "[mcp_servers.everett]".to_string(),
         format!("command = {}", toml_str(&command)),
@@ -666,6 +678,19 @@ pub fn mcp_status(harness: &str) -> (String, String) {
             }
         }
     }
+    if harness == "codex" {
+        let configured_home = entry
+            .get("env")
+            .and_then(|env| env.get("CODEX_HOME"))
+            .and_then(Value::as_str)
+            .map(Path::new);
+        let selected_home = crate::paths::realpath(&codex::data_home());
+        if !configured_home
+            .is_some_and(|path| path.is_absolute() && crate::paths::realpath(path) == selected_home)
+        {
+            return ("stale".into(), "registration does not forward the selected CODEX_HOME".into());
+        }
+    }
     ("ready".into(), "Everett stdio MCP registered".to_string())
 }
 
@@ -685,7 +710,7 @@ fn repaired_entry(old: &Map<String, Value>, harness: &str) -> Result<Map<String,
     };
     let mut env = env.clone();
     env.remove("PYTHONPATH");
-    for (k, v) in mcp_launch().2 {
+    for (k, v) in mcp_launch_for(harness).2 {
         env.insert(k, json!(v));
     }
     if !env.is_empty() {
@@ -793,7 +818,7 @@ pub fn mcp_snippet(harness: &str) -> String {
                 serde_json::to_string_pretty(&entry).unwrap()
             )
         }
-        "codex" => format!("# append to {}\n{}", mcp_path(harness).display(), codex_block()),
+        "codex" => format!("# append to {}\n{}", mcp_path(harness).display(), toml_mcp_block(harness)),
         "muse" => {
             let mut entry = Map::new();
             entry.insert("schema_version".into(), json!(1));
@@ -816,7 +841,7 @@ pub fn mcp_snippet(harness: &str) -> String {
                 env_flags,
                 shlex_quote(&command),
                 args.join(" "),
-                codex_block()
+                toml_mcp_block(harness)
             )
         }
         _ => {
@@ -872,9 +897,12 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
         entry.remove("transport");
     }
     if TOML_MCP.contains(&harness) {
-        // codex/grok config.toml entries have no "type" field; codex_block()
+        // codex/grok config.toml entries have no "type" field; toml_mcp_block()
         // omits it, so a repair must not introduce one either.
         entry.remove("type");
+    }
+    if !needs_schema && old.as_ref().and_then(Value::as_object) == Some(&entry) {
+        return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
     }
     let saved;
     if TOML_MCP.contains(&harness) {
@@ -887,7 +915,7 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
                 text,
                 if !text.is_empty() && !text.ends_with('\n') { "\n" } else { "" },
                 if !text.is_empty() { "\n" } else { "" },
-                codex_block()
+                toml_mcp_block(harness)
             )
         };
         if updated == text {
@@ -911,9 +939,6 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
         }
         let servers = data.entry(key.to_string()).or_insert(Value::Object(Map::new()));
         let servers = servers.as_object_mut().unwrap();
-        if !needs_schema && old.as_ref().map(|o| o == &Value::Object(entry.clone())).unwrap_or(false) {
-            return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
-        }
         servers.insert("everett".into(), Value::Object(entry));
         saved = backup(&path);
         write_json(&path, &data).map_err(|e| e.to_string())?;

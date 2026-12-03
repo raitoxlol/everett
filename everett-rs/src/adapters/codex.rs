@@ -9,11 +9,19 @@ use serde_json::{Map, Value};
 use crate::paths;
 use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, request_ends, Session};
 
-pub(crate) fn data_home() -> PathBuf {
+pub(crate) fn absolute_home(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+pub(crate) fn home_override() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".codex"))
+        .map(absolute_home)
+}
+
+pub(crate) fn data_home() -> PathBuf {
+    home_override().unwrap_or_else(|| absolute_home(home().join(".codex")))
 }
 
 fn payload(d: &Map<String, Value>) -> Option<&Map<String, Value>> {

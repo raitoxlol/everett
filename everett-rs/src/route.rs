@@ -191,12 +191,18 @@ pub fn resume_command(session: &Session, text: &str) -> String {
             shlex_quote(&session.id),
             shlex_quote(text)
         ),
-        "codex" => format!(
-            "{} && codex resume {} {}",
-            cd,
-            shlex_quote(&session.id),
-            shlex_quote(text)
-        ),
+        "codex" => {
+            let profile = crate::adapters::codex::home_override()
+                .map(|path| format!("CODEX_HOME={} ", shlex_quote(&path.to_string_lossy())))
+                .unwrap_or_default();
+            format!(
+                "{} && {}codex resume {} {}",
+                cd,
+                profile,
+                shlex_quote(&session.id),
+                shlex_quote(text)
+            )
+        }
         "pi" => format!(
             "{} && pi --session {}   # then paste the text",
             cd,

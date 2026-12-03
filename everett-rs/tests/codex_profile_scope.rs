@@ -3,15 +3,22 @@ mod common;
 use common::{fixture, fixture_command, jsonl, Fixture};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 const DEFAULT_ID: &str = "default-codex";
 const CUSTOM_ID: &str = "custom-codex";
 const DEFAULT_TITLE: &str = "Orchard inventory reconciliation";
 const CUSTOM_TITLE: &str = "Quartz pipeline migration";
 const CUSTOM_ROOT: &str = "custom codex";
+const PROJECT: &str = "session project";
 
 fn seed(fx: &Fixture) {
+    let cwd = fx.home().join(PROJECT);
+    fs::create_dir(&cwd).unwrap();
     for (root, id, title) in [
         (".codex", DEFAULT_ID, DEFAULT_TITLE),
         (CUSTOM_ROOT, CUSTOM_ID, CUSTOM_TITLE),
@@ -19,7 +26,7 @@ fn seed(fx: &Fixture) {
         fx.write(
             &format!("{root}/sessions/2026/12/04/rollout-{id}.jsonl"),
             &jsonl(&[
-                json!({"type": "session_meta", "payload": {"id": id, "cwd": fx.home()}}),
+                json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd}}),
                 json!({"type": "response_item", "payload": {
                     "type": "message", "role": "user",
                     "content": [{"type": "input_text", "text": "Continue planning"}]
@@ -35,7 +42,12 @@ fn seed(fx: &Fixture) {
 
 fn run(fx: &Fixture, codex_home: Option<&Path>, args: &[&str]) -> String {
     let mut command = fixture_command(&fx.home());
-    command.env("PATH", fx.home()).args(args);
+    command
+        .env(
+            "PATH",
+            format!("{}:{}", fx.home().display(), common::HERMETIC_PATH),
+        )
+        .args(args);
     if let Some(path) = codex_home {
         command.env("CODEX_HOME", path);
     }
@@ -139,7 +151,9 @@ fn registration_writes_hooks_and_mcp_to_the_selected_codex_home() {
             .as_str()
             .unwrap();
         assert!(command.ends_with(" hook codex_session_start"), "{command}");
-        assert!(config["mcp_servers"]["everett"]["command"].is_str());
+        let entry = &config["mcp_servers"]["everett"];
+        assert!(entry["command"].is_str());
+        assert_eq!(entry["env"]["CODEX_HOME"].as_str(), destination.to_str());
         assert_eq!(fs::read(other_hooks).ok(), before_hooks);
         assert_eq!(fs::read(other_config).ok(), before_config);
     }
@@ -148,4 +162,201 @@ fn registration_writes_hooks_and_mcp_to_the_selected_codex_home() {
     assert!(hooks_preview.contains(&custom.join("hooks.json").display().to_string()));
     assert!(hooks_preview.contains(&custom.join("config.toml").display().to_string()));
     assert!(mcp_preview.contains(&custom.join("config.toml").display().to_string()));
+}
+
+#[test]
+fn registered_mcp_lists_only_the_selected_codex_profile_with_filtered_env() {
+    let fx = fixture();
+    seed(&fx);
+    common::native_mcp_account(&fx.home());
+    run(
+        &fx,
+        Some(Path::new(CUSTOM_ROOT)),
+        &["install-mcp", "--codex", "--apply"],
+    );
+
+    let config: toml::Value = fs::read_to_string(fx.home().join(CUSTOM_ROOT).join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let entry = &config["mcp_servers"]["everett"];
+    let mut command = Command::new(entry["command"].as_str().unwrap());
+    command
+        .args(
+            entry["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap()),
+        )
+        .env_clear()
+        .env("HOME", fx.home())
+        .env("PATH", common::HERMETIC_PATH)
+        .current_dir(fx.home().join(PROJECT))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(env) = entry.get("env").and_then(toml::Value::as_table) {
+        command.envs(
+            env.iter()
+                .map(|(key, value)| (key, value.as_str().unwrap())),
+        );
+    }
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(jsonl(&[
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"everett_ls","arguments":{"harness":"codex"}
+        }}),
+    ]).as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response = fx
+        .stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|response| response["id"] == 1)
+        .unwrap();
+    let sessions = response["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"));
+    let listed: Vec<_> = sessions.iter().map(|session| &session["id"]).collect();
+    assert_eq!(listed, [&json!(CUSTOM_ID)], "{response}");
+}
+
+#[test]
+fn codex_mcp_repair_replaces_stale_home_and_preserves_other_settings() {
+    let fx = fixture();
+    let custom = fx.home().join(CUSTOM_ROOT);
+    run(&fx, Some(&custom), &["install-mcp", "--codex", "--apply"]);
+    let path = custom.join("config.toml");
+    let original: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let command = original["mcp_servers"]["everett"]["command"]
+        .as_str()
+        .unwrap();
+    for env in ["", "CODEX_HOME = \"../old-profile\"\n"] {
+        let entry = format!(
+            "[mcp_servers.other]\ncommand = \"other\"\n\n[mcp_servers.everett]\ncommand = {}\nargs = [\"mcp\"]\nstartup_timeout_sec = 12\n\n[mcp_servers.everett.env]\nEXTRA = \"keep\"\n{env}",
+            serde_json::to_string(command).unwrap()
+        );
+        fs::write(&path, entry).unwrap();
+        let stale = fixture_command(&fx.home())
+            .env("CODEX_HOME", &custom)
+            .args(["install-mcp", "--codex", "--apply"])
+            .output()
+            .unwrap();
+        assert!(!stale.status.success(), "{stale:?}");
+        let detail = String::from_utf8_lossy(&stale.stderr);
+        assert!(
+            detail.contains("does not forward the selected CODEX_HOME"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("install-mcp --codex --repair --apply"),
+            "{detail}"
+        );
+        run(
+            &fx,
+            Some(&custom),
+            &["install-mcp", "--codex", "--repair", "--apply"],
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = text.parse().unwrap();
+        let servers = &parsed["mcp_servers"];
+        let repaired = &servers["everett"];
+        assert_eq!(
+            repaired["env"]
+                .get("CODEX_HOME")
+                .and_then(toml::Value::as_str),
+            custom.to_str(),
+            "{text}"
+        );
+        assert_eq!(repaired["env"]["EXTRA"].as_str(), Some("keep"));
+        assert_eq!(repaired["startup_timeout_sec"].as_integer(), Some(12));
+        assert_eq!(servers["other"]["command"].as_str(), Some("other"));
+        let again = run(
+            &fx,
+            Some(&custom),
+            &["install-mcp", "--codex", "--repair", "--apply"],
+        );
+        assert!(again.contains("already registered"), "{again}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+fn codex_resume_fixture() -> Fixture {
+    let fx = fixture();
+    seed(&fx);
+    let transcript = fx
+        .home()
+        .join(CUSTOM_ROOT)
+        .join(format!("sessions/2026/12/04/rollout-{CUSTOM_ID}.jsonl"));
+    fs::File::options()
+        .write(true)
+        .open(transcript)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(300))
+        .unwrap();
+    let codex = fx.write(
+        "codex",
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CODEX_HOME\"\n",
+    );
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700)).unwrap();
+    fx
+}
+
+fn assert_resume_profile(fx: &Fixture, output: &str) {
+    let (cwd, profile) = output.trim().split_once('\n').unwrap();
+    assert_eq!(
+        Path::new(cwd).canonicalize().unwrap(),
+        fx.home().join(PROJECT).canonicalize().unwrap()
+    );
+    assert!(Path::new(profile).is_absolute(), "{output}");
+    assert_eq!(
+        Path::new(profile).canonicalize().unwrap(),
+        fx.home().join(CUSTOM_ROOT).canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn manual_codex_resume_keeps_relative_home_after_chdir() {
+    let fx = codex_resume_fixture();
+    let output = run(
+        &fx,
+        Some(Path::new(CUSTOM_ROOT)),
+        &["route", CUSTOM_TITLE, "--router", "local", "--json"],
+    );
+    let route: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(route["session"]["id"], CUSTOM_ID, "{route}");
+    let resume = Command::new("/bin/sh")
+        .args(["-c", route["command"].as_str().unwrap()])
+        .env_clear()
+        .env("PATH", fx.home())
+        .env("CODEX_HOME", CUSTOM_ROOT)
+        .current_dir(fx.home())
+        .output()
+        .unwrap();
+    assert!(resume.status.success(), "{resume:?}");
+    assert_resume_profile(&fx, &fx.stdout(&resume));
+}
+
+#[test]
+fn headless_codex_resume_keeps_relative_home_after_chdir() {
+    let fx = codex_resume_fixture();
+    let output = run(
+        &fx,
+        Some(Path::new(CUSTOM_ROOT)),
+        &[
+            "send", "--to", CUSTOM_ID, "ship it", "--mode", "resume", "--json",
+        ],
+    );
+    let send: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        send["command"],
+        json!(["codex", "exec", "resume", CUSTOM_ID, "ship it"])
+    );
+    assert_resume_profile(&fx, send["reply"].as_str().unwrap());
 }
