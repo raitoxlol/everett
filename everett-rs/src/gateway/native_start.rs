@@ -365,17 +365,24 @@ pub(super) async fn status(
         );
     }
     let mut selected = policy.clone();
-    if receipt["project_id"] != policy.project_id
-        || receipt
+    let runtime_matches = |mode: Option<RuntimeMode>| {
+        receipt
+            .get("configured_runtime_mode")
+            .is_none_or(|v| v == &json!(mode))
+    };
+    let default_matches = receipt["project_id"] == policy.project_id
+        && !receipt
             .get("configured_provider")
             .is_some_and(|v| v != &policy.provider)
-    {
+        && runtime_matches(policy.runtime_mode);
+    if !default_matches {
         let grant = policy
             .approved_projects
             .values()
             .find(|g| {
                 receipt["project_id"] == g.project_id
                     && receipt["configured_provider"] == g.provider
+                    && runtime_matches(g.runtime_mode.or(policy.runtime_mode))
             })
             .ok_or("accepted run no longer matches an approved project/provider")?;
         selected.project_id = grant.project_id.clone();

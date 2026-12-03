@@ -2039,6 +2039,8 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                         let project = args["projectId"].clone();
                         let thread = if args["message"] == "wrong runtime mode" {
                             "wrong-runtime-thread"
+                        } else if args["message"] == "same project auto runtime" {
+                            "shared-project-auto-thread"
                         } else if project == "fixed-project" {
                             "test-thread"
                         } else {
@@ -2052,12 +2054,12 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                         read_count.fetch_add(1, Ordering::Relaxed);
                         let args = &msg["params"]["arguments"];
                         let second = args["threadId"] == "second-thread";
-                        assert!(second || args["threadId"] == "test-thread" || args["threadId"] == "wrong-runtime-thread");
+                        assert!(second || args["threadId"] == "test-thread" || args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "shared-project-auto-thread");
                         assert!(args.get("message").is_none());
                         let scenario = mode.load(Ordering::Relaxed);
                         let runtime = if args["threadId"] == "wrong-runtime-thread" {
                             "approval-required"
-                        } else if second {
+                        } else if second || args["threadId"] == "shared-project-auto-thread" {
                             "auto"
                         } else {
                             "full-access"
@@ -2092,7 +2094,8 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     cfg["native_start"]["allowed_selections"] = json!([{"model":"gpt-6.1-sol","effort":"high"}]);
     cfg["native_start"]["approved_projects"] = json!({
         "everett-fixture":{"project_id":"fixed-project","provider":"fixed-provider"},
-        "teresis-fixture":{"project_id":"second-project","provider":"second-provider","runtime_mode":"auto"}
+        "teresis-fixture":{"project_id":"second-project","provider":"second-provider","runtime_mode":"auto"},
+        "same-project-auto":{"project_id":"fixed-project","provider":"fixed-provider","runtime_mode":"auto"}
     });
     let port = c.spawn_http({
         let mut command = c.oauth_command(&cfg);
@@ -2102,7 +2105,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     let catalog = oauth_rpc(port, 'a', "tools/list", json!({}));
     let tool = catalog["result"]["tools"].as_array().unwrap().iter()
         .find(|tool| tool["name"] == "everett_start").unwrap();
-    assert_eq!(tool["inputSchema"]["properties"]["project"]["enum"],json!(["default","everett-fixture","teresis-fixture"]));
+    assert_eq!(tool["inputSchema"]["properties"]["project"]["enum"],json!(["default","everett-fixture","same-project-auto","teresis-fixture"]));
     assert_eq!(tool["inputSchema"]["properties"]["model"]["type"], "string");
     assert_eq!(tool["inputSchema"]["properties"]["effort"]["type"], "string");
     assert_eq!(tool["inputSchema"]["properties"]["model"]["enum"], json!(["gpt-6.2-sol","gpt-6.1-sol"]));
@@ -2120,6 +2123,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(info["native_start_scope"]["projects"]["default"]["receipt_mode"], "attested");
     assert_eq!(info["native_start_scope"]["projects"]["default"]["runtime_mode"], "full-access");
     assert_eq!(info["native_start_scope"]["projects"]["teresis-fixture"]["runtime_mode"], "auto");
+    assert_eq!(info["native_start_scope"]["projects"]["same-project-auto"]["runtime_mode"], "auto");
     for invalid in [json!("unapproved"),json!("second-project"),Value::Null,json!(4)] {
         let mut bad = args.clone(); bad["project"] = invalid;
         denied(&call(bad));
@@ -2232,10 +2236,19 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
         command
     });
     assert_eq!(success(&native_call(restarted,'a',"everett_start",second.clone())),accepted);
+    let same_project = json!({"identity_handle":identity["identity_handle"],"request_id":"native-same-project-auto-request-123","text":"same project auto runtime","project":"same-project-auto"});
+    let same_accepted = success(&call(same_project.clone()));
+    assert_eq!(same_accepted["project_id"],"fixed-project");
+    assert_eq!(same_accepted["configured_provider"],"fixed-provider");
+    assert_eq!(same_accepted["configured_runtime_mode"],"auto");
+    let same_status = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":same_project["request_id"]})));
+    assert_eq!(same_status["reconciliation"]["pickup_confirmed"],true);
+    assert_eq!(success(&call(same_project)),same_accepted);
     second["project"] = json!("everett-fixture");
     denied(&call(second));
     assert_eq!(success(&call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"everett-fixture"}))),response);
-    assert_eq!(launches.lock().unwrap().len(),6);
+    assert_eq!(launches.lock().unwrap().len(),7);
     assert_eq!(launches.lock().unwrap()[5]["modelSelection"]["instanceId"],"second-provider");
     assert_eq!(launches.lock().unwrap()[5]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap()[6]["runtimeMode"],"auto");
 }
