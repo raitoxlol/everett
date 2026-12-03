@@ -838,8 +838,9 @@ pub fn thread_create(
         )
     ));
     let lock = crate::storage::lock(&path.with_extension("lock"))?;
-    let key = if path.exists() {
-        let attempt: ThreadCreateAttempt = read(&path)?;
+    let key = if let Some(attempt) = queue::read_retry_record::<ThreadCreateAttempt>(&path)
+        .map_err(|error| bad(format!("cannot read thread creation retry record: {error}")))?
+    {
         if attempt.from_address != from_address || attempt.to_address != to_address {
             return Err(bad("thread creation retry binding mismatch"));
         }
@@ -910,8 +911,9 @@ pub fn thread_send(
         let path = pending_path
             .as_ref()
             .ok_or_else(|| bad("missing thread send retry path"))?;
-        if path.exists() {
-            let attempt: ThreadSendAttempt = read(path)?;
+        if let Some(attempt) = queue::read_retry_record::<ThreadSendAttempt>(path)
+            .map_err(|error| bad(format!("cannot read thread send retry record: {error}")))?
+        {
             if attempt.thread_ref != reference {
                 return Err(bad("thread send retry binding mismatch"));
             }
@@ -1662,8 +1664,11 @@ pub(crate) fn retain_reply(
 
 fn find_outgoing(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
     valid(mid)?;
+    let paths = queue::json_paths(&root().join("outgoing")).map_err(|error| {
+        EverettError::new(6, format!("relay: cannot list local receipts: {error}"))
+    })?;
     let mut incomplete = false;
-    for path in crate::paths::glob(&root().join("outgoing"), "*.json") {
+    for path in paths {
         let Some(out) = queue::read_outgoing(&path) else {
             incomplete = true;
             continue;
@@ -1673,7 +1678,7 @@ fn find_outgoing(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
         }
     }
     if incomplete {
-        return Err(bad("outgoing message not found among readable receipts; one or more local receipts could not be read"));
+        return Err(EverettError::new(6, "relay: outgoing message not found among readable receipts; one or more local receipts could not be read"));
     }
     Err(bad("no outgoing message for this account"))
 }
@@ -1924,7 +1929,6 @@ fn import_ingress(
         .device
     };
     let payload = keys.open(&sender, envelope, now)?;
-    let _guard = crate::storage::lock(&root().join("inbox.lock"))?;
     match payload {
         Payload::Delivered { .. } => {
             return Err(bad(
@@ -1995,6 +1999,7 @@ fn import_ingress(
                 None
             };
             let unavailable = |message| EverettError::new(INBOX_UNAVAILABLE, message);
+            let _guard = publish.then(|| crate::storage::lock(&root().join("inbox.lock"))).transpose()?;
             let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
             let local_id = local_message_id(envelope);
             let existing = if !reply_to.is_empty() || harness == "hermes" {
@@ -3077,7 +3082,7 @@ impl StagedFile {
 }
 
 fn read_staged(path: &Path) -> Result<(StagedFile, Envelope, Attestation)> {
-    let staged: StagedFile = read(path)?;
+    let staged = queue::read_retry_record(path).map_err(bad)?.ok_or_else(|| bad("staged record disappeared"))?;
     let (envelope, attestation) = match &staged {
         StagedFile::Row(row) => (
             row.envelope.clone(),
@@ -3109,7 +3114,18 @@ async fn check_own_identity(client: &mut RelayClient, keys: &Keys) -> Result<boo
 enum StagePublication {
     Published,
     Inactive,
+    Deferred,
     Dormant(DormantHermes),
+}
+
+fn stage_outcome(result: Result<()>) -> StagePublication {
+    match result {
+        Ok(()) => StagePublication::Inactive,
+        Err(error) => {
+            eprintln!("everett relay: staged row deferred: {}", error.message);
+            StagePublication::Deferred
+        }
+    }
 }
 
 async fn publish_staged(
@@ -3131,9 +3147,9 @@ async fn publish_staged(
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
             if !matches!(error.code, INBOX_UNAVAILABLE | 6) {
-                crate::storage::retire(path)?;
+                return Ok(stage_outcome(crate::storage::retire(path)));
             }
-            return Ok(StagePublication::Inactive);
+            return Ok(StagePublication::Deferred);
         }
     }
     let authorization = signed_observation(
@@ -3149,20 +3165,20 @@ async fn publish_staged(
             // A sender rotation/revocation or grant revocation must not shut down
             // unrelated chats. Independently verify OUR authoritative identity.
             if check_own_identity(client, keys).await? {
-                crate::storage::retire(path)?;
+                return Ok(stage_outcome(crate::storage::retire(path)));
             }
-            return Ok(StagePublication::Inactive);
+            return Ok(StagePublication::Deferred);
         }
         // A transient mutation failure can have committed. Retain this encrypted
         // stage, but continue handling independently authorized envelopes.
-        return Ok(StagePublication::Inactive);
+        return Ok(StagePublication::Deferred);
     }
     match finish_staged(keys, path, staged, envelope, attestation, authorization) {
-        Err(error) if error.code == INBOX_UNAVAILABLE => {
+        Err(error) => {
             eprintln!("everett relay: staged publication deferred: {}", error.message);
-            Ok(StagePublication::Inactive)
+            Ok(StagePublication::Deferred)
         }
-        result => result,
+        Ok(result) => Ok(result),
     }
 }
 
@@ -3269,36 +3285,49 @@ impl DormantIngress {
     }
 }
 
-fn has_stage(keys: &Keys, ingress: &Path, dormant: &DormantIngress) -> bool {
-    crate::paths::glob(ingress, "*.json").iter().any(|path| {
-        !dormant.entries.contains_key(path) && read_staged(path).is_ok_and(|(_, envelope, _)| {
-            envelope.recipient_owner == keys.device.owner
-                && envelope.to_device == keys.device.device_id
-        })
-    })
-}
-
 async fn receive(
     client: &mut RelayClient,
     keys: &Keys,
     ingress: &Path,
     rejected: &mut RejectedCache,
     retry: &mut bool,
+    recover_stages: bool,
     dormant: &mut DormantIngress,
 ) -> Result<bool> {
     let mut busy = false;
-    for path in crate::paths::glob(ingress, "*.json") {
-        if dormant.entries.contains_key(&path) {
-            continue;
-        }
-        let (staged, envelope, attestation) = read_staged(&path)?;
-        if envelope.recipient_owner == keys.device.owner
-            && envelope.to_device == keys.device.device_id
-        {
-            match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
-                StagePublication::Published => busy = true,
-                StagePublication::Inactive => {}
-                StagePublication::Dormant(reason) => dormant.park(path, reason, None),
+    if recover_stages {
+        match queue::json_paths(ingress) {
+            Ok(paths) => {
+                for path in paths {
+                    if dormant.entries.contains_key(&path) {
+                        continue;
+                    }
+                    let (staged, envelope, attestation) = match read_staged(&path) {
+                        Ok(staged) => staged,
+                        Err(error) => {
+                            *retry = true;
+                            eprintln!(
+                                "everett relay: cannot read staged row; retry deferred: {}",
+                                error.message
+                            );
+                            continue;
+                        }
+                    };
+                    if envelope.recipient_owner == keys.device.owner
+                        && envelope.to_device == keys.device.device_id
+                    {
+                        match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
+                            StagePublication::Published => busy = true,
+                            StagePublication::Inactive => {}
+                            StagePublication::Deferred => *retry = true,
+                            StagePublication::Dormant(reason) => dormant.park(path, reason, None),
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                *retry = true;
+                eprintln!("everett relay: cannot list staged rows; retry deferred: {error}");
             }
         }
     }
@@ -3319,12 +3348,26 @@ async fn receive(
         }
         for row in page.envelopes {
             let envelope = row.envelope;
+            let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    // A retained stage can already have a committed delivery observation.
+                    // Leave it in place and honor its recovery backoff.
+                    *retry = true;
+                    continue;
+                }
+                Err(error) => {
+                    *retry = true;
+                    eprintln!("everett relay: cannot check staged row; retry deferred: {error}");
+                    continue;
+                }
+            }
             let attestation = Attestation {
                 inbox: row.inbox,
                 sender_device: row.sender_device,
             };
-            let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
-            if path.exists() || dormant.contains_pending(&path, &envelope) {
+            if dormant.contains_pending(&path, &envelope) {
                 continue;
             }
             let installation = match import_ingress(keys, &envelope, &attestation, page.server_now, false, IngressSource::Pending) {
@@ -3348,10 +3391,18 @@ async fn receive(
             let mut stage = Staged::new(&envelope, &attestation);
             stage.installation = installation;
             let staged = StagedFile::Row(Box::new(stage));
-            write(&path, &staged)?;
+            if let Err(error) = write(&path, &staged) {
+                *retry = true;
+                eprintln!(
+                    "everett relay: cannot save staged row; retry deferred: {}",
+                    error.message
+                );
+                continue;
+            }
             match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
                 StagePublication::Published => busy = true,
                 StagePublication::Inactive => {}
+                StagePublication::Deferred => *retry = true,
                 StagePublication::Dormant(reason) => dormant.park(path, reason, None),
             }
         }
@@ -3452,7 +3503,9 @@ async fn run_native(
     // persistently undeliverable row cannot reintroduce steady idle requests.
     let mut retry_delay = Duration::from_secs(5);
     let mut dormant = DormantIngress::default();
-    let mut retry_at = has_stage(keys, ingress, &dormant).then(tokio::time::Instant::now);
+    let mut retry_at = queue::json_paths(ingress)
+        .map_or(true, |paths| !paths.is_empty())
+        .then(tokio::time::Instant::now);
     loop {
         let result: Result<()> = async {
             if !registered {
@@ -3475,23 +3528,27 @@ async fn run_native(
             let retry_due = retry_at.is_some_and(|at| now >= at);
             if generation.is_some() || retry_due || (!push && polling.is_due(now)) {
                 let mut deferred = false;
-                let busy = receive(&mut client, keys, ingress, &mut rejected, &mut deferred, &mut dormant).await?;
-                polling.complete(tokio::time::Instant::now(), busy);
-                if let Some(epoch) = generation { consumed = epoch; }
-                // Retry deferred backend rows and retained local stages with backoff,
-                // even when the receiver gets no further hints.
-                if deferred || has_stage(keys, ingress, &dormant) {
-                    if retry_due { retry_delay = (retry_delay * 2).min(Duration::from_secs(300)); }
+                let received = receive(&mut client, keys, ingress, &mut rejected, &mut deferred, retry_due, &mut dormant).await;
+                // A push hint or a regular poll must not postpone scheduled recovery.
+                if deferred && (retry_due || retry_at.is_none()) {
                     retry_at = Some(tokio::time::Instant::now() + retry_delay);
-                } else {
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
+                } else if retry_due && received.is_ok() {
                     retry_delay = Duration::from_secs(5);
                     retry_at = None;
                 }
+                polling.complete(tokio::time::Instant::now(), received?);
+                if let Some(epoch) = generation { consumed = epoch; }
             }
             if reconcile(&mut client, keys, &mut rejected, &mut reconciliation).await? && !push {
                 polling.activity(tokio::time::Instant::now());
             }
-            drain_receiver_wakes(keys, &mut receiver_wakes)?;
+            if let Err(error) = drain_receiver_wakes(keys, &mut receiver_wakes) {
+                if error.code == 130 {
+                    return Err(error);
+                }
+                eprintln!("everett relay: receiver wake deferred: {}", error.message);
+            }
             poll_receiver_webhook(&mut client, keys).await?;
             Ok(())
         }

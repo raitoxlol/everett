@@ -25,6 +25,7 @@ struct State {
     labels_unavailable: bool,
     enqueue_unavailable: bool,
     device_queries: usize,
+    pending_queries: usize,
     pending_empty: bool,
 }
 struct Server {
@@ -113,6 +114,7 @@ impl Server {
                         json!({"state":"queued"})
                     }
                     "/v2/relay/pending" => {
+                        s.pending_queries += 1;
                         let envelopes: Vec<_> = s
                             .messages
                             .iter()
@@ -719,6 +721,8 @@ fn queued_retry_survives_name_change_and_remote_denial_without_stopping_receiver
 
 #[test]
 fn temporary_trust_lookup_failure_keeps_the_only_encrypted_stage_until_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
     let server = Server::new();
     let a = fixture();
     let b = fixture();
@@ -746,26 +750,37 @@ fn temporary_trust_lookup_failure_keeps_the_only_encrypted_stage_until_recovery(
             "--json",
         ],
     );
-    let (envelope, before) = {
+    let (envelope, device_queries, pending_queries) = {
         let mut s = server.state.lock().unwrap();
         s.pending_empty = true;
         s.unavailable = true;
-        (s.messages[0].clone(), s.device_queries)
+        (s.messages[0].clone(), s.device_queries, s.pending_queries)
     };
     let stage = b.write(
         ".everett/relay-cloudflare/ingress/recover.json",
         &serde_json::to_string(&envelope).unwrap(),
     );
-    let _receiver = listen(&b);
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut receiver = listen(&b);
+    let relay_log = || std::fs::read_to_string(b.home().join("relay-test.stderr")).unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if server.state.lock().unwrap().device_queries > before {
+        let lookup_completed = {
+            let s = server.state.lock().unwrap();
+            // The pending request follows the local stage scan, including the failed lookup.
+            s.device_queries > device_queries && s.pending_queries > pending_queries
+        };
+        if lookup_completed {
             break;
         }
-        assert!(Instant::now() < deadline);
+        assert!(receiver.0.try_wait().unwrap().is_none(), "{}", relay_log());
+        assert!(
+            Instant::now() < deadline,
+            "initial stage lookup did not finish: {}",
+            relay_log()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
         stage.exists(),
         "temporary key lookup failure discarded the only encrypted copy"
@@ -777,12 +792,18 @@ fn temporary_trust_lookup_failure_keeps_the_only_encrypted_stage_until_recovery(
             .is_empty()
     );
     server.state.lock().unwrap().unavailable = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let inbox = success(&b, &["inbox", "--session", "ext-hugo", "--peek", "--json"]);
         if inbox.to_string().contains("recover-staged-marker") && !stage.exists() {
             break;
         }
-        assert!(Instant::now() < deadline, "stage did not recover: {inbox}");
+        assert!(receiver.0.try_wait().unwrap().is_none(), "{}", relay_log());
+        assert!(
+            Instant::now() < deadline,
+            "stage did not recover: {inbox}; {}",
+            relay_log()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }

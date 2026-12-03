@@ -2,8 +2,10 @@ pub(crate) mod t3_dispatch;
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -158,20 +160,100 @@ fn lock_file_until(target: &Path, deadline: Instant) -> Result<fs::File> {
     }
 }
 
-fn append_locked(target: &Path, line: &str) -> Result<()> {
-    append_locked_until(target, line, None)
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHORT_APPEND_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn append_locked_until(target: &Path, line: &str, deadline: Option<Instant>) -> Result<()> {
+fn append_locked_until(
+    target: &Path,
+    line: &str,
+    deadline: Option<Instant>,
+    durable: bool,
+) -> Result<()> {
     check_deadline(deadline)?;
     if let Some(parent) = target.parent() {
         crate::storage::private_dir(parent)?;
     }
-    let mut f = crate::storage::open_private_append(target)
+    #[cfg(unix)]
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target)
+        .map_err(|error| inbox_write_error(target, error))?;
+    #[cfg(unix)]
+    {
+        if !f
+            .metadata()
+            .map_err(|error| inbox_write_error(target, error))?
+            .is_file()
+        {
+            return Err(inbox_write_error(
+                target,
+                io::Error::other("expected a regular inbox file"),
+            ));
+        }
+        let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    let mut f = crate::storage::open_private_lock(target)
         .map_err(|error| inbox_write_error(target, error))?;
     check_deadline(deadline)?;
+    repair_inbox_tail(&mut f).map_err(|error| inbox_write_error(target, error))?;
+    check_deadline(deadline)?;
+    #[cfg(test)]
+    if let Some(len) = SHORT_APPEND_AT.take() {
+        f.write_all(&line.as_bytes()[..len])
+            .map_err(|error| inbox_write_error(target, error))?;
+        return Err(inbox_write_error(
+            target,
+            std::io::Error::other("injected short append"),
+        ));
+    }
     f.write_all(line.as_bytes())
-        .map_err(|error| inbox_write_error(target, error))
+        .map_err(|error| inbox_write_error(target, error))?;
+    if durable {
+        sync_post(&f, target)?;
+    }
+    Ok(())
+}
+
+/// The caller holds the inbox lock. Preserve a complete legacy row without a
+/// newline and discard only an incomplete final row left by an interrupted write.
+fn repair_inbox_tail(file: &mut fs::File) -> io::Result<()> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut start = end;
+    let mut chunk = [0; 4096];
+    while start > 0 {
+        let len = start.min(chunk.len() as u64) as usize;
+        start -= len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk[..len])?;
+        if let Some(newline) = chunk[..len].iter().rposition(|&byte| byte == b'\n') {
+            start += newline as u64 + 1;
+            break;
+        }
+    }
+    if start == end {
+        return Ok(());
+    }
+
+    file.seek(SeekFrom::Start(start))?;
+    match serde_json::from_reader::<_, Map<String, Value>>(BufReader::new(file.take(end - start))) {
+        Ok(_) => {
+            file.seek(SeekFrom::End(0))?;
+            file.write_all(b"\n")
+        }
+        Err(error) if error.is_io() => Err(io::Error::from(error)),
+        Err(_) => {
+            file.set_len(start)?;
+            file.seek(SeekFrom::Start(start))?;
+            Ok(())
+        }
+    }
 }
 
 fn append(target: &Path, line: &str) -> Result<()> {
@@ -473,10 +555,7 @@ fn post_inner(
             Ok(_) => {}
         }
     }
-    append_locked_until(&target, &line, deadline)?;
-    if durable {
-        sync_post(&target)?;
-    }
+    append_locked_until(&target, &line, deadline, durable)?;
     Ok(message)
 }
 
@@ -484,12 +563,8 @@ fn inbox_write_error(path: &Path, error: std::io::Error) -> EverettError {
     EverettError::new(2, format!("cannot write {}: {error}", path.display()))
 }
 
-fn sync_post(path: &Path) -> Result<()> {
-    // FlushFileBuffers needs a writable file handle on Windows.
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
+fn sync_post(file: &fs::File, path: &Path) -> Result<()> {
+    file.sync_all()
         .map_err(|error| inbox_write_error(path, error))?;
     #[cfg(unix)]
     crate::storage::parent_directory(path)?
@@ -501,7 +576,11 @@ fn sync_post(path: &Path) -> Result<()> {
 pub(crate) fn flush_relay_inbox(session_id: &str) -> Result<()> {
     let target = path(session_id)?;
     let _guard = lock_file(&target)?;
-    sync_post(&target)
+    // FlushFileBuffers and tail truncation need a writable handle on Windows.
+    let mut file = crate::storage::open_regular_update(&target)
+        .map_err(|error| inbox_write_error(&target, error))?;
+    repair_inbox_tail(&mut file).map_err(|error| inbox_write_error(&target, error))?;
+    sync_post(&file, &target)
 }
 
 fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installation: Option<&Installation>) {

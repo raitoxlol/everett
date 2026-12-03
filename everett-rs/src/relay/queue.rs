@@ -1,8 +1,8 @@
 //! Bounded private JSON reads without following file symlinks.
 
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
@@ -13,38 +13,69 @@ thread_local! {
     pub(super) static JSON_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub(super) fn json_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    read_record_with(path, |_| None)
+    read_record_with(path, reject_shared_record).ok().flatten()
 }
 
 pub(super) fn read_outgoing(path: &Path) -> Option<super::Outgoing> {
+    read_retry_record(path).ok().flatten()
+}
+
+pub(super) fn read_retry_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     #[cfg(windows)]
-    {
-        read_record_with(path, |file| crate::storage::repair_private_owner(file).ok())
-    }
+    return read_record_with(path, crate::storage::repair_private_owner);
     #[cfg(not(windows))]
-    {
-        read_record(path)
-    }
+    read_record_with(path, reject_shared_record)
+}
+
+fn reject_shared_record(_: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "shared relay record",
+    ))
 }
 
 fn read_record_with<T: DeserializeOwned>(
     path: &Path,
-    repair: impl FnOnce(&File) -> Option<()>,
-) -> Option<T> {
-    let file = crate::storage::open_regular_read(path).ok()?;
-    if file.metadata().ok()?.len() > FILE_LIMIT {
-        return None;
+    repair: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Option<T>> {
+    let file = match crate::storage::open_regular_read(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() > FILE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "relay record exceeds size limit",
+        ));
     }
     if !crate::storage::file_is_private(&file) {
         repair(&file)?;
     }
     let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > FILE_LIMIT {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "relay record exceeds size limit",
+        ));
     }
     #[cfg(test)]
     JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(io::Error::from)
 }
