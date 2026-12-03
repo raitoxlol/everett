@@ -32,7 +32,7 @@ class Issuer(BaseHTTPRequestHandler):
 def verify_windows_acl(path):
     command = """
 $ErrorActionPreference = 'Stop'
-$acl = Get-Acl -LiteralPath $env:EVERETT_TEST_INBOX
+$acl = [System.IO.File]::GetAccessControl($env:EVERETT_TEST_INBOX)
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $allowed = @($user, 'S-1-5-18')
 $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
@@ -130,8 +130,6 @@ def scenario(exe, home, issuer):
         "to": RECIPIENT, "text": "Check the database log", "mode": "inbox",
     })
     assert second["queued"], second
-    if os.name == "nt":
-        verify_windows_acl(home / ".everett" / "inbox" / f"{RECIPIENT}.jsonl")
     received = call(RECIPIENT, "everett_inbox", {})["messages"]
     assert [(m["text"], m["from"]) for m in received] == [
         ("Check the checkpoint", SENDER), ("Check the database log", SENDER)
@@ -142,6 +140,8 @@ def scenario(exe, home, issuer):
     assert [(m["reply_to"], m["text"]) for m in replies] == [
         (original_id, "Checkpoint repaired")
     ], replies
+    if os.name == "nt":
+        verify_windows_acl(home / ".everett" / "inbox" / f"{RECIPIENT}.jsonl")
 
 
 def main():
