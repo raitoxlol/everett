@@ -188,3 +188,29 @@ impl Directory {
         let _ = unlinkat(&self.0, name, AtFlags::empty());
     }
 }
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // A child can inherit the descriptor until exec, so unlock before closing it.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_directory_releases_lock_even_if_handle_is_inherited() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut directory = Directory::open_or_create(profile.path()).unwrap();
+        directory.lock().unwrap();
+
+        let inherited = directory.0.try_clone().unwrap();
+        let mut next = Directory::open_or_create(profile.path()).unwrap();
+        assert!(next.lock().is_err());
+        drop(directory);
+        next.lock().unwrap();
+        drop(inherited);
+    }
+}
