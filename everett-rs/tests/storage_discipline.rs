@@ -235,6 +235,24 @@ fn baseline() -> BTreeMap<String, usize> {
 }
 
 
+
+#[test]
+fn literals_and_comments_do_not_change_item_depth() {
+    let text = concat!(
+        "#[cfg(test)]\nmod tests {\n",
+        "    fn literals() {\n",
+        "        let a = \"{\"; let b = r#\"{\"#; let c = '{'; let d = b\"{\"; let e = '\\u{7b}';\n",
+        "        // {\n",
+        "        /* { */\n",
+        "    }\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::copy(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
 #[test]
 fn brace_literal_inside_test_module_does_not_swallow_production_code() {
     let text = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn literal() {\n        let brace = \"{\";\n    }\n}\nfn write(path: &Path) {\n    fs::copy(path, path).unwrap();\n}\n";
