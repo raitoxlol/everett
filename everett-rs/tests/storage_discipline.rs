@@ -29,6 +29,9 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// never mistaken for attributed production items.
 fn production_count(text: &str) -> usize {
     let file = syn::parse_file(text).expect("source must parse as Rust");
+    if cfg_test(&file.attrs) {
+        return 0;
+    }
     let mut counter = CallCounter::default();
     counter.visit_file(&file);
     counter.count
@@ -36,18 +39,17 @@ fn production_count(text: &str) -> usize {
 
 fn cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        let cfg = attr
-            .path()
-            .segments
-            .last()
-            .is_some_and(|segment| ident_matches(&segment.ident.to_string(), "cfg"));
+        let cfg = attr.path().segments.len() == 1
+            && attr
+                .path()
+                .segments
+                .last()
+                .is_some_and(|segment| ident_matches(&segment.ident.to_string(), "cfg"));
         let test = attr
             .parse_args_with(
                 syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated,
             )
-            .is_ok_and(|idents| {
-                idents.len() == 1 && ident_matches(&idents[0].to_string(), "test")
-            });
+            .is_ok_and(|idents| idents.len() == 1 && ident_matches(&idents[0].to_string(), "test"));
         cfg && test
     })
 }
@@ -92,7 +94,6 @@ fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
         _ => &[],
     }
 }
-
 
 fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
     match expr {
@@ -191,6 +192,12 @@ impl<'ast> Visit<'ast> for CallCounter {
         }
     }
 
+    fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+        if !cfg_test(&field.attrs) {
+            visit::visit_field_value(self, field);
+        }
+    }
+
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         let skip = match stmt {
             syn::Stmt::Local(local) => cfg_test(&local.attrs),
@@ -240,7 +247,8 @@ fn count_macro_token_calls(stream: &TokenStream) -> usize {
         if index + 4 >= tokens.len() {
             continue;
         }
-        let fs = matches!(token, TokenTree::Ident(ident) if ident_matches(&ident.to_string(), "fs"));
+        let fs =
+            matches!(token, TokenTree::Ident(ident) if ident_matches(&ident.to_string(), "fs"));
         let colons = matches!(&tokens[index + 1], TokenTree::Punct(p) if p.as_char() == ':')
             && matches!(&tokens[index + 2], TokenTree::Punct(p) if p.as_char() == ':');
         let call = matches!(&tokens[index + 3], TokenTree::Ident(ident) if ident_matches(&ident.to_string(), "rename") || ident_matches(&ident.to_string(), "copy"));
@@ -345,7 +353,6 @@ fn const_generic_return_type_is_fully_skipped() {
     assert_eq!(1, production_count(text));
 }
 
-
 #[test]
 fn raw_fs_identifier_counts_in_rust_and_macro_bodies() {
     let rust = "fn write(path: &Path) { std::r#fs::copy(path, path).unwrap(); }\n";
@@ -385,7 +392,6 @@ fn cfg_test_statements_are_skipped() {
     assert_eq!(1, production_count(ungated));
 }
 
-
 #[test]
 fn cfg_test_match_arm_and_array_element_are_skipped() {
     let arm = concat!(
@@ -415,9 +421,39 @@ fn cfg_test_match_arm_and_array_element_are_skipped() {
 #[test]
 fn raw_and_trailing_comma_cfg_test_gates_are_skipped() {
     for attr in ["#[cfg(test,)]", "#[r#cfg(r#test)]"] {
-        let text = format!("{attr}\nmod tests {{ fn write() {{ fs::copy(\"a\", \"b\").unwrap(); }} }}\n");
+        let text =
+            format!("{attr}\nmod tests {{ fn write() {{ fs::copy(\"a\", \"b\").unwrap(); }} }}\n");
         assert_eq!(0, production_count(&text));
     }
+}
+
+#[test]
+fn qualified_cfg_does_not_hide_production_code() {
+    let text = "#[clippy::cfg(test)]\nfn write() { fs::copy(\"a\", \"b\").unwrap(); }\n";
+    assert_eq!(1, production_count(text));
+}
+
+#[test]
+fn cfg_test_struct_field_is_skipped() {
+    let text = concat!(
+        "struct S { x: bool }\n",
+        "fn write() {\n",
+        "    let _s = S {\n",
+        "        #[cfg(test)]\n",
+        "        x: {\n",
+        "            fs::copy(\"a\", \"b\").unwrap();\n",
+        "            true\n",
+        "        },\n",
+        "    };\n",
+        "}\n",
+    );
+    assert_eq!(0, production_count(text));
+}
+
+#[test]
+fn file_level_cfg_test_is_skipped() {
+    let text = "#![cfg(test)]\nfn write() { fs::copy(\"a\", \"b\").unwrap(); }\n";
+    assert_eq!(0, production_count(text));
 }
 
 #[test]
