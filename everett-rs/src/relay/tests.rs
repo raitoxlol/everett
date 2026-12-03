@@ -993,7 +993,7 @@ fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
         reply_pending: None,
     };
     let settled = serde_json::to_vec(&record).unwrap();
-    for index in 0..OUTGOING_CACHE_CAP {
+    for index in 0..RECONCILE_CACHE_CAP {
         crate::storage::save(&outgoing.join(format!("seed-{index}.json")), &settled).unwrap();
     }
 
@@ -1006,8 +1006,8 @@ fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
         let busy = rt.block_on(reconcile(&mut client, &sender, &mut rejected, cache)).unwrap();
         (busy, queue::JSON_FILE_READS.get())
     };
-    assert_eq!(tick(&mut cache), (false, OUTGOING_CACHE_CAP));
-    assert_eq!(cache.outgoing.len(), OUTGOING_CACHE_CAP);
+    assert_eq!(tick(&mut cache), (false, RECONCILE_CACHE_CAP));
+    assert_eq!(cache.outgoing.len(), RECONCILE_CACHE_CAP);
 
     // These sort before the cached records and must not displace them.
     const OVERFLOW: usize = 64;
@@ -1017,7 +1017,7 @@ fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
     for _ in 0..3 {
         let result = tick(&mut cache);
         eprintln!("{} records retained, {} JSON reads", cache.outgoing.len(), result.1);
-        assert_eq!(cache.outgoing.len(), OUTGOING_CACHE_CAP);
+        assert_eq!(cache.outgoing.len(), RECONCILE_CACHE_CAP);
         assert_eq!(result, (false, OVERFLOW));
     }
 
@@ -1031,9 +1031,79 @@ fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
 
     fs::remove_file(outgoing.join("seed-0.json")).unwrap();
     assert_eq!(tick(&mut cache), (true, OVERFLOW));
-    assert_eq!(cache.outgoing.len(), OUTGOING_CACHE_CAP);
+    assert_eq!(cache.outgoing.len(), RECONCILE_CACHE_CAP);
     assert_eq!(tick(&mut cache), (true, OVERFLOW - 1));
     assert!(client.calls.is_empty());
+}
+
+#[test]
+fn reconciliation_caps_inbox_history_without_evicting_cached_inboxes() {
+    if !crate::test_support::isolated(
+        "relay::tests::reconciliation_caps_inbox_history_without_evicting_cached_inboxes",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    let (sender, receiver) = devices();
+    crate::storage::private_dir(&inbox::inbox_dir()).unwrap();
+    crate::storage::private_dir(&root()).unwrap();
+    const CAP: usize = 4096;
+    for index in 0..CAP {
+        // Compacted inboxes can outlive all their messages.
+        crate::storage::save(&inbox::path(&format!("seed-{index}")).unwrap(), b"").unwrap();
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    let mut rejected = RejectedCache::new();
+    let mut cache = ReconcileCache::default();
+    let mut tick = |cache: &mut ReconcileCache| {
+        inbox::JSON_FILE_READS.set(0);
+        let busy = rt
+            .block_on(reconcile(&mut client, &receiver, &mut rejected, cache))
+            .unwrap();
+        (busy, inbox::JSON_FILE_READS.get())
+    };
+    assert_eq!(tick(&mut cache), (false, CAP));
+    assert_eq!(cache.inboxes.len(), CAP);
+
+    // These sort before any admitted inbox.
+    let session = "excess-active";
+    let path = inbox::path(session).unwrap();
+    let row = json!({
+        "id": "local-id",
+        "text": "fixture",
+        "relay_owner": receiver.device.owner,
+        "relay_sender_owner": sender.device.owner,
+        "relay_recipient_device": receiver.device.device_id,
+        "relay_message_id": "remote-id",
+    });
+    crate::storage::save(&path, row.to_string().as_bytes()).unwrap();
+    crate::storage::save(&inbox::path("excess-empty").unwrap(), b"").unwrap();
+    for _ in 0..2 {
+        let result = tick(&mut cache);
+        assert_eq!(cache.inboxes.len(), CAP);
+        assert!(!cache.inboxes.contains_key(&path));
+        assert_eq!(result, (false, 2));
+    }
+
+    crate::storage::save(&inbox::done_path(session), b"local-id\n").unwrap();
+    assert_eq!(tick(&mut cache), (true, 2));
+    assert_eq!(tick(&mut cache), (false, 2));
+    assert_eq!(cache.inboxes.len(), CAP);
+    assert!(!cache.inboxes.contains_key(&path));
+
+    fs::remove_file(inbox::path("seed-0").unwrap()).unwrap();
+    assert_eq!(tick(&mut cache), (false, 2));
+    assert_eq!(cache.inboxes.len(), CAP);
+    assert!(cache.inboxes.contains_key(&path));
+    assert_eq!(tick(&mut cache), (false, 1));
+    assert_eq!(client.calls.len(), 1);
+    let (operation, args) = &client.calls[0];
+    assert_eq!(operation, "relay:observe");
+    assert_eq!(args["state"], "claimed");
+    assert_eq!(args["messageId"], "remote-id");
 }
 
 #[test]

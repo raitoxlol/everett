@@ -2799,9 +2799,10 @@ async fn signed_observation(
     Ok(())
 }
 
-const OUTGOING_CACHE_CAP: usize = 4096;
+const RECONCILE_CACHE_CAP: usize = 4096;
 
 /// Stores file versions for settled records to avoid repeated JSON reads.
+/// Each map keeps its admitted entries at capacity and reads overflow files normally.
 #[derive(Default)]
 struct ReconcileCache {
     inboxes: HashMap<PathBuf, InboxVersion>,
@@ -2848,11 +2849,18 @@ async fn reconcile(
             continue;
         }
         let done_path = inbox::done_path(session);
-        let version = InboxVersion::read(&path, &done_path);
-        if version.as_ref().is_some_and(|before| cache.inboxes.get(&path) == Some(before)) {
-            continue;
+        let cached = cache.inboxes.get(&path);
+        let version = if cached.is_some() || cache.inboxes.len() < RECONCILE_CACHE_CAP {
+            InboxVersion::read(&path, &done_path)
+        } else {
+            None
+        };
+        if let Some(cached) = cached {
+            if version.as_ref() == Some(cached) {
+                continue;
+            }
+            cache.inboxes.remove(&path);
         }
-        cache.inboxes.remove(&path);
         let Ok(done) = inbox::read_acknowledgments(&done_path) else {
             continue;
         };
@@ -2915,8 +2923,7 @@ async fn reconcile(
     cache.outgoing.retain(|path, _| outgoing.binary_search(path).is_ok());
     for path in outgoing {
         let cached = cache.outgoing.get(&path);
-        // Keep admitted entries in place. At capacity, uncached paths go straight to JSON.
-        let version = if cached.is_some() || cache.outgoing.len() < OUTGOING_CACHE_CAP {
+        let version = if cached.is_some() || cache.outgoing.len() < RECONCILE_CACHE_CAP {
             FileVersion::read(&path).ok()
         } else {
             None
