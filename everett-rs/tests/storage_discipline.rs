@@ -231,9 +231,8 @@ impl<'ast> Visit<'ast> for CallCounter {
         visit::visit_expr_call(self, call);
     }
 
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        self.count += count_macro_token_calls(&mac.tokens);
-        visit::visit_macro(self, mac);
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        self.count += count_macro_token_calls(tokens);
     }
 }
 
@@ -454,6 +453,18 @@ fn cfg_test_struct_field_is_skipped() {
 fn file_level_cfg_test_is_skipped() {
     let text = "#![cfg(test)]\nfn write() { fs::copy(\"a\", \"b\").unwrap(); }\n";
     assert_eq!(0, production_count(text));
+}
+
+#[test]
+fn clap_attribute_default_counts_as_a_call() {
+    let text = concat!(
+        "#[derive(clap::Parser)]\n",
+        "struct Args {\n",
+        "    #[arg(default_value_t = fs::copy(\"a\", \"b\").unwrap())]\n",
+        "    count: u64,\n",
+        "}\n",
+    );
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
