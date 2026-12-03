@@ -1442,25 +1442,33 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
     if !crate::test_support::isolated("relay::tests::receiver_retires_consumed_jobs_without_looking_up_revoked_sender") {
         return;
     }
-    let (_home, receiver, healthy_id) = receiver_wake_batch(32, 32, &["revoked"]);
+    let (_home, receiver, healthy_id) = receiver_wake_batch(64, 64, &["revoked"]);
     fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
-    let consumed_ids: Vec<_> = (0..32).map(|index| format!("relay-{index:064x}")).collect();
+    let consumed_ids: Vec<_> = (0..64).map(|index| format!("relay-{index:064x}")).collect();
     let consumed_ids: Vec<_> = consumed_ids.iter().map(String::as_str).collect();
     inbox::mark_done(BLOCKED_WAKE_SESSION, &consumed_ids);
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), consumed_ids.len());
 
     let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    assert!(NATIVE_DEVICE_CALLS.lock().unwrap().is_empty());
+    assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
+    assert_eq!(receiver_wake::pending(&root(), milliseconds()).unwrap().len(), 33);
+    assert_eq!(drain.sender_order, ["agent-a", "revoked"]);
+
+    // The healthy sender gets its turn even while acknowledged wakes fill another batch.
     for _ in 0..2 {
         drain_receiver_wakes(&receiver, &mut drain).unwrap();
 
         assert_eq!(receiver_wake_reason(&healthy_id), "Claude Code is not on PATH.");
         let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
         assert_eq!(calls, ["agent-a"], "consumed jobs should use no sender lookups");
-        assert_eq!(drain.sender_order, ["agent-a"]);
-        let pending = receiver_wake::pending(&root(), milliseconds()).unwrap();
-        assert_eq!(pending.len(), 1, "only the healthy wake should remain pending");
-        assert_eq!(pending[0].imported.local_id, healthy_id);
     }
+    assert_eq!(drain.sender_order, ["agent-a"]);
+    let pending = receiver_wake::pending(&root(), milliseconds()).unwrap();
+    assert_eq!(pending.len(), 1, "only the healthy wake should remain pending");
+    assert_eq!(pending[0].imported.local_id, healthy_id);
+
     for local_id in consumed_ids {
         let job: receiver_wake::Job =
             read(&root().join("receiver-wake/jobs").join(format!("{local_id}.json"))).unwrap();
@@ -1485,6 +1493,8 @@ fn receiver_inbox_cleanup_advances_past_untrusted_pending_jobs() {
         ).unwrap();
     }
     inbox::mark_done(BLOCKED_WAKE_SESSION, &[&consumed_id]);
+    // Keep the acknowledged job behind the scheduler batch by check time.
+    receiver_wake::defer(&root(), &consumed_id, "recently checked", milliseconds() + 1_000).unwrap();
 
     let mut drain = ReceiverWakeDrain::default();
     let pending_ids = || receiver_wake::pending(&root(), milliseconds()).unwrap()
@@ -1528,22 +1538,19 @@ fn receiver_inbox_cleanup_reaches_acknowledged_wake_after_allow_rule_restored() 
     policy.allow.push(restored_rule);
     write(&policy_path, &policy).unwrap();
     drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
     assert_eq!(
-        std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()),
-        ["deferring", "agent-a"],
-        "the local pass should stop after the next 32 IDs"
+        calls,
+        ["deferring"],
+        "an acknowledged wake should use no lookups on the first drain after restoration"
     );
-
-    drain_receiver_wakes(&receiver, &mut drain).unwrap();
     let job: receiver_wake::Job =
         read(&root().join("receiver-wake/jobs").join(format!("{consumed_id}.json"))).unwrap();
-    let calls = std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap());
     assert!(
         matches!(job.state, receiver_wake::State::Skipped { .. }),
-        "cleanup should reach the acknowledged wake even as the other batches keep deferring: {:?}, lookups: {calls:?}",
+        "cleanup should retire the acknowledged scheduler candidate immediately: {:?}",
         job.state
     );
-    assert_eq!(calls, ["deferring"]);
     assert_eq!(receiver_wake::pending(&root(), milliseconds()).unwrap().len(), 64);
 }
 

@@ -2060,7 +2060,6 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             && imported.harness == "claude"
             && receiver_job_allowed(&policy, imported)
     });
-    retire_consumed_receiver_wakes(&receiver_root, &mut jobs, &mut drain.inbox_cursor, now)?;
 
     // Keep the senders that missed a lookup ahead of those already checked.
     let sender_order = &mut drain.sender_order;
@@ -2086,6 +2085,7 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
         jobs[..=index].rotate_right(1);
     }
 
+    let mut inbox_cleanup = ReceiverInboxCleanup::default();
     let mut sender_trust = HashMap::new();
     let mut remaining_jobs = RECEIVER_WAKE_BATCH_LIMIT;
     let mut remaining_lookups = RECEIVER_WAKE_LOOKUP_LIMIT;
@@ -2095,8 +2095,9 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
         }
         let imported = &job.imported;
         let sender = imported.sender_device_id.as_str();
-        let sender_is_trusted = match sender_trust.get(sender) {
-            Some(&is_trusted) => is_trusted,
+        let inbox_pending = match sender_trust.get(sender) {
+            Some(true) => receiver_inbox_pending(job),
+            Some(false) => continue,
             None => {
                 // Reserve a lookup for the fresh trust check before attachment.
                 let Some(index) = sender_order
@@ -2106,19 +2107,28 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                 else {
                     continue;
                 };
+                if !inbox_cleanup.reserve(&imported.local_id) {
+                    continue;
+                }
+                let pending = receiver_inbox_pending(job);
+                // A sender that used a candidate check goes behind senders still waiting.
+                let sender_id = sender_order.remove(index).expect("sender was found in the queue");
+                sender_order.push_back(sender_id);
+                if matches!(pending, Ok(false)) {
+                    inbox_cleanup.retire(&receiver_root, &imported.local_id, now)?;
+                    continue;
+                }
                 remaining_lookups -= 1;
                 let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
                 sender_trust.insert(sender, is_trusted);
-                let checked = sender_order.remove(index).expect("sender was found in the queue");
-                sender_order.push_back(checked);
-                is_trusted
+                if !is_trusted {
+                    continue;
+                }
+                pending
             }
         };
-        if !sender_is_trusted {
-            continue;
-        }
         remaining_jobs -= 1;
-        if !check_receiver_inbox(&receiver_root, job, now)? {
+        if !inbox_cleanup.check(&receiver_root, &imported.local_id, inbox_pending, now)? {
             continue;
         }
         let session = session::Session::new("claude", &imported.session_id, &imported.cwd, "", "", 0.0);
@@ -2152,7 +2162,12 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             )?;
             continue;
         }
-        if !check_receiver_inbox(&receiver_root, job, milliseconds())? {
+        if !inbox_cleanup.check(
+            &receiver_root,
+            &imported.local_id,
+            receiver_inbox_pending(job),
+            milliseconds(),
+        )? {
             continue;
         }
         let outcome = crate::receiver_wake::attempt(
@@ -2176,6 +2191,15 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             Some(crate::receiver_wake::AttemptOutcome::Deferred(_)) | None => continue,
         }
     }
+    inbox_cleanup.scan(&receiver_root, &jobs, &mut drain.inbox_cursor, now)?;
+    if !inbox_cleanup.retired.is_empty() {
+        let pending_senders: HashSet<_> = jobs
+            .iter()
+            .filter(|job| !inbox_cleanup.retired.contains(job.imported.local_id.as_str()))
+            .map(|job| job.imported.sender_device_id.as_str())
+            .collect();
+        sender_order.retain(|sender| pending_senders.contains(sender.as_str()));
+    }
     Ok(())
 }
 
@@ -2187,53 +2211,80 @@ fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate:
     })
 }
 
-fn retire_consumed_receiver_wakes(
-    root: &Path,
-    jobs: &mut Vec<crate::receiver_wake::Job>,
-    inbox_cursor: &mut Option<String>,
-    now: i64,
-) -> Result<()> {
-    // Scan in ID order so retries that update checked_at cannot move the cursor.
-    // Resume after the last scanned ID even if it is no longer eligible.
-    let mut jobs_by_id: Vec<_> = jobs.iter().collect();
-    jobs_by_id.sort_unstable_by_key(|job| job.imported.local_id.as_str());
-    let start = inbox_cursor.as_ref().map_or(0, |id| {
-        jobs_by_id.partition_point(|job| job.imported.local_id <= *id)
-    });
-    let scan = jobs_by_id[start..].iter().chain(&jobs_by_id[..start]);
-    let mut retired = HashSet::new();
-    let mut last_scanned = None;
-    for job in scan.take(RECEIVER_WAKE_BATCH_LIMIT) {
-        let local_id = &job.imported.local_id;
-        last_scanned = Some(local_id);
-        // Read errors still follow the existing deferral path after a trust check.
-        if matches!(receiver_inbox_pending(job), Ok(false)) {
-            skip_receiver_inbox(root, local_id, now)?;
-            retired.insert(local_id.clone());
+#[derive(Default)]
+struct ReceiverInboxCleanup<'a> {
+    candidates: HashSet<&'a str>,
+    retired: HashSet<&'a str>,
+}
+
+impl<'a> ReceiverInboxCleanup<'a> {
+    fn reserve(&mut self, local_id: &'a str) -> bool {
+        // Leave room each drain for the cursor to reach jobs outside the scheduler's order.
+        self.candidates.contains(local_id)
+            || (self.candidates.len() < RECEIVER_WAKE_LOOKUP_LIMIT && self.candidates.insert(local_id))
+    }
+
+    fn retire(&mut self, root: &Path, local_id: &'a str, now: i64) -> Result<()> {
+        crate::receiver_wake::skip(
+            root,
+            local_id,
+            "verified inbox row was already consumed or its digest changed",
+            now,
+        )?;
+        self.retired.insert(local_id);
+        Ok(())
+    }
+
+    fn check(
+        &mut self,
+        root: &Path,
+        local_id: &'a str,
+        pending: Result<bool>,
+        now: i64,
+    ) -> Result<bool> {
+        match pending {
+            Ok(true) => return Ok(true),
+            Ok(false) if self.reserve(local_id) => self.retire(root, local_id, now)?,
+            Ok(false) => {}
+            Err(error) => crate::receiver_wake::defer(root, local_id, &error.message, now)?,
         }
+        Ok(false)
     }
-    *inbox_cursor = last_scanned.cloned();
-    jobs.retain(|job| !retired.contains(&job.imported.local_id));
-    Ok(())
-}
 
-fn check_receiver_inbox(root: &Path, job: &crate::receiver_wake::Job, now: i64) -> Result<bool> {
-    let local_id = &job.imported.local_id;
-    match receiver_inbox_pending(job) {
-        Ok(true) => return Ok(true),
-        Ok(false) => skip_receiver_inbox(root, local_id, now)?,
-        Err(error) => crate::receiver_wake::defer(root, local_id, &error.message, now)?,
+    fn scan(
+        &mut self,
+        root: &Path,
+        jobs: &'a [crate::receiver_wake::Job],
+        inbox_cursor: &mut Option<String>,
+        now: i64,
+    ) -> Result<()> {
+        // Resume in ID order even if the last scanned ID is no longer eligible.
+        let mut jobs_by_id: Vec<_> = jobs.iter().collect();
+        jobs_by_id.sort_unstable_by_key(|job| job.imported.local_id.as_str());
+        let start = inbox_cursor.as_ref().map_or(0, |id| {
+            jobs_by_id.partition_point(|job| job.imported.local_id <= *id)
+        });
+        let scan = jobs_by_id[start..].iter().chain(&jobs_by_id[..start]);
+        let mut remaining = RECEIVER_WAKE_BATCH_LIMIT - self.candidates.len();
+        let mut last_scanned = None;
+        for job in scan {
+            if remaining == 0 {
+                break;
+            }
+            let local_id = job.imported.local_id.as_str();
+            last_scanned = Some(local_id);
+            if self.candidates.contains(local_id) {
+                continue;
+            }
+            remaining -= 1;
+            // Read errors follow the deferral path after a trust check.
+            if matches!(receiver_inbox_pending(job), Ok(false)) {
+                self.retire(root, local_id, now)?;
+            }
+        }
+        *inbox_cursor = last_scanned.map(str::to_owned);
+        Ok(())
     }
-    Ok(false)
-}
-
-fn skip_receiver_inbox(root: &Path, local_id: &str, now: i64) -> Result<()> {
-    crate::receiver_wake::skip(
-        root,
-        local_id,
-        "verified inbox row was already consumed or its digest changed",
-        now,
-    )
 }
 
 fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<bool> {
