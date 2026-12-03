@@ -264,21 +264,40 @@ fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>>
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {
-    fs::read_to_string(done_path(session_id))
-        .map(|t| t.split_whitespace().map(|s| s.to_string()).collect())
-        .unwrap_or_default()
+    read_done_ids(session_id).unwrap_or_default()
+}
+
+fn read_done_ids(session_id: &str) -> Result<HashSet<String>> {
+    Ok(read_acknowledgments(&done_path(session_id))?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Undelivered, unexpired messages, oldest first.
 pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
-    let now = at.unwrap_or_else(now);
-    let mut seen = done_ids(session_id);
-    read(session_id)
-        .into_iter()
+    let at = at.unwrap_or_else(now);
+    let seen = done_ids(session_id);
+    select_pending(read(session_id), seen, at)
+}
+
+fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
+    let at = now();
+    let messages = read_inbox(session_id, false)?;
+    let seen = read_done_ids(session_id)?;
+    Ok(select_pending(messages, seen, at))
+}
+
+fn select_pending(
+    messages: Vec<Map<String, Value>>,
+    mut seen: HashSet<String>,
+    at: f64,
+) -> Vec<Map<String, Value>> {
+    messages.into_iter()
         .filter(|m| {
             let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            valid_id(id) && now - ts < TTL && seen.insert(id.to_owned())
+            valid_id(id) && at - ts < TTL && seen.insert(id.to_owned())
         })
         .collect()
 }
@@ -295,15 +314,15 @@ pub(crate) fn pending_matching(
     session: &str,
     message_id: Option<&str>,
     reply_to: Option<&str>,
-) -> Vec<Map<String, Value>> {
-    let mut items = pending(session, None);
+) -> Result<Vec<Map<String, Value>>> {
+    let mut items = read_pending(session)?;
     if let Some(id) = message_id {
         items.retain(|item| item.get("id").and_then(Value::as_str) == Some(id));
     }
     if let Some(original) = reply_to {
         items.retain(|item| is_reply_to(item, original));
     }
-    items
+    Ok(items)
 }
 
 /// Call after selecting the rows that fit the response. Peek records provenance without claiming.
@@ -323,7 +342,7 @@ pub(crate) fn claim_pending(session_id: &str, selected: &[&str]) -> Result<HashS
     }
     let selected: HashSet<&str> = selected.iter().copied().collect();
     let _guard = lock_file(&target)?;
-    let eligible = pending(session_id, None);
+    let eligible = read_pending(session_id)?;
     let ids: Vec<_> = eligible.iter().filter_map(|item| item["id"].as_str())
         .filter(|id| selected.contains(id))
         .collect();
@@ -800,7 +819,7 @@ pub fn persist_relay_context(session_id: &str, ids: &[&str]) -> Result<()> {
     let _provenance_guard = crate::storage::lock(&target.with_extension("lock"))?;
     let old = relay_context(session_id);
     let ids: HashSet<_> = ids.iter().copied().collect();
-    let received: Vec<_> = read(session_id)
+    let received: Vec<_> = read_inbox(session_id, false)?
         .into_iter()
         .filter(|m| {
             m.get("id")
@@ -1289,6 +1308,43 @@ pub fn live(session_id: &str) -> Option<Map<String, Value>> {
         return None; // a recycled PID can't keep a dead session "attached" forever
     }
     Some(data)
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn claim_reports_read_errors_after_selection() {
+        if !crate::test_support::isolated("inbox::claim_tests::claim_reports_read_errors_after_selection") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let session = "worker";
+        let queued = post(session, "Check the build", HUMAN, "message", "", 0, "", "", None).unwrap();
+        let id = queued["id"].as_str().unwrap();
+        let queue = path(session).unwrap();
+        let done = done_path(session);
+        let backup = queue.with_extension("backup");
+
+        assert_eq!(pending(session, None)[0]["id"], id);
+        fs::rename(&queue, &backup).unwrap();
+        fs::create_dir(&queue).unwrap();
+        let error = claim_pending(session, &[id]).unwrap_err();
+        assert!(error.message.contains("cannot read inbox for worker"), "{error}");
+        assert!(!done.exists());
+        fs::remove_dir(&queue).unwrap();
+        fs::rename(&backup, &queue).unwrap();
+
+        fs::create_dir(&done).unwrap();
+        let error = claim_pending(session, &[id]).unwrap_err();
+        assert!(error.message.contains("cannot read inbox acknowledgements"), "{error}");
+        fs::remove_dir(&done).unwrap();
+
+        assert_eq!(claim_pending(session, &[id]).unwrap(), HashSet::from([id.to_owned()]));
+        assert!(claim_pending(session, &[id]).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

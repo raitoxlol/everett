@@ -1091,7 +1091,13 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         .session
         .clone()
         .unwrap_or(if caller.is_empty() { crate::inbox::HUMAN.to_string() } else { caller });
-    let mut items = crate::inbox::pending_matching(&sid, args.message.as_deref(), args.reply_to.as_deref());
+    let mut items = match crate::inbox::pending_matching(&sid, args.message.as_deref(), args.reply_to.as_deref()) {
+        Ok(items) => items,
+        Err(error) => {
+            eprintln!("everett: {error}");
+            return error.code;
+        }
+    };
     let viewed_ids: Vec<&str> = items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
     let read = crate::inbox::reveal_pending(&sid, &viewed_ids, args.peek);
     let claimed = match read {
