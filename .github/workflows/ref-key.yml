@@ -1,0 +1,26 @@
+name: Ref concurrency key
+
+on:
+  workflow_call:
+    outputs:
+      digest:
+        value: ${{ jobs.digest.outputs.value }}
+
+permissions: {}
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.hash.outputs.value }}
+    steps:
+      - id: hash
+        # Concurrency groups are case-insensitive. Hash the exact ref bytes.
+        shell: python
+        run: |
+          import hashlib
+          import os
+
+          digest = hashlib.sha256(os.fsencode(os.environ["GITHUB_REF"])).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"value={digest}", file=output)

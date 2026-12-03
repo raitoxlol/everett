@@ -10,81 +10,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  host-evidence-python39:
-    runs-on: ubuntu-24.04 # Python 3.9 packages are unavailable for Ubuntu 26.04.
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.9'
-      - run: python -m unittest discover -s scripts -p test_diagnose_tunnel_host.py -v
-      - run: python -m unittest scripts/test_ci_triggers.py -v
+  ref-key:
+    uses: ./.github/workflows/ref-key.yml
 
-  verify:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    defaults:
-      run:
-        working-directory: everett-rs
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Test the OMP and Pi extensions
-        working-directory: .
-        run: node --test everett-rs/tests/omp_session_start.test.mjs everett-rs/tests/pi_session_start.test.mjs
-      - name: Verify bounded host and poll-health evidence
-        working-directory: .
-        run: python3 -m unittest discover -s scripts -p test_diagnose_tunnel_host.py -v
-      - name: Verify checksum, validation and atomic installer upgrades
-        working-directory: .
-        run: python3 -m unittest discover -s scripts -p test_install.py -v
-      - name: Verify the single hosted plugin package and readiness checks
-        working-directory: .
-        run: python3 -m unittest discover -s plugins/everett/tests -v
-      - name: Check receiver acceptance automation over isolated fixtures
-        working-directory: .
-        run: python3 -m unittest discover -s scripts -p test_accept_receiver_wake.py -v
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build the release binary
-        run: cargo build --release --locked
-      - name: Verify the Claude plugin against the release binary
-        working-directory: .
-        run: |
-          export PATH="$PWD/everett-rs/target/release:$PATH"
-          test -x "$PWD/everett-rs/target/release/everett"
-          test "$(command -v everett)" = "$PWD/everett-rs/target/release/everett"
-          python3 -m unittest discover -s plugins/everett-claude/tests -p 'test_*.py' -v
-      - name: Verify local plugin installation against the release binary
-        working-directory: .
-        env:
-          EVERETT_VERIFY_BINARY: ${{ github.workspace }}/everett-rs/target/release/everett
-        run: python3 -m unittest discover -s plugins/everett-local/tests -v
-      - name: Verify the native Hermes plugin against the release binary
-        working-directory: .
-        env:
-          EVERETT_VERIFY_BINARY: ${{ github.workspace }}/everett-rs/target/release/everett
-        run: python3 -m unittest discover -s plugins/everett-hermes/tests -v
-      - name: Exercise the release binary over isolated stores
-        env:
-          EVERETT_VERIFY_BINARY: ${{ github.workspace }}/everett-rs/target/release/everett
-        run: cargo test --locked --test release_journey
-      - name: Verify native schedule selection and failure handling
-        run: cargo test --locked --test systemd_schedule --test onboard_schedule
-      - name: Verify generated Linux units with systemd's parser
-        if: runner.os == 'Linux'
-        run: |
-          /usr/bin/systemd-analyze --version
-          cargo test --locked --lib trunk_schedule
+  # Hold one concurrency slot for the whole check graph after hashing the ref.
+  checks:
+    needs: ref-key
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event_name }}-${{ needs.ref-key.outputs.digest }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/release-journey-jobs.yml

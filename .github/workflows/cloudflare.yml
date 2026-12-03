@@ -9,19 +9,21 @@ on:
     inputs:
       caller_run_id:
         description: Caller run ID used only for concurrency grouping
-        required: false
+        required: true
         type: string
-        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: cloudflare-${{ inputs.caller_run_id }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  ref-key:
+    uses: ./.github/workflows/ref-key.yml
+
   test:
+    needs: ref-key
+    concurrency:
+      group: cloudflare-${{ inputs.caller_run_id }}-${{ github.event_name }}-${{ needs.ref-key.outputs.digest }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     defaults:
       run:
