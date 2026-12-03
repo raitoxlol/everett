@@ -612,13 +612,13 @@ Everett has two routers with the same output:
 The local router weights each distinct query term by how rarely it appears across
 sessions. A term earns 1.5 times its normal weight when two fields match it and
 corroborate it. Each field must contain at least as many distinct query terms as
-other terms, and the fields must have different sets of non-query terms. The
-bonus is applied once per term. Adding a normalized copy of a field contributes
-no evidence. Repetition and word order leave field evidence unchanged. For a
-fixed request, candidate pool, and project names, adding query terms to a field
-never lowers the session's score or coverage. Coverage counts each queried term
-once. Recency orders equal scores. Confidence comes from coverage and the score
-gap, so a tie gives `ASK`.
+other terms, and each must have a non-query term that the other lacks. Copies and
+shortened titles contribute the terms they match once with their source request.
+The bonus is applied once per term. Repetition and word order leave field
+evidence unchanged. For a fixed request, candidate pool, and project names,
+adding query terms to a field never lowers the session's score or coverage.
+Coverage counts each queried term once. Recency orders equal scores. Confidence
+comes from coverage and the score gap, so a tie gives `ASK`.
 
 Session project names use the repository behind T3 and Claude worktrees, not the
 worktree folder's name; other working folders use their own name. Home directories

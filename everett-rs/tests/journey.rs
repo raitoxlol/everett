@@ -221,6 +221,32 @@ fn cli_route_stays_ambiguous_when_title_adds_opening_match() {
 }
 
 #[test]
+fn cli_route_keeps_the_dedicated_recipient_when_another_title_shortens_its_opening() {
+    let fx = fixture();
+    write_claude_session(
+        &fx,
+        "retention",
+        &["Audit zirconium retention", "the"],
+        Some("Investigate zirconium"),
+    );
+    let opening = ["Compare zirconium retention screenshot", "Review charts"];
+    let args = ["route", "zirconium retention", "--router", "local", "--json"];
+
+    for title in [
+        Some("Compare zirconium retention screenshot"),
+        Some("Compare zirconium retention"),
+        Some("Retention zirconium compare retention"),
+        Some("Zirconium retention"),
+        None,
+    ] {
+        write_claude_session(&fx, "dashboard", &opening, title);
+        let route = parse(&fx.run(&args));
+        assert_eq!(route["session"]["id"], "retention", "title={title:?}: {route}");
+        assert_eq!(route["decision"], "SESSION", "title={title:?}: {route}");
+    }
+}
+
+#[test]
 fn cli_route_counts_a_single_untitled_request_once() {
     let fx = fixture();
     write_claude_session(&fx, "c-1", &["zirconium"], None);

@@ -269,15 +269,20 @@ fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a 
         let mut matching = fields.iter().filter(|(matches, _)| matches.contains(term)).peekable();
         matching.peek()?;
         // A focused field has at least as many query terms as other terms.
-        // For a shared term, distinct non-query contexts corroborate the match.
-        // Sets make the bonus invariant to copies, order and repetition. Adding
-        // query terms can only increase focus and leaves the contexts intact.
+        // Each field in a corroborating pair must contribute context the other
+        // lacks. A copied or shortened field provides no independent context.
+        // Adding query terms leaves these contexts intact and can increase focus.
         let mut contexts = matching.filter_map(|(matches, context)| {
             (matches.len() >= context.len()).then_some(context)
         });
-        let corroborated = contexts.next().is_some_and(|first| contexts.any(|other| first != other));
-        let weight = if corroborated { CORROBORATED_MATCH_WEIGHT } else { 1.0 };
-        Some((term.as_str(), weight))
+        while let Some(context) = contexts.next() {
+            if contexts.clone().any(|other| {
+                !context.is_subset(other) && !other.is_subset(context)
+            }) {
+                return Some((term.as_str(), CORROBORATED_MATCH_WEIGHT));
+            }
+        }
+        Some((term.as_str(), 1.0))
     }).collect()
 }
 
@@ -305,10 +310,16 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
         .collect();
     let current = at.unwrap_or_else(now);
     let mut ranked = Vec::with_capacity(sessions.len());
+    let mut contributions = Vec::with_capacity(query.len());
     for (idx, (session, doc)) in sessions.iter().zip(&docs).enumerate() {
-        let mut score = weighted_query.iter()
-            .filter_map(|(term, inverse)| doc.get(term).map(|weight| inverse * weight))
-            .sum::<f64>();
+        contributions.clear();
+        contributions.extend(
+            weighted_query.iter()
+                .filter_map(|(term, inverse)| doc.get(term).map(|weight| inverse * weight)),
+        );
+        // Sum weights in numerical order so equal evidence yields an exact tie.
+        contributions.sort_unstable_by(f64::total_cmp);
+        let mut score = contributions.iter().sum::<f64>();
         let mut coverage = doc.len() as f64 / terms;
         if names_project(&request, session) {
             score = score * PROJECT_BOOST + PROJECT_BOOST;

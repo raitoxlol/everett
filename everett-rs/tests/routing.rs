@@ -357,7 +357,7 @@ const INCIDENTAL_ZIRCONIUM: &str = "Check dashboard filters, update charts, revi
 #[test]
 fn dedicated_zirconium_session_outranks_fresher_incidental_mention() {
     let mut sessions = [
-        session("claude", "zirconium", "/work/app", 0.0, "Zirconium", "", "Investigate zirconium", "the"),
+        session("claude", "zirconium", "/work/app", 0.0, "Zirconium audit", "", "Investigate zirconium", "the"),
         session("claude", "dashboard", "/work/app", 0.0, "Dashboard maintenance", "", "Review charts", INCIDENTAL_ZIRCONIUM),
     ];
     let at = sessions[1].last_active;
@@ -376,11 +376,11 @@ fn dedicated_zirconium_session_outranks_fresher_incidental_mention() {
 
 #[test]
 fn focused_corroboration_is_capped_and_normalized_copies_preserve_scores() {
-    let mut sessions = opening_match_pair("Zirconium", "", "");
+    let mut sessions = opening_match_pair("Zirconium audit", "", "");
     let at = Some(sessions[0].last_active);
     let baseline = rank("zirconium", &sessions, at);
 
-    sessions[0].first_user = "The zirconium! Zirconium.".into();
+    sessions[0].first_user = "The zirconium! Audit. Zirconium.".into();
     assert_eq!(rank("zirconium", &sessions, at), baseline);
 
     sessions[0].first_user = "Investigate zirconium".into();
@@ -390,6 +390,8 @@ fn focused_corroboration_is_capped_and_normalized_copies_preserve_scores() {
     assert_eq!(corroborated[1], baseline[1]);
 
     sessions[0].last_user = "Zirconium investigate investigate".into();
+    assert_eq!(rank("zirconium", &sessions, at), corroborated);
+    sessions[0].card = "Zirconium".into();
     assert_eq!(rank("zirconium", &sessions, at), corroborated);
     sessions[0].card = "Review zirconium".into();
     assert_eq!(rank("zirconium", &sessions, at), corroborated);
@@ -405,6 +407,33 @@ fn recency_orders_equal_evidence_without_breaking_routing_ambiguity() {
     assert_eq!(result["decision"], "ASK", "{result:?}");
     assert_eq!(result["confidence"], 0.55);
     assert!(result["suggested"].as_str().unwrap().starts_with("id=c-2 "));
+}
+
+#[test]
+fn recency_breaks_a_tie_between_different_terms_with_equal_weights() {
+    // The finalists each match terms with document frequencies 2, 3 and 5,
+    // but the term at frequency 5 appears in a different position.
+    let mut sessions = [
+        ("older", "alpha bravo echo"),
+        ("newer", "alpha charlie delta"),
+        ("background-1", "bravo charlie delta"),
+        ("background-2", "bravo charlie delta"),
+        ("background-3", "bravo delta echo"),
+        ("background-4", "bravo delta echo"),
+    ].map(|(id, title)| session("claude", id, "", 0.0, title, "", "", ""));
+    let at = Some(sessions[1].last_active);
+    sessions[0].last_active = sessions[1].last_active - 24.0 * 3600.0;
+    let query = "alpha bravo charlie delta echo";
+
+    let result = local_route(query, &sessions, at, None);
+    let ranked = rank(query, &sessions, at);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert!(
+        result["suggested"].as_str().unwrap().starts_with("id=newer "),
+        "{result:?}, {ranked:?}",
+    );
+    assert_eq!(ranked[0].0, ranked[1].0);
+    assert_eq!(ranked[0].2, ranked[1].2);
 }
 
 #[test]
