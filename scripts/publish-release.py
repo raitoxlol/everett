@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish the qualified Rust assets for a protected GitHub release tag."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -14,9 +15,29 @@ from urllib.request import Request, urlopen
 RULESET_SETUP = (
     "Cannot verify release tag protection. In Settings > Rules > Rulesets, configure an active tag "
     "ruleset targeting v* with Restrict updates, Restrict deletions, no exclusions, and no bypass actors. "
-    "Set the RELEASE_RULESET_TOKEN Actions secret to a credential with write access to the ruleset "
-    "so GitHub returns bypass_actors. See RELEASING.md."
+    "See RELEASING.md."
 )
+
+RULESET_QUERY = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    rulesets(first: 25, after: $after, includeParents: true, targets: [TAG]) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId target enforcement
+        conditions { refName { include exclude } }
+        bypassActors(first: 1) { totalCount }
+        rules(first: 100) {
+          nodes {
+            type
+            parameters { ... on UpdateParameters { updateAllowsFetchAndMerge } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 class ReleaseError(RuntimeError):
@@ -40,7 +61,7 @@ def request(url, token, method="GET", *, status=200, payload=None, asset=None):
         with urlopen(req, timeout=120) as response:
             if response.status != status:
                 raise ReleaseError(f"Unexpected HTTP {response.status} for {method} {req.full_url}")
-            return None if status == 204 else json.load(response)
+            return json.load(response)
     except HTTPError as error:
         error.close()
         raise
@@ -62,45 +83,53 @@ def require_tag_commit(ref, sha):
 
 
 def locks_release_tags(ruleset):
-    condition = (ruleset.get("conditions") or {}).get("ref_name") or {}
+    condition = (ruleset.get("conditions") or {}).get("refName") or {}
+    bypass_count = (ruleset.get("bypassActors") or {}).get("totalCount")
     # Accept only patterns we can prove cover every flat release tag.
     if not (
-        ruleset.get("target") == "tag"
-        and ruleset.get("enforcement") == "active"
-        and ruleset.get("bypass_actors") == []
-        and not condition.get("exclude")
+        ruleset.get("target") == "TAG"
+        and ruleset.get("enforcement") == "ACTIVE"
+        and type(bypass_count) is int and bypass_count == 0
+        and condition.get("exclude") == []
         and {"refs/tags/v*", "~ALL"}.intersection(condition.get("include", []))
     ):
         return False
-    rules = {rule["type"]: rule.get("parameters") or {} for rule in ruleset.get("rules", [])}
+    rules = {rule["type"]: rule.get("parameters") or {} for rule in ruleset["rules"]["nodes"]}
     return (
-        "update" in rules and "deletion" in rules
-        and not rules["update"].get("update_allows_fetch_and_merge")
+        "UPDATE" in rules and "DELETION" in rules
+        and rules["UPDATE"].get("updateAllowsFetchAndMerge") is False
     )
 
 
-def require_tag_ruleset(api, token):
-    page = 1
-    while True:
-        try:
-            rulesets = request(f"{api}/rulesets?includes_parents=true&targets=tag&per_page=100&page={page}", token)
-        except (OSError, URLError) as error:
-            raise ReleaseError(f"{RULESET_SETUP} Ruleset list request failed: {error}") from error
-        for summary in rulesets:
-            ruleset_id = int(summary["id"])
-            try:
-                ruleset = request(f"{api}/rulesets/{ruleset_id}?includes_parents=true", token)
-            except HTTPError as error:
-                if error.code in (403, 404):
-                    continue
-                raise ReleaseError(f"{RULESET_SETUP} Ruleset {ruleset_id} request failed: {error}") from error
-            if locks_release_tags(ruleset):
-                print(f"Verified release tag protection from ruleset {ruleset_id}", flush=True)
-                return
-        if len(rulesets) < 100:
-            break
-        page += 1
+def require_tag_ruleset(graphql, repo, token):
+    owner, name = repo.split("/", 1)
+    after = None
+    try:
+        while True:
+            result = request(graphql, token, "POST", payload={
+                "query": RULESET_QUERY,
+                "variables": {"owner": owner, "name": name, "after": after},
+            })
+            if result.get("errors"):
+                raise ReleaseError(f"{RULESET_SETUP} GitHub GraphQL returned errors: {result['errors']}")
+            rulesets = result["data"]["repository"]["rulesets"]
+            for ruleset in rulesets["nodes"]:
+                if locks_release_tags(ruleset):
+                    print(f"Verified release tag protection from ruleset {ruleset['databaseId']}", flush=True)
+                    return
+            page = rulesets["pageInfo"]
+            if not page["hasNextPage"]:
+                break
+            if not page["endCursor"] or page["endCursor"] == after:
+                raise ReleaseError(f"{RULESET_SETUP} Invalid ruleset page cursor")
+            after = page["endCursor"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ReleaseError(f"{RULESET_SETUP} Ruleset query failed: {error}") from error
     raise ReleaseError(RULESET_SETUP)
+
+
+def asset_details(asset):
+    return tuple(asset.get(field) for field in ("id", "name", "state", "size", "digest"))
 
 
 def publish():
@@ -113,10 +142,10 @@ def publish():
 
     repo = os.environ["GITHUB_REPOSITORY"]
     api = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
+    graphql = os.environ["GITHUB_GRAPHQL_URL"]
     token = os.environ["GH_TOKEN"]
-    ruleset_token = os.environ.get("RELEASE_RULESET_TOKEN") or token
 
-    require_tag_ruleset(api, ruleset_token)
+    require_tag_ruleset(graphql, repo, token)
     require_tag_commit(ref, sha)
 
     releases = f"{api}/releases"
@@ -145,26 +174,35 @@ def publish():
         assets = sorted(Path("dist").iterdir())
         if not assets:
             raise ReleaseError("No release assets to upload")
+        expected_assets = set()
         for asset in assets:
+            digest = hashlib.sha256()
+            with asset.open("rb") as data:
+                for chunk in iter(lambda: data.read(1024 * 1024), b""):
+                    digest.update(chunk)
             uploaded = request(upload_url, token, "POST", status=201, asset=asset)
-            if uploaded.get("state") != "uploaded":
+            asset_id = uploaded.get("id")
+            expected = (asset_id, asset.name, "uploaded", asset.stat().st_size, f"sha256:{digest.hexdigest()}")
+            if type(asset_id) is not int or asset_id <= 0 or asset_details(uploaded) != expected:
                 raise ReleaseError(f"GitHub did not confirm the upload of {asset.name}")
+            expected_assets.add(expected)
 
-        require_tag_ruleset(api, ruleset_token)
+        require_tag_ruleset(graphql, repo, token)
         require_tag_commit(ref, sha)
-    except Exception:
-        # No publish request has been sent. Delete only this draft, if it is still a draft.
-        try:
-            current = request(draft_url, token)
-            if current.get("id") == draft_id and current.get("draft") is True and current.get("tag_name") == tag:
-                request(draft_url, token, "DELETE", status=204)
-        except Exception as error:
-            print(f"Could not confirm cleanup of release draft {draft_id}: {error}", file=sys.stderr)
-        raise
+        current = request(draft_url, token)
+        if current.get("id") != draft_id or current.get("draft") is not True or current.get("tag_name") != tag:
+            raise ReleaseError(f"Expected a draft for {tag}")
+        current_assets = [asset_details(asset) for asset in current.get("assets", [])]
+        if len(current_assets) != len(expected_assets) or set(current_assets) != expected_assets:
+            raise ReleaseError("Draft assets no longer match the confirmed uploads")
+    except Exception as error:
+        raise ReleaseError(f"Inspect release {draft_id} before rerunning. {error}") from error
 
     try:
-        published = request(draft_url, token, "PATCH", payload={"draft": False})
-        if published.get("draft") is not False or published.get("tag_name") != tag:
+        published = request(draft_url, token, "PATCH", payload={
+            "draft": False, "tag_name": tag, "target_commitish": sha,
+        })
+        if published.get("id") != draft_id or published.get("draft") is not False or published.get("tag_name") != tag:
             raise ReleaseError("GitHub did not confirm publication")
     except Exception as error:
         raise ReleaseError(f"Inspect release {draft_id} before rerunning. Publication may have succeeded: {error}") from error

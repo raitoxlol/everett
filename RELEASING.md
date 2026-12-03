@@ -77,21 +77,17 @@ the bypass list empty and leave **Restrict creations** off so maintainers can
 create release tags. The REST API represents the pattern as `refs/tags/v*`.
 [GitHub ruleset setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
 
-Set the repository Actions secret `RELEASE_RULESET_TOKEN` to a credential with
-write access to the ruleset. For a repository ruleset, use a fine-grained
-credential scoped to this repository with **Administration: write**. GitHub
-only exposes the bypass list to callers with ruleset write access, which the
-workflow's `GITHUB_TOKEN` lacks. An inherited ruleset can satisfy the check if
-the repository API shows it applies here and the credential can see its
-explicitly empty bypass list. If the inherited list is hidden, configure a
-repository ruleset as above. The publisher stops if it cannot verify the
-protection. The separate `GITHUB_TOKEN` writes release metadata and assets.
-[Repository ruleset API](https://docs.github.com/en/rest/repos/rules?apiVersion=2026-03-10#get-a-repository-ruleset)
+If you configured the old repository Actions secret `RELEASE_RULESET_TOKEN`,
+revoke its credential and delete the secret. The workflow uses its built-in
+`GITHUB_TOKEN` for a read-only GitHub GraphQL query and for writing release
+assets and metadata. The query reads tag rulesets that apply to this repository,
+including inherited rulesets, and requires an explicit zero bypass count.
+The publisher stops if it cannot verify protection. The tag ruleset above is
+the only repository setting this verification requires.
+[GitHub GraphQL rulesets](https://docs.github.com/en/graphql/reference/repos#repositoryruleset)
 
-Keep the ruleset active and unchanged during publication. GitHub enforces
-tag updates and deletions while the policy is active. Administrators can
-change the policy, and the release API provides no atomic tag-SHA precondition.
-[GitHub release API](https://docs.github.com/en/rest/releases/releases?apiVersion=2026-03-10#update-a-release)
+Keep the ruleset active and unchanged during publication. GitHub rejects
+tag updates and deletions while the policy is active.
 
 ```bash
 tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' everett-rs/Cargo.toml | head -1)"
@@ -113,12 +109,30 @@ at a time if release order matters. PR and main CI still cancel superseded runs.
 Manual Rust runs can qualify archives for inspection.
 [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
+Manual runs are artifact-only on refs containing this workflow revision.
+A dispatch on an older tag or a rerun of an older workflow can still use the
+legacy publisher. Use protected `main` or a tag containing this revision for
+manual qualification. To enforce the artifact-only policy across historical
+refs, move the current Rust workflow to a new filename, update its tag caller,
+cancel outstanding legacy runs, and disable the original `rust.yml` workflow
+in GitHub Actions. Keep it disabled to block historical dispatches and reruns.
+[GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) · [Disabling a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
+
 The publisher verifies the ruleset and exact remote tag commit before creating
-a draft and again after asset uploads. It stops if a public release already
-exists. If an upload or final check fails, it attempts to delete only the new
-draft identified in the creation response. Inspect that draft if cleanup fails,
-the run is interrupted, or the publication response is lost. Check the release
-by its logged ID before deleting a verified leftover draft or rerunning.
+a draft and again after asset uploads. Its final read checks the draft ID, tag,
+and exact uploaded asset inventory, including each asset's ID, name, state,
+size, and SHA-256 digest. It then sends the verified tag and commit with the
+publish request. GitHub ignores the target commit when the tag already exists.
+The API has no conditional publish operation for the draft or tag SHA. A
+concurrent release edit, asset change, or ruleset change between the final
+checks and the publish request can still affect publication. Avoid editing the
+draft, assets, or ruleset while the job is running.
+[GitHub release API](https://docs.github.com/en/rest/releases/releases?apiVersion=2026-03-10#update-a-release)
+
+The publisher stops if a public release already exists. It leaves the release
+in place if an upload or check fails or the publish response is ambiguous.
+Inspect the logged release ID before rerunning. Coordinate with any other
+publisher before removing a confirmed leftover draft.
 
 PR and main Rust checks and all Release journey checks keep their names,
 including `test (ubuntu-latest)`, `Windows x64 release qualification`, and

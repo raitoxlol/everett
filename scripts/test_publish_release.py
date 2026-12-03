@@ -1,5 +1,6 @@
 """Exercise publication against real Git refs and stubbed GitHub responses."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -59,15 +60,19 @@ class PublishReleaseTests(unittest.TestCase):
         Path("dist/asset.tar.gz").write_bytes(b"archive")
         Path("dist/asset.tar.gz.sha256").write_bytes(b"digest")
         self.mock_ruleset = {
-            "id": 42, "target": "tag", "enforcement": "active", "source_type": "Organization",
-            "bypass_actors": [], "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
-            "rules": [{"type": "update", "parameters": {"update_allows_fetch_and_merge": False}},
-                      {"type": "deletion"}],
+            "databaseId": 42, "target": "TAG", "enforcement": "ACTIVE",
+            "bypassActors": {"totalCount": 0},
+            "conditions": {"refName": {"include": ["refs/tags/v*"], "exclude": []}},
+            "rules": {"nodes": [{"type": "UPDATE", "parameters": {"updateAllowsFetchAndMerge": False}},
+                                {"type": "DELETION", "parameters": None}]},
         }
+        self.graphql_errors = []
+        self.paginate_rulesets = False
         self.calls = []
         self.existing = None
         self.publish_error = False
-        self.draft_on_cleanup = DRAFT
+        self.publish_payload = None
+        self.draft = dict(DRAFT, assets=[])
         self.fail_upload = False
         self.on_upload = lambda: None
         self.tag(self.sha)
@@ -75,8 +80,8 @@ class PublishReleaseTests(unittest.TestCase):
         patch.dict(os.environ, {
             "GITHUB_EVENT_NAME": "push", "GITHUB_REF": REF, "GITHUB_REF_NAME": TAG,
             "GITHUB_SHA": self.sha, "GITHUB_REPOSITORY": REPO.removeprefix("/repos/"),
-            "GITHUB_API_URL": "https://api.github.com", "GH_TOKEN": "publisher",
-            "RELEASE_RULESET_TOKEN": "ruleset-verifier",
+            "GITHUB_API_URL": "https://api.github.com", "GITHUB_GRAPHQL_URL": "https://api.github.com/graphql",
+            "GH_TOKEN": "publisher",
         }).start()
         patch.object(PUBLISH, "urlopen", self.github).start()
 
@@ -95,16 +100,19 @@ class PublishReleaseTests(unittest.TestCase):
         def error(code):
             return HTTPError(request.full_url, code, "test response", {}, io.BytesIO())
 
-        if endpoint.startswith("/rulesets"):
-            self.assertEqual("Bearer ruleset-verifier", request.get_header("Authorization"))
-            self.assertEqual(["true"], query["includes_parents"])
-            if endpoint == "/rulesets":
-                self.assertEqual(["tag"], query["targets"])
-                return response([] if self.mock_ruleset is None else [{"id": 42, "source_type": "Organization"}])
-            self.assertEqual("/rulesets/42", endpoint)
-            return response(self.mock_ruleset)
-
         self.assertEqual("Bearer publisher", request.get_header("Authorization"))
+        if (method, endpoint) == ("POST", "/graphql"):
+            payload = json.loads(request.data)
+            self.assertIn("includeParents: true", payload["query"])
+            self.assertIn("targets: [TAG]", payload["query"])
+            variables = payload["variables"]
+            self.assertEqual(("example", "everett"), (variables["owner"], variables["name"]))
+            first_page = self.paginate_rulesets and variables["after"] is None
+            rulesets = {
+                "nodes": [] if self.mock_ruleset is None or first_page else [self.mock_ruleset],
+                "pageInfo": {"hasNextPage": first_page, "endCursor": "next" if first_page else None},
+            }
+            return response({"data": {"repository": {"rulesets": rulesets}}, "errors": self.graphql_errors})
         if (method, endpoint) == ("GET", f"/releases/tags/{TAG}"):
             if self.existing is None:
                 raise error(404)
@@ -113,26 +121,35 @@ class PublishReleaseTests(unittest.TestCase):
             self.assertEqual({"tag_name": TAG, "draft": True, "target_commitish": self.sha,
                               "name": f"Everett {TAG[1:]}", "body": "Qualified assets\n"},
                              json.loads(request.data))
-            return response(DRAFT, 201)
+            self.draft = dict(DRAFT, assets=[])
+            return response(self.draft, 201)
         if (method, endpoint) == ("POST", "/releases/123/assets"):
             self.assertEqual("uploads.github.com", url.netloc)
             name = query["name"][0]
-            self.assertEqual(Path("dist", name).read_bytes(), request.data.read())
+            data = request.data.read()
+            self.assertEqual(Path("dist", name).read_bytes(), data)
             if name.endswith(".sha256"):
                 if self.fail_upload:
                     raise error(502)
+            asset = {
+                "id": len(self.draft["assets"]) + 1, "name": name, "state": "uploaded",
+                "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+            }
+            self.draft["assets"].append(dict(asset))
+            if name.endswith(".sha256"):
                 self.on_upload()
-            return response({"state": "uploaded"}, 201)
+            return response(asset, 201)
         if endpoint == "/releases/123":
             if method == "GET":
-                return response(self.draft_on_cleanup)
+                return response(self.draft)
             if method == "DELETE":
                 return response(None, 204)
             if method == "PATCH":
-                self.assertEqual({"draft": False}, json.loads(request.data))
+                self.publish_payload = json.loads(request.data)
                 if self.publish_error:
                     raise TimeoutError("lost PATCH response")
-                return response(dict(DRAFT, draft=False))
+                self.draft.update(self.publish_payload)
+                return response(self.draft)
         self.fail(f"Unexpected request {method} {endpoint}")
 
     def release_calls(self):
@@ -144,12 +161,15 @@ class PublishReleaseTests(unittest.TestCase):
                 self.tag(self.sha, annotated=annotated)
                 self.calls.clear()
                 PUBLISH.publish()
+                self.assertEqual({"draft": False, "tag_name": TAG, "target_commitish": self.sha},
+                                 self.publish_payload)
                 self.assertEqual([
                     ("GET", f"/releases/tags/{TAG}"), ("POST", "/releases"),
-                    ("POST", "/releases/123/assets"), ("POST", "/releases/123/assets"), ("PATCH", "/releases/123"),
+                    ("POST", "/releases/123/assets"), ("POST", "/releases/123/assets"),
+                    ("GET", "/releases/123"), ("PATCH", "/releases/123"),
                 ], self.release_calls())
-                rules_reads = [path for method, path, _ in self.calls if path.startswith("/rulesets")]
-                self.assertEqual(["/rulesets", "/rulesets/42"] * 2, rules_reads)
+                rules_reads = [path for method, path, _ in self.calls if path == "/graphql"]
+                self.assertEqual(["/graphql"] * 2, rules_reads)
 
     def test_moved_or_deleted_tags_fail_even_with_a_matching_branch(self):
         for annotated in (False, True):
@@ -170,43 +190,78 @@ class PublishReleaseTests(unittest.TestCase):
         safe = self.mock_ruleset
         for unsafe in (
             None,
-            {key: value for key, value in safe.items() if key != "bypass_actors"},
-            dict(safe, bypass_actors=[{"actor_type": "RepositoryRole"}]),
-            dict(safe, enforcement="evaluate"),
-            dict(safe, rules=[{"type": "deletion"}]),
-            dict(safe, conditions={"ref_name": {"include": ["refs/tags/v*"], "exclude": [REF]}}),
+            {key: value for key, value in safe.items() if key != "bypassActors"},
+            dict(safe, bypassActors=None),
+            dict(safe, bypassActors={"totalCount": 1}),
+            dict(safe, enforcement="EVALUATE"),
+            dict(safe, target="BRANCH"),
+            dict(safe, rules={"nodes": [{"type": "DELETION"}]}),
+            dict(safe, rules={"nodes": [
+                {"type": "DELETION"}, {"type": "UPDATE", "parameters": {"updateAllowsFetchAndMerge": True}},
+            ]}),
+            dict(safe, conditions={"refName": {"include": ["refs/tags/v*"], "exclude": [REF]}}),
         ):
             with self.subTest(ruleset=unsafe):
                 self.mock_ruleset = unsafe
-                with self.assertRaisesRegex(PUBLISH.ReleaseError, "Set the RELEASE_RULESET_TOKEN"):
+                with self.assertRaisesRegex(PUBLISH.ReleaseError, "Cannot verify release tag protection"):
                     PUBLISH.publish()
                 self.assertEqual([], self.release_calls())
 
-    def test_loss_of_protection_during_upload_deletes_only_own_draft(self):
+    def test_graphql_partial_data_with_errors_cannot_prove_protection(self):
+        self.graphql_errors = [{"message": "Resource not accessible by integration"}]
+        with self.assertRaisesRegex(PUBLISH.ReleaseError, "Cannot verify release tag protection"):
+            PUBLISH.publish()
+        self.assertEqual([], self.release_calls())
+
+    def test_ruleset_on_a_later_page_can_prove_protection(self):
+        self.paginate_rulesets = True
+        PUBLISH.publish()
+        self.assertEqual(4, sum(path == "/graphql" for _, path, _ in self.calls))
+
+    def test_loss_of_protection_during_upload_leaves_the_release_alone(self):
         def disable_ruleset():
-            self.mock_ruleset["enforcement"] = "disabled"
+            self.mock_ruleset["enforcement"] = "DISABLED"
 
         self.on_upload = disable_ruleset
         with self.assertRaisesRegex(PUBLISH.ReleaseError, "Cannot verify release tag protection"):
             PUBLISH.publish()
-        self.assertEqual([("GET", "/releases/123"), ("DELETE", "/releases/123")], self.release_calls()[-2:])
-        self.assertNotIn(("PATCH", "/releases/123"), self.release_calls())
+        self.assertFalse(any(path == "/releases/123" for _, path in self.release_calls()))
 
-    def test_upload_failure_after_first_asset_deletes_only_own_draft(self):
+    def test_upload_failure_after_first_asset_leaves_the_release_alone(self):
         self.fail_upload = True
-        with self.assertRaises(HTTPError):
+        with self.assertRaisesRegex(PUBLISH.ReleaseError, "Inspect release 123 before rerunning"):
             PUBLISH.publish()
-        self.assertEqual([("GET", "/releases/123"), ("DELETE", "/releases/123")], self.release_calls()[-2:])
-        self.assertNotIn(("PATCH", "/releases/123"), self.release_calls())
+        self.assertFalse(any(path == "/releases/123" for _, path in self.release_calls()))
         self.assertEqual(1, self.release_calls().count(("GET", f"/releases/tags/{TAG}")))
 
-    def test_cleanup_leaves_a_release_that_has_become_public(self):
-        self.fail_upload = True
-        self.draft_on_cleanup = dict(DRAFT, draft=False)
-        with self.assertRaises(HTTPError):
-            PUBLISH.publish()
-        self.assertEqual(("GET", "/releases/123"), self.release_calls()[-1])
-        self.assertNotIn(("DELETE", "/releases/123"), self.release_calls())
+    def test_retagged_or_published_draft_stops_before_patch(self):
+        for change in ({"tag_name": "v9.9.9"}, {"draft": False}):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.on_upload = lambda: self.draft.update(change)
+                with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*draft"):
+                    PUBLISH.publish()
+                self.assertEqual([("GET", "/releases/123")],
+                                 [(method, path) for method, path in self.release_calls() if path == "/releases/123"])
+
+    def test_changed_asset_inventory_stops_before_patch(self):
+        changes = {
+            "missing": lambda assets: assets.pop(),
+            "extra": lambda assets: assets.append(dict(assets[0], id=99, name="extra")),
+            "replaced": lambda assets: assets[0].update(id=99),
+            "state": lambda assets: assets[0].update(state="starter"),
+            "renamed": lambda assets: assets[0].update(name="renamed"),
+            "size": lambda assets: assets[0].update(size=0),
+            "digest": lambda assets: assets[0].update(digest="sha256:" + "0" * 64),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                self.calls.clear()
+                self.on_upload = lambda: change(self.draft["assets"])
+                with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*assets"):
+                    PUBLISH.publish()
+                self.assertEqual([("GET", "/releases/123")],
+                                 [(method, path) for method, path in self.release_calls() if path == "/releases/123"])
 
     def test_existing_public_release_is_detected_before_any_write(self):
         self.existing = dict(DRAFT, draft=False, id=456)

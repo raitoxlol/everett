@@ -268,6 +268,13 @@ class CiTriggerTests(unittest.TestCase):
         for job in ("build", "relay"):
             self.assertIn("inputs.build_artifacts == true", job_block("rust.yml", job))
 
+    def test_release_verification_uses_only_the_workflows_github_token(self):
+        release = job_block("rust.yml", "release")
+        self.assertIn("GH_TOKEN: ${{ github.token }}", release)
+        for workflow in ("release-tags.yml", "rust.yml"):
+            self.assertNotIn("secrets:", (WORKFLOWS / workflow).read_text(encoding="utf-8"))
+        self.assertNotIn("secrets.", release)
+
     def test_rust_publishers_queue_before_scheduling_any_runner(self):
         settings = concurrency_settings("release-tags.yml", workflow_level=True)
         caller = job_block("release-tags.yml", "rust")

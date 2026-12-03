@@ -17,5 +17,3 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    secrets:
-      RELEASE_RULESET_TOKEN: ${{ secrets.RELEASE_RULESET_TOKEN }}
