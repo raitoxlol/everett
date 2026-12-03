@@ -5,11 +5,11 @@
 //! Each non-test source file may use these calls no more often than the baseline.
 //! New uses fail; removing one fails until the baseline is lowered, so it only shrinks.
 
-use proc_macro2::{Delimiter, Group, Literal, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use syn::visit::{self, Visit};
 
-const CALLS: &[&str] = &["fs::rename(", "fs::copy("];
 const BASELINE: &str = "tests/storage_discipline.baseline";
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -23,77 +23,158 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-
-/// Drop `#[cfg(test)]`-gated items so test code never counts. Tokenize the
-/// source instead of matching braces by hand: literals, comments, suffixes,
-/// arrays, and macro token trees cannot then masquerade as item boundaries.
-fn production_source(text: &str) -> String {
-    let stream: TokenStream = text.parse().expect("source must tokenize as Rust");
-    filter_cfg_test(stream)
-        .to_string()
-        .split_whitespace()
-        .collect()
+/// Count production calls while dropping `#[cfg(test)]`-gated Rust nodes.
+/// Parsed item boundaries handle generics, return types, inline variants, and
+/// literals; macro token trees are scanned opaquely so macro metavariables are
+/// never mistaken for attributed production items.
+fn production_count(text: &str) -> usize {
+    let file = syn::parse_file(text).expect("source must parse as Rust");
+    let mut counter = CallCounter::default();
+    counter.visit_file(&file);
+    counter.count
 }
 
-fn is_cfg_test_attr(tokens: &[TokenTree], index: usize) -> bool {
-    let hash_is_attr = matches!(tokens.get(index), Some(TokenTree::Punct(p)) if p.as_char() == '#');
-    let Some(TokenTree::Group(bracket)) = tokens.get(index + 1) else {
-        return false;
-    };
-    if !hash_is_attr || bracket.delimiter() != Delimiter::Bracket {
-        return false;
+fn cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && matches!(attr.parse_args::<syn::Ident>(), Ok(ident) if ident == "test")
+    })
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::ExternCrate(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::ForeignMod(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::TraitAlias(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Union(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        _ => &[],
     }
-    let inner: Vec<TokenTree> = bracket.stream().into_iter().collect();
-    let cfg = matches!(inner.first(), Some(TokenTree::Ident(ident)) if *ident == "cfg");
-    let Some(TokenTree::Group(args)) = inner.get(1) else {
-        return false;
-    };
-    let mut args_tokens = args.stream().into_iter();
-    cfg && inner.len() == 2
-        && args.delimiter() == Delimiter::Parenthesis
-        && matches!(args_tokens.next(), Some(TokenTree::Ident(test)) if test == "test")
-        && args_tokens.next().is_none()
 }
 
-fn skip_attributed_item(tokens: &[TokenTree], mut index: usize) -> usize {
-    while index < tokens.len() {
-        match &tokens[index] {
-            TokenTree::Punct(punct) if matches!(punct.as_char(), ';' | ',') => return index + 1,
-            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => return index + 1,
-            _ => index += 1,
+fn trait_item_attrs(item: &syn::TraitItem) -> &[syn::Attribute] {
+    match item {
+        syn::TraitItem::Const(item) => &item.attrs,
+        syn::TraitItem::Fn(item) => &item.attrs,
+        syn::TraitItem::Type(item) => &item.attrs,
+        syn::TraitItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+    match item {
+        syn::ImplItem::Const(item) => &item.attrs,
+        syn::ImplItem::Fn(item) => &item.attrs,
+        syn::ImplItem::Type(item) => &item.attrs,
+        syn::ImplItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+#[derive(Default)]
+struct CallCounter {
+    count: usize,
+}
+
+impl<'ast> Visit<'ast> for CallCounter {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if !cfg_test(item_attrs(item)) {
+            visit::visit_item(self, item);
         }
     }
-    index
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if !cfg_test(&variant.attrs) {
+            visit::visit_variant(self, variant);
+        }
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if !cfg_test(&field.attrs) {
+            visit::visit_field(self, field);
+        }
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !cfg_test(trait_item_attrs(item)) {
+            visit::visit_trait_item(self, item);
+        }
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !cfg_test(impl_item_attrs(item)) {
+            visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = call.func.as_ref() {
+            let segments: Vec<&syn::Ident> = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| &segment.ident)
+                .collect();
+            if segments.len() >= 2 {
+                let name = segments[segments.len() - 1].to_string();
+                let namespace = segments[segments.len() - 2].to_string();
+                if namespace == "fs" && (name == "rename" || name == "copy") {
+                    self.count += 1;
+                }
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.count += count_macro_token_calls(&mac.tokens);
+        visit::visit_macro(self, mac);
+    }
 }
 
-fn filter_cfg_test(stream: TokenStream) -> TokenStream {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut kept = Vec::new();
-    let mut index = 0usize;
-    while index < tokens.len() {
-        if is_cfg_test_attr(&tokens, index) {
-            index = skip_attributed_item(&tokens, index + 2);
+fn count_macro_token_calls(stream: &TokenStream) -> usize {
+    let tokens: Vec<TokenTree> = stream.clone().into_iter().collect();
+    let mut count = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        if let TokenTree::Group(group) = token {
+            count += count_macro_token_calls(&group.stream());
+        }
+        if index + 4 >= tokens.len() {
             continue;
         }
-        match &tokens[index] {
-            TokenTree::Group(group) => {
-                let mut filtered = Group::new(group.delimiter(), filter_cfg_test(group.stream()));
-                filtered.set_span(group.span());
-                kept.push(TokenTree::Group(filtered));
-            }
-            // Literals are opaque boundaries for the scanner. Replace them so
-            // their contents can never look like a production fs call.
-            TokenTree::Literal(_) => kept.push(TokenTree::Literal(Literal::string(""))),
-            token => kept.push(token.clone()),
+        let fs = matches!(token, TokenTree::Ident(ident) if ident == "fs");
+        let colons = matches!(&tokens[index + 1], TokenTree::Punct(p) if p.as_char() == ':')
+            && matches!(&tokens[index + 2], TokenTree::Punct(p) if p.as_char() == ':');
+        let call = matches!(&tokens[index + 3], TokenTree::Ident(ident) if ident == "rename" || ident == "copy");
+        let args = matches!(&tokens[index + 4], TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis);
+        if fs && colons && call && args {
+            count += 1;
         }
-        index += 1;
     }
-    kept.into_iter().collect()
+    count
 }
 
 fn is_test_file(name: &str) -> bool {
     name == "tests.rs"
-        || ["_tests.rs", "_model.rs", "_concurrency.rs", "_regressions.rs"].iter().any(|suffix| name.ends_with(suffix))
+        || [
+            "_tests.rs",
+            "_model.rs",
+            "_concurrency.rs",
+            "_regressions.rs",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 fn production_counts() -> BTreeMap<String, usize> {
@@ -107,33 +188,79 @@ fn production_counts() -> BTreeMap<String, usize> {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
-        let production = production_source(&text);
-        let count: usize = CALLS.iter().map(|call| production.matches(call).count()).sum();
+        let count = production_count(&text);
         if count > 0 {
-            counts.insert(file.strip_prefix(root).unwrap().to_string_lossy().to_string(), count);
+            counts.insert(
+                file.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string(),
+                count,
+            );
         }
     }
     counts
 }
 
 fn baseline() -> BTreeMap<String, usize> {
-    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE)).unwrap();
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE)).unwrap();
     text.lines()
         .filter_map(|line| line.split_once(' '))
         .map(|(path, count)| (path.to_string(), count.parse().unwrap()))
         .collect()
 }
 
+#[test]
+fn macro_metavariable_attribute_does_not_hide_generated_production() {
+    let text = concat!(
+        "macro_rules! generated {\n",
+        "    ($test:ident) => {\n",
+        "        #[cfg(test)]\n",
+        "        $test\n",
+        "        fn write(path: &Path) {\n",
+        "            fs::copy(path, path).unwrap();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(1, production_count(text));
+}
 
+#[test]
+fn generic_test_function_is_fully_skipped() {
+    let text = concat!(
+        "#[cfg(test)]\n",
+        "fn helper<T, U>() -> [u8; 1] {\n",
+        "    fs::copy(\"a\", \"b\").unwrap();\n",
+        "    [0]\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::rename(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, production_count(text));
+}
 
-
-
-
+#[test]
+fn const_generic_return_type_is_fully_skipped() {
+    let text = concat!(
+        "trait X<const N: usize> {}\n",
+        "#[cfg(test)]\n",
+        "fn helper() -> impl X<{ 1 }> {\n",
+        "    fs::copy(\"a\", \"b\").unwrap();\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::rename(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, production_count(text));
+}
 
 #[test]
 fn string_literals_are_not_counted_as_calls() {
     let text = "fn write() { let text = \"fs::copy(\"; }\n";
-    assert_eq!(0, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(0, production_count(text));
 }
 
 #[test]
@@ -148,7 +275,7 @@ fn inline_test_enum_variant_does_not_skip_the_next_function() {
         "    fs::copy(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -161,7 +288,7 @@ fn raw_c_string_does_not_change_item_depth() {
         "    fs::copy(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -176,7 +303,7 @@ fn array_return_type_does_not_end_test_function_skip() {
         "    fs::rename(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -189,7 +316,7 @@ fn string_literal_suffix_does_not_start_raw_string() {
         "    fs::rename(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -202,7 +329,7 @@ fn escaped_backslash_character_does_not_overmask() {
         "    fs::copy(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -215,7 +342,7 @@ fn multibyte_character_array_does_not_expose_following_quote() {
         "    fs::copy(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -225,7 +352,7 @@ fn same_line_test_item_end_resumes_production_scanning() {
         "    fs::copy(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -238,7 +365,7 @@ fn raw_identifier_before_macro_string_does_not_start_raw_string() {
         "    fs::rename(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
@@ -255,25 +382,25 @@ fn literals_and_comments_do_not_change_item_depth() {
         "    fs::copy(path, path).unwrap();\n",
         "}\n",
     );
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
 fn brace_literal_inside_test_module_does_not_swallow_production_code() {
     let text = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn literal() {\n        let brace = \"{\";\n    }\n}\nfn write(path: &Path) {\n    fs::copy(path, path).unwrap();\n}\n";
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
 fn test_item_on_the_attribute_line_does_not_swallow_the_next_item() {
     let text = "#[cfg(test)] mod tests;\nfn write(path: &Path) {\n    fs::rename(path, path).unwrap();\n}\n";
-    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(1, production_count(text));
 }
 
 #[test]
 fn test_module_block_still_hides_its_calls() {
     let text = "#[cfg(test)]\nmod tests {\n    fn write() {\n        fs::rename(\"a\", \"b\").unwrap();\n    }\n}\n";
-    assert_eq!(0, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+    assert_eq!(0, production_count(text));
 }
 
 #[test]
@@ -294,7 +421,9 @@ fn replacing_files_stays_within_the_baseline() {
     for (file, limit) in &allowed {
         let count = found.get(file).copied().unwrap_or(0);
         if count < *limit {
-            problems.push(format!("{file}: now {count}, baseline {limit}. Lower the line in {BASELINE}."));
+            problems.push(format!(
+                "{file}: now {count}, baseline {limit}. Lower the line in {BASELINE}."
+            ));
         }
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));

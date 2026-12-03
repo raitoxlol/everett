@@ -67,6 +67,7 @@ tempfile = "3"
 expectrl = "0.7"
 vt100 = "0.15"
 proc-macro2 = "=1.0.107"
+syn = { version = "=2.0.119", features = ["full", "visit"] }
 
 [[test]]
 name = "gateway_native"

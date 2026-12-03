@@ -798,6 +798,7 @@ dependencies = [
  "sha2",
  "ssh-key",
  "subtle",
+ "syn 2.0.119",
  "tempfile",
  "terminal_size",
  "tokio",

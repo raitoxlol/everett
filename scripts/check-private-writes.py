@@ -6,6 +6,7 @@ fix and requires the test to fail there, naming the file the fix changed.
 It must pass on the tree under test.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,16 +63,21 @@ def main() -> int:
                     shutil.copy(ROOT / rel, tree / rel)
                 manifest = tree / "everett-rs" / "Cargo.toml"
                 manifest_text = manifest.read_text()
-                if "proc-macro2" not in manifest_text:
-                    dependency = "proc-macro2 = \"=1.0.107\"\n"
+                dependencies = []
+                if not re.search(r"(?m)^proc-macro2\s*=", manifest_text):
+                    dependencies.append("proc-macro2 = \"=1.0.107\"\n")
+                if not re.search(r"(?m)^syn\s*=", manifest_text):
+                    dependencies.append('syn = { version = "=2.0.119", features = ["full", "visit"] }\n')
+                if dependencies:
+                    dependency_text = "".join(dependencies)
                     if "[dev-dependencies]\n" in manifest_text:
                         manifest_text = manifest_text.replace(
                             "[dev-dependencies]\n",
-                            "[dev-dependencies]\n" + dependency,
+                            "[dev-dependencies]\n" + dependency_text,
                             1,
                         )
                     else:
-                        manifest_text += "\n[dev-dependencies]\n" + dependency
+                        manifest_text += "\n[dev-dependencies]\n" + dependency_text
                     manifest.write_text(manifest_text)
                 if baseline_overrides:
                     baseline_path = tree / FILES[1]
@@ -79,9 +85,9 @@ def main() -> int:
                     merged = dict(line.split(" ", 1) for line in lines)
                     merged.update(baseline_overrides)
                     baseline_path.write_text("".join(f"{p} {c}\n" for p, c in sorted(merged.items())))
-                # The copied ratchet depends on proc-macro2. Historical manifests did not
-                # name it directly, so the temporary worktree gets that test-only dependency
-                # and may refresh its lockfile; the tree under test remains locked.
+                # The copied ratchet depends on proc-macro2 and syn. Historical manifests did
+                # not name them directly, so the temporary worktree gets those test-only
+                # dependencies and may refresh its lockfile; the tree under test remains locked.
                 code, out = run(tree / "everett-rs", target, locked=False)
             finally:
                 subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, check=True)
