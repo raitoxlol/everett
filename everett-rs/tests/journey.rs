@@ -1067,7 +1067,8 @@ fn send_to_dry_run_prints_argv_not_shell() {
     std::fs::write(transcript, body.replace("/work/app", fx.home().to_str().unwrap())).unwrap();
     let bin = fx.home().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    common::copy_executable(&bin.join(format!("claude{}", std::env::consts::EXE_SUFFIX)));
+    let executable = bin.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+    common::copy_executable(&executable);
     let path = std::env::join_paths([bin]).unwrap();
     let out = fx.run_stdin(&["send", "a request", "--to", "c-1", "--dry-run", "--json"], "", &[("PATH", path.to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(0));
@@ -1075,7 +1076,7 @@ fn send_to_dry_run_prints_argv_not_shell() {
     assert_eq!(r["delivered"], false);
     assert_eq!(
         r["command"],
-        json!(["claude", "--resume", "c-1", "--print", "a request"])
+        json!([executable, "--resume", "c-1", "--print", "a request"])
     );
 }
 
@@ -1155,6 +1156,9 @@ fn learn_rejects_secret() {
 #[test]
 fn event_reaches_subscriber_inbox() {
     let fx = fixture();
+    fx.write(".claude/projects/app/watcher.jsonl", &common::jsonl(&[
+        json!({"sessionId":"watcher1","type":"ai-title","aiTitle":"Subscriber"}),
+    ]));
     let out = fx.run(&["subscribe", "*", "--as", "watcher1"]);
     assert_eq!(
         out.status.code(),

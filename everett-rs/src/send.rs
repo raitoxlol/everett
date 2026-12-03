@@ -185,10 +185,9 @@ pub(crate) fn resume_command(
         }
     };
     let mut command = command_for(session, text)?;
+    let invalid_cwd = || EverettError::new(2, "Resume requires the existing working directory recorded for this session.");
     let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
-        .ok()
-        .filter(|cwd| cwd.is_dir())
-        .ok_or_else(|| EverettError::new(2, "Resume requires the existing working directory recorded for this session."))?;
+        .map_err(|_| invalid_cwd())?;
     command[0] = crate::proc::which_in(
         &command[0],
         env.get("PATH").and_then(|value| value.to_str()).unwrap_or(if cfg!(windows) { "" } else { "/bin:/usr/bin" }),
@@ -197,6 +196,9 @@ pub(crate) fn resume_command(
     ).ok_or_else(|| EverettError::new(5, format!(
         "`{}` is not on PATH in the session working directory. Install its CLI, then run `everett doctor`.", command[0]
     )))?;
+    if !cwd.is_dir() {
+        return Err(invalid_cwd());
+    }
     Ok(command)
 }
 

@@ -1016,7 +1016,10 @@ pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Option<Map<String, 
     let bound = Recipient::new(recipient.id, &harness);
     let target = recipient_state_path("relay-context", bound);
     let legacy = recipient_state_path("relay-context", Recipient::new(recipient.id, ""));
-    if target == legacy || !legacy.is_file() {
+    if target == legacy {
+        return read_state(&target).filter(|context| !context.contains_key("migration_harness"));
+    }
+    if !legacy.is_file() {
         return read_state(&target);
     }
     let _guard = crate::storage::lock(&legacy.with_extension("lock")).ok()?;
@@ -1024,32 +1027,50 @@ pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Option<Map<String, 
 }
 
 fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Result<Option<Map<String, Value>>> {
-    if target == legacy || !legacy.is_file() || recipient.owner().is_err() {
-        return Ok(read_state(target));
+    let current = read_state(target);
+    if target == legacy {
+        return Ok(current.filter(|context| !context.contains_key("migration_harness")));
     }
+    if !legacy.is_file() || recipient.owner().is_err() {
+        return Ok(current);
+    }
+    let Some(mut previous) = read_state(legacy) else { return Ok(current) };
+    if let Some(claimed) = previous.remove("migration_harness") {
+        if claimed.as_str() != Some(recipient.harness) {
+            return Ok(current);
+        }
+    } else {
+        // Persist the claim before copying so an interrupted migration can only
+        // be resumed by this recipient.
+        previous.insert("migration_harness".into(), json!(recipient.harness));
+        crate::storage::save(legacy, &serde_json::to_vec(&previous).unwrap())?;
+        sync_lineage_dir(legacy.parent().unwrap())?;
+        previous.remove("migration_harness");
+    }
+
     let parent = target.parent().unwrap();
     crate::storage::private_dir(parent)?;
-    if let Some(current) = read_state(target) {
-        let Some(previous) = read_state(legacy) else { return Ok(Some(current)) };
-        let mut merged = if context_hops(&previous) > context_hops(&current) {
-            previous.clone()
-        } else {
-            current.clone()
-        };
-        if external(&previous) || external(&current) {
+    let merged = if let Some(current) = current {
+        let tainted = external(&previous) || external(&current);
+        let mut merged = if context_hops(&previous) > context_hops(&current) { previous } else { current };
+        if tainted {
             merged.insert("external".into(), json!(true));
             merged.insert("untrusted".into(), json!(true));
         }
-        crate::storage::save(target, &serde_json::to_vec(&merged).unwrap())?;
-        fs::File::open(parent).and_then(|dir| dir.sync_all())
-            .map_err(|error| EverettError::new(2, format!("cannot persist migrated relay lineage: {error}")))?;
-        fs::remove_file(legacy)
-            .map_err(|error| EverettError::new(2, format!("cannot retire legacy relay lineage: {error}")))?;
-        return Ok(Some(merged));
-    }
-    fs::rename(legacy, target)
-        .map_err(|error| EverettError::new(2, format!("cannot migrate relay lineage: {error}")))?;
-    Ok(read_state(target))
+        merged
+    } else {
+        previous
+    };
+    crate::storage::save(target, &serde_json::to_vec(&merged).unwrap())?;
+    sync_lineage_dir(parent)?;
+    fs::remove_file(legacy)
+        .map_err(|error| EverettError::new(2, format!("cannot retire legacy relay lineage: {error}")))?;
+    Ok(Some(merged))
+}
+
+fn sync_lineage_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir).and_then(|dir| dir.sync_all())
+        .map_err(|error| EverettError::new(2, format!("cannot persist relay lineage: {error}")))
 }
 
 fn context_hops(message: &Map<String, Value>) -> i64 {
@@ -1113,9 +1134,7 @@ fn persist_relay_context_for(recipient: Recipient<'_>, ids: &[&str]) -> Result<(
     let external = received.iter().any(external) || old.as_ref().is_some_and(external);
     let context = json!({"relay_sender_owner":source.get("relay_sender_owner"),"relay_message_id":source.get("relay_message_id"),"relay_owner":source.get("relay_owner"),"relay_device":source.get("relay_device"),"relay_recipient_device":source.get("relay_recipient_device"),"relay_grant_id":source.get("relay_grant_id"),"hops":hops,"external":external,"untrusted":external});
     crate::storage::save(&target, context.to_string().as_bytes())?;
-    fs::File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| EverettError::new(2, format!("cannot persist relay lineage: {e}")))
+    sync_lineage_dir(parent)
 }
 
 /// The injection text for a batch, and the ids it actually contains (bounded).
@@ -1577,10 +1596,17 @@ fn write_live(session_id: &str, harness: &str, state: &str, rebind: bool) {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if live_owned_by_other(&current, harness) {
-        return;
-    }
     let mut pid = current.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    if live_owned_by_other(&current, harness) {
+        // An explicit bind can repair a mislabeled record from this same process.
+        let own_record = rebind && pid == caller_pid
+            && crate::proc::process_identity(caller_pid).is_some_and(|identity| {
+                current.get("process_identity").and_then(Value::as_str) == Some(identity.as_str())
+            });
+        if !own_record {
+            return;
+        }
+    }
     let now = now();
     let cur_state = current.get("state").and_then(|v| v.as_str()).unwrap_or("");
     let cur_ts = current.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
