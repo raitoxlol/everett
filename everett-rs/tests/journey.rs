@@ -132,6 +132,45 @@ fn cli_route_keeps_recipient_with_unrelated_opening_request() {
 }
 
 #[test]
+fn cli_route_stays_ambiguous_when_opening_repeats_normalized_title() {
+    let fx = fixture();
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &["Zirconium", "the"], Some("Zirconium"));
+    }
+    let args = ["route", "zirconium", "--router", "local", "--json"];
+    let baseline = parse(&fx.run(&args));
+    assert_eq!(baseline["decision"], "ASK", "{baseline}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    write_claude_session(&fx, "c-1", &["zirconium", "the"], Some("Zirconium"));
+    let route = parse(&fx.run(&args));
+    assert_eq!(route["decision"], "ASK", "{route}");
+    assert_eq!(route["confidence"], baseline["confidence"]);
+}
+
+#[test]
+fn cli_route_stays_ambiguous_when_a_common_title_term_moves_to_opening() {
+    let fx = fixture();
+    for id in ["c-1", "c-2", "c-3"] {
+        write_claude_session(&fx, id, &["maintenance", "the"], Some("Zirconium"));
+    }
+    let args = ["route", "zirconium", "--router", "local", "--json"];
+    let baseline = parse(&fx.run(&args));
+    assert_eq!(baseline["decision"], "ASK", "{baseline}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    write_claude_session(
+        &fx,
+        "c-1",
+        &["zirconium maintenance", "the"],
+        Some("Telemetry"),
+    );
+    let route = parse(&fx.run(&args));
+    assert_eq!(route["decision"], "ASK", "{route}");
+    assert_eq!(route["confidence"], baseline["confidence"]);
+}
+
+#[test]
 fn cli_route_preserves_untitled_single_request_match() {
     let fx = fixture();
     write_claude_session(&fx, "c-1", &["zirconium"], None);

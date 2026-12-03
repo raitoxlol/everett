@@ -258,14 +258,16 @@ fn document(session: &Session) -> String {
     format!("{} {} {} {}", session.card, headline, session.last_user, project)
 }
 
-fn opening_terms(session: &Session) -> Vec<String> {
+fn opening_terms(session: &Session, base: &[String]) -> Vec<String> {
     if session.title.is_empty()
         || session.first_user == session.title
         || session.first_user == session.last_user
     {
         return Vec::new();
     }
-    tokens(&session.first_user)
+    let mut terms = tokens(&session.first_user);
+    terms.retain(|term| !base.contains(term));
+    terms
 }
 
 fn document_frequencies(query: &HashSet<String>, docs: &[Vec<String>]) -> HashMap<String, usize> {
@@ -314,9 +316,18 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
     let query_set: HashSet<String> = query.iter().cloned().collect();
     let terms = query_set.len().max(1) as f64;
     let docs: Vec<_> = sessions.iter().map(|s| tokens(&document(s))).collect();
-    let openings: Vec<_> = sessions.iter().map(opening_terms).collect();
+    let openings: Vec<_> = sessions
+        .iter()
+        .zip(&docs)
+        .map(|(session, doc)| opening_terms(session, doc))
+        .collect();
     let df = document_frequencies(&query_set, &docs);
-    let opening_df = document_frequencies(&query_set, &openings);
+    let mut opening_df = document_frequencies(&query_set, &openings);
+    // The two term lists are disjoint within a session, so adding the counts
+    // gives the number of sessions mentioning the term in either field.
+    for (term, frequency) in &mut opening_df {
+        *frequency += df[term];
+    }
     let average_length = (docs.iter().map(Vec::len).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
     let current = at.unwrap_or_else(now);
     let mut ranked: Vec<(f64, String, f64)> = Vec::new();
