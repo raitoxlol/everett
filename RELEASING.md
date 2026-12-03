@@ -109,13 +109,16 @@ at a time if release order matters. PR and main CI still cancel superseded runs.
 Manual Rust runs can qualify archives for inspection.
 [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
-Manual runs are artifact-only on refs containing this workflow revision.
-A dispatch on an older tag or a rerun of an older workflow can still use the
-legacy publisher. Use protected `main` or a tag containing this revision for
-manual qualification. To enforce the artifact-only policy across historical
-refs, move the current Rust workflow to a new filename, update its tag caller,
-cancel outstanding legacy runs, and disable the original `rust.yml` workflow
-in GitHub Actions. Keep it disabled to block historical dispatches and reruns.
+The release queue and publisher checks apply to tag pushes whose target commit
+contains this revision. A fresh tag pushed at an older commit can still run
+the legacy publisher outside the queue. Manual runs are artifact-only on refs
+containing this revision. A dispatch on an older tag or a rerun of an older
+workflow can still use the legacy publisher. Use protected `main` or a tag
+containing this revision for manual qualification. To retire the legacy
+publisher across historical refs, move the current Rust workflow to a new
+filename, update its tag caller, cancel outstanding legacy runs, and disable
+the original `rust.yml` workflow in GitHub Actions. Keep it disabled to block
+legacy tag pushes, dispatches, and reruns.
 [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) · [Disabling a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
 
 The publisher verifies the ruleset and exact remote tag commit before creating
@@ -129,10 +132,13 @@ checks and the publish request can still affect publication. Avoid editing the
 draft, assets, or ruleset while the job is running.
 [GitHub release API](https://docs.github.com/en/rest/releases/releases?apiVersion=2026-03-10#update-a-release)
 
-The publisher stops if a public release already exists. It leaves the release
-in place if an upload or check fails or the publish response is ambiguous.
-Inspect the logged release ID before rerunning. Coordinate with any other
-publisher before removing a confirmed leftover draft.
+The publisher checks for a draft or published release for the tag before
+creating a draft. Another publisher can still create a draft between the
+check and the creation request. The publisher leaves its draft in place if an
+upload or check fails or the publish response is ambiguous. Inspect the logged
+release ID before rerunning. If GitHub doesn't confirm draft creation with an
+ID, look for the logged tag on the repository's Releases page. Coordinate with
+any other publisher before removing a confirmed leftover draft.
 
 PR and main Rust checks and all Release journey checks keep their names,
 including `test (ubuntu-latest)`, `Windows x64 release qualification`, and

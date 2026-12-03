@@ -115,6 +115,8 @@ def render_group(
         "needs.ref-key.outputs.digest || github.run_id": ref_digest or run_id,
         f"{PINNED_REF} && github.ref || github.run_id": ref if not manual and not tag else run_id,
         f"{relay_ref} && github.ref || github.run_id": ref if caller_run_id is None and not manual else run_id,
+        "inputs.caller_run_id && format('-{0}', inputs.caller_run_id) || ''":
+            f"-{caller_run_id}" if caller_run_id else "",
         "github.sha": sha,
     }
     return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values[match[1]], template)
@@ -214,6 +216,18 @@ class CiTriggerTests(unittest.TestCase):
                     render_group(relay, **tag_push, caller_run_id="12345"),
                 )
                 self.assertTrue(relay.startswith("cloudflare-"), relay)
+
+    def test_reusable_relay_invocations_are_distinct_within_a_parent_run(self):
+        context = ("Rust release tags", "push", "refs/tags/v9.9.9")
+        for workflow_level in (False, True):
+            with self.subTest(workflow_level=workflow_level):
+                group = concurrency_settings("cloudflare.yml", workflow_level=workflow_level)["group"]
+                first = render_group(group, *context, caller_run_id="primary", digest=False)
+                second = render_group(group, *context, caller_run_id="secondary", digest=False)
+                different_run = render_group(
+                    group, *context, caller_run_id="primary", run_id="67890", digest=False,
+                )
+                self.assertEqual(3, len({first.casefold(), second.casefold(), different_run.casefold()}))
 
     def test_rust_and_release_journey_qualification_runs_have_independent_slots(self):
         for workflow in ("ci.yml", "rust.yml"):

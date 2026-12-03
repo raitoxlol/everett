@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from itertools import count
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -132,6 +133,28 @@ def asset_details(asset):
     return tuple(asset.get(field) for field in ("id", "name", "state", "size", "digest"))
 
 
+def require_no_release(releases, tag, token):
+    try:
+        existing = request(f"{releases}/tags/{quote(tag, safe='')}", token)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+    else:
+        raise ReleaseError(f"A release already exists for {tag} (ID {existing['id']}); inspect it before rerunning")
+
+    # The tag lookup sees published releases. The authenticated list also includes drafts.
+    page_size = 100
+    for page in count(1):
+        listed = request(f"{releases}?per_page={page_size}&page={page}", token)
+        if not isinstance(listed, list):
+            raise ReleaseError("GitHub did not return a release list")
+        for release in listed:
+            if release["tag_name"] == tag:
+                raise ReleaseError(f"A release already exists for {tag} (ID {release['id']}); inspect it before rerunning")
+        if len(listed) < page_size:
+            return
+
+
 def publish():
     tag = os.environ["GITHUB_REF_NAME"]
     ref = os.environ["GITHUB_REF"]
@@ -149,21 +172,22 @@ def publish():
     require_tag_commit(ref, sha)
 
     releases = f"{api}/releases"
-    try:
-        existing = request(f"{releases}/tags/{quote(tag, safe='')}", token)
-    except HTTPError as error:
-        if error.code != 404:
-            raise
-    else:
-        raise ReleaseError(f"A release already exists for {tag} (ID {existing['id']}); inspect it before rerunning")
+    require_no_release(releases, tag, token)
 
-    draft = request(releases, token, "POST", status=201, payload={
+    payload = {
         "tag_name": tag, "target_commitish": sha, "draft": True,
         "name": f"Everett {tag[1:]}", "body": Path("RELEASE_NOTES.md").read_text(encoding="utf-8"),
-    })
-    draft_id = draft["id"]
-    if type(draft_id) is not int or draft_id <= 0 or draft.get("draft") is not True or draft.get("tag_name") != tag:
-        raise ReleaseError("GitHub did not return the ID of the requested new draft")
+    }
+    try:
+        draft = request(releases, token, "POST", status=201, payload=payload)
+        draft_id = draft.get("id")
+        if type(draft_id) is not int or draft_id <= 0 or draft.get("draft") is not True or draft.get("tag_name") != tag:
+            raise ReleaseError("GitHub did not return the ID of the requested new draft")
+    except Exception as error:
+        raise ReleaseError(
+            f"Draft creation may have succeeded for {tag}. Inspect that tag on the repository's Releases page "
+            f"before rerunning. {error}"
+        ) from error
     draft_url = f"{releases}/{draft_id}"
     print(f"Created release draft {draft_id} for {tag}", flush=True)
 

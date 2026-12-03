@@ -70,6 +70,8 @@ class PublishReleaseTests(unittest.TestCase):
         self.paginate_rulesets = False
         self.calls = []
         self.existing = None
+        self.listed_releases = []
+        self.create_response = lambda draft: response(draft, 201)
         self.publish_error = False
         self.publish_payload = None
         self.draft = dict(DRAFT, assets=[])
@@ -117,12 +119,17 @@ class PublishReleaseTests(unittest.TestCase):
             if self.existing is None:
                 raise error(404)
             return response(self.existing)
+        if (method, endpoint) == ("GET", "/releases"):
+            size = int(query["per_page"][0])
+            offset = (int(query["page"][0]) - 1) * size
+            return response(self.listed_releases[offset:offset + size])
         if (method, endpoint) == ("POST", "/releases"):
             self.assertEqual({"tag_name": TAG, "draft": True, "target_commitish": self.sha,
                               "name": f"Everett {TAG[1:]}", "body": "Qualified assets\n"},
                              json.loads(request.data))
             self.draft = dict(DRAFT, assets=[])
-            return response(self.draft, 201)
+            self.listed_releases.append(self.draft)
+            return self.create_response(self.draft)
         if (method, endpoint) == ("POST", "/releases/123/assets"):
             self.assertEqual("uploads.github.com", url.netloc)
             name = query["name"][0]
@@ -160,11 +167,12 @@ class PublishReleaseTests(unittest.TestCase):
             with self.subTest(annotated=annotated):
                 self.tag(self.sha, annotated=annotated)
                 self.calls.clear()
+                self.listed_releases = [dict(DRAFT, tag_name=TAG.lower(), id=456)]
                 PUBLISH.publish()
                 self.assertEqual({"draft": False, "tag_name": TAG, "target_commitish": self.sha},
                                  self.publish_payload)
                 self.assertEqual([
-                    ("GET", f"/releases/tags/{TAG}"), ("POST", "/releases"),
+                    ("GET", f"/releases/tags/{TAG}"), ("GET", "/releases"), ("POST", "/releases"),
                     ("POST", "/releases/123/assets"), ("POST", "/releases/123/assets"),
                     ("GET", "/releases/123"), ("PATCH", "/releases/123"),
                 ], self.release_calls())
@@ -234,10 +242,43 @@ class PublishReleaseTests(unittest.TestCase):
         self.assertFalse(any(path == "/releases/123" for _, path in self.release_calls()))
         self.assertEqual(1, self.release_calls().count(("GET", f"/releases/tags/{TAG}")))
 
+    def test_rerun_after_failed_upload_stops_on_a_draft_on_a_later_page(self):
+        self.listed_releases = [dict(DRAFT, tag_name=f"v1.0.{i}", id=1000 + i) for i in range(100)]
+        self.fail_upload = True
+        with self.assertRaisesRegex(PUBLISH.ReleaseError, "Inspect release 123 before rerunning"):
+            PUBLISH.publish()
+
+        self.fail_upload = False
+        self.calls.clear()
+        with self.assertRaisesRegex(PUBLISH.ReleaseError, rf"{TAG}.*ID 123.*inspect"):
+            PUBLISH.publish()
+        self.assertEqual([
+            ("GET", f"/releases/tags/{TAG}"), ("GET", "/releases"), ("GET", "/releases"),
+        ], self.release_calls())
+
+    def test_ambiguous_draft_creation_names_the_tag_and_blocks_a_rerun(self):
+        def lost_response(_):
+            raise TimeoutError("lost draft POST response")
+
+        for create_response in (lost_response, lambda _: response({"draft": True}, 201)):
+            with self.subTest(create_response=create_response):
+                self.listed_releases.clear()
+                self.calls.clear()
+                self.create_response = create_response
+                with self.assertRaisesRegex(PUBLISH.ReleaseError, rf"may have succeeded for {TAG}.*Releases page"):
+                    PUBLISH.publish()
+                self.assertEqual(("POST", "/releases"), self.release_calls()[-1])
+
+                self.calls.clear()
+                with self.assertRaisesRegex(PUBLISH.ReleaseError, rf"{TAG}.*ID 123.*inspect"):
+                    PUBLISH.publish()
+                self.assertEqual([("GET", f"/releases/tags/{TAG}"), ("GET", "/releases")], self.release_calls())
+
     def test_retagged_or_published_draft_stops_before_patch(self):
         for change in ({"tag_name": "v9.9.9"}, {"draft": False}):
             with self.subTest(change=change):
                 self.calls.clear()
+                self.listed_releases.clear()
                 self.on_upload = lambda: self.draft.update(change)
                 with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*draft"):
                     PUBLISH.publish()
@@ -257,6 +298,7 @@ class PublishReleaseTests(unittest.TestCase):
         for name, change in changes.items():
             with self.subTest(change=name):
                 self.calls.clear()
+                self.listed_releases.clear()
                 self.on_upload = lambda: change(self.draft["assets"])
                 with self.assertRaisesRegex(PUBLISH.ReleaseError, "release 123.*assets"):
                     PUBLISH.publish()
