@@ -366,7 +366,7 @@ fn dedicated_zirconium_session_outranks_fresher_incidental_mention() {
     let result = local_route("zirconium", &sessions, Some(at), None);
     assert_eq!(result["decision"], "SESSION", "{result:?}");
     assert_eq!(result["session"]["id"], "zirconium", "{result:?}");
-    assert_eq!(result["confidence"], 0.7);
+    assert_eq!(result["confidence"], 0.775);
 
     sessions[0].last_active = at - 96.0 * 3600.0;
     let much_older = local_route("zirconium", &sessions, Some(at), None);
@@ -395,6 +395,59 @@ fn focused_corroboration_is_capped_and_normalized_copies_preserve_scores() {
     assert_eq!(rank("zirconium", &sessions, at), corroborated);
     sessions[0].card = "Review zirconium".into();
     assert_eq!(rank("zirconium", &sessions, at), corroborated);
+}
+
+#[test]
+fn opening_excerpts_preserve_source_evidence_under_normalization() {
+    let mut sessions = opening_match_pair(
+        "", "Audit zirconium", "Compare zirconium screenshot dashboards reports",
+    );
+    let at = Some(sessions[0].last_active);
+    let query = "zirconium screensh";
+    let baseline = rank(query, &sessions, at);
+    for title in [
+        "Compare zirconium",
+        "Zirconium compare zirconium",
+        "Compare zirconium screensh",
+        "SCREENSH: Zirconium compare zirconium",
+    ] {
+        sessions[0].title = title.into();
+        assert_eq!(rank(query, &sessions, at), baseline, "{title}");
+    }
+
+    // A fragment is absent only from copied title evidence. A complete term
+    // in a different field still counts.
+    assert!(rank("screensh", &sessions, at).iter().all(|entry| entry.0 == 0.0));
+    sessions[0].last_user = "Inspect screensh".into();
+    let independent = rank("screensh", &sessions, at);
+    assert_eq!((&*independent[0].1, independent[0].2), ("s0", 1.0));
+}
+
+#[test]
+fn unicode_opening_excerpt_does_not_index_a_partial_word() {
+    let mut sessions = opening_match_pair(
+        "", "Audit zirconium", "Compare zirconium 屏幕截图",
+    );
+    let at = Some(sessions[0].last_active);
+    let baseline = rank("zirconium 屏幕", &sessions, at);
+    sessions[0].title = "COMPARE Zirconium 屏幕".into();
+    assert_eq!(rank("zirconium 屏幕", &sessions, at), baseline);
+    assert_eq!(rank("zirconium 屏幕截图", &sessions, at)[0].2, 1.0);
+}
+
+#[test]
+fn adding_a_second_query_term_preserves_a_match_in_a_long_field() {
+    let mut sessions = opening_match_pair(
+        "", "the", "Review zirconium dashboard telemetry reports permissions",
+    );
+    let at = Some(sessions[0].last_active);
+    let query = "zirconium hafnium";
+    let baseline = rank(query, &sessions, at);
+    sessions[0].first_user.push_str(" hafnium");
+    let updated = rank(query, &sessions, at);
+    assert_eq!((&*updated[0].1, updated[0].2), ("s0", 1.0));
+    assert!(updated[0].0 > baseline[0].0);
+    assert_eq!(updated[1], baseline[1]);
 }
 
 #[test]
@@ -434,6 +487,23 @@ fn recency_breaks_a_tie_between_different_terms_with_equal_weights() {
     );
     assert_eq!(ranked[0].0, ranked[1].0);
     assert_eq!(ranked[0].2, ranked[1].2);
+}
+
+#[test]
+fn recency_breaks_a_tie_between_ordinary_and_corroborated_support() {
+    let sessions = [
+        session("claude", "older", "", 3600.0, "alpha bravo charlie delta", "", "", ""),
+        session("claude", "newer", "", 60.0, "echo foxtrot golf audit", "", "foxtrot golf check", ""),
+    ];
+    let query = "alpha bravo charlie delta echo foxtrot golf";
+    let at = Some(sessions[1].last_active);
+    let ranked = rank(query, &sessions, at);
+
+    assert_eq!(ranked[0].0, ranked[1].0, "{ranked:?}");
+    assert_eq!(ranked[0].1, "s1", "{ranked:?}");
+    let result = local_route(query, &sessions, at, None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert!(result["suggested"].as_str().unwrap().starts_with("id=newer "), "{result:?}");
 }
 
 #[test]

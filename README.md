@@ -610,15 +610,24 @@ Everett has two routers with the same output:
 - **jev** (default when a key is set) uses the [Jev](https://typesafe.ai) System One model to make a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
 
 The local router weights each distinct query term by how rarely it appears across
-sessions. A term earns 1.5 times its normal weight when two fields match it and
-corroborate it. Each field must contain at least as many distinct query terms as
-other terms, and each must have a non-query term that the other lacks. Copies and
-shortened titles contribute the terms they match once with their source request.
-The bonus is applied once per term. Repetition and word order leave field
-evidence unchanged. For a fixed request, candidate pool, and project names,
-adding query terms to a field never lowers the session's score or coverage.
-Coverage counts each queried term once. Recency orders equal scores. Confidence
-comes from coverage and the score gap, so a tie gives `ASK`.
+sessions. A field is focused when it has at least as many distinct query terms as
+other terms. A term gets its normal weight when it matches a focused field or a
+field with at least two distinct query matches. A term gets 75% of its normal
+weight when every matching field contains just that one query term and at
+least two other terms. Two focused fields corroborate
+a term when each has a non-query term the other lacks. This raises the term to
+150% of its normal weight, once per session.
+
+A title that matches the distinct terms in the start of its opening request
+uses the opening's evidence. This includes titles clipped partway through the
+last word. The fragment adds no match. Repetition and word order within
+an excerpt leave its evidence unchanged. For a fixed query and source
+relationship, adding matching terms preserves existing support.
+
+Coverage counts each queried term once. The router totals integer weights at
+each document frequency before applying rarity, so equal support at every
+frequency yields an exact tie. Recency orders ties. Confidence comes from
+coverage and the score gap, so a tie gives `ASK`.
 
 Session project names use the repository behind T3 and Claude worktrees, not the
 worktree folder's name; other working folders use their own name. Home directories

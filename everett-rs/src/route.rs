@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
-use crate::search_terms::{tokens, words};
+use crate::search_terms::{is_search_term, tokens, words};
 use crate::session::{now, project_match_key, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -249,40 +249,76 @@ pub fn call_jev(text: &str, crit: &Map<String, Value>, key: &str) -> Result<Map<
 }
 
 const PROJECT_BOOST: f64 = 3.0;
-const CORROBORATED_MATCH_WEIGHT: f64 = 1.5;
+const INCIDENTAL_MATCH_UNITS: usize = 3;
+const ORDINARY_MATCH_UNITS: usize = 4;
+const CORROBORATED_MATCH_UNITS: usize = 6;
 const MIN_COVERAGE: f64 = 0.2;
 
-fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, f64> {
+// An excerpt contains the terms in an initial segment of its opening. The
+// last source word may be clipped by an adapter, leaving one partial term.
+fn title_is_opening_excerpt(title: &HashSet<String>, opening: &[String]) -> bool {
+    let mut remaining = title.clone();
+    for word in opening {
+        if title.contains(word) {
+            remaining.remove(word);
+            if remaining.is_empty() {
+                return true;
+            }
+            continue;
+        }
+        if remaining.len() == 1 && remaining.iter().any(|term| word.starts_with(term)) {
+            return true;
+        }
+        if is_search_term(word) {
+            return false;
+        }
+    }
+    false
+}
+
+fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, usize> {
     let project = project_match_key(session);
-    let fields: Vec<(HashSet<String>, HashSet<String>)> = [
-        session.card.as_str(),
-        &session.title,
-        &session.first_user,
-        &session.last_user,
-        &project,
-    ]
-    .into_iter()
-    .map(|field| tokens(field).into_iter().partition(|term| query.binary_search(term).is_ok()))
-    .collect();
+    let opening = words(&session.first_user);
+    let mut title: HashSet<_> = tokens(&session.title).into_iter().collect();
+    // Use the source's evidence for an excerpt. A clipped term is absent from
+    // coverage and scoring unless another field contains it as a whole word.
+    if !title.is_empty() && title_is_opening_excerpt(&title, &opening) {
+        title.clear();
+    }
+    let fields = [
+        tokens(&session.card).into_iter().collect(),
+        title,
+        opening.into_iter().filter(|term| is_search_term(term)).collect(),
+        tokens(&session.last_user).into_iter().collect(),
+        tokens(&project).into_iter().collect(),
+    ].map(|terms: HashSet<String>| -> (HashSet<_>, HashSet<_>) {
+        terms.into_iter().partition(|term| query.binary_search(term).is_ok())
+    });
 
     query.iter().filter_map(|term| {
         let mut matching = fields.iter().filter(|(matches, _)| matches.contains(term)).peekable();
         matching.peek()?;
-        // A focused field has at least as many query terms as other terms.
-        // Each field in a corroborating pair must contribute context the other
-        // lacks. A copied or shortened field provides no independent context.
-        // Adding query terms leaves these contexts intact and can increase focus.
+        let units = if matching.clone().any(|(matches, context)| {
+            matches.len() >= 2 || context.len() <= 1
+        }) {
+            ORDINARY_MATCH_UNITS
+        } else {
+            INCIDENTAL_MATCH_UNITS
+        };
+        // Corroboration requires focus in both fields, even for fields with
+        // several matches.
         let mut contexts = matching.filter_map(|(matches, context)| {
             (matches.len() >= context.len()).then_some(context)
         });
         while let Some(context) = contexts.next() {
+            // Each corroborating field must supply context the other lacks.
             if contexts.clone().any(|other| {
                 !context.is_subset(other) && !other.is_subset(context)
             }) {
-                return Some((term.as_str(), CORROBORATED_MATCH_WEIGHT));
+                return Some((term.as_str(), CORROBORATED_MATCH_UNITS));
             }
         }
-        Some((term.as_str(), 1.0))
+        Some((term.as_str(), units))
     }).collect()
 }
 
@@ -298,28 +334,28 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
     }
     let terms = query.len().max(1) as f64;
     let docs: Vec<_> = sessions.iter().map(|session| document_evidence(session, &query)).collect();
+    // Terms at the same document frequency share an inverse weight. Aggregate
+    // integer units before multiplying so equal support profiles tie exactly.
+    let mut terms_by_frequency = BTreeMap::<usize, Vec<&str>>::new();
+    for term in &query {
+        let frequency = docs.iter().filter(|doc| doc.contains_key(term.as_str())).count();
+        if frequency > 0 {
+            terms_by_frequency.entry(frequency).or_default().push(term);
+        }
+    }
     let count = docs.len() as f64;
-    // Document frequency counts a term once per session, regardless of corroboration.
-    let weighted_query: Vec<_> = query
-        .iter()
-        .map(|term| {
-            let df = docs.iter().filter(|doc| doc.contains_key(term.as_str())).count() as f64;
-            let inverse = (1.0 + (count - df + 0.5) / (df + 0.5)).ln();
-            (term.as_str(), inverse)
-        })
-        .collect();
+    let weighted_groups: Vec<_> = terms_by_frequency.into_iter().map(|(frequency, terms)| {
+        let frequency = frequency as f64;
+        let inverse = (1.0 + (count - frequency + 0.5) / (frequency + 0.5)).ln();
+        (terms, inverse)
+    }).collect();
     let current = at.unwrap_or_else(now);
     let mut ranked = Vec::with_capacity(sessions.len());
-    let mut contributions = Vec::with_capacity(query.len());
     for (idx, (session, doc)) in sessions.iter().zip(&docs).enumerate() {
-        contributions.clear();
-        contributions.extend(
-            weighted_query.iter()
-                .filter_map(|(term, inverse)| doc.get(term).map(|weight| inverse * weight)),
-        );
-        // Sum weights in numerical order so equal evidence yields an exact tie.
-        contributions.sort_unstable_by(f64::total_cmp);
-        let mut score = contributions.iter().sum::<f64>();
+        let mut score: f64 = weighted_groups.iter().map(|(terms, inverse)| {
+            let units: usize = terms.iter().filter_map(|term| doc.get(term)).sum();
+            inverse * (units as f64 / ORDINARY_MATCH_UNITS as f64)
+        }).sum();
         let mut coverage = doc.len() as f64 / terms;
         if names_project(&request, session) {
             score = score * PROJECT_BOOST + PROJECT_BOOST;

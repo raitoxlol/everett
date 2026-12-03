@@ -61,7 +61,7 @@ fn write_claude_session(fx: &common::Fixture, id: &str, requests: &[&str], title
     let mut rows: Vec<Value> = requests
         .iter()
         .map(|request| {
-            json!({"type": "user", "sessionId": id, "cwd": "/work/app",
+            json!({"type": "user", "sessionId": id, "cwd": fx.home(),
                 "message": {"role": "user", "content": request}})
         })
         .collect();
@@ -244,6 +244,83 @@ fn cli_route_keeps_the_dedicated_recipient_when_another_title_shortens_its_openi
         assert_eq!(route["session"]["id"], "retention", "title={title:?}: {route}");
         assert_eq!(route["decision"], "SESSION", "title={title:?}: {route}");
     }
+}
+
+fn set_claude_activity(fx: &common::Fixture, id: &str, age_seconds: u64) {
+    let path = fx.home().join(format!(".claude/projects/app/{id}.jsonl"));
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_seconds))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_resumes_the_dedicated_session_with_an_adapter_clipped_title() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+    let stub = fx.write(
+        "bin/claude",
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$HOME/claude-argv"
+printf 'fixture reply\n'
+"#,
+    );
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", stub.parent().unwrap().display(), common::HERMETIC_PATH);
+
+    write_claude_session(
+        &fx,
+        "retention",
+        &["Audit zirconium retention", "the"],
+        Some("Investigate zirconium"),
+    );
+    set_claude_activity(&fx, "retention", 7200);
+    let opening = format!("{}Compare zirconium retention screenshot", "the ".repeat(21));
+    let clipped: String = opening.chars().take(120).collect();
+    assert!(clipped.ends_with(" screensh"), "{clipped}");
+
+    let query = "zirconium retention";
+    let args = ["send", query, "--router", "local", "--spawn", "--json"];
+    let mut decisions = Vec::new();
+    for title in [clipped.trim_end_matches(" screensh"), &opening] {
+        write_claude_session(&fx, "dashboard", &[&opening, "Compare zirconium"], Some(title));
+        set_claude_activity(&fx, "dashboard", 3600);
+        let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sent = parse(&out);
+        assert_eq!(sent["decision"], "SESSION", "{sent}");
+        assert_eq!(sent["delivered"], true, "{sent}");
+        assert!(sent.get("spawn").is_none(), "{sent}");
+        let argv = std::fs::read_to_string(fx.home().join("claude-argv")).unwrap();
+        decisions.push((sent["session"]["id"].clone(), sent["confidence"].clone(), argv));
+    }
+    assert_eq!(decisions[0].0, "retention", "{decisions:?}");
+    assert_eq!(decisions[0].1, 0.64);
+    assert_eq!(decisions[0].2, format!("--resume\nretention\n--print\n{query}\n"));
+    assert_eq!(decisions[1], decisions[0], "{decisions:?}");
+}
+
+#[test]
+fn cli_route_prefers_a_single_focused_match_to_a_newer_incidental_mention() {
+    let fx = fixture();
+    write_claude_session(&fx, "zirconium", &["Maintenance", "the"], Some("Zirconium"));
+    write_claude_session(
+        &fx,
+        "dashboard",
+        &["Review charts", "Review filters layout permissions settings and the zirconium screenshot"],
+        Some("Dashboard"),
+    );
+    set_claude_activity(&fx, "zirconium", 3600);
+
+    let args = ["route", "zirconium", "--router", "local", "--json"];
+    let route = parse(&fx.run(&args));
+    assert_eq!(route["decision"], "SESSION", "{route}");
+    assert_eq!(route["session"]["id"], "zirconium", "{route}");
+    assert_eq!(route["confidence"], 0.663, "{route}");
 }
 
 #[test]

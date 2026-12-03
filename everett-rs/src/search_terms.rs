@@ -16,9 +16,10 @@ pub(crate) fn words(text: &str) -> Vec<String> {
     token_re().find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
 }
 
+pub(crate) fn is_search_term(term: &str) -> bool {
+    !STOP_WORDS.contains(&term) && (term.chars().count() > 1 || !term.is_ascii())
+}
+
 pub(crate) fn tokens(text: &str) -> Vec<String> {
-    words(text)
-        .into_iter()
-        .filter(|t| !STOP_WORDS.contains(&t.as_str()) && (t.chars().count() > 1 || !t.is_ascii()))
-        .collect()
+    words(text).into_iter().filter(|term| is_search_term(term)).collect()
 }
