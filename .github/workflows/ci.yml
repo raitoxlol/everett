@@ -10,14 +10,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # PR refs and the main push ref can be grouped before any runner is scheduled.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   ref-key:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     uses: ./.github/workflows/ref-key.yml
 
-  # Hold one concurrency slot for the whole check graph after hashing the ref.
   checks:
     needs: ref-key
+    if: ${{ !cancelled() && (needs.ref-key.result == 'success' || needs.ref-key.result == 'skipped') }}
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event_name }}-${{ needs.ref-key.outputs.digest }}
+      # Digest jobs can finish out of order. Only replace late checks for the same commit.
+      group: ${{ github.workflow }}-checks-${{ github.event_name }}-${{ needs.ref-key.outputs.digest || github.run_id }}-${{ github.sha }}
       cancel-in-progress: true
     uses: ./.github/workflows/release-journey-jobs.yml

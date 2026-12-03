@@ -15,15 +15,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ ! startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   ref-key:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     uses: ./.github/workflows/ref-key.yml
 
-  # Hold one concurrency slot through qualification and tag publishing.
   checks:
     needs: ref-key
+    if: ${{ !cancelled() && (needs.ref-key.result == 'success' || needs.ref-key.result == 'skipped') }}
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.build_artifacts }}-${{ needs.ref-key.outputs.digest }}
+      # Serialize publishers for the same tag. Late dispatches may only replace checks for the same commit.
+      group: ${{ github.workflow }}-checks-${{ github.event_name }}-${{ inputs.build_artifacts }}-${{ needs.ref-key.outputs.digest || github.run_id }}-${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
       cancel-in-progress: ${{ ! startsWith(github.ref, 'refs/tags/') }}
     uses: ./.github/workflows/rust-jobs.yml
     # The called workflow limits write permissions to its tag publishing job.
