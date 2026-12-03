@@ -10,6 +10,8 @@ mod file_revision;
 mod windows;
 
 pub(crate) use file_revision::FileRevision;
+#[cfg(all(windows, test))]
+pub(crate) use windows::write_legacy_outgoing_fixture;
 use std::path::Path;
 
 use fs2::FileExt;
@@ -71,6 +73,11 @@ pub(crate) fn file_is_private(file: &File) -> bool {
     {
         windows::is_private(file).unwrap_or(false)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn repair_private_owner(file: &File) -> std::io::Result<()> {
+    windows::repair_private_owner(file)
 }
 
 #[cfg(windows)]

@@ -1677,7 +1677,7 @@ fn find_outgoing(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
     valid(mid)?;
     let mut incomplete = false;
     for path in crate::paths::glob(&root().join("outgoing"), "*.json") {
-        let Some(out) = queue::read_record::<Outgoing>(&path) else {
+        let Some(out) = queue::read_outgoing(&path) else {
             incomplete = true;
             continue;
         };
@@ -2939,7 +2939,7 @@ async fn reconcile(
             }
             cache.outgoing.remove(&path);
         }
-        let Some(out) = queue::read_record::<Outgoing>(&path) else {
+        let Some(out) = queue::read_outgoing(&path) else {
             let now = milliseconds();
             let id = format!("local-outgoing:{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
             if rejected.insert(id, now.saturating_add(60_000), now) {

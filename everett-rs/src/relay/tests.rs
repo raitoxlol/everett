@@ -891,6 +891,80 @@ fn polling_activity_counts_only_successful_ingress_publication() {
     assert!(!rt.block_on(receive(&mut idle, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
 }
 
+#[cfg(windows)]
+#[test]
+fn reconciliation_recovers_legacy_group_owned_outgoing() {
+    if !crate::test_support::isolated(
+        "relay::tests::reconciliation_recovers_legacy_group_owned_outgoing",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    let dir = root().join("outgoing");
+    crate::storage::private_dir(&dir).unwrap();
+    let (sender, recipient) = devices();
+
+    let mut paths = Vec::new();
+    for (key, posted, shared) in [
+        ("a-unposted", false, false),
+        ("b-reply", true, false),
+        ("c-shared", false, true),
+    ] {
+        let envelope = sender
+            .seal(&recipient.device, key, &payload(1), milliseconds(), TTL, None, None)
+            .unwrap();
+        let id = envelope.message_id.clone();
+        let out = Outgoing {
+            peer: "id:agent-b".into(),
+            envelope,
+            digest: "fixture".into(),
+            session: "sender".into(),
+            harness: "claude".into(),
+            posted,
+            direct: None,
+            posted_at: None,
+            replied_at: None,
+            relay_evidence: None,
+            state: State::Queued,
+            reply_pending: posted.then(|| Parent {
+                owner: recipient.device.owner.clone(),
+                message_id: "parent-message".into(),
+            }),
+        };
+        let path = dir.join(format!("{key}.json"));
+        let bytes = serde_json::to_vec(&out).unwrap();
+        crate::storage::write_legacy_outgoing_fixture(&path, &bytes, shared);
+        assert!(!crate::storage::path_is_private(&path), "fixture must have a group owner");
+        paths.push((path, id, bytes, shared));
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut client = TestClient::fake(vec![
+        ("relay:device", Ok(json!(recipient.device))),
+        ("relay:enqueue", Err("keep the original queue record")),
+        ("relay:device", Ok(json!(recipient.device))),
+        ("relay:observe", Err("keep the original reply record")),
+    ]);
+    let mut rejected = RejectedCache::new();
+    let mut cache = ReconcileCache::default();
+    assert!(rt.block_on(reconcile(&mut client, &sender, &mut rejected, &mut cache)).unwrap());
+    assert!(client.responses.is_empty());
+    assert_eq!(client.calls[1].1["envelope"]["messageId"], paths[0].1);
+    assert_eq!(client.calls[3].1["messageId"], "parent-message");
+    assert_eq!(client.calls[3].1["state"], "replied");
+
+    for (path, id, bytes, shared) in paths {
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(crate::storage::path_is_private(&path), !shared);
+        if shared {
+            assert!(find_outgoing(&sender.device.owner, &id).is_err());
+        } else {
+            assert_eq!(find_outgoing(&sender.device.owner, &id).unwrap().0, path);
+        }
+    }
+}
+
 #[test]
 fn idle_reconciliation_reads_history_only_on_the_first_tick() {
     use std::fmt::Write;

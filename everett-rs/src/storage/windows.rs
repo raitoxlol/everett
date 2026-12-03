@@ -17,19 +17,21 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        GetAce, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE,
-        ACE_HEADER, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        CheckTokenMembership, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid, TokenUser,
+        WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileType, CREATE_NEW, FILE_APPEND_DATA,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
+        CreateDirectoryW, CreateFileW, GetFileType, GetVolumeInformationByHandleW, ReOpenFile,
+        CREATE_NEW, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_ALWAYS, SECURITY_SQOS_PRESENT, WRITE_DAC,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        OPEN_ALWAYS, SECURITY_SQOS_PRESENT, WRITE_DAC, WRITE_OWNER,
     },
     System::{
-        SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS},
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
@@ -101,10 +103,13 @@ fn sid_string(sid: PSID) -> io::Result<String> {
 fn descriptor(directory: bool) -> io::Result<LocalAllocation> {
     let inherit = if directory { "OICI" } else { "" };
     let sid = user_sid()?;
-    let sddl: Vec<u16> = format!("O:{sid}D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    descriptor_from_sddl(&format!(
+        "O:{sid}D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)"
+    ))
+}
+
+fn descriptor_from_sddl(sddl: &str) -> io::Result<LocalAllocation> {
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut descriptor = null_mut();
     // The descriptor holds a protected DACL granting access to this user and SYSTEM.
     if unsafe {
@@ -247,12 +252,62 @@ fn open_with_descriptor(
 }
 
 pub(super) fn private_temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let descriptor = descriptor(false)?;
+    private_temp_file_with(dir, &descriptor(false)?, volume_flags)
+}
+
+fn private_temp_file_with(
+    dir: &Path,
+    descriptor: &LocalAllocation,
+    volume_flags: impl FnOnce(&File) -> io::Result<u32>,
+) -> io::Result<tempfile::NamedTempFile> {
     // The process token's default owner can be a group. Set the owner and DACL at creation.
-    tempfile::Builder::new().make_in(dir, |path| {
-        open_with_descriptor(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE, CREATE_NEW, &descriptor)
-            .map(|(file, _)| file)
-    })
+    let temp = tempfile::Builder::new().make_in(dir, |path| {
+        open_with_descriptor(
+            path,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            CREATE_NEW,
+            descriptor,
+        )
+        .map(|(file, _)| file)
+    })?;
+    // FAT can accept the create call without applying the descriptor.
+    let file = temp.as_file();
+    if volume_flags(file)? & FILE_PERSISTENT_ACLS == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private storage requires persistent ACLs",
+        ));
+    }
+    let security = file_security(file)?;
+    let user = user_sid()?;
+    if sid_string(security.owner)? != user || !security.has_private_dacl(&user)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private temporary file owner or DACL verification failed",
+        ));
+    }
+    Ok(temp)
+}
+
+fn volume_flags(file: &File) -> io::Result<u32> {
+    let mut flags = 0;
+    // Query the created file's volume through its handle, including across mount points.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
 }
 
 pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
@@ -278,9 +333,13 @@ pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn is_private(file: &File) -> io::Result<bool> {
-    let user = user_sid()?;
-    let allowed = |sid: &str| sid == user || sid == "S-1-5-18";
+struct FileSecurity {
+    owner: PSID,
+    dacl: *mut ACL,
+    descriptor: LocalAllocation,
+}
+
+fn file_security(file: &File) -> io::Result<FileSecurity> {
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
@@ -300,27 +359,180 @@ pub(super) fn is_private(file: &File) -> io::Result<bool> {
     if result != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    let _owned = LocalAllocation(descriptor);
-    if dacl.is_null() || !allowed(&sid_string(owner)?) {
-        return Ok(false);
+    Ok(FileSecurity {
+        owner,
+        dacl,
+        descriptor: LocalAllocation(descriptor),
+    })
+}
+
+fn private_sid(sid: &str, user: &str) -> bool {
+    sid == user || sid == "S-1-5-18"
+}
+
+impl FileSecurity {
+    fn has_private_dacl(&self, user: &str) -> io::Result<bool> {
+        if self.dacl.is_null() {
+            return Ok(false);
+        }
+        for index in 0..u32::from(unsafe { (*self.dacl).AceCount }) {
+            let mut ace = null_mut();
+            if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                || (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            {
+                return Ok(false);
+            }
+            // For a standard allow ACE, the variable-length SID begins at SidStart.
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = unsafe { std::ptr::addr_of_mut!((*ace).SidStart).cast() };
+            if !private_sid(&sid_string(sid)?, user) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
-    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
-        let mut ace = null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+
+    fn has_protected_dacl(&self) -> io::Result<bool> {
+        let mut control = 0;
+        let mut revision = 0;
+        if unsafe { GetSecurityDescriptorControl(self.descriptor.0, &mut control, &mut revision) }
+            == 0
+        {
             return Err(io::Error::last_os_error());
         }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
-            || (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
-        {
-            return Ok(false);
-        }
-        // For a standard allow ACE, the variable-length SID begins at SidStart.
-        let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-        let sid = unsafe { std::ptr::addr_of_mut!((*ace).SidStart).cast() };
-        if !allowed(&sid_string(sid)?) {
-            return Ok(false);
-        }
+        Ok(control & SE_DACL_PROTECTED != 0)
     }
-    Ok(true)
+}
+
+pub(super) fn is_private(file: &File) -> io::Result<bool> {
+    let security = file_security(file)?;
+    let user = user_sid()?;
+    Ok(private_sid(&sid_string(security.owner)?, &user) && security.has_private_dacl(&user)?)
+}
+
+pub(super) fn repair_private_owner(file: &File) -> io::Result<()> {
+    let security = file_security(file)?;
+    let user = user_sid()?;
+    if !security.has_private_dacl(&user)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "non-private DACL",
+        ));
+    }
+    if private_sid(&sid_string(security.owner)?, &user) {
+        return Ok(());
+    }
+    // Earlier saves left the token's default owner in place. Migrate only the
+    // protected user/SYSTEM DACL used by those saves and a recognized group owner.
+    if !security.has_protected_dacl()? || !legacy_owner_group(security.owner)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected legacy owner or DACL",
+        ));
+    }
+
+    let private = descriptor(false)?;
+    let mut owner = null_mut();
+    let mut defaulted = 0;
+    if unsafe { GetSecurityDescriptorOwner(private.0, &mut owner, &mut defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Request WRITE_OWNER on the same file object so a path replacement
+    // cannot redirect the repair or the subsequent read.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let writable_owner = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let result = unsafe {
+        SetSecurityInfo(
+            writable_owner.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            owner,
+            null_mut(),
+            null(),
+            null(),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    if !is_private(file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "owner repair verification failed",
+        ));
+    }
+    Ok(())
+}
+
+fn legacy_owner_group(owner: PSID) -> io::Result<bool> {
+    // Administrators can be the default owner under an elevated token, even
+    // when Everett is now running with a filtered token.
+    if unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0 {
+        return Ok(true);
+    }
+    let mut member = 0;
+    if unsafe { CheckTokenMembership(null_mut(), owner, &mut member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(member != 0)
+}
+
+#[cfg(test)]
+pub(crate) fn write_legacy_outgoing_fixture(path: &Path, bytes: &[u8], shared: bool) {
+    use std::io::Write;
+
+    let sid = user_sid().unwrap();
+    let extra_ace = if shared { "(A;;FR;;;WD)" } else { "" };
+    let descriptor =
+        descriptor_from_sddl(&format!("O:BAD:P(A;;FA;;;{sid})(A;;FA;;;SY){extra_ace}")).unwrap();
+    let (mut file, _) = open_with_descriptor(
+        path,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        CREATE_NEW,
+        &descriptor,
+    )
+    .unwrap();
+    file.write_all(bytes).unwrap();
+    let security = file_security(&file).unwrap();
+    assert_eq!(sid_string(security.owner).unwrap(), "S-1-5-32-544");
+    assert_eq!(security.has_private_dacl(&sid).unwrap(), !shared);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_temp_file_rejects_volume_without_persistent_acls() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = private_temp_file_with(dir.path(), &descriptor(false).unwrap(), |_| Ok(0))
+            .expect_err("returned a writable temporary file on a volume without persistent ACLs");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn private_temp_file_rejects_unapplied_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = user_sid().unwrap();
+        let descriptor = descriptor_from_sddl(&format!("O:{sid}D:P(A;;FA;;;WD)")).unwrap();
+        let error = private_temp_file_with(dir.path(), &descriptor, |_| Ok(FILE_PERSISTENT_ACLS))
+            .expect_err("returned a writable temporary file with an Everyone ACE");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

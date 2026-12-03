@@ -1,5 +1,6 @@
 //! Bounded private JSON reads without following file symlinks.
 
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -13,11 +14,30 @@ thread_local! {
 }
 
 pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let file = crate::storage::open_regular_read(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !crate::storage::file_is_private(&file) || metadata.len() > FILE_LIMIT {
+    read_record_with(path, |_| None)
+}
+
+pub(super) fn read_outgoing(path: &Path) -> Option<super::Outgoing> {
+    #[cfg(windows)]
+    {
+        read_record_with(path, |file| crate::storage::repair_private_owner(file).ok())
+    }
+    #[cfg(not(windows))]
+    {
+        read_record(path)
+    }
+}
+
+fn read_record_with<T: DeserializeOwned>(
+    path: &Path,
+    repair: impl FnOnce(&File) -> Option<()>,
+) -> Option<T> {
+    let file = crate::storage::open_regular_read(path).ok()?;
+    if file.metadata().ok()?.len() > FILE_LIMIT {
         return None;
+    }
+    if !crate::storage::file_is_private(&file) {
+        repair(&file)?;
     }
     let mut bytes = Vec::new();
     file.take(FILE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
