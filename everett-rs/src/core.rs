@@ -532,8 +532,14 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
     let scope_name = crate::memory::scope_name(scope.name(), scope.key());
     // A mirror row the core already forgot still counts: retry the mirror write
     // so a previously failed forget/correct completes now.
-    let mirror_pending = crate::memory::db_path().is_some() && crate::memory::has(fact, &scope_name);
-    if changed || mirror_pending {
+    let update_memory = changed || match crate::memory::has(fact, &scope_name) {
+        Ok(mirror_pending) => mirror_pending,
+        Err(e) => {
+            result.insert("memory_error".into(), json!(e.message));
+            false
+        }
+    };
+    if update_memory {
         match replacement {
             None => {
                 if crate::memory::db_path().is_some() {
@@ -566,7 +572,9 @@ pub fn change(change: CoreChange<'_>, project: Option<&str>, scope: Option<&str>
                     json!({"session": caller_session_id(), "cwd": cwd}),
                 );
                 if !memory.is_null() {
-                    changed |= memory.get("id").is_some();
+                    changed |= memory.get("id").is_some()
+                        && (memory["status"] != "duplicate"
+                            || memory["replaced"].as_array().is_some_and(|ids| !ids.is_empty()));
                     result.insert("memory".into(), memory);
                 }
             }

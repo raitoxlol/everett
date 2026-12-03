@@ -706,6 +706,86 @@ fn correcting_a_fact_only_in_memory_reports_a_change() {
 }
 
 #[test]
+fn memory_only_correction_reports_only_committed_retirements() {
+    let fx = fixture();
+    let fact = "Atlas uses npm for builds";
+    let replacement = "Atlas uses pnpm for builds";
+    let db = db_path(&fx.home());
+    let opts = RememberOpts { fuzzy_dedupe: false, ..Default::default() };
+    let mut store = MemoryStore::open(&db).unwrap();
+    let old = store.remember(fact, &opts).unwrap();
+    store.remember(replacement, &opts).unwrap();
+    drop(store);
+
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch(
+        "CREATE TRIGGER block_retirement BEFORE UPDATE OF deleted_at ON memories
+         WHEN OLD.content = 'Atlas uses npm for builds'
+         BEGIN SELECT RAISE(ABORT, 'blocked retirement'); END;",
+    ).unwrap();
+    let correct = || {
+        let res = common::mcp_calls(&fx, &[], &[], &[("everett_core",
+            json!({"action": "correct", "fact": fact, "replacement": replacement}))]);
+        assert_eq!(res[0]["isError"], false, "{}", res[0]);
+        common::tool_json(&res[0])
+    };
+
+    let body = correct();
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(body["memory"]["replaced"], json!([]), "{body}");
+    assert!(body["memory"]["error"].as_str().unwrap().contains("blocked retirement"), "{body}");
+
+    let extra = MemoryStore::open(&db).unwrap().remember("Atlas uses npm_for builds", &opts).unwrap();
+    let body = correct();
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["memory"]["replaced"], json!([extra.id]), "{body}");
+    assert!(body["memory"]["error"].as_str().unwrap().contains("blocked retirement"), "{body}");
+    let mut contents = memory_contents(&recall_json(&fx, &["Atlas builds"]));
+    contents.sort();
+    assert_eq!(contents, [fact, replacement]);
+
+    con.execute_batch("DROP TRIGGER block_retirement").unwrap();
+    let body = correct();
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["memory"]["replaced"], json!([old.id]), "{body}");
+    assert!(body["memory"].get("error").is_none(), "{body}");
+    assert_eq!(memory_contents(&recall_json(&fx, &["Atlas builds"])), [replacement]);
+}
+
+#[test]
+fn memory_only_retry_reports_database_open_and_query_errors() {
+    let fx = fixture();
+    let fact = "Atlas uses npm for builds";
+    let db = db_path(&fx.home());
+    let retry = || {
+        common::mcp_calls(&fx, &[], &[], &[
+            ("everett_core", json!({"action": "forget", "fact": fact})),
+            ("everett_core", json!({"action": "correct", "fact": fact, "replacement": "Atlas uses pnpm for builds"})),
+        ])
+    };
+
+    std::fs::create_dir_all(&db).unwrap();
+    let open_errors = retry();
+    std::fs::remove_dir(&db).unwrap();
+
+    MemoryStore::open(&db).unwrap().remember(fact, &RememberOpts::default()).unwrap();
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute("UPDATE memories SET importance = 'invalid' WHERE content = ?", [fact]).unwrap();
+    let query_errors = retry();
+
+    let receipts: Vec<_> = open_errors.iter().chain(&query_errors).map(|res| {
+        assert_eq!(res["isError"], false, "{res}");
+        common::tool_json(res)
+    }).collect();
+    assert!(receipts.iter().all(|body|
+        body["changed"] == false && body["memory_error"].as_str().is_some()
+    ), "{receipts:?}");
+    assert!(receipts[2..].iter().all(|body|
+        body["memory_error"].as_str().unwrap().contains("importance")
+    ), "{receipts:?}");
+}
+
+#[test]
 fn explicit_project_scope_does_not_search_global() {
     let fx = fixture();
     assert!(fx.run(&["learn", "All hands meet on Fridays"]).status.success());

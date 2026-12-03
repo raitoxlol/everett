@@ -53,7 +53,7 @@ pub fn scope_name(scope: &str, project: &str) -> String {
 }
 
 fn open_existing(path: &Path) -> Result<Option<MemoryStore>> {
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| EverettError::new(2, format!("Memory store: {e}")))? {
         return Ok(None);
     }
     MemoryStore::open(path).map(Some)
@@ -104,26 +104,25 @@ pub fn record(
 
 /// Active memories in `scope_name` matching `text` the way core matches facts:
 /// scrubbed, then normalized (so `cargo_test` and `cargo test` are the same).
-fn matching(store: &MemoryStore, text: &str, scope_name: &str) -> Vec<Memory> {
+fn matching(store: &MemoryStore, text: &str, scope_name: &str) -> Result<Vec<Memory>> {
     let scrubbed = crate::teresis::secrets::redact_secrets(text).0;
     let target = crate::core::norm(&scrubbed);
-    store
-        .active_in_scope(scope_name)
-        .unwrap_or_default()
+    Ok(store
+        .active_in_scope(scope_name)?
         .into_iter()
         .filter(|m| crate::core::norm(&m.content) == target)
-        .collect()
+        .collect())
 }
 
 /// Whether `scope_name` has an active memory whose content matches `text`.
-pub fn has(text: &str, scope_name: &str) -> bool {
+pub fn has(text: &str, scope_name: &str) -> Result<bool> {
     let Some(path) = db_path() else {
-        return false;
+        return Ok(false);
     };
-    let Ok(Some(store)) = open_existing(&path) else {
-        return false;
+    let Some(store) = open_existing(&path)? else {
+        return Ok(false);
     };
-    !matching(&store, text, scope_name).is_empty()
+    Ok(!matching(&store, text, scope_name)?.is_empty())
 }
 
 pub struct ForgetOutcome {
@@ -143,7 +142,7 @@ pub fn forget(text: &str, scope_name: &str) -> Result<ForgetOutcome> {
     };
     let mut removed = 0;
     let mut error = None;
-    for memory in matching(&store, text, scope_name) {
+    for memory in matching(&store, text, scope_name)? {
         match store.forget_id(&memory.id, false) {
             Ok(count) => removed += count,
             Err(e) => {
@@ -171,15 +170,19 @@ pub fn correct(
     };
     let mut store = match open_existing(&path) {
         Ok(Some(store)) => store,
-        _ => {
+        Ok(None) => {
             let left = expires_at.map(|e| e - crate::session::now());
             if left.is_some_and(|l| l <= 0.0) {
                 return json!({"db": path, "status": "expired"});
             }
             return record(new, scope_name, None, left.map(|l| l.ceil() as u64), source, meta);
         }
+        Err(e) => return json!({"db": path, "error": e.message}),
     };
-    let matches = matching(&store, old, scope_name);
+    let matches = match matching(&store, old, scope_name) {
+        Ok(matches) => matches,
+        Err(e) => return json!({"db": path, "error": e.message}),
+    };
     let old_row = matches.first();
     let expiry = old_row.and_then(|m| m.expires_at).or(expires_at);
     let now = crate::session::now();
@@ -205,27 +208,31 @@ pub fn correct(
         Ok(result) => result,
         Err(e) => return json!({"db": path, "error": e.message}),
     };
-    let mut replaced = result.replaced.clone();
-    if let Some(old) = old_row {
-        // Python reports a duplicate before applying `replaces`; the old row is
-        // still active, so retire it here.
-        if result.status == "duplicate" && result.id != old.id {
-            let _ = store.forget_id(&old.id, false);
-            replaced.push(old.id.clone());
+    let mut replaced = result.replaced;
+    let mut errors = Vec::new();
+    // Remember can return an existing replacement before applying `replaces`.
+    // Retire any other matches that the remember transaction did not supersede.
+    for old in matches {
+        if old.id == result.id || replaced.contains(&old.id) {
+            continue;
         }
-        for extra in &matches[1..] {
-            if extra.id != result.id {
-                let _ = store.forget_id(&extra.id, false);
-            }
+        match store.forget_id(&old.id, false) {
+            Ok(0) => {}
+            Ok(_) => replaced.push(old.id),
+            Err(e) => errors.push(e.message),
         }
     }
-    json!({
+    let mut receipt = json!({
         "db": path,
         "id": result.id,
         "status": result.status,
         "replaced": replaced,
         "redacted": result.redacted,
-    })
+    });
+    if !errors.is_empty() {
+        receipt["error"] = json!(errors.join("\n"));
+    }
+    receipt
 }
 
 /// Search memory.db. Missing database reads as empty; disabled is an error.
