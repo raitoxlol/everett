@@ -10,8 +10,14 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileFsAttributeInformation, NtQueryVolumeInformationFile, FILE_FS_ATTRIBUTE_INFORMATION,
+};
 use windows_sys::Win32::{
-    Foundation::{LocalFree, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, INVALID_HANDLE_VALUE},
+    Foundation::{
+        LocalFree, RtlNtStatusToDosError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS,
+        INVALID_HANDLE_VALUE, STATUS_SUCCESS,
+    },
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -24,15 +30,17 @@ use windows_sys::Win32::{
         PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileType, GetVolumeInformationByHandleW, ReOpenFile,
-        CREATE_NEW, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
+        CreateDirectoryW, CreateFileW, GetFileType, MoveFileExW, ReOpenFile, CREATE_NEW,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-        OPEN_ALWAYS, SECURITY_SQOS_PRESENT, WRITE_DAC, WRITE_OWNER,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SECURITY_SQOS_PRESENT,
+        WRITE_DAC, WRITE_OWNER,
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS},
         Threading::{GetCurrentProcess, OpenProcessToken},
+        IO::IO_STATUS_BLOCK,
     },
 };
 
@@ -293,24 +301,60 @@ fn private_temp_file_with(
 }
 
 fn volume_flags(file: &File) -> io::Result<u32> {
-    let mut flags = 0;
-    // Query the created file's volume through its handle, including across mount points.
-    if unsafe {
-        GetVolumeInformationByHandleW(
+    #[repr(C)]
+    struct VolumeAttributes {
+        info: FILE_FS_ATTRIBUTE_INFORMATION,
+        name_buffer: [u16; 255],
+    }
+
+    let mut attributes = VolumeAttributes {
+        info: FILE_FS_ATTRIBUTE_INFORMATION::default(),
+        name_buffer: [0; 255],
+    };
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SMB supports the filesystem attribute query on this handle. It does not
+    // require the broader volume information used by GetVolumeInformationByHandleW.
+    // The file is opened for synchronous I/O and the buffers live through the call.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
             file.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            &mut flags,
-            null_mut(),
-            0,
+            &mut io_status,
+            (&mut attributes as *mut VolumeAttributes).cast(),
+            std::mem::size_of::<VolumeAttributes>() as u32,
+            FileFsAttributeInformation,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if io_status.Information < std::mem::size_of::<u32>() {
+        return Err(io::Error::other("missing filesystem attributes"));
+    }
+    Ok(attributes.info.FileSystemAttributes)
+}
+
+pub(super) fn persist_write_through(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+) -> io::Result<()> {
+    let source = wide_path(temp.path())?;
+    let destination = wide_path(path)?;
+    // The data is already flushed. Request a write-through rename in the same
+    // directory, with cleanup of the temporary file if the rename fails.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(flags)
+    temp.disable_cleanup(true);
+    Ok(())
 }
 
 pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
@@ -511,6 +555,22 @@ pub(crate) fn write_legacy_outgoing_fixture(path: &Path, bytes: &[u8], shared: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an ACL-capable SMB share"]
+    fn private_saves_work_over_smb() {
+        let share = std::env::var_os("EVERETT_TEST_SMB_ROOT").expect("set the SMB share path");
+        let dir = tempfile::tempdir_in(share).unwrap();
+        let path = dir.path().join("receipt");
+
+        crate::storage::save(&path, b"queued").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"queued");
+        assert!(crate::storage::path_is_private(&path));
+
+        crate::storage::save_write_through(&path, b"posted").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"posted");
+        assert!(crate::storage::path_is_private(&path));
+    }
 
     #[test]
     fn private_temp_file_rejects_volume_without_persistent_acls() {

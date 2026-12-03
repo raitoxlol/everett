@@ -282,6 +282,12 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&fs::read(path).map_err(bad)?).map_err(bad)
 }
 
+#[cfg(windows)]
+fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    crate::storage::save_write_through(path, &serde_json::to_vec_pretty(value).map_err(bad)?)
+}
+
+#[cfg(unix)]
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     crate::storage::save(path, &serde_json::to_vec_pretty(value).map_err(bad)?)?;
     // Atomic rename alone is not durable across a power loss.

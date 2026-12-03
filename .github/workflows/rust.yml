@@ -60,6 +60,21 @@ jobs:
           storage::windows::tests::private_temp_file_rejects_volume_without_persistent_acls
           storage::windows::tests::private_temp_file_rejects_unapplied_acl
           storage::windows::tests::private_temp_file_rejects_unprotected_dacl
+      - name: Test Windows private saves over SMB
+        shell: pwsh
+        run: |
+          $name = "everett-ci-$([guid]::NewGuid().ToString('N'))"
+          $directory = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $name)
+          $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          try {
+            New-SmbShare -Name $name -Path $directory.FullName -FullAccess $account
+            $env:EVERETT_TEST_SMB_ROOT = "\\localhost\$name"
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib -- --ignored --exact storage::windows::tests::private_saves_work_over_smb
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-SmbShare -Name $name -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+          }
       - name: Build Windows x64 release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
       - name: Check Windows Codex profile installation and resume

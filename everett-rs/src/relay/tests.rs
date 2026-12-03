@@ -927,9 +927,9 @@ fn reconciliation_recovers_legacy_group_owned_outgoing() {
             replied_at: None,
             relay_evidence: None,
             state: State::Queued,
-            reply_pending: posted.then(|| Parent {
+            reply_pending: (!shared).then(|| Parent {
                 owner: recipient.device.owner.clone(),
-                message_id: "parent-message".into(),
+                message_id: format!("parent-{key}"),
             }),
         };
         let path = dir.join(format!("{key}.json"));
@@ -942,25 +942,31 @@ fn reconciliation_recovers_legacy_group_owned_outgoing() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut client = TestClient::fake(vec![
         ("relay:device", Ok(json!(recipient.device))),
-        ("relay:enqueue", Err("keep the original queue record")),
+        ("relay:enqueue", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
         ("relay:device", Ok(json!(recipient.device))),
-        ("relay:observe", Err("keep the original reply record")),
+        ("relay:observe", Ok(json!({}))),
     ]);
     let mut rejected = RejectedCache::new();
     let mut cache = ReconcileCache::default();
     assert!(rt.block_on(reconcile(&mut client, &sender, &mut rejected, &mut cache)).unwrap());
     assert!(client.responses.is_empty());
     assert_eq!(client.calls[1].1["envelope"]["messageId"], paths[0].1);
-    assert_eq!(client.calls[3].1["messageId"], "parent-message");
-    assert_eq!(client.calls[3].1["state"], "replied");
+    assert_eq!(client.calls[2].1["messageId"], "parent-a-unposted");
+    assert_eq!(client.calls[2].1["state"], "replied");
+    assert_eq!(client.calls[4].1["messageId"], "parent-b-reply");
+    assert_eq!(client.calls[4].1["state"], "replied");
 
     for (path, id, bytes, shared) in paths {
-        assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(crate::storage::path_is_private(&path), !shared);
         if shared {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
             assert!(find_outgoing(&sender.device.owner, &id).is_err());
         } else {
-            assert_eq!(find_outgoing(&sender.device.owner, &id).unwrap().0, path);
+            let (found_path, persisted) = find_outgoing(&sender.device.owner, &id).unwrap();
+            assert_eq!(found_path, path);
+            assert!(persisted.posted);
+            assert!(persisted.reply_pending.is_none());
         }
     }
 }
