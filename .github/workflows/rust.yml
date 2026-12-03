@@ -124,6 +124,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Check runtime model runner evidence rules
+        run: python3 -W error -m unittest discover -s scripts -p test_runtime_model.py -v
       - run: scripts/check-runtime-model.py projection
       - run: scripts/check-runtime-model.py transcript
       - run: scripts/check-runtime-model.py inbox-budget
