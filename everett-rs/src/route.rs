@@ -262,8 +262,13 @@ fn opening_document(session: &Session) -> Vec<String> {
     if session.title.is_empty() {
         return Vec::new();
     }
-    let opening = tokens(&session.first_user);
-    if opening == tokens(&session.title) || opening == tokens(&session.last_user) {
+    let sorted_tokens = |text: &str| {
+        let mut terms = tokens(text);
+        terms.sort_unstable();
+        terms
+    };
+    let opening = sorted_tokens(&session.first_user);
+    if opening == sorted_tokens(&session.title) || opening == sorted_tokens(&session.last_user) {
         return Vec::new();
     }
     opening

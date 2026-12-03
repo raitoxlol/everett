@@ -85,9 +85,11 @@ fn moving_a_shared_title_term_to_an_opening_keeps_routing_ambiguous() {
     assert_eq!(result["confidence"], baseline["confidence"]);
 }
 
-fn assert_duplicate_opening_keeps_routing_ambiguous(title: &str, latest: &str) {
+fn assert_opening_change_keeps_routing_ambiguous(
+    title: &str, latest: &str, opening: &str, replacement: &str,
+) {
     let mut sessions = ["c-1", "c-2"].map(|id| {
-        session("claude", id, "/work/app", 0.0, title, "", "Maintenance", latest)
+        session("claude", id, "/work/app", 0.0, title, "", opening, latest)
     });
     let at = sessions[0].last_active;
     sessions[1].last_active = at;
@@ -96,7 +98,7 @@ fn assert_duplicate_opening_keeps_routing_ambiguous(title: &str, latest: &str) {
     assert_eq!(baseline["decision"], "ASK", "{baseline:?}");
     assert_eq!(baseline["confidence"], 0.55);
 
-    sessions[1].first_user = "The ZIRCONIUM!".into();
+    sessions[1].first_user = replacement.into();
     let result = local_route("zirconium", &sessions, Some(at), None);
     assert_eq!(result["decision"], "ASK", "{result:?}");
     assert_eq!(result["confidence"], baseline["confidence"]);
@@ -104,12 +106,32 @@ fn assert_duplicate_opening_keeps_routing_ambiguous(title: &str, latest: &str) {
 
 #[test]
 fn opening_that_repeats_normalized_title_keeps_routing_ambiguous() {
-    assert_duplicate_opening_keeps_routing_ambiguous("Zirconium", "Review dashboard provisioning notes");
+    assert_opening_change_keeps_routing_ambiguous(
+        "Zirconium", "Review dashboard provisioning notes", "Maintenance", "The ZIRCONIUM!",
+    );
 }
 
 #[test]
 fn opening_that_repeats_normalized_latest_request_keeps_routing_ambiguous() {
-    assert_duplicate_opening_keeps_routing_ambiguous("Review dashboard provisioning notes", "Zirconium");
+    assert_opening_change_keeps_routing_ambiguous(
+        "Review dashboard provisioning notes", "Zirconium", "Maintenance", "The ZIRCONIUM!",
+    );
+}
+
+#[test]
+fn opening_that_reorders_title_tokens_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Zirconium telemetry", "Review dashboard provisioning notes",
+        "Zirconium telemetry", "Telemetry zirconium",
+    );
+}
+
+#[test]
+fn opening_that_reorders_latest_request_tokens_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Review dashboard provisioning notes", "Zirconium telemetry",
+        "Zirconium telemetry", "Telemetry zirconium",
+    );
 }
 
 fn choose(option: &str, confidence: f64) -> Map<String, Value> {
