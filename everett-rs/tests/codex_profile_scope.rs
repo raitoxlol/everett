@@ -4,7 +4,7 @@ use common::{fixture, fixture_command, jsonl, Fixture};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -153,7 +153,10 @@ fn registration_writes_hooks_and_mcp_to_the_selected_codex_home() {
         assert!(command.ends_with(" hook codex_session_start"), "{command}");
         let entry = &config["mcp_servers"]["everett"];
         assert!(entry["command"].is_str());
-        assert_eq!(entry["env"]["CODEX_HOME"].as_str(), destination.to_str());
+        assert_eq!(
+            entry["env"]["CODEX_HOME"].as_str(),
+            destination.canonicalize().unwrap().to_str()
+        );
         assert_eq!(fs::read(other_hooks).ok(), before_hooks);
         assert_eq!(fs::read(other_config).ok(), before_config);
     }
@@ -174,7 +177,10 @@ fn registered_mcp_lists_only_the_selected_codex_profile_with_filtered_env() {
         Some(Path::new(CUSTOM_ROOT)),
         &["install-mcp", "--codex", "--apply"],
     );
+    assert_registered_mcp_lists_custom_profile(&fx);
+}
 
+fn assert_registered_mcp_lists_custom_profile(fx: &Fixture) {
     let config: toml::Value = fs::read_to_string(fx.home().join(CUSTOM_ROOT).join("config.toml"))
         .unwrap()
         .parse()
@@ -228,6 +234,182 @@ fn registered_mcp_lists_only_the_selected_codex_profile_with_filtered_env() {
 }
 
 #[test]
+fn registered_mcp_stays_with_its_profile_when_codex_home_alias_is_retargeted() {
+    let fx = fixture();
+    seed(&fx);
+    common::native_mcp_account(&fx.home());
+    let alias = fx.home().join("alias");
+    symlink(fx.home().join(CUSTOM_ROOT), &alias).unwrap();
+    run(&fx, Some(&alias), &["install-mcp", "--codex", "--apply"]);
+
+    fs::remove_file(&alias).unwrap();
+    symlink(fx.home().join(".codex"), &alias).unwrap();
+    assert_registered_mcp_lists_custom_profile(&fx);
+}
+
+#[test]
+fn codex_mcp_treats_a_registered_profile_alias_as_stale_before_retargeting() {
+    let fx = fixture();
+    let custom = fx.home().join(CUSTOM_ROOT);
+    run(&fx, Some(&custom), &["install-mcp", "--codex", "--apply"]);
+    let config = custom.join("config.toml");
+    let alias = fx.home().join("alias");
+    symlink(&custom, &alias).unwrap();
+    let installed = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        installed.replace(
+            &serde_json::to_string(&custom.canonicalize().unwrap()).unwrap(),
+            &serde_json::to_string(&alias).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let stale = fixture_command(&fx.home())
+        .env("CODEX_HOME", &alias)
+        .args(["install-mcp", "--codex", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!stale.status.success(), "{stale:?}");
+    let detail = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        detail.contains("install-mcp --codex --repair --apply"),
+        "{detail}"
+    );
+    run(
+        &fx,
+        Some(&alias),
+        &["install-mcp", "--codex", "--repair", "--apply"],
+    );
+    let repaired: toml::Value = fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        repaired["mcp_servers"]["everett"]["env"]["CODEX_HOME"].as_str(),
+        custom.canonicalize().unwrap().to_str()
+    );
+}
+
+#[test]
+fn codex_mcp_repair_preserves_server_with_a_quoted_dot_in_its_name() {
+    let fx = fixture();
+    let path = fx.write(
+        "custom codex/config.toml",
+        r#"[mcp_servers.everett]
+command = "everett"
+args = ["mcp"]
+
+# This is a separate server.
+[mcp_servers."everett.extra"]
+command = "other"
+"#,
+    );
+    run(
+        &fx,
+        Some(&fx.home().join(CUSTOM_ROOT)),
+        &["install-mcp", "--codex", "--repair", "--apply"],
+    );
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("# This is a separate server."));
+    let config: toml::Value = text.parse().unwrap();
+    assert_eq!(
+        config["mcp_servers"]
+            .get("everett.extra")
+            .and_then(|entry| entry["command"].as_str()),
+        Some("other"),
+        "{text}"
+    );
+}
+
+#[test]
+fn codex_mcp_repair_preserves_a_multiline_string_containing_a_header() {
+    let fx = fixture();
+    let path = fx.write(
+        "custom codex/config.toml",
+        r#"instructions = """
+Keep these lines.
+[mcp_servers.everett]
+This line is part of the string.
+"""
+
+[mcp_servers.everett]
+command = "everett"
+args = ["mcp"]
+"#,
+    );
+    let before: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
+    run(
+        &fx,
+        Some(&fx.home().join(CUSTOM_ROOT)),
+        &["install-mcp", "--codex", "--repair", "--apply"],
+    );
+    let text = fs::read_to_string(path).unwrap();
+    let after: toml::Value = text.parse().unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert_eq!(after["instructions"], before["instructions"]);
+}
+
+#[test]
+fn codex_mcp_apply_updates_an_inline_server_map() {
+    let fx = fixture();
+    let custom = fx.home().join(CUSTOM_ROOT);
+    let path = fx.write(
+        "custom codex/config.toml",
+        r#"mcp_servers = { other = { command = "other" } }"#,
+    );
+    run(&fx, Some(&custom), &["install-mcp", "--codex", "--apply"]);
+    let installed = fs::read_to_string(&path).unwrap();
+    let canonical = custom.canonicalize().unwrap();
+    fs::write(
+        &path,
+        installed.replace(
+            &serde_json::to_string(&canonical).unwrap(),
+            r#""../old-profile""#,
+        ),
+    )
+    .unwrap();
+    run(
+        &fx,
+        Some(&custom),
+        &["install-mcp", "--codex", "--repair", "--apply"],
+    );
+    let repaired: toml::Value = fs::read_to_string(path).unwrap().parse().unwrap();
+    let before: toml::Value = installed.parse().unwrap();
+    assert_eq!(repaired, before);
+    assert_eq!(
+        repaired["mcp_servers"]["other"]["command"].as_str(),
+        Some("other")
+    );
+    assert_eq!(
+        repaired["mcp_servers"]["everett"]["env"]["CODEX_HOME"].as_str(),
+        canonical.to_str()
+    );
+}
+
+#[test]
+fn codex_mcp_repair_refuses_a_symlinked_config() {
+    let fx = fixture();
+    let custom = fx.home().join(CUSTOM_ROOT);
+    fs::create_dir(&custom).unwrap();
+    let before = "[mcp_servers.everett]\ncommand = \"everett\"\nargs = [\"mcp\"]\n";
+    let target = fx.write("shared/config.toml", before);
+    let config = custom.join("config.toml");
+    symlink(&target, &config).unwrap();
+
+    let repair = fixture_command(&fx.home())
+        .env("CODEX_HOME", &custom)
+        .args(["install-mcp", "--codex", "--repair", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!repair.status.success(), "{repair:?}");
+    let detail = String::from_utf8_lossy(&repair.stderr);
+    assert!(
+        detail.contains("config.toml") && detail.contains("symlink"),
+        "{detail}"
+    );
+    assert_eq!(fs::read_link(&config).unwrap(), target);
+    assert_eq!(fs::read_to_string(target).unwrap(), before);
+    assert_eq!(fs::read_dir(custom).unwrap().count(), 1);
+}
+
+#[test]
 fn codex_mcp_repair_replaces_stale_home_and_preserves_other_settings() {
     let fx = fixture();
     let custom = fx.home().join(CUSTOM_ROOT);
@@ -271,7 +453,7 @@ fn codex_mcp_repair_replaces_stale_home_and_preserves_other_settings() {
             repaired["env"]
                 .get("CODEX_HOME")
                 .and_then(toml::Value::as_str),
-            custom.to_str(),
+            custom.canonicalize().unwrap().to_str(),
             "{text}"
         );
         assert_eq!(repaired["env"]["EXTRA"].as_str(), Some("keep"));

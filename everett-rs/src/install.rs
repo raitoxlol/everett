@@ -7,10 +7,10 @@ pub(crate) mod presence;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-use regex::Regex;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::adapters::codex;
 use crate::error::{EverettError, Result};
@@ -493,14 +493,11 @@ pub fn mcp_launch() -> (String, Vec<String>, std::collections::HashMap<String, S
     (exe(), vec!["mcp".to_string()], std::collections::HashMap::new())
 }
 
-fn mcp_launch_for(harness: &str) -> (String, Vec<String>, std::collections::HashMap<String, String>) {
+fn mcp_launch_for(codex_home: Option<&Path>) -> (String, Vec<String>, HashMap<String, String>) {
     let (command, args, mut env) = mcp_launch();
-    if harness == "codex" {
+    if let Some(home) = codex_home {
         // Codex omits CODEX_HOME from its default stdio environment.
-        env.insert(
-            "CODEX_HOME".into(),
-            codex::data_home().to_string_lossy().into_owned(),
-        );
+        env.insert("CODEX_HOME".into(), home.to_string_lossy().into_owned());
     }
     (command, args, env)
 }
@@ -563,8 +560,8 @@ fn toml_str(value: &str) -> String {
     serde_json::to_string(value).unwrap()
 }
 
-fn toml_mcp_block(harness: &str) -> String {
-    let (command, args, env) = mcp_launch_for(harness);
+fn toml_mcp_block(codex_home: Option<&Path>) -> String {
+    let (command, args, env) = mcp_launch_for(codex_home);
     let mut lines = vec![
         "[mcp_servers.everett]".to_string(),
         format!("command = {}", toml_str(&command)),
@@ -582,22 +579,24 @@ fn toml_mcp_block(harness: &str) -> String {
 pub fn mcp_config(harness: &str) -> std::result::Result<Map<String, Value>, String> {
     let path = mcp_path(harness);
     if TOML_MCP.contains(&harness) {
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
-            Err(e) => return Err(e.to_string()),
-        };
-        if text.trim().is_empty() {
-            return Ok(Map::new());
-        }
-        let value: toml::Value = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
-        let value = serde_json::to_value(value).map_err(|e| e.to_string())?;
-        return match value {
-            Value::Object(m) => Ok(m),
-            _ => Ok(Map::new()),
-        };
+        return parse_mcp_toml(&read_mcp_toml(&path)?);
     }
     load(&path)
+}
+
+fn read_mcp_toml(path: &Path) -> std::result::Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn parse_mcp_toml(text: &str) -> std::result::Result<Map<String, Value>, String> {
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    serde_json::to_value(table)
+        .and_then(serde_json::from_value)
+        .map_err(|e| e.to_string())
 }
 
 /// JSON config files that keep MCP servers under `mcp_servers` instead of `mcpServers`.
@@ -629,6 +628,15 @@ pub fn mcp_status(harness: &str) -> (String, String) {
         Ok(e) => e,
         Err(e) => return ("invalid".into(), format!("cannot read {}: {}", mcp_path(harness).display(), e)),
     };
+    let codex_home = (harness == "codex").then(|| crate::paths::realpath(&codex::data_home()));
+    mcp_entry_status(harness, entry.as_ref(), codex_home.as_deref())
+}
+
+fn mcp_entry_status(
+    harness: &str,
+    entry: Option<&Value>,
+    codex_home: Option<&Path>,
+) -> (String, String) {
     let Some(entry) = entry else {
         return ("missing".into(), "not registered".to_string());
     };
@@ -678,16 +686,14 @@ pub fn mcp_status(harness: &str) -> (String, String) {
             }
         }
     }
-    if harness == "codex" {
+    if let Some(selected_home) = codex_home {
         let configured_home = entry
             .get("env")
             .and_then(|env| env.get("CODEX_HOME"))
             .and_then(Value::as_str)
             .map(Path::new);
-        let selected_home = crate::paths::realpath(&codex::data_home());
-        if !configured_home
-            .is_some_and(|path| path.is_absolute() && crate::paths::realpath(path) == selected_home)
-        {
+        // A configured alias can point at the selected directory today and be retargeted later.
+        if configured_home != Some(selected_home) {
             return ("stale".into(), "registration does not forward the selected CODEX_HOME".into());
         }
     }
@@ -699,7 +705,11 @@ fn is_legacy_mcp(entry: &Map<String, Value>) -> bool {
     entry.get("args") == Some(&json!(["-m", "everett", "mcp"]))
 }
 
-fn repaired_entry(old: &Map<String, Value>, harness: &str) -> Result<Map<String, Value>> {
+fn repaired_entry(
+    old: &Map<String, Value>,
+    harness: &str,
+    codex_home: Option<&Path>,
+) -> Result<Map<String, Value>> {
     let mut entry = old.clone();
     for (k, v) in mcp_json_entry(harness) {
         entry.insert(k, v);
@@ -710,7 +720,7 @@ fn repaired_entry(old: &Map<String, Value>, harness: &str) -> Result<Map<String,
     };
     let mut env = env.clone();
     env.remove("PYTHONPATH");
-    for (k, v) in mcp_launch_for(harness).2 {
+    for (k, v) in mcp_launch_for(codex_home).2 {
         env.insert(k, json!(v));
     }
     if !env.is_empty() {
@@ -728,56 +738,78 @@ fn repaired_entry(old: &Map<String, Value>, harness: &str) -> Result<Map<String,
     Ok(entry)
 }
 
-fn toml_value(value: &Value) -> std::result::Result<String, String> {
-    match value {
-        Value::String(s) => Ok(toml_str(s)),
-        Value::Bool(b) => Ok(b.to_string()),
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Array(a) => Ok(format!(
-            "[{}]",
-            a.iter().map(toml_value).collect::<std::result::Result<Vec<_>, _>>()?.join(", ")
-        )),
-        Value::Object(o) => Ok(format!(
-            "{{ {} }}",
-            o.iter()
-                .map(|(k, v)| toml_value(v).map(|v| format!("{} = {}", toml_str(k), v)))
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
-        _ => Err("unsupported value in Everett MCP entry; edit the entry manually".to_string()),
+fn update_toml_table(
+    table: &mut dyn TableLike,
+    old: &Map<String, Value>,
+    updated: &Map<String, Value>,
+) -> std::result::Result<(), String> {
+    for key in old.keys().filter(|key| !updated.contains_key(*key)) {
+        table.remove(key);
     }
+    for (key, value) in updated {
+        let previous = old.get(key);
+        if previous == Some(value) {
+            continue;
+        }
+        match (
+            previous.and_then(Value::as_object),
+            value.as_object(),
+            table.get_mut(key),
+        ) {
+            (Some(old), Some(updated), Some(item)) if item.is_table_like() => {
+                update_toml_table(item.as_table_like_mut().unwrap(), old, updated)?;
+            }
+            (_, _, item) => {
+                let mut value = value
+                    .serialize(toml_edit::ser::ValueSerializer::new())
+                    .map_err(|error| error.to_string())?;
+                if let Some(current) = item.and_then(Item::as_value_mut) {
+                    *value.decor_mut() = current.decor().clone();
+                    *current = value;
+                } else {
+                    table.insert(key, Item::Value(value));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-fn replace_toml_entry(text: &str, entry: &Map<String, Value>) -> std::result::Result<String, String> {
-    static TABLE_RE: OnceLock<Regex> = OnceLock::new();
-    let table_re = TABLE_RE.get_or_init(|| Regex::new(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$").unwrap());
-    let mut lines: Vec<String> = Vec::new();
-    let mut removing = false;
-    let mut found = false;
-    for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with('[') {
-            let table = table_re
-                .captures(line)
-                .map(|m| m[1].replace(['"', '\'', ' '], ""))
-                .unwrap_or_default();
-            removing = table == "mcp_servers.everett" || table.starts_with("mcp_servers.everett.");
-            found |= removing;
-        }
-        if !removing {
-            lines.push(line.to_string());
-        }
+fn update_toml_entry(
+    text: &str,
+    old: &Map<String, Value>,
+    updated: &Map<String, Value>,
+) -> std::result::Result<String, String> {
+    let mut document: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let mut servers_table = Table::new();
+    servers_table.set_implicit(true);
+    let servers = document
+        .entry("mcp_servers")
+        .or_insert(Item::Table(servers_table))
+        .as_table_like_mut()
+        .ok_or("mcp_servers must be a table")?;
+    if !servers.contains_key("everett") {
+        servers.insert("everett", Item::Table(Table::new()));
     }
-    if !found {
-        return Err("Everett uses an inline MCP table; edit it manually before retrying --repair --apply".to_string());
+    let entry = servers
+        .get_mut("everett")
+        .and_then(Item::as_table_like_mut)
+        .ok_or("Everett MCP entry must be a table")?;
+    update_toml_table(entry, old, updated)?;
+    Ok(document.to_string())
+}
+
+fn check_mcp_toml_path(path: &Path) -> std::result::Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "{} is a symlink. Apply the Everett MCP settings to its target manually.",
+            path.display()
+        )),
+        Ok(_) => Err(format!("{} must be a regular file", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
     }
-    let block = format!(
-        "[mcp_servers.everett]\n{}",
-        entry
-            .iter()
-            .map(|(k, v)| toml_value(v).map(|v| format!("{} = {}\n", toml_str(k), v)))
-            .collect::<std::result::Result<String, _>>()?
-    );
-    Ok(format!("{}\n\n{}", lines.concat().trim_end(), block))
 }
 
 pub fn mcp_snippet(harness: &str) -> String {
@@ -818,7 +850,10 @@ pub fn mcp_snippet(harness: &str) -> String {
                 serde_json::to_string_pretty(&entry).unwrap()
             )
         }
-        "codex" => format!("# append to {}\n{}", mcp_path(harness).display(), toml_mcp_block(harness)),
+        "codex" => {
+            let home = crate::paths::realpath(&codex::data_home());
+            format!("# append to {}\n{}", mcp_path(harness).display(), toml_mcp_block(Some(&home)))
+        }
         "muse" => {
             let mut entry = Map::new();
             entry.insert("schema_version".into(), json!(1));
@@ -841,7 +876,7 @@ pub fn mcp_snippet(harness: &str) -> String {
                 env_flags,
                 shlex_quote(&command),
                 args.join(" "),
-                toml_mcp_block(harness)
+                toml_mcp_block(None)
             )
         }
         _ => {
@@ -865,15 +900,33 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     if harness == "hermes" {
         return Err("Install the native plugin with `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes` (or use `everett install-mcp --hermes` for the manual YAML snippet).".into());
     }
-    let path = mcp_path(harness);
-    let data = mcp_config(harness)?;
+    let codex_home = if harness == "codex" {
+        let home = codex::data_home();
+        fs::create_dir_all(&home)
+            .and_then(|()| home.canonicalize())
+            .map(Some)
+            .map_err(|error| format!("cannot resolve CODEX_HOME {}: {error}", home.display()))?
+    } else {
+        None
+    };
+    let path = match &codex_home {
+        Some(home) => home.join("config.toml"),
+        None => mcp_path(harness),
+    };
+    let (data, toml_text) = if TOML_MCP.contains(&harness) {
+        check_mcp_toml_path(&path)?;
+        let text = read_mcp_toml(&path)?;
+        (parse_mcp_toml(&text)?, Some(text))
+    } else {
+        (load(&path)?, None)
+    };
     let old = mcp_entry(harness, &data)?;
     let legacy = old.as_ref().and_then(|o| o.as_object()).map(is_legacy_mcp).unwrap_or(false);
     // Muse rejects a settings file without schema_version even when the MCP
     // entry itself is already current, so repair it on any apply path.
     let needs_schema = harness == "muse" && data.get("schema_version").is_none();
     if old.is_some() && !repair && !legacy {
-        let (state, detail) = mcp_status(harness);
+        let (state, detail) = mcp_entry_status(harness, old.as_ref(), codex_home.as_deref());
         if state != "ready" {
             return Err(format!("{}; run `everett install-mcp --{} --repair --apply`", detail, harness));
         }
@@ -890,37 +943,30 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
             return Err("Everett MCP entry must be an object; correct it before retrying".to_string());
         }
     }
-    let mut entry = repaired_entry(&old.as_ref().and_then(|o| o.as_object()).cloned().unwrap_or_default(), harness)
-        .map_err(|e| e.message)?;
+    let old_entry = old.as_ref().and_then(Value::as_object);
+    let empty_entry = Map::new();
+    let mut entry = repaired_entry(
+        old_entry.unwrap_or(&empty_entry),
+        harness,
+        codex_home.as_deref(),
+    )
+    .map_err(|e| e.message)?;
     if harness == "devin" {
         entry.remove("type");
         entry.remove("transport");
     }
-    if TOML_MCP.contains(&harness) {
+    if toml_text.is_some() {
         // codex/grok config.toml entries have no "type" field; toml_mcp_block()
         // omits it, so a repair must not introduce one either.
         entry.remove("type");
     }
-    if !needs_schema && old.as_ref().and_then(Value::as_object) == Some(&entry) {
+    if !needs_schema && old_entry == Some(&entry) {
         return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
     }
     let saved;
-    if TOML_MCP.contains(&harness) {
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        let updated = if old.is_some() {
-            replace_toml_entry(&text, &entry)?
-        } else {
-            format!(
-                "{}{}{}{}",
-                text,
-                if !text.is_empty() && !text.ends_with('\n') { "\n" } else { "" },
-                if !text.is_empty() { "\n" } else { "" },
-                toml_mcp_block(harness)
-            )
-        };
-        if updated == text {
-            return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
-        }
+    if let Some(text) = toml_text {
+        let updated = update_toml_entry(&text, old_entry.unwrap_or(&empty_entry), &entry)?;
+        check_mcp_toml_path(&path)?;
         saved = backup(&path);
         write_preserving_mode(&path, &updated).map_err(|e| e.to_string())?;
     } else {

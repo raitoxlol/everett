@@ -805,6 +805,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "toml",
+ "toml_edit",
  "unicode-normalization",
  "ureq",
  "url",
