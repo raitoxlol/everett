@@ -70,6 +70,21 @@ fn cli_lists_and_gets_skills() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+
+#[test]
+fn cli_skill_match_json_preserves_no_match_exit_contract() {
+    let fx = fixture();
+
+    let out = fx.run(&["skills", "--match", "zxqwv unqqpt", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_str(&fx.stdout(&out)).unwrap();
+    assert!(body["skill"].is_null(), "{body}");
+
+    let out = fx.run(&["skills", "--match", "zxqwv unqqpt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no skill fits"));
+}
+
 #[test]
 fn reads_native_agent_skill_folders() {
     let fx = fixture();
