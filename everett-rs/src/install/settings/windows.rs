@@ -15,7 +15,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
     FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
     FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
-    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NTCREATEFILE_CREATE_DISPOSITION,
 };
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
@@ -44,7 +44,6 @@ impl Directory {
         // opens of single, untrusted children below the selected directory.
         let file = match OpenOptions::new()
             .read(true)
-            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
         {
@@ -53,16 +52,13 @@ impl Directory {
                 let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                     return Err(error);
                 };
-                let parent = Self::open_or_create(parent)?;
-                let file = parent.open_child(
+                Self::open_or_create(parent)?.open_child(
                     name,
-                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    FILE_GENERIC_READ,
                     FILE_OPEN_IF,
-                    FILE_DIRECTORY_FILE,
+                    FILE_DIRECTORY_FILE | FILE_WRITE_THROUGH,
                     SHARE_ALL,
-                )?;
-                parent.sync()?;
-                file
+                )?
             }
             Err(error) => return Err(error),
         };
@@ -124,10 +120,6 @@ impl Directory {
             ))
         }
         Ok(identity(left)? == identity(right)?)
-    }
-
-    pub(super) fn sync(&self) -> io::Result<()> {
-        self.file.sync_all()
     }
 
     pub(super) fn lock(&mut self) -> io::Result<()> {
@@ -192,7 +184,7 @@ impl Directory {
     }
 
     pub(super) fn read(&self, name: &str) -> io::Result<File> {
-        self.read_child(name, FILE_GENERIC_READ, SHARE_ALL)
+        self.read_child(name, FILE_GENERIC_READ, SHARE_ALL, 0)
     }
 
     pub(super) fn read_for_move(&self, name: &str) -> io::Result<File> {
@@ -200,6 +192,7 @@ impl Directory {
             name,
             FILE_GENERIC_READ | DELETE,
             FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_WRITE_THROUGH,
         )
     }
 
@@ -208,8 +201,9 @@ impl Directory {
         name: &str,
         access: FILE_ACCESS_RIGHTS,
         sharing: FILE_SHARE_MODE,
+        options: u32,
     ) -> io::Result<File> {
-        let file = self.open_child(OsStr::new(name), access, FILE_OPEN, 0, sharing)?;
+        let file = self.open_child(OsStr::new(name), access, FILE_OPEN, options, sharing)?;
         // Query the opened handle before reading it.
         if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
             return Err(io::Error::other("expected a disk file"));
@@ -223,11 +217,13 @@ impl Directory {
     }
 
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
+        // NTFS flushes namespace changes made through a write-through handle,
+        // including a rename of this file into the settings or backup name.
         self.open_child(
             OsStr::new(name),
-            FILE_GENERIC_WRITE | DELETE,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
             FILE_CREATE,
-            0,
+            FILE_WRITE_THROUGH,
             SHARE_ALL,
         )
     }

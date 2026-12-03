@@ -90,12 +90,15 @@ impl SettingsFile {
                 let mut bytes = Vec::new();
                 (&original).read_to_end(&mut bytes)?;
                 self.save_backup(&bytes, &permissions)?;
+                #[cfg(unix)]
                 self.directory.sync()?;
                 self.retain_displaced(&original, &self.pending)?;
             }
             Err(error) => return Err(error),
         }
-        self.directory.sync()
+        #[cfg(unix)]
+        self.directory.sync()?;
+        Ok(())
     }
 
     pub(super) fn replace(self, text: &str) -> Result<Option<PathBuf>, String> {
@@ -123,7 +126,11 @@ impl SettingsFile {
             None
         };
         let name = format!(".everett-{}.swap", uuid::Uuid::new_v4());
-        let staged = self.stage(&name, text.as_bytes(), self.permissions.as_ref())?;
+        let staged = self
+            .stage(&name, text.as_bytes(), self.permissions.as_ref())
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("cannot stage settings ({error})"))
+            })?;
         let backup = match self.publish(&staged, &name, original.as_ref()) {
             Ok(backup) => backup,
             Err(error) => {
@@ -136,14 +143,22 @@ impl SettingsFile {
         if let Some(original) = original {
             self.finish_exchange(&staged, &name, &original)?;
         }
+        #[cfg(unix)]
         self.directory.sync()?;
         #[cfg(target_vendor = "apple")]
         sync_file(&staged)?;
         self.verify_profile()?;
-        if !self
+        let published = self
             .directory
-            .same_file(&staged, &self.directory.read(self.name)?)?
-        {
+            .read(self.name)
+            .and_then(|live| self.directory.same_file(&staged, &live))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot verify published settings ({error})"),
+                )
+            })?;
+        if !published {
             return Err(settings_changed());
         }
         Ok(backup)
@@ -161,6 +176,7 @@ impl SettingsFile {
             .as_ref()
             .map(|permissions| self.save_backup(self.text.as_bytes(), permissions))
             .transpose()?;
+        #[cfg(unix)]
         self.directory.sync()?;
         if let Some(original) = original {
             let mut current = self.directory.read(self.name)?;
@@ -171,10 +187,13 @@ impl SettingsFile {
         }
         self.verify_profile()?;
         if original.is_some() {
-            self.directory.replace(staged, name, self.name)?;
+            self.directory.replace(staged, name, self.name)
         } else {
-            self.directory.rename(staged, name, self.name)?;
+            self.directory.rename(staged, name, self.name)
         }
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot publish settings ({error})"))
+        })?;
         Ok(backup)
     }
 
