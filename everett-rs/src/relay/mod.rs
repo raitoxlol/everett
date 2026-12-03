@@ -2030,6 +2030,7 @@ fn record_receiver_import(keys: &Keys, envelope: &Envelope, context: ImportedRec
 const RECEIVER_WAKE_BATCH_LIMIT: usize = 32;
 const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
 const RECEIVER_WAKE_NOT_PENDING: &str = "verified inbox row was already consumed or its digest changed";
+const RECEIVER_WAKE_UNSTABLE_INBOX: &str = "could not verify a stable inbox revision";
 
 #[derive(Default)]
 struct ReceiverWakeDrain {
@@ -2120,19 +2121,24 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             let cursor_limit = (inbox_checks.reads + 1).min(RECEIVER_WAKE_BATCH_LIMIT - 2);
             inbox_checks.scan(&receiver_root, now, cursor_limit)?;
         }
-        let Some(pending) = inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT - 1) else {
+        let Some(inbox_read) = inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT - 1) else {
             continue;
         };
         if let Some(index) = waiting_index {
             let sender_id = sender_order.remove(index).expect("sender was found in the queue");
             sender_order.push_back(sender_id);
-            if !matches!(pending, Ok(false)) {
-                remaining_lookups -= 1;
-                let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
-                sender_trust.insert(sender, is_trusted);
-                if !is_trusted {
-                    continue;
-                }
+        }
+        let ReceiverInboxRead::Complete(pending) = inbox_read else {
+            // An invalidated candidate still spent a read. Let older unchecked jobs go next.
+            crate::receiver_wake::defer(&receiver_root, local_id, RECEIVER_WAKE_UNSTABLE_INBOX, now)?;
+            continue;
+        };
+        if waiting_index.is_some() && !matches!(pending, Ok(false)) {
+            remaining_lookups -= 1;
+            let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
+            sender_trust.insert(sender, is_trusted);
+            if !is_trusted {
+                continue;
             }
         }
         if !inbox_checks.check(&receiver_root, local_id, pending, now)? {
@@ -2146,13 +2152,6 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                 continue;
             }
         };
-        // Initial trust and Claude preparation may have changed the inbox revision.
-        let Some(pending) = inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT) else {
-            continue;
-        };
-        if !inbox_checks.check(&receiver_root, local_id, pending, milliseconds())? {
-            continue;
-        }
         let checked = match crate::claude_wake::recheck(&prepared, local_id) {
             Ok(checked) => checked,
             Err(error) => {
@@ -2178,8 +2177,21 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             milliseconds(),
             || Ok(checked),
             |checked, _| {
-                // Claim the attempt before the fresh trust and inbox checks. Claude's
-                // last session query and the ledger write can both block.
+                // Claude's last session query and the ledger claim can both block.
+                // Spend the reserved inbox read if the cached revision changed.
+                match inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT) {
+                    Some(ReceiverInboxRead::Complete(Ok(true))) => {}
+                    Some(ReceiverInboxRead::Complete(Ok(false))) => {
+                        return AttemptOutcome::Skipped(RECEIVER_WAKE_NOT_PENDING.into());
+                    }
+                    Some(ReceiverInboxRead::Complete(Err(error))) => {
+                        return AttemptOutcome::Deferred(error.message);
+                    }
+                    Some(ReceiverInboxRead::UnstableRevision) => {
+                        return AttemptOutcome::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into());
+                    }
+                    None => return AttemptOutcome::Deferred("inbox verification budget exhausted".into()),
+                }
                 remaining_lookups -= 1;
                 if let Err(error) = trusted(sender, &imported.sender_owner, None) {
                     sender_trust.insert(sender, false);
@@ -2253,6 +2265,11 @@ struct ReceiverInboxCheck {
     pending: Result<bool>,
 }
 
+enum ReceiverInboxRead {
+    Complete(Result<bool>),
+    UnstableRevision,
+}
+
 impl<'a> ReceiverInboxVerification<'a> {
     fn new(jobs: &'a [crate::receiver_wake::Job], after: Option<&str>) -> Self {
         // Resume in ID order even if the last scanned ID is no longer eligible.
@@ -2275,10 +2292,10 @@ impl<'a> ReceiverInboxVerification<'a> {
         &mut self,
         job: &'a crate::receiver_wake::Job,
         read_limit: usize,
-    ) -> Option<Result<bool>> {
+    ) -> Option<ReceiverInboxRead> {
         let local_id = job.imported.local_id.as_str();
         if self.retired.contains(local_id) {
-            return Some(Ok(false));
+            return Some(ReceiverInboxRead::Complete(Ok(false)));
         }
         let cached = self.checked.get(local_id);
         if cached.is_none() && self.reads >= read_limit {
@@ -2288,7 +2305,7 @@ impl<'a> ReceiverInboxVerification<'a> {
         let revision = inbox::pending_revision(session_id);
         if let Some(check) = cached {
             if revision.as_ref() == Some(&check.revision) {
-                return Some(check.pending.clone());
+                return Some(ReceiverInboxRead::Complete(check.pending.clone()));
             }
         }
         if self.reads >= read_limit {
@@ -2299,14 +2316,14 @@ impl<'a> ReceiverInboxVerification<'a> {
         // A writer can publish a new revision while the queue or acknowledgements are read.
         if revision != inbox::pending_revision(session_id) {
             self.checked.remove(local_id);
-            return None;
+            return Some(ReceiverInboxRead::UnstableRevision);
         }
         if let Some(revision) = revision {
             self.checked.insert(local_id, ReceiverInboxCheck { revision, pending: pending.clone() });
         } else if pending.is_ok() {
-            return None;
+            return Some(ReceiverInboxRead::UnstableRevision);
         }
-        Some(pending)
+        Some(ReceiverInboxRead::Complete(pending))
     }
 
     fn retire(&mut self, root: &Path, local_id: &'a str, now: i64) -> Result<()> {
@@ -2345,7 +2362,7 @@ impl<'a> ReceiverInboxVerification<'a> {
             };
             let local_id = job.imported.local_id.as_str();
             // Read errors follow the deferral path after a trust check.
-            if matches!(self.verify(job, read_limit), Some(Ok(false))) {
+            if matches!(self.verify(job, read_limit), Some(ReceiverInboxRead::Complete(Ok(false)))) {
                 self.retire(root, local_id, now)?;
             }
             self.last_scanned = Some(local_id);

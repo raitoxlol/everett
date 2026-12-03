@@ -1406,6 +1406,71 @@ fn receiver_wake_reason(local_id: &str) -> String {
     }
 }
 
+fn post_receiver_wake_inbox(imported: &receiver_wake::Imported) {
+    inbox::post(
+        &imported.session_id,
+        "Verified fixture body",
+        "sender-session",
+        "message",
+        "",
+        1,
+        "claude",
+        "",
+        Some(serde_json::from_value(json!({
+            "id": imported.local_id, "relay_digest": imported.digest,
+        })).unwrap()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn receiver_reaches_later_wake_after_inbox_reads_are_invalidated() {
+    if !crate::test_support::isolated("relay::tests::receiver_reaches_later_wake_after_inbox_reads_are_invalidated") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(41, 41, &[]);
+    let queue = inbox::path(BLOCKED_WAKE_SESSION).unwrap();
+    fs::remove_dir(&queue).unwrap();
+    let now = milliseconds();
+    for (index, job) in receiver_wake::pending(&root(), now).unwrap().into_iter()
+        .filter(|job| job.imported.session_id == BLOCKED_WAKE_SESSION).enumerate()
+    {
+        post_receiver_wake_inbox(&job.imported);
+        receiver_wake::defer(&root(), &job.imported.local_id, "new verified import", now - 1_000 + index as i64).unwrap();
+    }
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
+        if job.imported.session_id == BLOCKED_WAKE_SESSION {
+            inbox::post(BLOCKED_WAKE_SESSION, "Unrelated new message", "sender-session",
+                "message", "", 1, "claude", "", None).unwrap();
+        }
+    }));
+
+    let mut drain = ReceiverWakeDrain::default();
+    let healthy_path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let mut reads_per_drain = Vec::new();
+    for _ in 0..6 {
+        drain_receiver_wakes(&receiver, &mut drain).unwrap();
+        let reads = RECEIVER_INBOX_READS.take();
+        let job: receiver_wake::Job = read(&healthy_path).unwrap();
+        let attached = matches!(job.state, receiver_wake::State::PromptSent { .. });
+        assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT + usize::from(attached));
+        reads_per_drain.push((reads.len(), reads.iter().filter(|id| *id == &healthy_id).count()));
+        if attached {
+            break;
+        }
+    }
+
+    let healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
+    assert!(
+        matches!(healthy.state, receiver_wake::State::PromptSent { .. }),
+        "the older wakes share a sender with the healthy wake: {:?}, (total reads, healthy reads) by drain={reads_per_drain:?}, trust lookups={lookups:?}",
+        healthy.state,
+    );
+    assert_eq!(*lookups, ["agent-a", "agent-a"]);
+}
+
 #[test]
 fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
     if !crate::test_support::isolated("relay::tests::receiver_retries_later_wakes_when_an_inbox_blocks_a_batch") {
@@ -1653,10 +1718,65 @@ fn receiver_skips_wake_acknowledged_during_final_claude_session_check() {
     assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&healthy_id));
     let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
     assert_eq!(invocations, "--version\nagents\nagents\n");
-    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a"]);
     let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
     let job: receiver_wake::Job = read(&path).unwrap();
     assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
+}
+
+#[test]
+fn receiver_preserves_third_sender_lookups_after_two_final_claude_acknowledgements() {
+    if !crate::test_support::isolated("relay::tests::receiver_preserves_third_sender_lookups_after_two_final_claude_acknowledgements") {
+        return;
+    }
+    let older_senders = ["older-a", "older-b"];
+    let (home, receiver, healthy_id) = receiver_wake_batch(2, 2, &older_senders);
+    NATIVE_DEVICES.lock().unwrap().extend(older_senders.map(|id| {
+        Keys::new(receiver.device.owner.clone(), id.into(), [5; 32], [6; 32]).device
+    }));
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
+    let older_jobs = &jobs[..2];
+    for job in older_jobs {
+        post_receiver_wake_inbox(&job.imported);
+    }
+    let done = inbox::inbox_dir().join(format!("{BLOCKED_WAKE_SESSION}.done"));
+    fake_receiver_claude_with_agents_hook(
+        home.path(),
+        &[BLOCKED_WAKE_SESSION, HEALTHY_WAKE_SESSION],
+        &format!(
+            r#"agents=0
+if [ -e agents-count ]; then read agents < agents-count; fi
+agents=$((agents + 1))
+printf '%s\n' "$agents" > agents-count
+case "$agents" in
+  2) printf '%s\n' '{}' >> '{}' ;;
+  4) printf '%s\n' '{}' >> '{}' ;;
+esac"#,
+            older_jobs[0].imported.local_id, done.display(),
+            older_jobs[1].imported.local_id, done.display(),
+        ),
+    );
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    let jobs_dir = root().join("receiver-wake/jobs");
+    for older in older_jobs {
+        let id = &older.imported.local_id;
+        assert!(inbox::done_ids(BLOCKED_WAKE_SESSION).contains(id));
+        let job: receiver_wake::Job = read(&jobs_dir.join(format!("{id}.json"))).unwrap();
+        assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
+    }
+    let healthy: receiver_wake::Job = read(&jobs_dir.join(format!("{healthy_id}.json"))).unwrap();
+    let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
+    assert!(
+        matches!(healthy.state, receiver_wake::State::PromptSent { .. }),
+        "the third sender needs both trust slots in the first drain: {:?}, trust lookups={lookups:?}",
+        healthy.state,
+    );
+    assert_eq!(*lookups, ["older-a", "older-b", "agent-a", "agent-a"]);
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
 }
 
 #[test]
