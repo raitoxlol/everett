@@ -791,6 +791,7 @@ dependencies = [
  "rmcp",
  "rpassword",
  "rusqlite",
+ "rustix 1.1.5",
  "rustls",
  "semver",
  "serde",

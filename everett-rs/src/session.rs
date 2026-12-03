@@ -128,6 +128,8 @@ pub struct Session {
     pub id: String,
     pub cwd: String,
     pub path: String,
+    #[serde(skip)]
+    pub(crate) native_transcript_path: Option<PathBuf>,
     pub started: String,
     pub last_active: f64,
     #[serde(default)]
@@ -173,6 +175,7 @@ impl Session {
             id: id.into(),
             cwd: cwd.into(),
             path: path.into(),
+            native_transcript_path: None,
             started: started.into(),
             last_active,
             title: String::new(),
@@ -206,6 +209,10 @@ impl Session {
 
     pub(crate) fn set_card(&mut self, card: IndexedText) {
         card.assign(&mut self.card, &mut self.indexed_card);
+    }
+
+    pub(crate) fn transcript_path(&self) -> &Path {
+        self.native_transcript_path.as_deref().unwrap_or_else(|| Path::new(&self.path))
     }
 
     pub fn to_dict(&self) -> Value {

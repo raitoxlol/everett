@@ -352,7 +352,7 @@ pub(crate) fn supports(harness: &str) -> bool {
 }
 
 pub(crate) fn for_session(session: &Session) -> String {
-    let path = crate::adapters::transcript::jsonl_path(Path::new(&session.path));
+    let path = crate::adapters::transcript::jsonl_path(session.transcript_path());
     auto_card(&path, &session.harness, &session.cwd, &session.id)
 }
 

@@ -14,20 +14,21 @@ pub(crate) fn read(session: &Session, messages: usize) -> Result<Vec<Value>> {
     if session.harness == "muse" {
         return Err(EverettError::new(4, "read is not supported for muse sessions yet."));
     }
-    if session.harness == "devin" && Path::new(&session.path).extension().and_then(|e| e.to_str()) != Some("json") {
+    let path = session.transcript_path();
+    if session.harness == "devin" && path.extension().and_then(|e| e.to_str()) != Some("json") {
         return Err(EverettError::new(4, "read is not supported for devin SQLite sessions yet."));
     }
     let unreadable = |e: String| EverettError::new(4, format!("Cannot read the {} transcript: {e}", session.harness));
     let messages = if session.harness == "devin" {
-        devin::transcript_messages(Path::new(&session.path), messages).map_err(unreadable)?
+        devin::transcript_messages(path, messages).map_err(unreadable)?
     } else if session.harness == "hermes" {
-        hermes::messages(&std::path::PathBuf::from(&session.path), &session.id, messages)
+        hermes::messages(&path.to_path_buf(), &session.id, messages)
             .map_err(unreadable)?
             .into_iter()
             .map(|(role, text)| json!({"role": role, "text": text.chars().take(4000).collect::<String>()}))
             .collect()
     } else {
-        let file = std::fs::File::open(jsonl_path(Path::new(&session.path)))
+        let file = std::fs::File::open(jsonl_path(path))
             .map_err(|e| unreadable(e.to_string()))?;
         read_transcript_tail(BufReader::new(file), messages).map_err(|e| unreadable(e.to_string()))?
     };

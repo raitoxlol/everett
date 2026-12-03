@@ -587,7 +587,7 @@ pub fn cmd_send(args: &Args) -> i32 {
     } else {
         let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
         let caller = crate::host::caller_session_id();
-        let result = match crate::route::route(
+        let crate::route::RouteSelection { response: result, session: selected } = match crate::route::route_selection(
             args.text.as_deref().unwrap_or(""),
             &sessions,
             args.router.as_deref(),
@@ -606,8 +606,8 @@ pub fn cmd_send(args: &Args) -> i32 {
         {
             return spawn_cmd(args, &result, &sessions);
         }
-        if result.get("decision").and_then(|v| v.as_str()) != Some("SESSION") {
-            let mut r = result.clone();
+        let Some(selected) = selected else {
+            let mut r = result;
             r.insert("delivered".into(), json!(false));
             let hint = if r.get("decision").and_then(|v| v.as_str()) == Some("NEW") {
                 "  nothing was sent (add --spawn to start a new session)"
@@ -629,9 +629,9 @@ pub fn cmd_send(args: &Args) -> i32 {
             lines.push(Some(hint.to_string()));
             emit(args.json, &r, lines);
             return 0;
-        }
+        };
         r = result;
-        session = Session::from_dict(r.get("session").and_then(|v| v.as_object()).unwrap());
+        session = selected;
     }
     let label = session_label(&session);
     let routed_line = if args.to.is_some() {

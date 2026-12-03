@@ -905,7 +905,8 @@ pub(crate) fn tool_send(
         decision.insert("confidence".into(), json!(1.0));
     } else {
         let sessions = crate::registry::scan(hours, false, Some(crate::registry::CAP), "");
-        let r = crate::route::route(&text, &sessions, None, caller).map_err(ToolFailure::Tool)?;
+        let crate::route::RouteSelection { response: r, session: selected } =
+            crate::route::route_selection(&text, &sessions, None, caller).map_err(ToolFailure::Tool)?;
         decision.insert(
             "decision".into(),
             r.get("decision").cloned().unwrap_or(Value::Null),
@@ -964,7 +965,7 @@ pub(crate) fn tool_send(
             out.insert("reply".into(), json!(result.reply));
             return Ok(out);
         }
-        if r.get("decision").and_then(|v| v.as_str()) != Some("SESSION") {
+        let Some(selected) = selected else {
             let mut out = decision.clone();
             out.insert("delivered".into(), json!(false));
             out.insert(
@@ -980,11 +981,8 @@ pub(crate) fn tool_send(
                 json!("Ambiguous. Nothing was sent; pass `to` with the session you mean."),
             );
             return Ok(out);
-        }
-        let Some(session_obj) = r.get("session").and_then(|v| v.as_object()) else {
-            return Err(err2(6, "router returned SESSION without a session object"));
         };
-        session = Session::from_dict(session_obj);
+        session = selected;
     }
     refuse_self(&session, caller).map_err(ToolFailure::Tool)?;
     let delivery = crate::send::delivery_for(&session, &mode, None, caller)?;

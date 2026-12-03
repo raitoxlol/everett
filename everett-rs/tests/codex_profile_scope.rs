@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -243,6 +243,44 @@ fn codex_mcp_preview_round_trips_a_home_with_a_newline() {
 #[test]
 fn codex_mcp_preview_round_trips_a_home_with_del() {
     assert_codex_mcp_preview_matches_apply("profile\u{7f}");
+}
+
+#[test]
+fn codex_mcp_preview_resolves_the_parent_of_a_new_profile() {
+    let fx = fixture();
+    let parent = fx.home().join("profiles");
+    fs::create_dir(&parent).unwrap();
+    let alias = fx.home().join("profiles-alias");
+    symlink(&parent, &alias).unwrap();
+    let profile = alias.join("new/nested");
+    let preview = run(&fx, Some(&profile), &["install-mcp", "--codex"]);
+    assert!(!profile.exists());
+    let preview: toml::Value = preview.parse().unwrap();
+    run(&fx, Some(&profile), &["install-mcp", "--codex", "--apply"]);
+    let applied: toml::Value = fs::read_to_string(parent.join("new/nested/config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(preview, applied);
+}
+
+#[test]
+fn control_reads_a_codex_transcript_under_a_non_utf8_home() {
+    let fx = fixture();
+    seed(&fx);
+    let profile = fx.home().join(OsStr::from_bytes(b"profile-\xff"));
+    fs::rename(fx.home().join(CUSTOM_ROOT), &profile).unwrap();
+
+    let listing = run(&fx, Some(&profile), &["ls", "--harness", "codex", "--json"]);
+    let sessions: Vec<Value> = serde_json::from_str(&listing).unwrap();
+    assert_eq!(sessions[0]["id"], CUSTOM_ID);
+    let output = run(
+        &fx,
+        Some(&profile),
+        &["control", "read", "--session", CUSTOM_ID, "--messages", "1"],
+    );
+    let result: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(result["messages"], json!([{"role":"user","text":"Continue planning"}]));
 }
 
 #[test]
@@ -644,9 +682,7 @@ fn headless_codex_resume_keeps_relative_home_after_chdir() {
     assert_resume_profile(&fx, send["reply"].as_str().unwrap());
 }
 
-#[test]
-fn headless_codex_resume_keeps_discovered_home_after_alias_retarget() {
-    let fx = codex_resume_fixture();
+fn retarget_resume_profile(fx: &Fixture) -> PathBuf {
     let alias = fx.home().join("profile-alias");
     symlink(fx.home().join(CUSTOM_ROOT), &alias).unwrap();
     // The registry probes ps after reading the transcripts.
@@ -658,6 +694,13 @@ fn headless_codex_resume_keeps_discovered_home_after_alias_retarget() {
     );
     fs::set_permissions(codex, fs::Permissions::from_mode(0o700)).unwrap();
 
+    alias
+}
+
+#[test]
+fn headless_codex_resume_keeps_discovered_home_after_alias_retarget() {
+    let fx = codex_resume_fixture();
+    let alias = retarget_resume_profile(&fx);
     let output = run(
         &fx,
         Some(&alias),
@@ -674,6 +717,44 @@ fn headless_codex_resume_keeps_discovered_home_after_alias_retarget() {
         alias.canonicalize().unwrap(),
         fx.home().join(".codex").canonicalize().unwrap()
     );
+    assert_resume_profile(&fx, send["reply"].as_str().unwrap());
+}
+
+#[test]
+fn routed_cli_resume_keeps_the_selected_codex_profile() {
+    let fx = codex_resume_fixture();
+    let alias = retarget_resume_profile(&fx);
+    let output = run(
+        &fx,
+        Some(&alias),
+        &["send", CUSTOM_TITLE, "--router", "local", "--mode", "resume", "--json"],
+    );
+    let send: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(send["session"]["id"], CUSTOM_ID);
+    assert_eq!(send["delivered"], true, "{send}");
+    assert!(send["session"].get("codex_home").is_none());
+    assert_resume_profile(&fx, send["reply"].as_str().unwrap());
+}
+
+#[test]
+fn routed_mcp_resume_keeps_the_selected_codex_profile() {
+    let fx = codex_resume_fixture();
+    let alias = retarget_resume_profile(&fx);
+    let path = format!("{}:{}", fx.home().display(), common::HERMETIC_PATH);
+    let results = common::mcp_calls(
+        &fx,
+        &[],
+        &[
+            ("PATH", &path),
+            ("CODEX_HOME", alias.to_str().unwrap()),
+            ("EVERETT_SESSION_ID", "caller"),
+            ("EVERETT_ROUTER", "local"),
+        ],
+        &[("everett_send", json!({"text": CUSTOM_TITLE, "mode": "resume"}))],
+    );
+    let send = common::tool_json(&results[0]);
+    assert_eq!(send["session"]["id"], CUSTOM_ID, "{send}");
+    assert_eq!(send["delivered"], true, "{send}");
     assert_resume_profile(&fx, send["reply"].as_str().unwrap());
 }
 

@@ -3,6 +3,9 @@
 //! idempotently, never duplicates an Everett entry and never removes anyone else's hooks.
 
 pub(crate) mod presence;
+mod settings;
+
+use settings::SettingsFile;
 
 use std::collections::HashMap;
 use std::fs;
@@ -341,10 +344,14 @@ fn load(path: &PathBuf) -> std::result::Result<Map<String, Value>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(e.to_string()),
     };
+    parse_settings_json(path, &text)
+}
+
+fn parse_settings_json(path: &Path, text: &str) -> std::result::Result<Map<String, Value>, String> {
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
-    match serde_json::from_str::<Value>(&text) {
+    match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(format!("{} is not a JSON object", path.display())),
     }
@@ -381,8 +388,12 @@ fn write_preserving_mode(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn settings_json(data: &Map<String, Value>) -> serde_json::Result<String> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(data)?))
+}
+
 fn write_json(path: &Path, data: &Map<String, Value>) -> std::io::Result<()> {
-    write_preserving_mode(path, &format!("{}\n", serde_json::to_string_pretty(data)?))
+    write_preserving_mode(path, &settings_json(data)?)
 }
 
 pub fn snippet(harness: &str) -> String {
@@ -455,15 +466,16 @@ pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<St
             saved.map(|s| format!(" (backup {})", s.display())).unwrap_or_default()
         ));
     }
-    let path = if harness == "codex" {
-        codex_home_for_apply()?.join("hooks.json")
+    let settings = if harness == "codex" {
+        Some(SettingsFile::open(&codex_home_for_apply()?, "hooks.json")?)
     } else {
-        settings_path(harness)
+        None
     };
-    if harness == "codex" {
-        check_settings_path(&path, "hook")?;
-    }
-    let mut data = load(&path)?;
+    let path = settings.as_ref().map_or_else(|| settings_path(harness), |settings| settings.path.clone());
+    let mut data = match &settings {
+        Some(settings) => parse_settings_json(&path, &settings.text)?,
+        None => load(&path)?,
+    };
     let needs_schema = harness == "muse" && data.get("schema_version").is_none();
     if needs_schema {
         // Muse refuses every command on a settings file without schema_version 1.
@@ -473,11 +485,13 @@ pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<St
     if added.is_empty() && migrated.is_empty() && !needs_schema {
         return Ok(format!("{}: already installed ({})", harness, path.display()));
     }
-    if harness == "codex" {
-        check_settings_path(&path, "hook")?;
-    }
-    let saved = backup(&path);
-    write_json(&path, &merged).map_err(|e| e.to_string())?;
+    let saved = if let Some(settings) = settings {
+        settings.replace(&settings_json(&merged).map_err(|error| error.to_string())?)?
+    } else {
+        let saved = backup(&path);
+        write_json(&path, &merged).map_err(|e| e.to_string())?;
+        saved
+    };
     let mut changes = Vec::new();
     if needs_schema {
         changes.push("added schema_version 1".to_string());
@@ -798,24 +812,31 @@ fn update_toml_entry(
     Ok(document.to_string())
 }
 
-fn check_settings_path(path: &Path, settings: &str) -> std::result::Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "{} is a symlink. Apply the Everett {settings} settings to its target manually.",
-            path.display()
-        )),
-        Ok(_) => Err(format!("{} must be a regular file", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
-    }
-}
-
 fn codex_home_for_apply() -> std::result::Result<PathBuf, String> {
     let home = codex::data_home();
     fs::create_dir_all(&home)
         .and_then(|()| home.canonicalize())
         .map_err(|error| format!("cannot resolve CODEX_HOME {}: {error}", home.display()))
+}
+
+fn canonicalize_for_preview(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(component)) = (path.parent(), path.components().next_back()) else {
+                return Err(error);
+            };
+            let ancestor = canonicalize_for_preview(parent)?;
+            if component == std::path::Component::ParentDir {
+                return Ok(ancestor.parent().unwrap_or(&ancestor).to_path_buf());
+            }
+            let candidate = ancestor.join(component);
+            match candidate.canonicalize() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
+                result => result,
+            }
+        }
+        result => result,
+    }
 }
 
 pub fn mcp_snippet(harness: &str) -> String {
@@ -857,7 +878,11 @@ pub fn mcp_snippet(harness: &str) -> String {
             )
         }
         "codex" => {
-            let canonical = crate::paths::realpath(&codex::data_home());
+            let home = codex::data_home();
+            let canonical = match canonicalize_for_preview(&home) {
+                Ok(path) => path,
+                Err(error) => return format!("# Cannot resolve CODEX_HOME {home:?}: {error}"),
+            };
             let Some(home) = canonical.to_str() else {
                 return "# Cannot register Everett MCP with a non-UTF-8 canonical CODEX_HOME.".into();
             };
@@ -930,12 +955,20 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
         Some(home) => Path::new(home).join("config.toml"),
         None => mcp_path(harness),
     };
-    let (data, toml_text) = if TOML_MCP.contains(&harness) {
-        check_settings_path(&path, "MCP")?;
-        let text = read_mcp_toml(&path)?;
-        (parse_mcp_toml(&text)?, Some(text))
-    } else {
-        (load(&path)?, None)
+    let settings = match codex_home.as_deref() {
+        Some(home) => Some(SettingsFile::open(Path::new(home), "config.toml")?),
+        None if TOML_MCP.contains(&harness) => {
+            let parent = path.parent().expect("MCP config has a parent directory");
+            let directory = fs::create_dir_all(parent)
+                .and_then(|()| parent.canonicalize())
+                .map_err(|error| format!("cannot resolve {}: {error}", parent.display()))?;
+            Some(SettingsFile::open(&directory, "config.toml")?)
+        }
+        None => None,
+    };
+    let data = match &settings {
+        Some(settings) => parse_mcp_toml(&settings.text)?,
+        None => load(&path)?,
     };
     let old = mcp_entry(harness, &data)?;
     let legacy = old.as_ref().and_then(|o| o.as_object()).map(is_legacy_mcp).unwrap_or(false);
@@ -976,11 +1009,9 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
         return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
     }
     let saved;
-    if let Some(text) = toml_text {
-        let updated = update_toml_entry(&text, old_entry.unwrap_or(&empty_entry), &entry)?;
-        check_settings_path(&path, "MCP")?;
-        saved = backup(&path);
-        write_preserving_mode(&path, &updated).map_err(|e| e.to_string())?;
+    if let Some(settings) = settings {
+        let updated = update_toml_entry(&settings.text, old_entry.unwrap_or(&empty_entry), &entry)?;
+        saved = settings.replace(&updated)?;
     } else {
         let mut data = data.clone();
         if harness == "muse" && data.get("schema_version").is_none() {

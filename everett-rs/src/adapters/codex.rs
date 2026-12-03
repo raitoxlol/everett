@@ -128,6 +128,7 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
         meta.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
         file_mtime(path),
     );
+    s.native_transcript_path = Some(path.to_path_buf());
     s.set_requests(first, last);
     s.auto = auto;
     s.set_title(names.get(&sid).map(String::as_str).unwrap_or_default());

@@ -220,7 +220,7 @@ pub fn regenerate_auto(sessions: &[Session], dry_run: bool) -> std::result::Resu
     let mut rewritten = 0usize;
     let mut skipped = 0usize;
     for s in sessions {
-        if !auto::supports(&s.harness) || s.path.is_empty() {
+        if !auto::supports(&s.harness) || s.transcript_path().as_os_str().is_empty() {
             skipped += 1;
             continue;
         }

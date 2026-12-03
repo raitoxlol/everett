@@ -111,14 +111,14 @@ pub fn is_busy(session: &Session, ps_out: &str, now: f64) -> bool {
     let mtime = if session.harness == "hermes" || (session.harness == "devin" && session.path.ends_with(".db")) {
         session.last_active
     } else if session.harness == "grok" {
-        let t = grok_adapter::activity(Path::new(&session.path));
+        let t = grok_adapter::activity(session.transcript_path());
         if t > 0.0 {
             t
         } else {
             session.last_active
         }
     } else {
-        let t = file_mtime(Path::new(&session.path));
+        let t = file_mtime(session.transcript_path());
         if t > 0.0 {
             t
         } else {

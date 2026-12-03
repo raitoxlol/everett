@@ -543,13 +543,35 @@ fn describe_local_candidate(session: &Session) -> String {
     format!("id={} {}", session.id, describe_with_role(session, is_local_coordinator(session)))
 }
 
+pub(crate) struct RouteSelection {
+    pub(crate) response: Map<String, Value>,
+    pub(crate) session: Option<Session>,
+}
+
+impl RouteSelection {
+    fn unselected(response: Map<String, Value>) -> Self {
+        Self { response, session: None }
+    }
+
+    fn selected(mut response: Map<String, Value>, session: Session, text: &str) -> Self {
+        response.insert("decision".into(), json!("SESSION"));
+        response.insert("session".into(), session.to_dict());
+        response.insert("command".into(), json!(resume_command(&session, text)));
+        Self { response, session: Some(session) }
+    }
+}
+
 pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id: Option<&str>) -> Map<String, Value> {
+    local_selection(text, sessions, at, caller_id).response
+}
+
+fn local_selection(text: &str, sessions: &[Session], at: Option<f64>, caller_id: Option<&str>) -> RouteSelection {
     let sessions = relevant_sessions_with(text, sessions, caller_id, is_local_coordinator);
     if sessions.is_empty() {
         let mut r = local_route_result(text, "new", 0.95);
         r.insert("decision".into(), json!("NEW"));
         r.insert("command".into(), json!(new_command(text)));
-        return r;
+        return RouteSelection::unselected(r);
     }
     let ranked = rank(text, &sessions, at);
     if ranked.is_empty() {
@@ -560,7 +582,7 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
             "candidates".into(),
             json!(sessions.iter().take(3).map(describe_local_candidate).collect::<Vec<_>>()),
         );
-        return r;
+        return RouteSelection::unselected(r);
     }
     let Some(eligible) = ranked.iter().position(|(score, _, coverage)| {
         *score > 0.0 && *coverage >= MIN_COVERAGE
@@ -568,7 +590,7 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
         let mut r = local_route_result(text, "new", 0.72);
         r.insert("decision".into(), json!("NEW"));
         r.insert("command".into(), json!(new_command(text)));
-        return r;
+        return RouteSelection::unselected(r);
     };
     let (best_score, best_key, coverage) = &ranked[eligible];
     let other_candidates = ranked[..eligible].iter().chain(&ranked[eligible + 1..]);
@@ -588,17 +610,13 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
         r.insert("decision".into(), json!("ASK"));
         r.insert("suggested".into(), json!(describe_local_candidate(&sessions[best_idx])));
         r.insert("candidates".into(), json!(candidates));
-        return r;
+        return RouteSelection::unselected(r);
     }
-    let session = &sessions[best_idx];
-    let mut r = local_route_result(text, best_key, (confidence * 1000.0).round() / 1000.0);
-    r.insert("decision".into(), json!("SESSION"));
-    r.insert("session".into(), session.to_dict());
-    r.insert("command".into(), json!(resume_command(session, text)));
-    r
+    let r = local_route_result(text, best_key, (confidence * 1000.0).round() / 1000.0);
+    RouteSelection::selected(r, sessions[best_idx].clone(), text)
 }
 
-fn normalize(text: &str, answer: &Map<String, Value>, options: &HashMap<String, Session>) -> Result<Map<String, Value>> {
+fn normalize(text: &str, answer: &Map<String, Value>, options: &HashMap<String, Session>) -> Result<RouteSelection> {
     let choice = answer.get("choice").and_then(|v| v.as_str()).unwrap_or("");
     let confidence = answer.get("confidence").and_then(|v| v.as_f64());
     let confidence = match confidence {
@@ -614,16 +632,13 @@ fn normalize(text: &str, answer: &Map<String, Value>, options: &HashMap<String, 
     base.insert("confidence".into(), answer.get("confidence").cloned().unwrap_or(Value::Null));
     if let Some(session) = options.get(choice) {
         if confidence >= MIN_CONFIDENCE {
-            base.insert("decision".into(), json!("SESSION"));
-            base.insert("session".into(), session.to_dict());
-            base.insert("command".into(), json!(resume_command(session, text)));
-            return Ok(base);
+            return Ok(RouteSelection::selected(base, session.clone(), text));
         }
     }
     if choice == "new" && confidence >= MIN_CONFIDENCE {
         base.insert("decision".into(), json!("NEW"));
         base.insert("command".into(), json!(new_command(text)));
-        return Ok(base);
+        return Ok(RouteSelection::unselected(base));
     }
     let mut candidates: Vec<String> = options.get(choice).map(describe_candidate).into_iter().collect();
     if candidates.is_empty() {
@@ -644,14 +659,23 @@ fn normalize(text: &str, answer: &Map<String, Value>, options: &HashMap<String, 
         options.get(choice).map(|s| json!(describe_candidate(s))).unwrap_or(Value::Null),
     );
     base.insert("candidates".into(), json!(candidates));
-    Ok(base)
+    Ok(RouteSelection::unselected(base))
 }
 
 type JevFn = dyn Fn(&str, &Map<String, Value>, &str) -> Result<Map<String, Value>>;
 
 /// Route with Jev when a key exists (or router='jev'), otherwise the local lexical router.
 pub fn route(text: &str, sessions: &[Session], router: Option<&str>, caller_id: Option<&str>) -> Result<Map<String, Value>> {
-    route_with(text, sessions, router, None, &call_jev, caller_id)
+    Ok(route_selection(text, sessions, router, caller_id)?.response)
+}
+
+pub(crate) fn route_selection(
+    text: &str,
+    sessions: &[Session],
+    router: Option<&str>,
+    caller_id: Option<&str>,
+) -> Result<RouteSelection> {
+    route_with_selection(text, sessions, router, None, &call_jev, caller_id)
 }
 
 pub fn route_with(
@@ -662,6 +686,17 @@ pub fn route_with(
     jev: &JevFn,
     caller_id: Option<&str>,
 ) -> Result<Map<String, Value>> {
+    Ok(route_with_selection(text, sessions, router, api_key, jev, caller_id)?.response)
+}
+
+fn route_with_selection(
+    text: &str,
+    sessions: &[Session],
+    router: Option<&str>,
+    api_key: Option<&str>,
+    jev: &JevFn,
+    caller_id: Option<&str>,
+) -> Result<RouteSelection> {
     let key = api_key.map(|k| k.to_string()).unwrap_or_else(|| config::jev_key().0);
     let selected = router
         .map(|r| r.to_string())
@@ -677,8 +712,8 @@ pub fn route_with(
             }
         });
     if selected == "local" {
-        let mut r = local_route(text, sessions, None, caller_id);
-        r.insert("router".into(), json!("local"));
+        let mut r = local_selection(text, sessions, None, caller_id);
+        r.response.insert("router".into(), json!("local"));
         return Ok(r);
     }
     if selected != "jev" {
@@ -694,14 +729,14 @@ pub fn route_with(
     let (crit, options) = criteria(&relevant_sessions(text, sessions, caller_id));
     match jev(text, &crit, &key).and_then(|answer| normalize(text, &answer, &options)) {
         Ok(mut r) => {
-            r.insert("router".into(), json!("jev"));
+            r.response.insert("router".into(), json!("jev"));
             Ok(r)
         }
         Err(e) => {
-            let mut r = local_route(text, sessions, None, caller_id);
-            r.insert("router".into(), json!("local"));
-            r.insert("fallback_from".into(), json!("jev"));
-            r.insert("warning".into(), json!(jev_fallback_warning(&e.message)));
+            let mut r = local_selection(text, sessions, None, caller_id);
+            r.response.insert("router".into(), json!("local"));
+            r.response.insert("fallback_from".into(), json!("jev"));
+            r.response.insert("warning".into(), json!(jev_fallback_warning(&e.message)));
             Ok(r)
         }
     }
