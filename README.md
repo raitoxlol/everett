@@ -64,8 +64,10 @@ pass the full path when registering Everett with your harness.
 Run `everett login` for MCP access, then register Everett in Claude Code with
 `claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
 a local session. Windows CI verifies listing, routing, and the inbox round trip
-with a Claude Code fixture. Claude terminal wake and tunnel watch are
-unavailable on Windows.
+with a Claude Code fixture. Claude terminal wake is unavailable on Windows.
+For tunnel watch, use a runtime env file whose access list grants access only
+to your Windows account and SYSTEM. If Windows forcibly terminates the
+watchdog while it starts a client, a suspended client process may remain.
 
 To install and configure local agents without browser sign-in:
 
