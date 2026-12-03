@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -24,6 +25,15 @@ pub fn run_capture(
     run_inner(command, cwd, env, timeout, None)
 }
 
+pub(crate) fn run_capture_os(
+    command: &[String],
+    cwd: Option<&str>,
+    env: &crate::execution::ChildEnv,
+    timeout: f64,
+) -> Result<RunOutput, String> {
+    run_inner(command, cwd, env, timeout, None)
+}
+
 /// Same, but feeds `input` to the child's stdin (`subprocess.run(input=...)`).
 pub fn run_capture_stdin(
     command: &[String],
@@ -38,7 +48,7 @@ pub fn run_capture_stdin(
 fn run_inner(
     command: &[String],
     cwd: Option<&str>,
-    env: &HashMap<String, String>,
+    env: &HashMap<String, impl AsRef<OsStr>>,
     timeout: f64,
     input: Option<&str>,
 ) -> Result<RunOutput, String> {

@@ -7,10 +7,10 @@ use serde_json::{json, Map, Value};
 
 use crate::adapters::{external, grok as grok_adapter, hermes};
 use crate::error::{EverettError, Result};
-use crate::proc::{ps_commands, run_capture, which, RunOutput};
+use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
-use crate::execution::{child_env, HeadlessCommand};
+use crate::execution::{child_env, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
 pub struct SendResult {
@@ -154,9 +154,11 @@ pub fn wait_idle_with(
     }
 }
 
-pub fn require_harness(harness: &str, env: Option<&HashMap<String, String>>) -> Result<()> {
+pub fn require_harness(harness: &str, env: Option<&ChildEnv>) -> Result<()> {
     let path = env
-        .and_then(|e| e.get("PATH").cloned())
+        .and_then(|env| env.get("PATH"))
+        .and_then(|path| path.to_str())
+        .map(str::to_owned)
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_else(|| ":/bin:/usr/bin".to_string());
     if which(harness, &path).is_none() {
@@ -168,7 +170,7 @@ pub fn require_harness(harness: &str, env: Option<&HashMap<String, String>>) -> 
     Ok(())
 }
 
-type Runner = dyn Fn(&[String], Option<&str>, &HashMap<String, String>, f64) -> std::result::Result<RunOutput, String>;
+type Runner = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
 
 /// Wait for the session to go idle (up to `wait` s), resume it, capture its reply.
 pub fn send(
@@ -176,9 +178,9 @@ pub fn send(
     text: &str,
     timeout: f64,
     wait: f64,
-    env: Option<&HashMap<String, String>>,
+    env: Option<&ChildEnv>,
 ) -> Result<SendResult> {
-    send_with(session, text, timeout, wait, env, &|cmd, cwd, env, t| run_capture(cmd, cwd, env, t))
+    send_with(session, text, timeout, wait, env, &run_capture_os)
 }
 
 pub fn send_with(
@@ -186,7 +188,7 @@ pub fn send_with(
     text: &str,
     timeout: f64,
     wait: f64,
-    env: Option<&HashMap<String, String>>,
+    env: Option<&ChildEnv>,
     runner: &Runner,
 ) -> Result<SendResult> {
     send_with_for(session, text, timeout, wait, env, runner, None)
@@ -197,7 +199,7 @@ pub fn send_for(
     text: &str,
     timeout: f64,
     wait: f64,
-    env: Option<&HashMap<String, String>>,
+    env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SendResult> {
     send_with_for(
@@ -206,7 +208,7 @@ pub fn send_for(
         timeout,
         wait,
         env,
-        &|cmd, cwd, env, t| run_capture(cmd, cwd, env, t),
+        &run_capture_os,
         caller,
     )
 }
@@ -216,7 +218,7 @@ fn send_with_for(
     text: &str,
     timeout: f64,
     wait: f64,
-    env: Option<&HashMap<String, String>>,
+    env: Option<&ChildEnv>,
     runner: &Runner,
     caller: Option<&str>,
 ) -> Result<SendResult> {
@@ -236,7 +238,10 @@ fn send_with_for(
             ),
         ));
     }
-    let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
+    let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
+    if let Some(home) = &session.codex_home {
+        child.insert("CODEX_HOME".into(), home.as_os_str().to_owned());
+    }
     let result = runner(&command, Some(&session.cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", session.harness, e)))?;
     if result.timed_out {
@@ -282,11 +287,11 @@ pub struct SpawnResult {
 }
 
 /// Environment for forwarding, subject to the inbox hop policy.
-pub fn hop_env() -> Result<HashMap<String, String>> {
+pub fn hop_env() -> Result<ChildEnv> {
     hop_env_for(None)
 }
 
-pub fn hop_env_for(caller: Option<&str>) -> Result<HashMap<String, String>> {
+pub fn hop_env_for(caller: Option<&str>) -> Result<ChildEnv> {
     let hops = caller_hops_for(caller);
     if let Some(limit) = inbox::hop_limit().filter(|l| hops >= *l) {
         return Err(EverettError::new(
@@ -389,7 +394,7 @@ pub fn spawn(
     text: &str,
     cwd: &str,
     timeout: f64,
-    env: Option<&HashMap<String, String>>,
+    env: Option<&ChildEnv>,
 ) -> Result<SpawnResult> {
     spawn_for(harness, text, cwd, timeout, env, None)
 }
@@ -399,7 +404,7 @@ pub fn spawn_for(
     text: &str,
     cwd: &str,
     timeout: f64,
-    env: Option<&HashMap<String, String>>,
+    env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SpawnResult> {
     require_local_prompt(caller)?;
@@ -422,7 +427,7 @@ pub fn spawn_for(
     let command = prepared.argv.clone();
     let started = now();
     let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let result = run_capture(&command, Some(cwd), &child, timeout)
+    let result = run_capture_os(&command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
     let outcome = if result.timed_out {
         Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))

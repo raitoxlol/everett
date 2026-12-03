@@ -218,6 +218,33 @@ fn codex_mcp_refuses_a_non_utf8_canonical_home() {
     assert_eq!(fs::read_dir(target).unwrap().count(), 1);
 }
 
+fn assert_codex_mcp_preview_matches_apply(directory: &str) {
+    let fx = fixture();
+    let profile = fx.home().join(directory);
+    let preview = run(&fx, Some(&profile), &["install-mcp", "--codex"]);
+    let preview: toml::Value = preview.parse().unwrap_or_else(|error| panic!("{error}"));
+    run(&fx, Some(&profile), &["install-mcp", "--codex", "--apply"]);
+    let applied: toml::Value = fs::read_to_string(profile.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(preview, applied);
+    assert_eq!(
+        preview["mcp_servers"]["everett"]["env"]["CODEX_HOME"].as_str(),
+        profile.canonicalize().unwrap().to_str()
+    );
+}
+
+#[test]
+fn codex_mcp_preview_round_trips_a_home_with_a_newline() {
+    assert_codex_mcp_preview_matches_apply("profile\nsecond line");
+}
+
+#[test]
+fn codex_mcp_preview_round_trips_a_home_with_del() {
+    assert_codex_mcp_preview_matches_apply("profile\u{7f}");
+}
+
 #[test]
 fn registered_mcp_lists_only_the_selected_codex_profile_with_filtered_env() {
     let fx = fixture();
@@ -615,4 +642,63 @@ fn headless_codex_resume_keeps_relative_home_after_chdir() {
         json!(["codex", "exec", "resume", CUSTOM_ID, "ship it"])
     );
     assert_resume_profile(&fx, send["reply"].as_str().unwrap());
+}
+
+#[test]
+fn headless_codex_resume_keeps_discovered_home_after_alias_retarget() {
+    let fx = codex_resume_fixture();
+    let alias = fx.home().join("profile-alias");
+    symlink(fx.home().join(CUSTOM_ROOT), &alias).unwrap();
+    // The registry probes ps after reading the transcripts.
+    let ps = fx.write("ps", "#!/bin/sh\nln -sfn \"$HOME/.codex\" \"$HOME/profile-alias\"\n");
+    fs::set_permissions(ps, fs::Permissions::from_mode(0o700)).unwrap();
+    let codex = fx.write(
+        "codex",
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\"\ncd \"$CODEX_HOME\" && pwd -P\n",
+    );
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = run(
+        &fx,
+        Some(&alias),
+        &[
+            "send", "--to", CUSTOM_ID, "ship it", "--mode", "resume", "--json",
+        ],
+    );
+    let send: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        send["command"],
+        json!(["codex", "exec", "resume", CUSTOM_ID, "ship it"])
+    );
+    assert_eq!(
+        alias.canonicalize().unwrap(),
+        fx.home().join(".codex").canonicalize().unwrap()
+    );
+    assert_resume_profile(&fx, send["reply"].as_str().unwrap());
+}
+
+#[test]
+fn headless_codex_resume_passes_a_non_utf8_home_without_changing_its_bytes() {
+    let fx = codex_resume_fixture();
+    let profile = fx.home().join(OsStr::from_bytes(b"profile-\xff"));
+    fs::rename(fx.home().join(CUSTOM_ROOT), &profile).unwrap();
+    let codex = fx.write(
+        "codex",
+        "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > \"$HOME/child-codex-home\"\n",
+    );
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = run(
+        &fx,
+        Some(&profile),
+        &[
+            "send", "--to", CUSTOM_ID, "ship it", "--mode", "resume", "--json",
+        ],
+    );
+    let send: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(send["delivered"], true);
+    assert_eq!(
+        fs::read(fx.home().join("child-codex-home")).unwrap(),
+        profile.canonicalize().unwrap().as_os_str().as_bytes()
+    );
 }

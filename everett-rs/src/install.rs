@@ -455,7 +455,11 @@ pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<St
             saved.map(|s| format!(" (backup {})", s.display())).unwrap_or_default()
         ));
     }
-    let path = settings_path(harness);
+    let path = if harness == "codex" {
+        codex_home_for_apply()?.join("hooks.json")
+    } else {
+        settings_path(harness)
+    };
     if harness == "codex" {
         check_settings_path(&path, "hook")?;
     }
@@ -562,24 +566,10 @@ pub fn mcp_path(harness: &str) -> PathBuf {
 
 const TOML_MCP: &[&str] = &["codex", "grok"];
 
-fn toml_str(value: &str) -> String {
-    serde_json::to_string(value).unwrap()
-}
-
-fn toml_mcp_block(codex_home: Option<&str>) -> String {
-    let (command, args, env) = mcp_launch_for(codex_home);
-    let mut lines = vec![
-        "[mcp_servers.everett]".to_string(),
-        format!("command = {}", toml_str(&command)),
-        format!("args = [{}]", args.iter().map(|a| toml_str(a)).collect::<Vec<_>>().join(", ")),
-    ];
-    if !env.is_empty() {
-        lines.push(format!(
-            "env = {{ {} }}",
-            env.iter().map(|(k, v)| format!("{} = {}", k, toml_str(v))).collect::<Vec<_>>().join(", ")
-        ));
-    }
-    lines.join("\n") + "\n"
+fn toml_mcp_block(harness: &str, codex_home: Option<&str>) -> String {
+    let empty = Map::new();
+    let entry = repaired_entry(&empty, harness, codex_home).expect("new MCP registration");
+    update_toml_entry("", &empty, &entry).expect("serialize new MCP registration")
 }
 
 pub fn mcp_config(harness: &str) -> std::result::Result<Map<String, Value>, String> {
@@ -734,6 +724,9 @@ fn repaired_entry(
     } else {
         entry.remove("env");
     }
+    if TOML_MCP.contains(&harness) {
+        entry.remove("type");
+    }
     entry.remove("url");
     if entry.contains_key("disabled") {
         entry.insert("disabled".into(), json!(false));
@@ -818,6 +811,13 @@ fn check_settings_path(path: &Path, settings: &str) -> std::result::Result<(), S
     }
 }
 
+fn codex_home_for_apply() -> std::result::Result<PathBuf, String> {
+    let home = codex::data_home();
+    fs::create_dir_all(&home)
+        .and_then(|()| home.canonicalize())
+        .map_err(|error| format!("cannot resolve CODEX_HOME {}: {error}", home.display()))
+}
+
 pub fn mcp_snippet(harness: &str) -> String {
     let (command, args, env) = mcp_launch();
     match harness {
@@ -857,11 +857,15 @@ pub fn mcp_snippet(harness: &str) -> String {
             )
         }
         "codex" => {
-            let home = crate::paths::realpath(&codex::data_home());
-            let Some(home) = home.to_str() else {
+            let canonical = crate::paths::realpath(&codex::data_home());
+            let Some(home) = canonical.to_str() else {
                 return "# Cannot register Everett MCP with a non-UTF-8 canonical CODEX_HOME.".into();
             };
-            format!("# append to {}\n{}", mcp_path(harness).display(), toml_mcp_block(Some(home)))
+            format!(
+                "# append to {:?}\n{}",
+                canonical.join("config.toml"),
+                toml_mcp_block(harness, Some(home))
+            )
         }
         "muse" => {
             let mut entry = Map::new();
@@ -885,7 +889,7 @@ pub fn mcp_snippet(harness: &str) -> String {
                 env_flags,
                 shlex_quote(&command),
                 args.join(" "),
-                toml_mcp_block(None)
+                toml_mcp_block(harness, None)
             )
         }
         _ => {
@@ -910,13 +914,15 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
         return Err("Install the native plugin with `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes` (or use `everett install-mcp --hermes` for the manual YAML snippet).".into());
     }
     let codex_home = if harness == "codex" {
-        let home = codex::data_home();
-        let canonical = fs::create_dir_all(&home)
-            .and_then(|()| home.canonicalize())
-            .map_err(|error| format!("cannot resolve CODEX_HOME {}: {error}", home.display()))?;
-        Some(canonical.into_os_string().into_string().map_err(|_| {
-            format!("canonical path for CODEX_HOME {} is not valid UTF-8", home.display())
-        })?)
+        let canonical = codex_home_for_apply()?;
+        Some(
+            canonical
+                .to_str()
+                .ok_or_else(|| {
+                    format!("canonical path for CODEX_HOME {} is not valid UTF-8", canonical.display())
+                })?
+                .to_owned(),
+        )
     } else {
         None
     };
@@ -965,11 +971,6 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     if harness == "devin" {
         entry.remove("type");
         entry.remove("transport");
-    }
-    if toml_text.is_some() {
-        // codex/grok config.toml entries have no "type" field; toml_mcp_block()
-        // omits it, so a repair must not introduce one either.
-        entry.remove("type");
     }
     if !needs_schema && old_entry == Some(&entry) {
         return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));

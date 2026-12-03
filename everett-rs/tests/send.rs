@@ -3,7 +3,7 @@ mod common;
 use common::{fixture, lib_home};
 use everett::adapters::{hermes, pi};
 use everett::registry;
-use everett::execution::spawn_command;
+use everett::execution::{child_env, spawn_command, ChildEnv};
 use everett::inbox::MAX_HOPS;
 use everett::send::{command_for, hop_env, is_busy, refuse_self, spawn};
 use everett::session::{now, Session};
@@ -617,7 +617,8 @@ fn hop_guard_and_self_send() {
     let _h = lib_home();
     std::env::set_var("EVERETT_HOPS", "1");
     let env = hop_env().unwrap();
-    assert_eq!((env["EVERETT_HOPS"].as_str(), env["EVERETT_SEND"].as_str()), ("2", "1"));
+    assert_eq!(env["EVERETT_HOPS"], "2");
+    assert_eq!(env["EVERETT_SEND"], "1");
     std::env::set_var("EVERETT_HOPS", MAX_HOPS.to_string());
     assert_eq!(hop_env().unwrap_err().code, 7);
     std::env::remove_var("EVERETT_HOPS");
@@ -649,9 +650,9 @@ fn muse_resume_command() {
     );
 }
 
-fn bin_env(bin: &Path) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+fn bin_env(bin: &Path) -> ChildEnv {
+    let mut env = child_env(&HashMap::new());
+    env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()).into());
     env
 }
 

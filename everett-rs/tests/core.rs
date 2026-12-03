@@ -2,10 +2,10 @@ mod common;
 
 use common::{fixture, lib_home, LibHome};
 use everett::core;
+use everett::execution::ChildEnv;
 use everett::proc::RunOutput;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 fn project(h: &LibHome) -> PathBuf {
@@ -148,11 +148,11 @@ fn word_cap_drops_oldest() {
     assert!(text.contains("fact number 79 ") && !text.contains("fact number 0 "));
 }
 
-type Calls = RefCell<Vec<(Vec<String>, HashMap<String, String>)>>;
+type Calls = RefCell<Vec<(Vec<String>, ChildEnv)>>;
 
 #[allow(clippy::type_complexity)]
 fn reply_runner<'a>(stdout: &'a str, calls: &'a Calls)
-    -> impl Fn(&[String], Option<&str>, &HashMap<String, String>, f64) -> Result<RunOutput, String> + 'a {
+    -> impl Fn(&[String], Option<&str>, &ChildEnv, f64) -> Result<RunOutput, String> + 'a {
     move |cmd, _cwd, env, _t| {
         calls.borrow_mut().push((cmd.to_vec(), env.clone()));
         Ok(RunOutput { code: 0, stdout: stdout.to_string(), stderr: String::new(), timed_out: false })
@@ -181,7 +181,7 @@ fn codex_merge_reads_its_output_file_and_cleans_it_up() {
     let h = lib_home();
     learn("A fact to merge", &h);
     let output = RefCell::new(std::path::PathBuf::new());
-    let runner = |command: &[String], _: Option<&str>, _: &HashMap<String, String>, _: f64| {
+    let runner = |command: &[String], _: Option<&str>, _: &ChildEnv, _: f64| {
         let index = command.iter().position(|arg| arg == "-o").expect("Codex output argument");
         let path = std::path::PathBuf::from(&command[index + 1]);
         std::fs::write(&path, json!({"global": "# Everett core\n\n- A fact from the output file\n"}).to_string()).unwrap();
@@ -213,7 +213,7 @@ fn bad_llm_output_changes_nothing_and_output_is_capped() {
 fn core_changes_refuse_an_inflight_merge_and_remove_pending_duplicates() {
     let h = lib_home();
     learn("Atlas deploys on Fridays", &h);
-    let runner = |_: &[String], _: Option<&str>, _: &HashMap<String, String>, _: f64| {
+    let runner = |_: &[String], _: Option<&str>, _: &ChildEnv, _: f64| {
         let blocked = core::change(core::CoreChange::Forget { fact: "Atlas deploys on Fridays" }, None, None).unwrap_err();
         assert_eq!(blocked.code, 4);
         assert_eq!(core::read_inbox()[0]["text"], "Atlas deploys on Fridays");
