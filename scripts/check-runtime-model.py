@@ -11,9 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TEST_SUMMARY = re.compile(
-    r'^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; '
-    r'[0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$',
-    re.MULTILINE,
+    r'test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; '
+    r'[0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s',
 )
 DISPATCH_HISTORY = 'inbox::t3_dispatch::model::every_sequential_attempt_history_matches_the_spec'
 DELIVERY_OUTCOMES = 'gateway_events::model::delivery_outcomes_match_the_spec_under_every_interference'
@@ -120,11 +119,12 @@ MODELS = {
 
 
 def check_run(result, witness):
-    summaries = TEST_SUMMARY.findall(result.stdout)
-    if len(summaries) != 1:
-        return False, 'expected one libtest summary'
+    terminal_line = result.stdout.rstrip().rpartition('\n')[2]
+    summary = TEST_SUMMARY.fullmatch(terminal_line)
+    if summary is None:
+        return False, 'expected a terminal libtest summary'
 
-    status, passed_text, failed_text = summaries[0]
+    status, passed_text, failed_text = summary.groups()
     passed, failed = int(passed_text), int(failed_text)
     counts = f'{passed} passed, {failed} failed'
     if witness is None:
