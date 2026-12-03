@@ -1492,9 +1492,16 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
     }
 }
 
-fn receiver_wake_after_five_acknowledgements() -> (tempfile::TempDir, Keys, String, Vec<String>) {
-    let (home, receiver, healthy_id) = receiver_wake_batch(5, 5, &[]);
+fn receiver_wake_after_five_acknowledgements(
+    blocked_count: usize,
+) -> (tempfile::TempDir, Keys, String, Vec<String>) {
+    let (home, receiver, healthy_id) = receiver_wake_batch(blocked_count, 5, &[]);
     fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let now = milliseconds();
+    for index in 6..=blocked_count {
+        let id = format!("relay-{index:064x}");
+        receiver_wake::defer(&root(), &id, "new verified import", now).unwrap();
+    }
     let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
     let acknowledged_ids: Vec<_> = jobs[..5]
         .iter()
@@ -1530,7 +1537,7 @@ fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
     if !crate::test_support::isolated("relay::tests::receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements") {
         return;
     }
-    let (home, receiver, healthy_id, acknowledged_ids) = receiver_wake_after_five_acknowledgements();
+    let (home, receiver, healthy_id, acknowledged_ids) = receiver_wake_after_five_acknowledgements(5);
     let jobs_dir = root().join("receiver-wake/jobs");
     let healthy_path = jobs_dir.join(format!("{healthy_id}.json"));
     let mut healthy: receiver_wake::Job = read(&healthy_path).unwrap();
@@ -1564,7 +1571,8 @@ fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
     if !crate::test_support::isolated("relay::tests::receiver_rechecks_acknowledgement_after_cursor_read_before_trust") {
         return;
     }
-    let (home, receiver, healthy_id, _) = receiver_wake_after_five_acknowledgements();
+    let (home, receiver, healthy_id, _) =
+        receiver_wake_after_five_acknowledgements(RECEIVER_WAKE_BATCH_LIMIT - 1);
     AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
         if job.imported.session_id == HEALTHY_WAKE_SESSION {
             AFTER_RECEIVER_INBOX_READ.set(None);
@@ -1582,6 +1590,73 @@ fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
     assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
     let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
     assert!(lookups.is_empty(), "acknowledgement must preserve all five trust slots: {lookups:?}");
+    let reads = RECEIVER_INBOX_READS.take();
+    assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT, "{reads:?}");
+    assert_eq!(reads.iter().filter(|id| *id == &healthy_id).count(), 2);
+}
+
+#[test]
+fn receiver_refreshes_sixth_wake_after_inbox_append_during_preparation() {
+    if !crate::test_support::isolated("relay::tests::receiver_refreshes_sixth_wake_after_inbox_append_during_preparation") {
+        return;
+    }
+    let (home, receiver, healthy_id, _) =
+        receiver_wake_after_five_acknowledgements(RECEIVER_WAKE_BATCH_LIMIT - 1);
+    let healthy_path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let mut healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    let expires_at = milliseconds() + 5_000;
+    healthy.imported.expires_at = expires_at;
+    write(&healthy_path, &healthy).unwrap();
+    let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
+    let unrelated = json!({"id": "unrelated", "ts": session::now()});
+    fake_receiver_claude_with_agents_hook(
+        home.path(),
+        &[HEALTHY_WAKE_SESSION],
+        &format!(
+            "if [ ! -e appended ]; then printf '%s\\n' '{unrelated}' >> '{}'; : > appended; fi",
+            queue.display(),
+        ),
+    );
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert!(home.path().join("appended").is_file());
+    let healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    assert!(
+        matches!(healthy.state, receiver_wake::State::PromptSent { at, .. } if at < expires_at),
+        "sixth wake must attach in the first drain before expiry: {:?}", healthy.state,
+    );
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+    let reads = RECEIVER_INBOX_READS.take();
+    assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT + 1, "{reads:?}");
+    assert_eq!(reads.iter().filter(|id| *id == &healthy_id).count(), 3);
+}
+
+#[test]
+fn receiver_skips_wake_acknowledged_during_final_claude_session_check() {
+    if !crate::test_support::isolated("relay::tests::receiver_skips_wake_acknowledged_during_final_claude_session_check") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    let done = inbox::inbox_dir().join(format!("{HEALTHY_WAKE_SESSION}.done"));
+    fake_receiver_claude_with_agents_hook(
+        home.path(),
+        &[HEALTHY_WAKE_SESSION],
+        &format!(
+            "if [ -e checked ]; then /bin/sleep 0.1; printf '%s\\n' '{healthy_id}' >> '{}'; else : > checked; fi",
+            done.display()
+        ),
+    );
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&healthy_id));
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations, "--version\nagents\nagents\n");
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let job: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
 }
 
 #[test]
@@ -1750,6 +1825,10 @@ fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
 }
 
 fn fake_receiver_claude(home: &Path, sessions: &[&str]) {
+    fake_receiver_claude_with_agents_hook(home, sessions, ":");
+}
+
+fn fake_receiver_claude_with_agents_hook(home: &Path, sessions: &[&str], agents_hook: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let claude = home.join("claude");
@@ -1770,7 +1849,7 @@ fn fake_receiver_claude(home: &Path, sessions: &[&str]) {
 printf '%s\n' "$1" >> claude-invocations
 case "$1" in
   --version) echo 2.1.285 ;;
-  agents) echo '{background}' ;;
+  agents) echo '{background}'; {agents_hook} ;;
   --resume) printf 'Sent your prompt to the background session (%s)\n' "${{2%%-*}}" ;;
   *) exit 1 ;;
 esac
@@ -1802,7 +1881,7 @@ fn receiver_rechecks_sender_trust_after_claude_preparation() {
 
     assert_eq!(
         fs::read_to_string(home.path().join("claude-invocations")).unwrap(),
-        "--version\nagents\n"
+        "--version\nagents\nagents\n"
     );
     assert_eq!(
         receiver_wake_reason(&healthy_id),

@@ -103,6 +103,7 @@ pub struct Job {
 pub enum AttemptOutcome {
     PromptSent { client_pid: u32, target_pid: u32 },
     Deferred(String),
+    Skipped(String),
     Uncertain(String),
     Cancelled,
 }
@@ -301,7 +302,7 @@ pub fn begin_attempt(root: &Path, local_id: &str, now: i64) -> Result<bool> {
 pub fn finish(root: &Path, local_id: &str, state: State) -> Result<()> {
     if !matches!(
         state,
-        State::PromptSent { .. } | State::Uncertain { .. } | State::Cancelled { .. }
+        State::PromptSent { .. } | State::Uncertain { .. } | State::Cancelled { .. } | State::Skipped { .. }
     ) {
         return Err(bad("invalid terminal state"));
     }
@@ -349,6 +350,11 @@ pub fn attempt<P>(
             State::PromptSent { at: now, client_pid: *client_pid, target_pid: *target_pid },
         )?,
         AttemptOutcome::Deferred(reason) => defer(root, local_id, reason, now)?,
+        AttemptOutcome::Skipped(reason) => finish(
+            root,
+            local_id,
+            State::Skipped { at: now, reason: reason.clone() },
+        )?,
         AttemptOutcome::Uncertain(reason) => finish(
             root,
             local_id,

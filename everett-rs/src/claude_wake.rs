@@ -311,21 +311,30 @@ pub fn wake_with(
     message_id: &str,
     runner: &dyn WakeRunner,
 ) -> WakeOutcome {
-    if !valid_message_id(message_id) {
-        return WakeOutcome::NotAttached {
-            detail: "the queued Everett message has an invalid ID.".into(),
-        };
+    match recheck_with(prepared, message_id, runner) {
+        Ok(checked) => attach_with(checked, runner),
+        Err(error) => WakeOutcome::NotAttached { detail: error.message },
     }
-    let nudge = match fixed_nudge(&prepared.session_id, message_id) {
-        Ok(nudge) => nudge,
-        Err(error) => return WakeOutcome::NotAttached { detail: error.message },
-    };
-    let argv = vec![
-        prepared.binary.clone(),
-        "--resume".into(),
-        prepared.session_id.clone(),
-        nudge,
-    ];
+}
+
+pub(crate) struct CheckedWake<'a> {
+    prepared: &'a PreparedWake,
+    argv: Vec<String>,
+}
+
+pub(crate) fn recheck<'a>(prepared: &'a PreparedWake, message_id: &str) -> Result<CheckedWake<'a>> {
+    recheck_with(prepared, message_id, &SystemWakeRunner)
+}
+
+fn recheck_with<'a>(
+    prepared: &'a PreparedWake,
+    message_id: &str,
+    runner: &dyn WakeRunner,
+) -> Result<CheckedWake<'a>> {
+    if !valid_message_id(message_id) {
+        return Err(reject("the queued Everett message has an invalid ID."));
+    }
+    let nudge = fixed_nudge(&prepared.session_id, message_id)?;
     let agents = match runner.capture(
         &[prepared.binary.clone(), "agents".into(), "--json".into()],
         &prepared.cwd,
@@ -333,32 +342,28 @@ pub fn wake_with(
     ) {
         Ok(output) if output.code == 0 => output.stdout,
         _ => {
-            return WakeOutcome::NotAttached {
-                detail: "could not recheck Claude background session state before attach.".into(),
-            }
+            return Err(reject("could not recheck Claude background session state before attach."));
         }
     };
-    let expected_cwd = match fs::canonicalize(&prepared.cwd) {
-        Ok(path) => path,
-        Err(error) => {
-            return WakeOutcome::NotAttached {
-                detail: format!("trusted Claude cwd disappeared: {error}"),
-            }
-        }
-    };
-    match matching_background_pid(&agents, &prepared.session_id, &expected_cwd) {
-        Ok(pid) if pid == prepared.target_pid => {}
-        Ok(_) => {
-            return WakeOutcome::NotAttached {
-                detail: "Claude background session PID changed after preflight.".into(),
-            }
-        }
-        Err(error) => {
-            return WakeOutcome::NotAttached {
-                detail: error.message,
-            }
-        }
+    let expected_cwd = fs::canonicalize(&prepared.cwd)
+        .map_err(|error| reject(format!("trusted Claude cwd disappeared: {error}")))?;
+    if matching_background_pid(&agents, &prepared.session_id, &expected_cwd)? != prepared.target_pid {
+        return Err(reject("Claude background session PID changed after preflight."));
     }
+    Ok(CheckedWake {
+        prepared,
+        argv: vec![prepared.binary.clone(), "--resume".into(), prepared.session_id.clone(), nudge],
+    })
+}
+
+impl CheckedWake<'_> {
+    pub(crate) fn attach(self) -> WakeOutcome {
+        attach_with(self, &SystemWakeRunner)
+    }
+}
+
+fn attach_with(checked: CheckedWake<'_>, runner: &dyn WakeRunner) -> WakeOutcome {
+    let CheckedWake { prepared, argv } = checked;
     if !pid_alive(prepared.target_pid) {
         return WakeOutcome::NotAttached {
             detail: "Claude background session PID is no longer alive.".into(),
