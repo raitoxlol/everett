@@ -152,7 +152,7 @@ fn set_private(file: &File, descriptor: &LocalAllocation) -> io::Result<()> {
 
 fn open_for_permissions(path: &Path, directory: bool) -> io::Result<File> {
     let file = OpenOptions::new()
-        .access_mode(WRITE_DAC)
+        .access_mode(FILE_GENERIC_READ | WRITE_DAC)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .security_qos_flags(SECURITY_SQOS_PRESENT)
         .open(path)?;
@@ -184,7 +184,13 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
         return Err(error);
     }
-    set_private(&open_for_permissions(path, true)?, &descriptor)
+    let file = open_for_permissions(path, true)
+        .map_err(|e| io::Error::other(format!("open existing private directory: {e}")))?;
+    if is_private(&file).unwrap_or(false) {
+        return Ok(());
+    }
+    set_private(&file, &descriptor)
+        .map_err(|e| io::Error::other(format!("apply private directory ACL: {e}")))
 }
 
 pub(super) fn protect_file(path: &Path) -> io::Result<()> {
@@ -236,6 +242,7 @@ pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
+    let created = unsafe { windows_sys::Win32::Foundation::GetLastError() } != ERROR_ALREADY_EXISTS;
     let file = unsafe { File::from_raw_handle(handle) };
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
         return Err(io::Error::other("expected a disk file"));
@@ -244,7 +251,10 @@ pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::other("expected a regular file"));
     }
-    set_private(&file, &descriptor)?;
+    if !created {
+        set_private(&file, &descriptor)
+            .map_err(|e| io::Error::other(format!("apply private file ACL: {e}")))?;
+    }
     Ok(file)
 }
 
