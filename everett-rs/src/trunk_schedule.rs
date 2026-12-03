@@ -1,6 +1,8 @@
 //! Native user schedules for nightly shared-core merging.
 
 mod systemd;
+#[cfg(windows)]
+mod windows;
 
 pub use systemd::{render as render_systemd, SystemdUnits};
 
@@ -24,6 +26,8 @@ pub const LABEL: &str = "dev.everett.core-merge";
 pub enum Scheduler {
     Launchd,
     Systemd,
+    #[cfg(windows)]
+    Windows,
 }
 
 impl Scheduler {
@@ -33,7 +37,10 @@ impl Scheduler {
         } else if cfg!(target_os = "linux") {
             Some(Self::Systemd)
         } else {
-            None
+            #[cfg(windows)]
+            { Some(Self::Windows) }
+            #[cfg(not(windows))]
+            { None }
         }
     }
 
@@ -41,6 +48,8 @@ impl Scheduler {
         match self {
             Self::Launchd => "launchd",
             Self::Systemd => "systemd user timer",
+            #[cfg(windows)]
+            Self::Windows => "Windows Task Scheduler",
         }
     }
 
@@ -48,6 +57,8 @@ impl Scheduler {
         match self {
             Self::Launchd => plist_path(),
             Self::Systemd => systemd::timer_path(),
+            #[cfg(windows)]
+            Self::Windows => windows::path(),
         }
     }
 
@@ -57,6 +68,8 @@ impl Scheduler {
                 "would write {}, then `launchctl bootstrap` it:\n{}",
                 self.path().display(), String::from_utf8_lossy(&render_plist(at, llm)?),
             )),
+            #[cfg(windows)]
+            Self::Windows => windows::preview(at, llm),
             Self::Systemd => {
                 let units = render_systemd(at, llm)?;
                 Ok(format!(
@@ -95,18 +108,20 @@ impl Scheduler {
     }
 
     #[cfg(windows)]
-    pub fn install(self, _at: &str, _llm: &str) -> Result<Map<String, Value>> {
-        Err(EverettError::new(2, "nightly scheduling is unavailable on Windows"))
+    pub fn install(self, at: &str, llm: &str) -> Result<Map<String, Value>> {
+        windows::install(at, llm)
     }
 
     #[cfg(windows)]
     pub fn remove(self) -> Result<Map<String, Value>> {
-        Err(EverettError::new(2, "nightly scheduling is unavailable on Windows"))
+        windows::remove()
     }
 
     pub fn logs(self) -> String {
         match self {
             Self::Launchd => log_path().display().to_string(),
+            #[cfg(windows)]
+            Self::Windows => log_path().display().to_string(),
             Self::Systemd => format!("journalctl --user -u {LABEL}.service"),
         }
     }
@@ -123,6 +138,8 @@ impl Scheduler {
                 (Some(true), format!("configured launchd plist ({})", self.path().display()))
             }
             Self::Systemd => systemd::status(),
+            #[cfg(windows)]
+            Self::Windows => windows::status(),
         }
     }
 }
