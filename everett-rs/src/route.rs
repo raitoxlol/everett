@@ -262,7 +262,11 @@ fn opening_document(session: &Session) -> Vec<String> {
     if session.title.is_empty() {
         return Vec::new();
     }
-    tokens(&session.first_user)
+    let opening = tokens(&session.first_user);
+    if opening == tokens(&session.title) || opening == tokens(&session.last_user) {
+        return Vec::new();
+    }
+    opening
 }
 
 fn document_frequencies(

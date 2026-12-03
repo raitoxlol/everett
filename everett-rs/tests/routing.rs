@@ -85,6 +85,33 @@ fn moving_a_shared_title_term_to_an_opening_keeps_routing_ambiguous() {
     assert_eq!(result["confidence"], baseline["confidence"]);
 }
 
+fn assert_duplicate_opening_keeps_routing_ambiguous(title: &str, latest: &str) {
+    let mut sessions = ["c-1", "c-2"].map(|id| {
+        session("claude", id, "/work/app", 0.0, title, "", "Maintenance", latest)
+    });
+    let at = sessions[0].last_active;
+    sessions[1].last_active = at;
+
+    let baseline = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(baseline["decision"], "ASK", "{baseline:?}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    sessions[1].first_user = "The ZIRCONIUM!".into();
+    let result = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert_eq!(result["confidence"], baseline["confidence"]);
+}
+
+#[test]
+fn opening_that_repeats_normalized_title_keeps_routing_ambiguous() {
+    assert_duplicate_opening_keeps_routing_ambiguous("Zirconium", "Review dashboard provisioning notes");
+}
+
+#[test]
+fn opening_that_repeats_normalized_latest_request_keeps_routing_ambiguous() {
+    assert_duplicate_opening_keeps_routing_ambiguous("Review dashboard provisioning notes", "Zirconium");
+}
+
 fn choose(option: &str, confidence: f64) -> Map<String, Value> {
     json!({"choice": option, "confidence": confidence}).as_object().unwrap().clone()
 }
