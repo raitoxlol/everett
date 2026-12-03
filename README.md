@@ -212,6 +212,7 @@ Everett reads the session stores the harnesses already write: `~/.claude/project
 Hermes' `state.db` files, the Devin CLI's `sessions.db` (plus `transcripts/*.json`),
 Muse Code's `~/.local/share/muse/session-index.db` (honors `XDG_DATA_HOME`),
 and T3 Code's `~/.t3/userdata/statev2.sqlite` (legacy `state.sqlite` fallback). Every database is opened read-only.
+Set `CODEX_HOME` to select which Codex directory Everett reads and where it registers hooks and MCP.
 
 Cloud agents use explicit local registrations and the native restricted MCP gateway, not fabricated
 provider transcripts or API-model substitutes. See [OpenAI dots setup](docs/openai-dots.md),

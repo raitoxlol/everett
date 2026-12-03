@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::adapters::codex;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
 use crate::session::home;
@@ -85,7 +86,7 @@ fn hook_command(script: &str) -> String {
 pub fn settings_path(harness: &str) -> PathBuf {
     home().join(match harness {
         "claude" => ".claude/settings.json",
-        "codex" => ".codex/hooks.json",
+        "codex" => return codex::data_home().join("hooks.json"),
         "devin" => return mcp_path("devin").with_file_name("config.json"),
         "muse" => return home().join(".config").join("muse").join("settings.json"),
         _ => ".grok/hooks/everett.json",
@@ -103,6 +104,7 @@ pub fn pi_extension_source() -> String {
 /// Whether a harness looks installed: its home directory exists or its binary is on PATH.
 pub fn harness_present(harness: &str) -> bool {
     let dir = match harness {
+        "codex" => codex::data_home(),
         "devin" => mcp_path("devin").parent().map(PathBuf::from).unwrap_or_default(),
         "muse" => home().join(".config").join("muse"),
         other => home().join(format!(".{}", other)),
@@ -409,7 +411,11 @@ pub fn snippet(harness: &str) -> String {
     }
     let note = match harness {
         "claude" => "# merge into ~/.claude/settings.json (keep your existing hooks)".to_string(),
-        "codex" => "# merge into ~/.codex/hooks.json; Codex needs `hooks = true` in ~/.codex/config.toml\n# and asks you to trust new hooks on first run".to_string(),
+        "codex" => format!(
+            "# merge into {}\n# Codex needs `hooks = true` in {} and asks you to trust new hooks on first run",
+            settings_path(harness).display(),
+            mcp_path(harness).display(),
+        ),
         "devin" => format!("# merge into {} (keep your existing hooks)", settings_path("devin").display()),
         "muse" => format!("# merge into {} under \"hooks\" (keep your existing hooks and mcp_servers)", settings_path("muse").display()),
         _ => "# write ~/.grok/hooks/everett.json (Grok loads every file in ~/.grok/hooks/)".to_string(),
@@ -521,7 +527,7 @@ pub fn mcp_path(harness: &str) -> PathBuf {
     match harness {
         "pi" => pi_extension_path(),
         "claude" => home().join(".claude.json"),
-        "codex" => home().join(".codex").join("config.toml"),
+        "codex" => codex::data_home().join("config.toml"),
         "grok" => home().join(".grok").join("config.toml"),
         "devin" => {
             let root = if cfg!(windows) {
@@ -787,7 +793,7 @@ pub fn mcp_snippet(harness: &str) -> String {
                 serde_json::to_string_pretty(&entry).unwrap()
             )
         }
-        "codex" => format!("# append to ~/.codex/config.toml\n{}", codex_block()),
+        "codex" => format!("# append to {}\n{}", mcp_path(harness).display(), codex_block()),
         "muse" => {
             let mut entry = Map::new();
             entry.insert("schema_version".into(), json!(1));
