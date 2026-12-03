@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -131,11 +132,16 @@ pub fn record(
             EverettError::new(2, format!("cannot create {}: {}", parent.display(), e))
         })?;
     }
+    #[cfg(unix)]
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&events_file)
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", events_file.display(), e)))?;
+    #[cfg(windows)]
+    let mut f = crate::storage::open_private_append(&events_file)
+        .map_err(|e| EverettError::new(2, format!("cannot write {}: {e}", events_file.display())))?;
+    #[cfg(unix)]
     let _ = f.set_permissions(PermissionsExt::from_mode(0o600));
     f.write_all((serde_json::to_string(&event).unwrap() + "\n").as_bytes())
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", events_file.display(), e)))?;

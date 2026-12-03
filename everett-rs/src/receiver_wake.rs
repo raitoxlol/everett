@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -145,8 +144,8 @@ fn validate_rule(rule: &Rule) -> Result<()> {
 
 pub fn load_policy(root: &Path) -> Result<Policy> {
     let path = policy_path(root);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
+    match fs::symlink_metadata(&path) {
+        Ok(_) => (),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Policy {
                 version: 1,
@@ -156,7 +155,7 @@ pub fn load_policy(root: &Path) -> Result<Policy> {
         }
         Err(error) => return Err(bad(error)),
     };
-    if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 {
+    if !crate::storage::path_is_private(&path) {
         return Err(bad(
             "policy must be a regular file with mode 0600 or stricter",
         ));
@@ -382,7 +381,7 @@ fn sync_dir(path: &Path) -> Result<()> {
         .map_err(bad)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

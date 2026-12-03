@@ -1,6 +1,9 @@
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -35,6 +38,7 @@ struct FileLock(std::fs::File);
 
 fn locked(name: &str, blocking: bool) -> Result<FileLock> {
     let _ = fs::create_dir_all(core_dir());
+    #[cfg(unix)]
     let f = OpenOptions::new()
         .create(true)
         .read(true)
@@ -42,6 +46,9 @@ fn locked(name: &str, blocking: bool) -> Result<FileLock> {
         .truncate(true)
         .open(core_dir().join(name))
         .map_err(|e| EverettError::new(2, e.to_string()))?;
+    #[cfg(windows)]
+    let f = crate::storage::open_private_lock(&core_dir().join(name)).map_err(|e| EverettError::new(2, e.to_string()))?;
+    #[cfg(unix)]
     let _ = f.set_permissions(PermissionsExt::from_mode(0o600));
     if blocking {
         f.lock_exclusive().map_err(|e| EverettError::new(2, e.to_string()))?;
@@ -293,9 +300,13 @@ pub fn learn_keyed(text: &str, project: Option<&str>, scope: Option<&str>, cwd: 
         if ttl_seconds.is_some() {
             return Ok(());
         }
+        #[cfg(unix)]
         let mut f = OpenOptions::new().create(true).append(true).open(inbox_path()).map_err(|e| {
             EverettError::new(2, e.to_string())
         })?;
+        #[cfg(windows)]
+        let mut f = crate::storage::open_private_append(&inbox_path()).map_err(|e| EverettError::new(2, e.to_string()))?;
+        #[cfg(unix)]
         let _ = f.set_permissions(PermissionsExt::from_mode(0o600));
         f.write_all((serde_json::to_string(entry).unwrap() + "\n").as_bytes())
             .map_err(|e| EverettError::new(2, e.to_string()))
@@ -837,6 +848,7 @@ pub fn current_core() -> HashMap<String, String> {
     core
 }
 
+#[cfg(unix)]
 fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -846,6 +858,14 @@ fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
     file.set_permissions(PermissionsExt::from_mode(0o600))?;
     file.write_all(text.as_bytes())?;
     fs::rename(&tmp, path)
+}
+
+#[cfg(windows)]
+fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    crate::storage::save(path, text.as_bytes()).map_err(std::io::Error::other)
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -946,12 +966,18 @@ pub fn merge_with(
             write_file(Path::new(path), text).map_err(|e| EverettError::new(2, e.to_string()))?;
         }
         fs::write(snap.join("inbox.jsonl"), &snapshot).map_err(|e| EverettError::new(2, e.to_string()))?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(snap.join("inbox.jsonl"), PermissionsExt::from_mode(0o600));
+        #[cfg(windows)]
+        crate::storage::protect_file(&snap.join("inbox.jsonl")).map_err(|e| EverettError::new(2, e.to_string()))?;
         let late = &pending[snapshot.len()..];
         if !late.is_empty() {
             let tmp = inbox_path().with_file_name(".inbox.jsonl.tmp");
             fs::write(&tmp, late).map_err(|e| EverettError::new(2, e.to_string()))?;
+            #[cfg(unix)]
             let _ = fs::set_permissions(&tmp, PermissionsExt::from_mode(0o600));
+            #[cfg(windows)]
+            crate::storage::protect_file(&tmp).map_err(|e| EverettError::new(2, e.to_string()))?;
             fs::rename(&tmp, inbox_path()).map_err(|e| EverettError::new(2, e.to_string()))?;
         } else {
             let _ = fs::remove_file(inbox_path());

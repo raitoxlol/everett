@@ -1,6 +1,7 @@
 //! Observe a single explicitly selected local ping without consuming inbox data.
 
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use wait_timeout::ChildExt;
@@ -114,6 +115,7 @@ impl ResumeDispatch {
 impl Drop for ResumeDispatch {
     fn drop(&mut self) {
         // The proof owns this connector's process group, never an existing session.
+        #[cfg(unix)]
         unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL); }
         let _ = self.0.kill();
         let _ = self.0.wait_timeout(Duration::from_millis(250));
@@ -160,9 +162,12 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
                 if Instant::now() >= deadline {
                     return Err(EverettError::new(4, "Proof deadline expired before resume."));
                 }
-                let child = Command::new(&argv[0]).args(&argv[1..]).current_dir(&target.cwd)
-                    .env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                    .process_group(0).spawn().map_err(|error| EverettError::new(4, format!("cannot start resume: {error}")))?;
+                let mut process = Command::new(&argv[0]);
+                process.args(&argv[1..]).current_dir(&target.cwd)
+                    .env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                #[cfg(unix)]
+                process.process_group(0);
+                let child = process.spawn().map_err(|error| EverettError::new(4, format!("cannot start resume: {error}")))?;
                 (json!({"state":"resume_started", "client_pid":child.id(), "command":argv}), Some(ResumeDispatch(child)))
             }
         };

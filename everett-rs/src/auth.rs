@@ -10,14 +10,17 @@ pub fn base_url() -> String {
 }
 
 pub fn hostname() -> String {
-    let mut buf = vec![0u8; 256];
-    // SAFETY: buf is a valid writable buffer; gethostname writes a NUL-terminated name.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut _, buf.len()) };
-    if rc == 0 {
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        let name = String::from_utf8_lossy(&buf[..end]).to_string();
-        if !name.is_empty() {
-            return name;
+    #[cfg(unix)]
+    {
+        let mut buf = vec![0u8; 256];
+        // SAFETY: buf is a valid writable buffer; gethostname writes a NUL-terminated name.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut _, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..end]).to_string();
+            if !name.is_empty() {
+                return name;
+            }
         }
     }
     Command::new("hostname")

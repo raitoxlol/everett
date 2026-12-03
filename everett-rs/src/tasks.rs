@@ -3,6 +3,7 @@
 //! instead of duplicating work. The file is plain JSON, rewritten atomically.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -77,6 +78,7 @@ fn lock(path: &Path) -> Result<fs::File> {
         fs::create_dir_all(parent)
             .map_err(|e| EverettError::new(4, format!("cannot create {}: {e}", parent.display())))?;
     }
+    #[cfg(unix)]
     let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -84,6 +86,9 @@ fn lock(path: &Path) -> Result<fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
+        .map_err(|e| EverettError::new(4, format!("cannot lock {}: {e}", lock_path.display())))?;
+    #[cfg(windows)]
+    let file = crate::storage::open_private_lock(&lock_path)
         .map_err(|e| EverettError::new(4, format!("cannot lock {}: {e}", lock_path.display())))?;
     file.lock_exclusive()
         .map_err(|e| EverettError::new(4, format!("cannot lock {}: {e}", lock_path.display())))?;

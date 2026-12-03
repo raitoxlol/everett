@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -122,11 +123,14 @@ impl Store {
             device: device.map(|d| d.to_string()),
         };
         let folder = &self.directory;
+        #[cfg(unix)]
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(folder)
             .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        crate::storage::private_dir_io(folder).map_err(|e| e.to_string())?;
         let mut temporary = tempfile::Builder::new()
             .prefix(".registration-")
             .tempfile_in(folder)

@@ -1,5 +1,14 @@
 use std::process::Command;
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The Windows executable's default stack is smaller than the Unix CLI stack.
+        let stack = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            "/STACK:8388608"
+        } else {
+            "-Wl,--stack,8388608"
+        };
+        println!("cargo:rustc-link-arg-bin=everett={stack}");
+    }
     println!("cargo:rerun-if-env-changed=EVERETT_BUILD_REVISION");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=../.git");

@@ -1,8 +1,11 @@
 pub(crate) mod t3_dispatch;
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -83,6 +86,7 @@ fn open_lock(target: &Path) -> Result<fs::File> {
     if let Some(parent) = lock_path(target).parent().map(|p| p.to_path_buf()) {
         crate::storage::private_dir(&parent)?;
     }
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -90,8 +94,15 @@ fn open_lock(target: &Path) -> Result<fs::File> {
         .mode(0o600)
         .open(lock_path(target))
         .map_err(|e| EverettError::new(2, format!("cannot lock {}: {}", target.display(), e)))?;
+    #[cfg(unix)]
     let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-    Ok(file)
+    #[cfg(unix)]
+    { Ok(file) }
+    #[cfg(windows)]
+    {
+        crate::storage::open_private_lock(&lock_path(target))
+            .map_err(|e| EverettError::new(2, format!("cannot open lock for {}: {e}", target.display())))
+    }
 }
 
 fn lock_file(target: &Path) -> Result<fs::File> {
@@ -135,13 +146,18 @@ fn append_locked_until(target: &PathBuf, line: &str, deadline: Option<Instant>) 
     if let Some(parent) = target.parent() {
         crate::storage::private_dir(parent)?;
     }
+    #[cfg(unix)]
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(target)
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))?;
+    #[cfg(unix)]
     let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    #[cfg(windows)]
+    let mut f = crate::storage::open_private_append(target)
+        .map_err(|e| EverettError::new(2, format!("cannot write {}: {e}", target.display())))?;
     check_deadline(deadline)?;
     f.write_all(line.as_bytes())
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))
@@ -1099,7 +1115,7 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "-sh", "-bash", "
 
 /// The harness process that ran this hook: our parent, or its parent when a shell sits between.
 pub fn harness_pid() -> i32 {
-    let pid = std::os::unix::process::parent_id() as i32;
+    let pid = crate::proc::current_parent_pid();
     match parent_args(pid) {
         Some((ppid, args)) if ppid > 0 && shell_hop(&args) => ppid,
         _ => pid,
@@ -1110,6 +1126,10 @@ pub fn harness_pid() -> i32 {
 /// (`sh .../omp`, which macOS reports as `sh`) is the harness itself.
 pub fn shell_hop(args: &str) -> bool {
     let first = args.split_whitespace().next().unwrap_or("");
+    #[cfg(windows)]
+    if ["cmd.exe", "powershell.exe", "pwsh.exe"].iter().any(|shell| first.eq_ignore_ascii_case(shell)) {
+        return true;
+    }
     SHELLS.contains(&first.rsplit('/').next().unwrap_or(first)) && crate::host::harness_of(args).is_none()
 }
 

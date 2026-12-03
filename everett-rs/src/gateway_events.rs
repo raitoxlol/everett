@@ -1,13 +1,17 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use rusqlite::{params, Connection, OptionalExtension};
+#[cfg(any(unix, test))]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufRead, BufReader, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -72,8 +76,7 @@ impl Acknowledgment {
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
-            let file = match OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+            let file = match crate::storage::open_regular_read(&path)
             {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -317,6 +320,7 @@ impl Events {
         crate::storage::private_dir(&directory)
             .map_err(|_| "cannot create private event directory")?;
         let path = directory.join(format!("{}.sqlite3", digest(scope.as_bytes())));
+        #[cfg(unix)]
         OpenOptions::new()
             .create(true)
             .append(true)
@@ -324,8 +328,11 @@ impl Events {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|_| "cannot open event store")?;
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .map_err(|_| "cannot protect event store")?;
+        #[cfg(windows)]
+        crate::storage::open_private_append(&path).map_err(|_| "cannot protect event store")?;
         let db = Connection::open(path).map_err(|_| "cannot open event database")?;
         Self::with_db(db, home.to_path_buf(), Arc::new(HttpsWebhook))
             .map_err(|_| "cannot initialize event database".into())

@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -211,11 +213,13 @@ fn run(mut command: Command, input: Vec<u8>, cap: usize) -> Result<Vec<u8>> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|e| EverettError::new(7, format!("peer unreachable: {e}")))?;
+    #[cfg(unix)]
     let pid = child.id() as i32;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -234,10 +238,13 @@ fn run(mut command: Command, input: Vec<u8>, cap: usize) -> Result<Vec<u8>> {
     });
     let status = child.wait_timeout(TIMEOUT).map_err(io_error)?;
     // Kill descendants too: a wrapper must not keep our pipe readers alive after SSH exits.
+    #[cfg(unix)]
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
     }
     if status.is_none() {
+        #[cfg(windows)]
+        let _ = child.kill();
         let _ = child.wait();
     }
     let written = writer.join().map_err(|_| bad("peer stdin writer failed"))?;
@@ -306,7 +313,10 @@ pub fn identity() -> Result<Value> {
             .arg(&key);
         run(cmd, Vec::new(), 8192)?;
     }
+    #[cfg(unix)]
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).map_err(io_error)?;
+    #[cfg(windows)]
+    crate::storage::protect_file(&key).map_err(io_error)?;
     let public_key = fs::read_to_string(key.with_extension("pub")).map_err(io_error)?;
     Ok(
         json!({"device_id": device_id, "public_key": public_key.trim(), "fingerprint": key_fingerprint(&key)?}),

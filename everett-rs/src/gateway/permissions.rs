@@ -1,8 +1,6 @@
 use std::{
     collections::BTreeSet,
-    fs::OpenOptions,
     io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -23,13 +21,9 @@ pub(super) enum Grant {
 
 impl Grant {
     pub(super) fn load(path: &Path) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
+        let file = crate::storage::open_regular_read(path)
             .map_err(|_| "cannot open agent tool permissions")?;
-        let metadata = file.metadata().map_err(|_| "cannot inspect agent tool permissions")?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        if !crate::storage::file_is_private(&file) {
             return Err("agent tool permissions must be a private regular file".into());
         }
         let mut bytes = Vec::new();

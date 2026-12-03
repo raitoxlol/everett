@@ -4,14 +4,17 @@ mod systemd;
 
 pub use systemd::{render as render_systemd, SystemdUnits};
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
 
 use crate::error::{EverettError, Result};
+#[cfg(unix)]
 use crate::proc::run_capture;
 use crate::session::home;
 
@@ -66,6 +69,7 @@ impl Scheduler {
         }
     }
 
+    #[cfg(unix)]
     pub fn install(self, at: &str, llm: &str) -> Result<Map<String, Value>> {
         match self {
             Self::Launchd => {
@@ -82,11 +86,22 @@ impl Scheduler {
         }
     }
 
+    #[cfg(unix)]
     pub fn remove(self) -> Result<Map<String, Value>> {
         match self {
             Self::Launchd => Ok(remove(None)),
             Self::Systemd => systemd::remove(),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn install(self, _at: &str, _llm: &str) -> Result<Map<String, Value>> {
+        Err(EverettError::new(2, "nightly scheduling is unavailable on Windows"))
+    }
+
+    #[cfg(windows)]
+    pub fn remove(self) -> Result<Map<String, Value>> {
+        Err(EverettError::new(2, "nightly scheduling is unavailable on Windows"))
     }
 
     pub fn logs(self) -> String {
@@ -259,11 +274,13 @@ pub fn is_stale(path: Option<&PathBuf>) -> bool {
     exe.is_empty() || !crate::proc::executable_ok(&exe)
 }
 
+#[cfg(unix)]
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
 /// `launchctl` is found through PATH, so it runs with the caller's PATH and HOME only.
+#[cfg(unix)]
 fn launchctl_env() -> HashMap<String, String> {
     ["PATH", "HOME"]
         .iter()
@@ -271,16 +288,19 @@ fn launchctl_env() -> HashMap<String, String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn launchctl(action: &str, plist: &std::path::Path) -> std::result::Result<crate::proc::RunOutput, String> {
     let command = ["launchctl", action, &domain(), &plist.to_string_lossy()].map(String::from);
     run_capture(&command, None, &launchctl_env(), 15.0)
 }
 
 /// Write the plist (idempotent) and `launchctl bootstrap` it.
+#[cfg(unix)]
 pub fn install(at: &str, llm: &str, path: Option<&PathBuf>, log: Option<&PathBuf>) -> Result<Map<String, Value>> {
     install_inner(at, llm, path, log, &mut |cmd| run_capture(cmd, None, &launchctl_env(), 15.0))
 }
 
+#[cfg(unix)]
 fn install_inner(
     at: &str,
     llm: &str,
@@ -323,6 +343,7 @@ fn install_inner(
 }
 
 /// Bootout and delete the plist. Safe to call when nothing is scheduled.
+#[cfg(unix)]
 pub fn remove(path: Option<&PathBuf>) -> Map<String, Value> {
     let target = path.cloned().unwrap_or_else(plist_path);
     let existed = target.exists();
@@ -336,7 +357,7 @@ pub fn remove(path: Option<&PathBuf>) -> Map<String, Value> {
     r
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

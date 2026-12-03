@@ -1,6 +1,4 @@
-use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -162,10 +160,7 @@ impl AccessPolicy {
 }
 
 pub fn load(path: &Path) -> Result<AccessPolicy> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    let file = match crate::storage::open_regular_read(path)
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(AccessPolicy::default()),
@@ -174,7 +169,7 @@ pub fn load(path: &Path) -> Result<AccessPolicy> {
     let metadata = file
         .metadata()
         .map_err(|_| bad("cannot inspect access policy"))?;
-    if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+    if !crate::storage::file_is_private(&file) {
         return Err(bad("access policy must be a private regular file (0600)"));
     }
     if metadata.len() > MAX_FILE_BYTES {
@@ -453,7 +448,7 @@ pub fn format_output(path: &Path, policy: &AccessPolicy, grant: Option<&Value>, 
     lines.join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

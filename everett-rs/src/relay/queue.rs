@@ -1,8 +1,6 @@
 //! Bounded private JSON reads without following file symlinks.
 
-use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -10,13 +8,10 @@ use serde::de::DeserializeOwned;
 const FILE_LIMIT: u64 = 256 * 1024;
 
 pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    let file = crate::storage::open_regular_read(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.mode() & 0o077 != 0 || metadata.len() > FILE_LIMIT {
+    if !crate::storage::file_is_private(&file) || metadata.len() > FILE_LIMIT {
         return None;
     }
     let mut bytes = Vec::new();

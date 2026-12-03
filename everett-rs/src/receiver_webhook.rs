@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -171,8 +170,7 @@ pub fn configure_inbox(
     let metadata = fs::symlink_metadata(url_file)
         .map_err(|_| bad("url_file must be a private regular file"))?;
     if !url_file.is_absolute()
-        || !metadata.file_type().is_file()
-        || metadata.mode() & 0o077 != 0
+        || !crate::storage::path_is_private(url_file)
         || metadata.len() > 2048
     {
         return Err(bad(
@@ -302,7 +300,7 @@ fn backup_account_policy(root: &Path, owner: &str, session: &str, harness: &str)
     let path = account_backup_path(root, owner, session, harness);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
-            if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 || metadata.len() > 65_536 {
+            if !crate::storage::path_is_private(&path) || metadata.len() > 65_536 {
                 return Err(bad("existing account-policy backup is unsafe; policy unchanged"));
             }
             let bytes = fs::read(&path).map_err(|_| bad("existing policy backup could not be read"))?;
@@ -934,8 +932,8 @@ fn prune(ledger: &mut Ledger) {
 
 fn load_policy(root: &Path) -> Result<Policy> {
     let path = root.join(POLICY_FILE);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
+    match fs::symlink_metadata(&path) {
+        Ok(_) => (),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Policy {
                 version: 1,
@@ -946,7 +944,7 @@ fn load_policy(root: &Path) -> Result<Policy> {
         }
         Err(_) => return Err(bad("policy could not be read")),
     };
-    if !metadata.file_type().is_file() || metadata.mode() & 0o077 != 0 {
+    if !crate::storage::path_is_private(&path) {
         return Err(bad(
             "policy must be a regular file with mode 0600 or stricter",
         ));
@@ -1084,8 +1082,7 @@ fn read_bearer(path: &Path) -> Result<String> {
     }
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| bad("bearer_file must be a regular file with mode 0600 or stricter"))?;
-    if !metadata.file_type().is_file()
-        || metadata.mode() & 0o077 != 0
+    if !crate::storage::path_is_private(path)
         || metadata.len() == 0
         || metadata.len() > 4096
     {
@@ -1265,7 +1262,7 @@ impl Drop for OverrideGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

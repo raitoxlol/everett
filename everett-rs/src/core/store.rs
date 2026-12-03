@@ -1,4 +1,8 @@
-use std::fs::{self, OpenOptions};
+#[cfg(any(unix, test))]
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::time::Duration;
 
@@ -62,6 +66,7 @@ impl FactStore {
             return Ok(None);
         }
         if writable {
+            #[cfg(unix)]
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -69,11 +74,21 @@ impl FactStore {
                 .mode(0o600)
                 .open(&path)
                 .map_err(error)?;
+            #[cfg(windows)]
+            let _file = {
+                crate::storage::private_dir(path.parent().expect("core database has a parent"))?;
+                crate::storage::open_private_lock(&path).map_err(error)?
+            };
+            #[cfg(unix)]
             file.set_permissions(PermissionsExt::from_mode(0o600))
                 .map_err(error)?;
             for suffix in ["-wal", "-shm", "-journal"] {
                 let sidecar = path.with_file_name(format!("facts.sqlite3{suffix}"));
-                match fs::set_permissions(sidecar, PermissionsExt::from_mode(0o600)) {
+                #[cfg(unix)]
+                let protected = fs::set_permissions(&sidecar, PermissionsExt::from_mode(0o600));
+                #[cfg(windows)]
+                let protected = crate::storage::protect_file(&sidecar);
+                match protected {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(error(e)),

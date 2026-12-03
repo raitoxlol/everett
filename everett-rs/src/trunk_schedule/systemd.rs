@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use serde_json::{json, Map, Value};
 
 use crate::error::{EverettError, Result};
@@ -138,6 +141,7 @@ fn systemctl(args: &[&str]) -> std::result::Result<RunOutput, String> {
     run_capture(&command, None, &manager_env(), 15.0)
 }
 
+#[cfg(unix)]
 fn require_systemctl(args: &[&str]) -> Result<()> {
     let output = systemctl(args);
     let detail = match output {
@@ -152,6 +156,7 @@ fn require_systemctl(args: &[&str]) -> Result<()> {
     )))
 }
 
+#[cfg(unix)]
 pub(super) fn install(at: &str, llm: &str) -> Result<Map<String, Value>> {
     let units = render(at, llm)?;
     fs::DirBuilder::new()
@@ -171,6 +176,7 @@ pub(super) fn install(at: &str, llm: &str) -> Result<Map<String, Value>> {
     .unwrap())
 }
 
+#[cfg(unix)]
 pub(super) fn remove() -> Result<Map<String, Value>> {
     let timer = timer_path();
     let service = service_path();
@@ -230,7 +236,7 @@ pub(super) fn status() -> (Option<bool>, String) {
     (Some(true), format!("active systemd user timer ({}); inspect merge runs with `journalctl --user -u {LABEL}.service`", timer_path().display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

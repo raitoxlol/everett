@@ -1,11 +1,14 @@
 use std::{
-    fs,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     time::Duration,
 };
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+#[cfg(any(unix, test))]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -36,8 +39,7 @@ fn open(binding: &Binding, write: bool) -> Result<Connection, String> {
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
-    let metadata = fs::symlink_metadata(path(binding)).map_err(|_| STORE_ERROR)?;
-    if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o077 != 0 {
+    if !crate::storage::path_is_private(&path(binding)) {
         return Err("chat identity store must be a private regular file".into());
     }
     let con = Connection::open_with_flags(path(binding), flags).map_err(|_| STORE_ERROR)?;
@@ -74,11 +76,13 @@ pub(super) fn create(
     }
     validate_kind(kind)?;
     let folder = binding.home.join(".everett");
+    #[cfg(unix)]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(folder)
         .map_err(|_| STORE_ERROR)?;
+    #[cfg(unix)]
     match fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -88,6 +92,11 @@ pub(super) fn create(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(STORE_ERROR.into()),
+    }
+    #[cfg(windows)]
+    {
+        crate::storage::private_dir_io(&folder).map_err(|_| STORE_ERROR)?;
+        crate::storage::open_private_lock(&path(binding)).map_err(|_| STORE_ERROR)?;
     }
     let mut con = open(binding, true)?;
     con.execute_batch(

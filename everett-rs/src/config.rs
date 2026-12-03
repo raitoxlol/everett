@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -80,12 +81,8 @@ fn parse(text: &str) -> HashMap<String, String> {
 /// `limit` bytes. `Ok(None)` means missing; `Err(())` means unreadable or oversized.
 pub(crate) fn values_bounded(limit: u64) -> Result<Option<HashMap<String, String>>, ()> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = config_path();
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
+    let file = match crate::storage::open_regular_read(&path)
     {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -309,15 +306,20 @@ pub fn set_value(key: &str, value: &str) -> io::Result<PathBuf> {
             }
         }
     }
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name().unwrap().to_string_lossy(),
-        std::process::id()
-    ));
-    fs::write(&tmp, lines.join("\n") + "\n")?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, &path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    {
+        let tmp = path.with_file_name(format!(
+            ".{}.{}.tmp",
+            path.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+        fs::write(&tmp, lines.join("\n") + "\n")?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    crate::storage::save(&path, (lines.join("\n") + "\n").as_bytes()).map_err(io::Error::other)?;
     Ok(path)
 }
 

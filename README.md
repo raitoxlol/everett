@@ -48,6 +48,19 @@ The hosted relay is `https://relay.raitox.tech`. Account identity stays
 account policy. The repository's public deployment profile enables separate
 GitHub account namespaces; self-hosted deployments can restrict enrollment to one owner.
 
+### Windows x64 beta
+
+Download the `everett-windows-x64-beta` artifact from a passing **Windows beta**
+job in the repository's **Rust binary** workflow. Extract `everett.exe` to a
+folder on your PATH, or build it on Windows with
+`cargo build --locked --manifest-path everett-rs/Cargo.toml`.
+
+The beta covers local session listing, local routing, and stdio MCP inbox
+messaging with Claude Code. Run `everett login`, then register the binary with
+`claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
+a local session. Claude terminal wake, tunnel watch, and nightly scheduling
+are unavailable on Windows. The shell installer is for macOS and Linux.
+
 To install and configure local agents without browser sign-in:
 
 ```bash

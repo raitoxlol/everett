@@ -150,6 +150,10 @@ pub fn home() -> PathBuf {
             return PathBuf::from(v);
         }
     }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return PathBuf::from(profile);
+    }
     PathBuf::from(".")
 }
 
