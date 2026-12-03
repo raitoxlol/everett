@@ -1,6 +1,135 @@
 use super::*;
 use rusqlite::{params, Connection};
 
+fn oauth_delivery_fixture() -> (Ctx, FakeIssuer, Connection) {
+    let c = ctx();
+    let issuer = fake_issuer();
+    c.spawn_http(c.oauth_command(&json!({
+        "events":true, "oauth":{"issuer":issuer.url,"resource":RESOURCE}
+    })));
+    let path = std::fs::read_dir(c.home.join(".everett/gateway-events"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "sqlite3"))
+        .unwrap();
+    let db = Connection::open(path).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    (c, issuer, db)
+}
+
+fn seed_oauth_delivery_lease(db: &Connection, issuer: &FakeIssuer, at: i64) {
+    let scope = json!([issuer.url, RESOURCE]).to_string();
+    let account = json!(["github:alice", "https://chatgpt.com/oauth/client.json"]).to_string();
+    let owner = json!([scope, account]).to_string();
+    let credentials = json!({"access":access('a'),"handle":null}).to_string();
+    let key = "whsec_BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    // Use a URL rejected locally by the webhook transport. Delivery attempts remain observable in SQLite.
+    db.execute(
+        "INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified)
+         VALUES('fixture',?,'agent-a',?,'https://127.0.0.1/',?,0,?,?,?)",
+        params![owner, credentials, key, at - 1000, at + 60_000, at],
+    ).unwrap();
+}
+
+pub(super) fn introspects_only_for_delivery_work() {
+    let (c, issuer, db) = oauth_delivery_fixture();
+    issuer.grant(&access('a'), "agent-a", json!({"everett_account":"github:alice"}));
+    let at = chrono::Utc::now().timestamp_millis();
+    seed_oauth_delivery_lease(&db, &issuer, at);
+    db.execute(
+        "INSERT INTO deliveries(subscription,message,event,body,attempts,next,done)
+         VALUES('fixture','historic','evt_historic','{}',1,0,1),
+               ('fixture','retry','evt_retry','{}',7,?,0)",
+        [at + 60_000],
+    ).unwrap();
+    let inbox = c.home.join(".everett/inbox/agent-a.jsonl");
+    std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+    let message = |id: &str| {
+        json!({"id":id,"to":"agent-a","ts":chrono::Utc::now().timestamp_millis() as f64 / 1000.0})
+    };
+    let mut inbox = std::fs::OpenOptions::new().create_new(true).append(true).open(inbox).unwrap();
+    writeln!(inbox, "{}", message("historic")).unwrap();
+    let calls = || *issuer.calls.lock().unwrap();
+    let attempts = |id: &str| {
+        db.query_row(
+            "SELECT attempts FROM deliveries WHERE subscription='fixture' AND message=?",
+            [id],
+            |r| r.get::<_, u32>(0),
+        ).unwrap_or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => 0,
+            _ => panic!("{err}"),
+        })
+    };
+
+    std::thread::sleep(Duration::from_millis(4500));
+    let idle = calls();
+    assert_eq!(attempts("retry"), 7, "a future retry must remain pending");
+    db.execute("UPDATE deliveries SET next=0 WHERE message='retry'", []).unwrap();
+    await_condition(|| attempts("retry") == 8);
+    let after_retry = calls();
+    writeln!(inbox, "{}", message("new")).unwrap();
+    await_condition(|| attempts("new") == 1);
+
+    assert_eq!(
+        (idle, after_retry - idle, calls() - after_retry),
+        (0, 1, 1),
+        "introspection requests for an idle lease, a due retry, and a new inbox message",
+    );
+}
+
+pub(super) fn revokes_due_retry_when_inbox_staging_fails() {
+    let (c, issuer, mut db) = oauth_delivery_fixture();
+    issuer.grant(&access('a'), "agent-a", json!({"active":false}));
+    let at = chrono::Utc::now().timestamp_millis();
+    let inbox = c.home.join(".everett/inbox/agent-a.jsonl");
+    std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+    let oversized = json!({
+        "id": "oversized",
+        "to": "agent-a",
+        "ts": at as f64 / 1000.0,
+        "text": "x".repeat(8 * 1024 * 1024),
+    });
+    writeln!(std::fs::File::create(inbox).unwrap(), "{oversized}").unwrap();
+
+    let tx = db.transaction().unwrap();
+    seed_oauth_delivery_lease(&tx, &issuer, at);
+    tx.execute(
+        "INSERT INTO deliveries(subscription,message,event,body,attempts,next)
+         VALUES('fixture','retry','evt_retry','{}',1,0)",
+        [],
+    ).unwrap();
+    tx.commit().unwrap();
+
+    let query_blocked = || {
+        db.query_row("SELECT blocked FROM subscriptions WHERE id='fixture'", [], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    await_condition(|| match query_blocked() {
+        Ok(blocked) => !blocked.is_empty(),
+        Err(rusqlite::Error::QueryReturnedNoRows) => true,
+        Err(err) => panic!("{err}"),
+    });
+    assert!(
+        matches!(query_blocked(), Err(rusqlite::Error::QueryReturnedNoRows)),
+        "revocation must remove the lease, got {:?}",
+        query_blocked(),
+    );
+    assert_eq!(*issuer.calls.lock().unwrap(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM deliveries WHERE subscription='fixture'", [], |r| {
+            r.get::<_, i64>(0)
+        }).unwrap(),
+        0,
+        "revocation must also remove the queued retry",
+    );
+
+    issuer.grant(&access('a'), "agent-a", json!({"everett_account":"github:alice"}));
+    seed_oauth_delivery_lease(&db, &issuer, at);
+    await_condition(|| query_blocked().unwrap() == "record_capacity");
+    assert_eq!(*issuer.calls.lock().unwrap(), 2, "check OAuth before blocking");
+}
+
 fn await_condition(check: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while !check() {
@@ -214,7 +343,13 @@ pub(super) fn identity_and_lifetime() {
         ["whsec_BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="],
     )
     .unwrap();
-    db.execute("INSERT INTO deliveries(subscription,message,event,body) VALUES('fixture','pending','evt_pending','{}')", []).unwrap();
+    let make_delivery_due = || {
+        db.execute(
+            "INSERT INTO deliveries(subscription,message,event,body) VALUES('fixture','pending','evt_pending','{}')",
+            [],
+        ).unwrap();
+    };
+    make_delivery_due();
     let attempts = || {
         db.query_row(
             "SELECT attempts FROM deliveries WHERE subscription='fixture'",
@@ -251,6 +386,7 @@ pub(super) fn identity_and_lifetime() {
         json!({"everett_account":"github:alice","exp":1}),
     );
     seed();
+    make_delivery_due();
     await_condition(|| count() == 0);
     issuer.grant(
         &access('b'),
@@ -264,6 +400,7 @@ pub(super) fn identity_and_lifetime() {
         "everett_identity",
         json!({"action":"revoke","identity_handle":identity["identity_handle"]}),
     ));
+    make_delivery_due();
     await_condition(|| count() == 0);
     assert_eq!(
         oauth_rpc(port, 'b', "events/subscribe", request)["error"]["message"],
@@ -340,8 +477,17 @@ pub(super) fn verified_token_lease() {
         assert_eq!(chrono::DateTime::parse_from_rfc3339(renewed["result"]["refreshBefore"].as_str().unwrap()).unwrap().timestamp_millis(),(at+600) as i64*1000);
         assert_eq!(db.query_row("SELECT count(*) FROM deliveries WHERE subscription=?",[&id],|r|r.get::<_,i64>(0)).unwrap(),1);
         issuer.grant(&access('a'),"agent-a",json!({"exp":1}));
-        let before=*issuer.calls.lock().unwrap();
-        await_condition(|| *issuer.calls.lock().unwrap()>before);
+        db.execute("UPDATE subscriptions SET url='https://127.0.0.1/' WHERE id=?", [&id]).unwrap();
+        db.execute(
+            "INSERT INTO deliveries(subscription,message,event,body) VALUES(?,'pending','evt_pending','{}')",
+            [&id],
+        ).unwrap();
+        await_condition(|| {
+            db.query_row(
+                "SELECT attempts FROM deliveries WHERE subscription=? AND message='pending'",
+                [&id], |row| row.get::<_, i64>(0),
+            ).is_ok_and(|attempts| attempts > 0)
+        });
         assert_eq!(db.query_row("SELECT count(*) FROM subscriptions WHERE id=?",[&id],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
 }

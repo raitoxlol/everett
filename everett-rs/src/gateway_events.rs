@@ -125,6 +125,16 @@ pub(super) struct Lease {
     pub principal: Principal,
 }
 
+pub(super) enum DeliveryWork {
+    StageInbox,
+    DeliverDue,
+}
+
+enum Staging {
+    BeforeAuthorization,
+    Authorized,
+}
+
 #[derive(Debug)]
 pub(super) struct Failure {
     pub code: i32,
@@ -615,23 +625,43 @@ impl Events {
         }
         Ok(())
     }
-    pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
+    /// Find work that requires OAuth verification before delivery or capacity blocking.
+    pub fn prepare_delivery(&self, lease: &Lease) -> Result<Option<DeliveryWork>, Failure> {
+        self.stage_delivery(lease, Staging::BeforeAuthorization)
+    }
+
+    fn stage_delivery(
+        &self,
+        lease: &Lease,
+        staging: Staging,
+    ) -> Result<Option<DeliveryWork>, Failure> {
         let mut db = self.db.lock().map_err(|_| storage())?;
-        self.flush_acknowledgments(&db, None)?;
-        let record:Option<(String,String,Option<String>,i64,i64,String)>=db.query_row("SELECT url,secret,previous,rotation_until,created,revision FROM subscriptions WHERE id=? AND owner=? AND expires>? AND token IS ? AND blocked=''",params![lease.id,lease.principal.owner,now(),lease.principal.token],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|_|storage())?;
-        let Some((url, key, previous, rotation, created, revision)) = record else {
-            return Ok(());
+        let tx = db.transaction().map_err(|_| storage())?;
+        let created: Option<i64> = tx.query_row(
+            "SELECT created FROM subscriptions
+             WHERE id=? AND owner=? AND agent=? AND expires>? AND token IS ? AND blocked=''",
+            params![lease.id, lease.principal.owner, lease.principal.agent, now(), lease.principal.token],
+            |row| row.get(0),
+        ).optional().map_err(|_| storage())?;
+        let Some(created) = created else {
+            return Ok(None);
         };
+        if matches!(staging, Staging::BeforeAuthorization)
+            && Self::has_due_delivery(&tx, &lease.id)?
+        {
+            return Ok(Some(DeliveryWork::StageInbox));
+        }
         if !crate::inbox::valid_id(&lease.principal.agent) {
             return Err(storage());
         }
         let inbox = crate::inbox::path_in(&self.home, &lease.principal.agent);
-        let mut reader: Box<dyn BufRead> = match File::open(inbox) {
-            Ok(file) => Box::new(BufReader::new(file)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Box::new(std::io::empty()),
+        let mut reader = match crate::storage::open_regular_read(&inbox) {
+            Ok(file) => BufReader::new(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::has_due_delivery(&tx, &lease.id)?.then_some(DeliveryWork::DeliverDue));
+            }
             Err(_) => return Err(storage()),
         };
-        let tx = db.transaction().map_err(|_| storage())?;
         let count: i64 = tx
             .query_row(
                 "SELECT count(*) FROM deliveries WHERE subscription=?",
@@ -640,25 +670,17 @@ impl Events {
             )
             .map_err(|_| storage())?;
         let mut remaining = 10000 - count;
-        loop {
+        let capacity = loop {
             let mut line = Vec::new();
             let size = (&mut reader)
                 .take(8 * 1024 * 1024 + 1)
                 .read_until(b'\n', &mut line)
                 .map_err(|_| storage())?;
             if size == 0 {
-                break;
+                break None;
             }
             if size > 8 * 1024 * 1024 {
-                tx.execute(
-                    "UPDATE subscriptions SET blocked='record_capacity' WHERE id=?",
-                    [&lease.id],
-                )
-                .map_err(|_| storage())?;
-                tx.commit().map_err(|_| storage())?;
-                return Err(invalid(
-                    "event_capacity_exceeded_unsubscribe_and_resubscribe",
-                ));
+                break Some("record_capacity");
             }
             let Ok(m) = serde_json::from_slice::<Value>(&line) else {
                 continue;
@@ -680,19 +702,62 @@ impl Events {
                 if known {
                     continue;
                 }
-                tx.execute(
-                    "UPDATE subscriptions SET blocked='capacity' WHERE id=?",
-                    [&lease.id],
-                )
-                .map_err(|_| storage())?;
-                tx.commit().map_err(|_| storage())?;
-                return Err(invalid(
-                    "event_capacity_exceeded_unsubscribe_and_resubscribe",
-                ));
+                break Some("capacity");
             }
             remaining-=tx.execute("INSERT OR IGNORE INTO deliveries(subscription,message,event,body) VALUES(?,?,?,?)",params![lease.id,mid,event,body]).map_err(|_|storage())? as i64;
+        };
+        if let Some(reason) = capacity {
+            if matches!(staging, Staging::BeforeAuthorization) {
+                return Ok(Some(DeliveryWork::StageInbox));
+            }
+            tx.execute(
+                "UPDATE subscriptions SET blocked=? WHERE id=?",
+                params![reason, lease.id],
+            )
+            .map_err(|_| storage())?;
+            tx.commit().map_err(|_| storage())?;
+            return Err(invalid(
+                "event_capacity_exceeded_unsubscribe_and_resubscribe",
+            ));
         }
+        let due = Self::has_due_delivery(&tx, &lease.id)?;
         tx.commit().map_err(|_| storage())?;
+        Ok(due.then_some(DeliveryWork::DeliverDue))
+    }
+
+    fn has_due_delivery(db: &Connection, id: &str) -> Result<bool, Failure> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE subscription=? AND done=0 AND next<=?)",
+            params![id, now()],
+            |row| row.get(0),
+        ).map_err(|_| storage())
+    }
+
+    pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
+        if self.stage_delivery(lease, Staging::Authorized)?.is_some() {
+            self.deliver_due(lease)?;
+        }
+        Ok(())
+    }
+
+    pub fn deliver_due(&self, lease: &Lease) -> Result<(), Failure> {
+        let mut db = self.db.lock().map_err(|_| storage())?;
+        self.flush_acknowledgments(&db, None)?;
+        let record = db.query_row(
+            "SELECT url,secret,previous,rotation_until,revision FROM subscriptions
+             WHERE id=? AND owner=? AND agent=? AND expires>? AND token IS ? AND blocked=''",
+            params![lease.id, lease.principal.owner, lease.principal.agent, now(), lease.principal.token],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            )),
+        ).optional().map_err(|_| storage())?;
+        let Some((url, key, previous, rotation, revision)) = record else {
+            return Ok(());
+        };
         let rows = {
             let mut s=db.prepare("SELECT message,event,body FROM deliveries WHERE subscription=? AND done=0 AND next<=? LIMIT 1").map_err(|_|storage())?;
             let rows = s
