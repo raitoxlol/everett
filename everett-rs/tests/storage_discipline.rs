@@ -36,8 +36,19 @@ fn production_count(text: &str) -> usize {
 
 fn cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && matches!(attr.parse_args::<syn::Ident>(), Ok(ident) if ident == "test")
+        let cfg = attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| ident_matches(&segment.ident.to_string(), "cfg"));
+        let test = attr
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|idents| {
+                idents.len() == 1 && ident_matches(&idents[0].to_string(), "test")
+            });
+        cfg && test
     })
 }
 
@@ -165,6 +176,18 @@ impl<'ast> Visit<'ast> for CallCounter {
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
         if !cfg_test(impl_item_attrs(item)) {
             visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if !cfg_test(expr_attrs(expr)) {
+            visit::visit_expr(self, expr);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !cfg_test(&arm.attrs) {
+            visit::visit_arm(self, arm);
         }
     }
 
@@ -354,10 +377,47 @@ fn cfg_test_statements_are_skipped() {
     let mac = concat!(
         "fn write() {\n",
         "    #[cfg(test)]\n",
-        "    write_private!();\n",
+        "    write_private!(fs::copy(\"a\", \"b\"));\n",
         "}\n",
     );
     assert_eq!(0, production_count(mac));
+    let ungated = "fn write() { write_private!(fs::copy(\"a\", \"b\")); }\n";
+    assert_eq!(1, production_count(ungated));
+}
+
+
+#[test]
+fn cfg_test_match_arm_and_array_element_are_skipped() {
+    let arm = concat!(
+        "fn write(x: bool) {\n",
+        "    match x {\n",
+        "        #[cfg(test)]\n",
+        "        _ => {\n",
+        "            fs::copy(\"a\", \"b\").unwrap();\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(0, production_count(arm));
+    let element = concat!(
+        "fn write() {\n",
+        "    let xs = [\n",
+        "        #[cfg(test)]\n",
+        "        {\n",
+        "            fs::copy(\"a\", \"b\").unwrap();\n",
+        "        },\n",
+        "    ];\n",
+        "}\n",
+    );
+    assert_eq!(0, production_count(element));
+}
+
+#[test]
+fn raw_and_trailing_comma_cfg_test_gates_are_skipped() {
+    for attr in ["#[cfg(test,)]", "#[r#cfg(r#test)]"] {
+        let text = format!("{attr}\nmod tests {{ fn write() {{ fs::copy(\"a\", \"b\").unwrap(); }} }}\n");
+        assert_eq!(0, production_count(&text));
+    }
 }
 
 #[test]
