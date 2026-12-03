@@ -78,6 +78,25 @@ git push origin main --follow-tags
 
 ## 5. What CI then does (`.github/workflows/rust.yml`)
 
+Only a `v*` tag push can publish a release. The manual Rust workflow can
+build and qualify the same archives for inspection. Rust tag pushes share a
+workflow-wide concurrency group. GitHub keeps the active run and one pending
+run. A later arrival can replace the pending run even for a different tag.
+GitHub orders runs by arrival at the group, which can differ from push order.
+Push release tags one at a time and wait for each Rust workflow to finish.
+[GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+CI uploads the assets to a draft, then verifies that the exact remote tag still
+resolves to the workflow commit before making the draft public. This catches a
+tag move during the build or upload. The Git ref check and publication use
+separate requests, so leave the tag in place through publication. If an
+interrupted upload leaves a draft, remove that draft before rerunning the
+workflow.
+
+The Rust binary and Release journey jobs retain their existing check names,
+including `test (ubuntu-latest)`, `Windows x64 release qualification`, and
+`verify (ubuntu-latest)`.
+
 - `cargo clippy --all-targets -- -D warnings` and `cargo test` on Linux + macOS.
 - Waits for the reusable Cloudflare workflow's tests, typecheck, and public
   dry-run bundle before building tagged artifacts. A successful dry run does
@@ -93,8 +112,8 @@ git push origin main --follow-tags
   runs the CLI/MCP journey, gateway and tunnel checks, and the Everett Local and
   Hermes plugin tests.
 - Renders `dist/everett.rb` (Homebrew formula) via `scripts/render_formula.sh`
-  and uploads everything to the `vX.Y.Z` GitHub release (creating the release
-  from `RELEASE_NOTES.md` if step 3 has not already).
+  and uploads everything to the `vX.Y.Z` GitHub release with the notes from
+  `RELEASE_NOTES.md`.
 
 Check all tagged workflows and required reviews before calling the release
 verified. Re-download published archives, verify their checksums, and run the
