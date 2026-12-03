@@ -65,6 +65,26 @@ fn local_router_picks_the_worker() {
     assert_ne!(r.get("session").map(|s| s["id"].clone()), Some(json!("caller-1")));
 }
 
+#[test]
+fn moving_a_shared_title_term_to_an_opening_keeps_routing_ambiguous() {
+    let mut sessions = [
+        session("claude", "first", "", 0.0, "Zirconium", "", "Maintenance", "the"),
+        session("claude", "second", "", 0.0, "Zirconium", "", "Maintenance", "the"),
+    ];
+    let at = sessions[0].last_active;
+    sessions[1].last_active = at;
+
+    let baseline = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(baseline["decision"], "ASK", "{baseline:?}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    sessions[1].title = "Maintenance".into();
+    sessions[1].first_user = "Zirconium".into();
+    let result = local_route("zirconium", &sessions, Some(at), None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert_eq!(result["confidence"], baseline["confidence"]);
+}
+
 fn choose(option: &str, confidence: f64) -> Map<String, Value> {
     json!({"choice": option, "confidence": confidence}).as_object().unwrap().clone()
 }

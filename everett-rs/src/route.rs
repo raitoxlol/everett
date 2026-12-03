@@ -270,10 +270,21 @@ fn opening_terms(session: &Session, base: &[String]) -> Vec<String> {
     terms
 }
 
-fn document_frequencies(query: &HashSet<String>, docs: &[Vec<String>]) -> HashMap<String, usize> {
+fn document_frequencies(
+    query: &HashSet<String>,
+    docs: &[Vec<String>],
+    openings: &[Vec<String>],
+) -> HashMap<String, usize> {
     query
         .iter()
-        .map(|term| (term.clone(), docs.iter().filter(|doc| doc.contains(term)).count()))
+        .map(|term| {
+            let frequency = docs
+                .iter()
+                .zip(openings)
+                .filter(|(doc, opening)| doc.contains(term) || opening.contains(term))
+                .count();
+            (term.clone(), frequency)
+        })
         .collect()
 }
 
@@ -321,13 +332,8 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
         .zip(&docs)
         .map(|(session, doc)| opening_terms(session, doc))
         .collect();
-    let df = document_frequencies(&query_set, &docs);
-    let mut opening_df = document_frequencies(&query_set, &openings);
-    // The two term lists are disjoint within a session, so adding the counts
-    // gives the number of sessions mentioning the term in either field.
-    for (term, frequency) in &mut opening_df {
-        *frequency += df[term];
-    }
+    let df = document_frequencies(&query_set, &docs, &openings);
+    // Use base document lengths so opening text does not change the corpus average.
     let average_length = (docs.iter().map(Vec::len).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
     let current = at.unwrap_or_else(now);
     let mut ranked: Vec<(f64, String, f64)> = Vec::new();
@@ -335,9 +341,7 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
         let doc = &docs[idx];
         let opening = &openings[idx];
         let mut raw_score = bm25(&query, doc, &df, docs.len(), average_length);
-        // Normalize both scores against the base documents so an unrelated
-        // opening request cannot change another session's score.
-        raw_score += bm25(&query, opening, &opening_df, docs.len(), average_length);
+        raw_score += bm25(&query, opening, &df, docs.len(), average_length);
         let age_hours = ((current - session.last_active) / 3600.0).max(0.0);
         let recency = 1.0 / (1.0 + age_hours / 72.0);
         let mut coverage = query_set
