@@ -2,6 +2,7 @@ use everett::route::{is_coordinator, local_route, rank, relevant_sessions, route
 use everett::session::{now, Session};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
+use std::io::Write;
 use std::rc::Rc;
 
 const ASK: &str = "what's the status of atlas";
@@ -408,31 +409,46 @@ fn opening_excerpts_preserve_source_evidence_under_normalization() {
     for title in [
         "Compare zirconium",
         "Zirconium compare zirconium",
-        "Compare zirconium screensh",
-        "SCREENSH: Zirconium compare zirconium",
+        "Compare zirconium screenshot",
+        "SCREENSHOT: Zirconium compare zirconium",
     ] {
         sessions[0].title = title.into();
         assert_eq!(rank(query, &sessions, at), baseline, "{title}");
     }
-
-    // A fragment is absent only from copied title evidence. A complete term
-    // in a different field still counts.
-    assert!(rank("screensh", &sessions, at).iter().all(|entry| entry.0 == 0.0));
-    sessions[0].last_user = "Inspect screensh".into();
-    let independent = rank("screensh", &sessions, at);
-    assert_eq!((&*independent[0].1, independent[0].2), ("s0", 1.0));
 }
 
 #[test]
-fn unicode_opening_excerpt_does_not_index_a_partial_word() {
-    let mut sessions = opening_match_pair(
-        "", "Audit zirconium", "Compare zirconium 屏幕截图",
-    );
-    let at = Some(sessions[0].last_active);
-    let baseline = rank("zirconium 屏幕", &sessions, at);
-    sessions[0].title = "COMPARE Zirconium 屏幕".into();
-    assert_eq!(rank("zirconium 屏幕", &sessions, at), baseline);
-    assert_eq!(rank("zirconium 屏幕截图", &sessions, at)[0].2, 1.0);
+fn adapter_clipped_opening_excerpts_do_not_index_a_partial_word() {
+    for (filler, partial, complete) in [
+        (format!("{}a ", "the ".repeat(23)), "screensh", "screenshot"),
+        ("the ".repeat(25), "屏幕", "屏幕截图"),
+    ] {
+        let opening = format!("{filler}Compare zirconium {complete}");
+        let mut sessions = opening_match_pair("", "Audit zirconium", &opening);
+        let at = Some(sessions[0].last_active);
+        let query = format!("zirconium {partial}");
+        let baseline = rank(&query, &sessions, at);
+
+        let mut log = tempfile::NamedTempFile::new().unwrap();
+        for line in [
+            json!({"type": "user", "sessionId": "c-1", "cwd": "/work/app",
+                "message": {"role": "user", "content": opening}}),
+            json!({"type": "user", "message": {"role": "user", "content": "Audit zirconium"}}),
+            json!({"type": "ai-title", "aiTitle": opening}),
+        ] {
+            writeln!(log, "{line}").unwrap();
+        }
+        sessions[0] = everett::adapters::claude::parse(log.path()).unwrap();
+        sessions[0].last_active = sessions[1].last_active;
+        assert!(sessions[0].title.ends_with(partial), "{}", sessions[0].title);
+        assert_eq!(rank(&query, &sessions, at), baseline);
+        assert_eq!(rank(&format!("zirconium {complete}"), &sessions, at)[0].2, 1.0);
+
+        // A complete occurrence in another field still counts.
+        sessions[0].last_user = format!("Inspect {partial}");
+        let independent = rank(partial, &sessions, at);
+        assert_eq!((&*independent[0].1, independent[0].2), ("s0", 1.0));
+    }
 }
 
 #[test]

@@ -12,6 +12,10 @@ fn token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^\W_]+").unwrap())
 }
 
+pub(crate) fn word_crosses(text: &str, offset: usize) -> bool {
+    token_re().find_iter(text).any(|word| word.start() < offset && offset < word.end())
+}
+
 pub(crate) fn words(text: &str) -> Vec<String> {
     token_re().find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
 }

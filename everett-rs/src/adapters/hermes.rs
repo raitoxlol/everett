@@ -262,7 +262,7 @@ pub fn read_db(profile: &str, path: &PathBuf, since_hours: f64) -> Result<Vec<Se
             &if started_at != 0.0 { iso_from_epoch(started_at) } else { String::new() },
             last_active,
         );
-        s.title = clean(&get_text("title"), 120);
+        s.set_title(&get_text("title"));
         s.first_user = users.first().cloned().unwrap_or_default();
         s.last_user = last;
         s.auto = AUTOMATED.contains(&source.as_str());

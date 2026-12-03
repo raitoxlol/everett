@@ -258,7 +258,7 @@ pub fn parse(
         summary.get("created_at").and_then(|v| v.as_str()).unwrap_or(""),
         activity(session_dir),
     );
-    s.title = clean(title, 120);
+    s.set_title(title);
     s.first_user = users.first().cloned().unwrap_or_default();
     s.last_user = last.last().cloned().unwrap_or_default();
     s.running = live.contains(&sid);

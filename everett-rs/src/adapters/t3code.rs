@@ -303,7 +303,7 @@ fn read(con: &Connection, path: &Path, prompt_scope: Option<PromptScope<'_>>) ->
             &started,
             epoch_from_iso(&updated).unwrap_or(0.0),
         );
-        session.title = clean(&title, 120);
+        session.set_title(&title);
         session.source = SOURCE.into();
         out.active.entry(native_key)
             .or_insert(Thread {
@@ -403,7 +403,8 @@ pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
             s.source = SOURCE.into();
             s.t3_thread_id = t.t3_thread_id;
             if s.title.is_empty() {
-                s.title = t.title
+                s.title = t.title;
+                s.title_clipped_inside_word = t.title_clipped_inside_word;
             }
             if t.last_active >= cutoff {
                 s.last_active = s.last_active.max(t.last_active);

@@ -56,7 +56,7 @@ pub fn parse(path: &Path, harness: &str) -> Option<Session> {
         sess.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
         file_mtime(path),
     );
-    s.title = clean(title, 120);
+    s.set_title(title);
     s.first_user = users.first().cloned().unwrap_or_default();
     s.last_user = last.last().cloned().unwrap_or_default();
     Some(s)

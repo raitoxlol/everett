@@ -288,7 +288,7 @@ pub fn read_db(path: &Path, since_hours: f64) -> Result<(Vec<Session>, bool), St
                 .unwrap_or_default(),
             last_ts,
         );
-        s.title = row.get("title").map(|v| clean(&sql_text(v), 120)).unwrap_or_default();
+        s.set_title(&row.get("title").map(sql_text).unwrap_or_default());
         s.first_user = first;
         s.last_user = last;
         s.source = "cli".to_string();
@@ -377,11 +377,7 @@ pub fn read_transcript(path: &Path) -> Option<Session> {
         &if started.is_finite() { iso_from_epoch(started) } else { String::new() },
         last_ts,
     );
-    s.title = obj
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(|t| clean(t, 120))
-        .unwrap_or_default();
+    s.set_title(obj.get("title").and_then(Value::as_str).unwrap_or_default());
     s.first_user = users.first().cloned().unwrap_or_default();
     s.last_user = users.last().cloned().unwrap_or_default();
     s.source = "cli".to_string();
@@ -424,6 +420,7 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
                     }
                     if known.title.is_empty() {
                         known.title = s.title.clone();
+                        known.title_clipped_inside_word = s.title_clipped_inside_word;
                     }
                     if known.started.is_empty() {
                         known.started = s.started.clone();

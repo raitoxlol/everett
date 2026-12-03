@@ -246,7 +246,7 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
             &if created != 0.0 { iso_from_epoch(created) } else { String::new() },
             last_active,
         );
-        s.title = clean(&row.get("title").cloned().unwrap_or_default(), 120);
+        s.set_title(row.get("title").map(String::as_str).unwrap_or_default());
         s.first_user = clean(&row.get("first_user_prompt").cloned().unwrap_or_default(), 200);
         s.last_user = last_user_text(&log_path);
         out.push(s);

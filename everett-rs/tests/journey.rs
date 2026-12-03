@@ -257,11 +257,9 @@ fn set_claude_activity(fx: &common::Fixture, id: &str, age_seconds: u64) {
 }
 
 #[cfg(unix)]
-#[test]
-fn send_spawn_resumes_the_dedicated_session_with_an_adapter_clipped_title() {
+fn claude_argv_stub(fx: &common::Fixture) -> String {
     use std::os::unix::fs::PermissionsExt;
 
-    let fx = fixture();
     let stub = fx.write(
         "bin/claude",
         r#"#!/bin/sh
@@ -270,8 +268,14 @@ printf 'fixture reply\n'
 "#,
     );
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = format!("{}:{}", stub.parent().unwrap().display(), common::HERMETIC_PATH);
+    format!("{}:{}", stub.parent().unwrap().display(), common::HERMETIC_PATH)
+}
 
+#[cfg(unix)]
+#[test]
+fn send_spawn_resumes_the_dedicated_session_with_an_adapter_clipped_title() {
+    let fx = fixture();
+    let path = claude_argv_stub(&fx);
     write_claude_session(
         &fx,
         "retention",
@@ -302,6 +306,72 @@ printf 'fixture reply\n'
     assert_eq!(decisions[0].1, 0.64);
     assert_eq!(decisions[0].2, format!("--resume\nretention\n--print\n{query}\n"));
     assert_eq!(decisions[1], decisions[0], "{decisions:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_resumes_a_complete_title_with_a_word_prefix_of_the_opening() {
+    let fx = fixture();
+    let path = claude_argv_stub(&fx);
+    for opening in ["Audit tokenizer diagnostics", "Audit parser diagnostics"] {
+        write_claude_session(&fx, "audit", &[opening, "Review notes"], Some("Audit token."));
+        set_claude_activity(&fx, "audit", 3600);
+        let args = ["send", "token", "--router", "local", "--spawn", "--json"];
+        let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sent = parse(&out);
+        assert_eq!(sent["decision"], "SESSION", "{opening}: {sent}");
+        assert_eq!(sent["session"]["id"], "audit", "{sent}");
+        assert_eq!(sent["confidence"], 0.99, "{sent}");
+        assert_eq!(sent["delivered"], true, "{sent}");
+        let argv = std::fs::read_to_string(fx.home().join("claude-argv")).unwrap();
+        assert_eq!(argv, "--resume\naudit\n--print\ntoken\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_does_not_resume_for_an_adapter_clipped_greek_word() {
+    let fx = fixture();
+    let path = claude_argv_stub(&fx);
+    let opening = format!("{}x ΟΣΑ", "the ".repeat(29));
+    let clipped: String = opening.chars().take(120).collect();
+    assert!(clipped.ends_with(" ΟΣ"), "{clipped}");
+    write_claude_session(&fx, "greek", &[&opening, "Review notes"], Some(&opening));
+    set_claude_activity(&fx, "greek", 3600);
+    let listed = parse(&fx.run(&["ls", "--json"]));
+    assert_eq!(listed[0]["title"], clipped);
+
+    let args = ["send", "ος", "--router", "local", "--spawn", "--json"];
+    let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sent = parse(&out);
+    assert_eq!(sent["decision"], "NEW", "{sent}");
+    assert_eq!(sent["confidence"], 0.72, "{sent}");
+    assert_eq!(sent["spawn"], true, "{sent}");
+    assert_eq!(sent["delivered"], true, "{sent}");
+    let argv = std::fs::read_to_string(fx.home().join("claude-argv")).unwrap();
+    assert_eq!(argv, format!("--session-id\n{}\n--print\nος\n", sent["session_id"].as_str().unwrap()));
+
+    let title_with_boundary = format!("{clipped}. Diagnostics");
+    let opening_with_boundary = format!("{clipped} Α");
+    for (first, title) in [
+        (opening.as_str(), clipped.as_str()),
+        (opening.as_str(), title_with_boundary.as_str()),
+        (opening_with_boundary.as_str(), opening_with_boundary.as_str()),
+    ] {
+        write_claude_session(&fx, "greek", &[first, "Review notes"], Some(title));
+        set_claude_activity(&fx, "greek", 3600);
+        let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sent = parse(&out);
+        assert_eq!(sent["decision"], "SESSION", "{title}: {sent}");
+        assert_eq!(sent["session"]["id"], "greek", "{sent}");
+        assert_eq!(sent["confidence"], 0.99, "{sent}");
+        assert_eq!(sent["delivered"], true, "{sent}");
+        let argv = std::fs::read_to_string(fx.home().join("claude-argv")).unwrap();
+        assert_eq!(argv, "--resume\ngreek\n--print\nος\n");
+    }
 }
 
 #[test]

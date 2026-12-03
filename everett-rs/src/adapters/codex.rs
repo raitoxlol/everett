@@ -116,7 +116,7 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
     s.first_user = users.first().cloned().unwrap_or_default();
     s.last_user = last.last().cloned().unwrap_or_default();
     s.auto = auto;
-    s.title = names.get(&sid).map(|t| clean(t, 120)).unwrap_or_default();
+    s.set_title(names.get(&sid).map(String::as_str).unwrap_or_default());
     if meta
         .get("originator")
         .and_then(|v| v.as_str())

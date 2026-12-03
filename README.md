@@ -619,10 +619,10 @@ a term when each has a non-query term the other lacks. This raises the term to
 150% of its normal weight, once per session.
 
 A title that matches the distinct terms in the start of its opening request
-uses the opening's evidence. This includes titles clipped partway through the
-last word. The fragment adds no match. Repetition and word order within
-an excerpt leave its evidence unchanged. For a fixed query and source
-relationship, adding matching terms preserves existing support.
+uses the opening's evidence. Whole-word excerpts can repeat or reorder terms.
+If an adapter cuts a copy of the opening inside a word, the fragment adds no
+match. For a fixed query and source relationship, adding matching terms
+preserves existing support.
 
 Coverage counts each queried term once. The router totals integer weights at
 each document frequency before applying rarity, so equal support at every

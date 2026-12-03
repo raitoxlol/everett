@@ -31,6 +31,8 @@ pub struct Session {
     pub last_active: f64,
     #[serde(default)]
     pub title: String,
+    #[serde(skip)]
+    pub(crate) title_clipped_inside_word: bool,
     #[serde(default)]
     pub first_user: String,
     #[serde(default)]
@@ -65,6 +67,7 @@ impl Session {
             started: started.into(),
             last_active,
             title: String::new(),
+            title_clipped_inside_word: false,
             first_user: String::new(),
             last_user: String::new(),
             running: false,
@@ -77,6 +80,17 @@ impl Session {
             state: String::new(),
             state_kind: String::new(),
         }
+    }
+
+    pub(crate) fn set_title(&mut self, text: &str) {
+        const TITLE_LIMIT: usize = 120;
+        let mut title = clean(text, TITLE_LIMIT + 1);
+        self.title_clipped_inside_word = false;
+        if let Some((offset, _)) = title.char_indices().nth(TITLE_LIMIT) {
+            self.title_clipped_inside_word = crate::search_terms::word_crosses(&title, offset);
+            title.truncate(offset);
+        }
+        self.title = title;
     }
 
     pub fn to_dict(&self) -> Value {

@@ -72,7 +72,7 @@ pub fn parse(path: &Path) -> Option<Session> {
     s.first_user = users.first().cloned().unwrap_or_default();
     s.last_user = last.last().cloned().unwrap_or_default();
     s.auto = auto;
-    s.title = titles.last().map(|t| clean(t, 120)).unwrap_or_default();
+    s.set_title(titles.last().copied().unwrap_or_default());
     Some(s)
 }
 

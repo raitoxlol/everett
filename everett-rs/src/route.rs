@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
-use crate::search_terms::{is_search_term, tokens, words};
+use crate::search_terms::{is_search_term, tokens, word_crosses, words};
 use crate::session::{now, project_match_key, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -254,8 +254,7 @@ const ORDINARY_MATCH_UNITS: usize = 4;
 const CORROBORATED_MATCH_UNITS: usize = 6;
 const MIN_COVERAGE: f64 = 0.2;
 
-// An excerpt contains the terms in an initial segment of its opening. The
-// last source word may be clipped by an adapter, leaving one partial term.
+// An excerpt contains the complete terms in an initial segment of its opening.
 fn title_is_opening_excerpt(title: &HashSet<String>, opening: &[String]) -> bool {
     let mut remaining = title.clone();
     for word in opening {
@@ -266,9 +265,6 @@ fn title_is_opening_excerpt(title: &HashSet<String>, opening: &[String]) -> bool
             }
             continue;
         }
-        if remaining.len() == 1 && remaining.iter().any(|term| word.starts_with(term)) {
-            return true;
-        }
         if is_search_term(word) {
             return false;
         }
@@ -278,11 +274,16 @@ fn title_is_opening_excerpt(title: &HashSet<String>, opening: &[String]) -> bool
 
 fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, usize> {
     let project = project_match_key(session);
+    // Check the original character boundary before lowercasing can change
+    // a fragment's spelling, as with Greek final sigma.
+    let clipped_opening = session.title_clipped_inside_word
+        && session.first_user.starts_with(&session.title)
+        && word_crosses(&session.first_user, session.title.len());
     let opening = words(&session.first_user);
     let mut title: HashSet<_> = tokens(&session.title).into_iter().collect();
     // Use the source's evidence for an excerpt. A clipped term is absent from
     // coverage and scoring unless another field contains it as a whole word.
-    if !title.is_empty() && title_is_opening_excerpt(&title, &opening) {
+    if clipped_opening || (!title.is_empty() && title_is_opening_excerpt(&title, &opening)) {
         title.clear();
     }
     let fields = [
