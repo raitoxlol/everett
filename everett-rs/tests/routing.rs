@@ -166,6 +166,83 @@ fn opening_that_repeats_a_latest_request_non_query_term_keeps_routing_ambiguous(
     );
 }
 
+#[test]
+fn distinct_opening_that_repeats_the_query_term_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Maintenance dashboard", "Review pending provisioning notes",
+        "Zirconium storage", "Zirconium storage zirconium",
+    );
+}
+
+#[test]
+fn distinct_opening_that_repeats_a_non_query_term_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Maintenance dashboard", "Review pending provisioning notes",
+        "Zirconium storage", "Zirconium storage storage storage storage storage",
+    );
+}
+
+fn opening_match_pair(title: &str, latest: &str, opening: &str) -> [Session; 2] {
+    let mut sessions = ["c-1", "c-2"].map(|id| {
+        session("claude", id, "/work/app", 0.0, title, "", opening, latest)
+    });
+    sessions[1].last_active = sessions[0].last_active;
+    sessions
+}
+
+fn assert_echo_keeps_routing_ambiguous(mut sessions: [Session; 2], echo: impl FnOnce(&mut Session)) {
+    let at = Some(sessions[0].last_active);
+    let baseline = local_route("zirconium", &sessions, at, None);
+    assert_eq!(baseline["decision"], "ASK", "{baseline:?}");
+    assert_eq!(baseline["confidence"], 0.55);
+
+    echo(&mut sessions[1]);
+    let result = local_route("zirconium", &sessions, at, None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert_eq!(result["confidence"], baseline["confidence"], "{result:?}");
+}
+
+#[test]
+fn title_echoing_the_opening_keeps_routing_ambiguous() {
+    assert_echo_keeps_routing_ambiguous(
+        opening_match_pair(
+            "Maintenance dashboard", "Review pending provisioning notes", "Zirconium storage",
+        ),
+        |session| session.title = "Zirconium storage".into(),
+    );
+}
+
+#[test]
+fn latest_request_echoing_the_opening_keeps_routing_ambiguous() {
+    assert_echo_keeps_routing_ambiguous(
+        opening_match_pair(
+            "Review pending provisioning notes", "Maintenance dashboard", "Zirconium storage",
+        ),
+        |session| session.last_user = "Storage zirconium".into(),
+    );
+}
+
+#[test]
+fn title_echoing_the_opening_does_not_add_to_a_latest_request_match() {
+    assert_echo_keeps_routing_ambiguous(
+        opening_match_pair(
+            "Review pending provisioning notes", "Review zirconium provisioning notes",
+            "Zirconium storage dashboard reports",
+        ),
+        |session| session.title = "Zirconium storage dashboard reports".into(),
+    );
+}
+
+#[test]
+fn opening_only_term_can_resolve_a_partial_title_match() {
+    let mut sessions = opening_match_pair("Zirconium dashboard", "Review notes", "Zirconium storage");
+    sessions[1].first_user = "Zirconium".into();
+    let at = Some(sessions[0].last_active);
+    let result = local_route("zirconium storage", &sessions, at, None);
+    assert_eq!(result["decision"], "SESSION", "{result:?}");
+    assert_eq!(result["session"]["id"], "c-1", "{result:?}");
+}
+
 fn choose(option: &str, confidence: f64) -> Map<String, Value> {
     json!({"choice": option, "confidence": confidence}).as_object().unwrap().clone()
 }

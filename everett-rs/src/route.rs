@@ -248,58 +248,73 @@ pub fn call_jev(text: &str, crit: &Map<String, Value>, key: &str) -> Result<Map<
         })
 }
 
-fn document(session: &Session) -> String {
-    let project = project_match_key(session);
-    let headline = if session.title.is_empty() {
-        &session.first_user
-    } else {
-        &session.title
-    };
-    format!("{} {} {} {}", session.card, headline, session.last_user, project)
+struct RoutingDocument {
+    context: Vec<String>,
+    fields: Option<[HashSet<String>; 3]>,
+    primary_length: usize,
 }
 
-fn opening_document(session: &Session) -> Vec<String> {
-    if session.title.is_empty() {
-        return Vec::new();
+impl RoutingDocument {
+    fn new(session: &Session) -> Self {
+        let project = project_match_key(session);
+        if session.title.is_empty() {
+            let context = tokens(&format!(
+                "{} {} {} {}", session.card, session.first_user, session.last_user, project
+            ));
+            return Self { primary_length: context.len(), context, fields: None };
+        }
+
+        let context = tokens(&format!("{} {}", session.card, project));
+        let [title, latest, opening] = [&session.title, &session.last_user, &session.first_user]
+            .map(|field| tokens(field).into_iter().collect::<HashSet<_>>());
+        let primary_length = context.len() + title.len() + latest.len();
+        Self { context, fields: Some([title, latest, opening]), primary_length }
     }
-    let opening = tokens(&session.first_user);
-    let opening_terms: HashSet<_> = opening.iter().collect();
-    let matches_opening = |text: &str| {
-        tokens(text).iter().collect::<HashSet<_>>() == opening_terms
-    };
-    if matches_opening(&session.title) || matches_opening(&session.last_user) {
-        return Vec::new();
+
+    fn contains(&self, term: &str) -> bool {
+        self.context.iter().any(|token| token == term)
+            || self.fields.iter().flatten().any(|field| field.contains(term))
     }
-    opening
+
+    fn term_score(&self, term: &str, inverse: f64, average_length: f64) -> f64 {
+        let frequency = self.context.iter().filter(|token| *token == term).count();
+        let context_score = bm25(frequency, self.primary_length, inverse, average_length);
+        // Each field uses binary term frequency, so the shortest matching field
+        // supplies the strongest score. An echo has the same score as its source.
+        self.fields
+            .iter()
+            .flatten()
+            .filter(|field| field.contains(term))
+            .map(HashSet::len)
+            .min()
+            .map_or(context_score, |length| {
+                context_score.max(bm25(1, length, inverse, average_length))
+            })
+    }
 }
 
 fn document_frequencies(
     query: &HashSet<String>,
-    docs: &[Vec<String>],
-    openings: &[Vec<String>],
+    docs: &[RoutingDocument],
 ) -> HashMap<String, usize> {
     query
         .iter()
         .map(|term| {
-            let frequency = docs
-                .iter()
-                .zip(openings)
-                .filter(|(doc, opening)| doc.contains(term) || opening.contains(term))
-                .count();
+            let frequency = docs.iter().filter(|doc| doc.contains(term)).count();
             (term.clone(), frequency)
         })
         .collect()
 }
 
-fn bm25_term(term: &str, doc: &[String], inverse: f64, average_length: f64) -> f64 {
-    let frequency = doc.iter().filter(|token| *token == term).count() as f64;
-    if frequency == 0.0 {
+fn bm25(frequency: usize, length: usize, inverse: f64, average_length: f64) -> f64 {
+    if frequency == 0 {
         return 0.0;
     }
+    let frequency = frequency as f64;
     let k1 = 1.2;
     let b = 0.75;
     inverse * frequency * (k1 + 1.0)
-        / (frequency + k1 * (1.0 - b + b * doc.len() as f64 / average_length))
+        / (frequency + k1 * (1.0 - b + b * length as f64 / average_length))
 }
 
 const PROJECT_BOOST: f64 = 3.0;
@@ -312,31 +327,29 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
         return Vec::new();
     }
     let terms = query_set.len().max(1) as f64;
-    let docs: Vec<_> = sessions.iter().map(|s| tokens(&document(s))).collect();
-    let openings: Vec<_> = sessions.iter().map(opening_document).collect();
-    let df = document_frequencies(&query_set, &docs, &openings);
-    // Use base document lengths so opening text does not change the corpus average.
-    let average_length = (docs.iter().map(Vec::len).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
+    let docs: Vec<_> = sessions.iter().map(RoutingDocument::new).collect();
+    let df = document_frequencies(&query_set, &docs);
+    // Only primary text sets the corpus average. A titled session's opening
+    // can add matching terms without changing the normalization of other fields.
+    let total_length = docs.iter().map(|doc| doc.primary_length).sum::<usize>();
+    let average_length = (total_length as f64 / docs.len() as f64).max(1.0);
     let current = at.unwrap_or_else(now);
     let mut ranked: Vec<(f64, String, f64)> = Vec::new();
     for (idx, session) in sessions.iter().enumerate() {
         let doc = &docs[idx];
-        let opening = &openings[idx];
         let mut raw_score = query_set
             .iter()
             .map(|term| {
                 let df = df[term] as f64;
                 let inverse = (1.0 + (docs.len() as f64 - df + 0.5) / (df + 0.5)).ln();
-                let base_score = bm25_term(term, doc, inverse, average_length);
-                let opening_score = bm25_term(term, opening, inverse, average_length);
-                base_score.max(opening_score)
+                doc.term_score(term, inverse, average_length)
             })
             .sum::<f64>();
         let age_hours = ((current - session.last_active) / 3600.0).max(0.0);
         let recency = 1.0 / (1.0 + age_hours / 72.0);
         let mut coverage = query_set
             .iter()
-            .filter(|t| doc.contains(*t) || opening.contains(*t))
+            .filter(|term| doc.contains(term))
             .count() as f64 / terms;
         if names_project(&request, session) {
             raw_score = raw_score * PROJECT_BOOST + PROJECT_BOOST;
