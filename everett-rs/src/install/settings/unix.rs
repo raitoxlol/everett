@@ -27,7 +27,8 @@ impl Directory {
         let parent = Self::open_or_create(parent)?;
         let name = name.as_os_str();
         match mkdirat(&parent.0, name, Mode::from_raw_mode(0o777)) {
-            Ok(()) | Err(Errno::EXIST) => {}
+            Ok(()) => parent.sync()?,
+            Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
         let file = openat(&parent.0, name, DIRECTORY | OFlags::NOFOLLOW, Mode::empty())?;
@@ -87,6 +88,25 @@ impl Directory {
         }
     }
 
+    pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+        let named = File::from(open(path, DIRECTORY | OFlags::NOFOLLOW, Mode::empty())?);
+        if self.same_file(&self.0, &named)? && self.path(path)? == path {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "pathname no longer identifies the opened directory",
+        ))
+    }
+
+    pub(super) fn same_file(&self, left: &File, right: &File) -> io::Result<bool> {
+        let (left, right) = (left.metadata()?, right.metadata()?);
+        Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
+    }
+
+    pub(super) fn sync(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
     pub(super) fn lock(&mut self) -> io::Result<()> {
         fs2::FileExt::try_lock_exclusive(&self.0)
     }
@@ -138,6 +158,28 @@ impl Directory {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "atomic no-replace rename is unavailable on this platform",
+            ))
+        }
+    }
+
+    pub(super) fn replace(&self, _file: &File, name: &str, destination: &str) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags};
+            Ok(renameat_with(
+                &self.0,
+                name,
+                &self.0,
+                destination,
+                RenameFlags::EXCHANGE,
+            )?)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        {
+            let _ = (name, destination);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic settings exchange is unavailable on this platform",
             ))
         }
     }

@@ -12,18 +12,20 @@ use std::ptr::null_mut;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DELETE_ON_CLOSE,
-    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+    FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+    FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
+    FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
     FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
 };
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, GetFileType, GetFinalPathNameByHandleW, SetFileInformationByHandle,
-    DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TYPE_DISK, SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -42,6 +44,7 @@ impl Directory {
         // opens of single, untrusted children below the selected directory.
         let file = match OpenOptions::new()
             .read(true)
+            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
         {
@@ -50,13 +53,16 @@ impl Directory {
                 let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                     return Err(error);
                 };
-                Self::open_or_create(parent)?.open_child(
+                let parent = Self::open_or_create(parent)?;
+                let file = parent.open_child(
                     name,
-                    FILE_GENERIC_READ,
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
                     FILE_OPEN_IF,
                     FILE_DIRECTORY_FILE,
                     SHARE_ALL,
-                )?
+                )?;
+                parent.sync()?;
+                file
             }
             Err(error) => return Err(error),
         };
@@ -89,6 +95,39 @@ impl Directory {
             }
             buffer.resize(len + 1, 0);
         }
+    }
+
+    pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+        let named = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        if self.same_file(&self.file, &named)? && self.path(path)? == path {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "pathname no longer identifies the opened directory",
+        ))
+    }
+
+    pub(super) fn same_file(&self, left: &File, right: &File) -> io::Result<bool> {
+        fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // The handle and writable output live through the call.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        }
+        Ok(identity(left)? == identity(right)?)
+    }
+
+    pub(super) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
     }
 
     pub(super) fn lock(&mut self) -> io::Result<()> {
@@ -194,16 +233,28 @@ impl Directory {
     }
 
     pub(super) fn rename(&self, file: &File, _name: &str, destination: &str) -> io::Result<()> {
+        self.rename_file(file, destination, 0)
+    }
+
+    pub(super) fn replace(&self, file: &File, _name: &str, destination: &str) -> io::Result<()> {
+        self.rename_file(
+            file,
+            destination,
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        )
+    }
+
+    fn rename_file(&self, file: &File, destination: &str, flags: u32) -> io::Result<()> {
         // FILE_RENAME_INFORMATION with room for a settings filename and backup suffix.
         #[repr(C)]
         struct RenameInformation {
-            replace_if_exists: u32,
+            flags: u32,
             root_directory: HANDLE,
             name_length: u32,
             name: [u16; 64],
         }
         let mut info = RenameInformation {
-            replace_if_exists: 0,
+            flags,
             root_directory: self.file.as_raw_handle(),
             name_length: 0,
             name: [0; 64],
@@ -224,7 +275,11 @@ impl Directory {
                 &mut IO_STATUS_BLOCK::default(),
                 (&raw const info).cast(),
                 size_of::<RenameInformation>() as u32,
-                FileRenameInformation,
+                if flags == 0 {
+                    FileRenameInformation
+                } else {
+                    FileRenameInformationEx
+                },
             )
         })
     }

@@ -83,17 +83,19 @@ impl SettingsFile {
         if !original.metadata()?.is_file() {
             return Err(io::Error::other("pending backup must be a regular file"));
         }
-        self.restore_or_save(&original).map(|_| ())
-    }
-
-    fn restore_or_save(&self, original: &File) -> io::Result<Option<PathBuf>> {
-        match self.directory.rename(original, &self.pending, self.name) {
-            Ok(()) => Ok(None),
+        match self.directory.rename(&original, &self.pending, self.name) {
+            Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                self.save_backup(original).map(Some)
+                let permissions = original.metadata()?.permissions();
+                let mut bytes = Vec::new();
+                (&original).read_to_end(&mut bytes)?;
+                self.save_backup(&bytes, &permissions)?;
+                self.directory.sync()?;
+                self.retain_displaced(&original, &self.pending)?;
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
         }
+        self.directory.sync()
     }
 
     pub(super) fn replace(self, text: &str) -> Result<Option<PathBuf>, String> {
@@ -101,61 +103,141 @@ impl SettingsFile {
             .map_err(|error| format!("cannot update {}: {error}", self.path.display()))
     }
 
+    fn verify_profile(&self) -> io::Result<()> {
+        let profile = self
+            .path
+            .parent()
+            .expect("settings have a profile directory");
+        self.directory.verify_path(profile).map_err(|error| {
+            io::Error::other(format!("profile directory changed at {profile:?}: {error}"))
+        })
+    }
+
     fn replace_inner(&self, text: &str) -> io::Result<Option<PathBuf>> {
-        let name = format!(".everett-{}.tmp", uuid::Uuid::new_v4());
-        let mut file = self.directory.create(&name)?;
-        let original = match self
-            .write(&mut file, text)
-            .and_then(|()| self.commit(&file, &name))
-        {
-            Ok(original) => original,
+        self.verify_profile()?;
+        let original = if self.permissions.is_some() {
+            let mut file = self.directory.read_for_move(self.name)?;
+            self.check_snapshot(&mut file)?;
+            Some(file)
+        } else {
+            None
+        };
+        let name = format!(".everett-{}.swap", uuid::Uuid::new_v4());
+        let staged = self.stage(&name, text.as_bytes(), self.permissions.as_ref())?;
+        let backup = match self.publish(&staged, &name, original.as_ref()) {
+            Ok(backup) => backup,
             Err(error) => {
-                self.directory.discard(&file, &name);
+                self.directory.discard(&staged, &name);
                 return Err(error);
             }
         };
-        original
-            .map(|original| self.save_backup(&original))
-            .transpose()
+
+        #[cfg(unix)]
+        if let Some(original) = original {
+            self.finish_exchange(&staged, &name, &original)?;
+        }
+        self.directory.sync()?;
+        #[cfg(target_vendor = "apple")]
+        sync_file(&staged)?;
+        self.verify_profile()?;
+        if !self
+            .directory
+            .same_file(&staged, &self.directory.read(self.name)?)?
+        {
+            return Err(settings_changed());
+        }
+        Ok(backup)
     }
 
-    fn commit(&self, staged: &File, name: &str) -> io::Result<Option<File>> {
-        if self.permissions.is_none() {
+    fn publish(
+        &self,
+        staged: &File,
+        name: &str,
+        original: Option<&File>,
+    ) -> io::Result<Option<PathBuf>> {
+        // Persist the snapshot and both staging names before replacing the live file.
+        let backup = self
+            .permissions
+            .as_ref()
+            .map(|permissions| self.save_backup(self.text.as_bytes(), permissions))
+            .transpose()?;
+        self.directory.sync()?;
+        if let Some(original) = original {
+            let mut current = self.directory.read(self.name)?;
+            if !self.directory.same_file(original, &current)? {
+                return Err(settings_changed());
+            }
+            self.check_snapshot(&mut current)?;
+        }
+        self.verify_profile()?;
+        if original.is_some() {
+            self.directory.replace(staged, name, self.name)?;
+        } else {
             self.directory.rename(staged, name, self.name)?;
-            return Ok(None);
         }
+        Ok(backup)
+    }
 
-        let mut original = self.directory.read_for_move(self.name)?;
-        self.check_snapshot(&mut original)?;
-        // There is no compare-and-replace rename. Keep the displaced file
-        // under a recovery name, then publish only into an empty slot.
-        self.directory.rename(&original, self.name, &self.pending)?;
-        // Another application can rename over the settings between the
-        // initial comparison and the move. Check the file actually displaced.
-        let result = self
-            .directory
-            .read(&self.pending)
-            .and_then(|mut displaced| self.check_snapshot(&mut displaced))
-            .and_then(|()| self.directory.rename(staged, name, self.name));
-        if let Err(error) = result {
-            // Keep any version a competing writer has already published.
-            let error = match self.restore_or_save(&original) {
-                Ok(None) => error,
-                Ok(Some(path)) => io::Error::other(format!(
-                    "{error}; displaced settings saved at {}",
-                    path.display()
-                )),
-                Err(restore) => {
-                    let path = self.path.with_file_name(&self.pending);
-                    io::Error::other(format!(
-                        "{error}; could not recover settings from {}: {restore}",
-                        path.display()
-                    ))
-                }
-            };
-            return Err(error);
+    #[cfg(unix)]
+    fn finish_exchange(&self, staged: &File, name: &str, original: &File) -> io::Result<()> {
+        // The exchange leaves the actual displaced entry at the staging name.
+        // An outside writer can publish or edit it after the preceding check.
+        let checked = (|| {
+            let mut displaced = self.directory.read(name)?;
+            if !self.directory.same_file(original, &displaced)? {
+                return Err(settings_changed());
+            }
+            self.verify_profile()?;
+            self.check_snapshot(&mut displaced)
+        })();
+        if let Err(error) = checked {
+            // Only try to restore while our staged file is still live. An
+            // exchange retains both entries even if a third writer races it.
+            if matches!(
+                self.directory
+                    .read(self.name)
+                    .and_then(|live| self.directory.same_file(staged, &live)),
+                Ok(true)
+            ) {
+                self.directory.replace(staged, name, self.name)?;
+            }
+            if matches!(
+                self.directory
+                    .read(name)
+                    .and_then(|file| self.directory.same_file(staged, &file)),
+                Ok(true)
+            ) {
+                self.directory.discard(staged, name);
+                self.directory.sync()?;
+                return Err(error);
+            }
+            let recovery = self.retain_displaced(staged, name)?;
+            self.directory.sync()?;
+            return Err(io::Error::other(format!(
+                "{error}; exchanged settings retained at {}",
+                recovery.display()
+            )));
         }
-        Ok(Some(original))
+        // Keep the old inode reachable for writers that still hold it open.
+        self.retain_displaced(staged, name)?;
+        Ok(())
+    }
+
+    fn retain_displaced(&self, file: &File, name: &str) -> io::Result<PathBuf> {
+        let recovery = format!(
+            ".everett-{}.displaced-{}",
+            self.name,
+            uuid::Uuid::new_v4().simple()
+        );
+        self.directory
+            .rename(file, name, &recovery)
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "could not move {} to {recovery}: {error}",
+                    self.path.with_file_name(name).display()
+                ))
+            })?;
+        Ok(self.path.with_file_name(recovery))
     }
 
     fn check_snapshot(&self, file: &mut File) -> io::Result<()> {
@@ -167,12 +249,20 @@ impl SettingsFile {
                 return Ok(());
             }
         }
-        Err(io::Error::other(
-            "settings changed during install, retry the command",
-        ))
+        Err(settings_changed())
     }
 
-    fn save_backup(&self, original: &File) -> io::Result<PathBuf> {
+    fn save_backup(&self, bytes: &[u8], permissions: &Permissions) -> io::Result<PathBuf> {
+        let temporary = format!(".everett-{}.tmp", uuid::Uuid::new_v4());
+        let snapshot = self.stage(&temporary, bytes, Some(permissions))?;
+        let result = self.publish_backup(&snapshot, &temporary);
+        if result.is_err() {
+            self.directory.discard(&snapshot, &temporary);
+        }
+        result
+    }
+
+    fn publish_backup(&self, snapshot: &File, temporary: &str) -> io::Result<PathBuf> {
         let stamp = crate::timefmt::strftime_local("%Y%m%d-%H%M%S", crate::session::now());
         let stem = format!("{}.everett-bak-{stamp}", self.name);
         let mut index = 0u64;
@@ -182,7 +272,7 @@ impl SettingsFile {
             } else {
                 format!("{stem}-{index}")
             };
-            match self.directory.rename(original, &self.pending, &name) {
+            match self.directory.rename(snapshot, temporary, &name) {
                 Ok(()) => return Ok(self.path.with_file_name(name)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => index += 1,
                 Err(error) => return Err(error),
@@ -190,13 +280,43 @@ impl SettingsFile {
         }
     }
 
-    fn write(&self, file: &mut File, text: &str) -> io::Result<()> {
-        file.write_all(text.as_bytes())?;
-        if let Some(permissions) = &self.permissions {
-            file.set_permissions(permissions.clone())?;
+    fn stage(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        permissions: Option<&Permissions>,
+    ) -> io::Result<File> {
+        let mut file = self.directory.create(name)?;
+        let result = (|| {
+            file.write_all(bytes)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions.clone())?;
+            }
+            sync_file(&file)
+        })();
+        if let Err(error) = result {
+            self.directory.discard(&file, name);
+            return Err(error);
         }
-        Ok(())
+        Ok(file)
     }
+}
+
+fn settings_changed() -> io::Error {
+    io::Error::other("settings changed during install, retry the command")
+}
+
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        // Flush the storage cache as well as the kernel's cache on macOS.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,7 +418,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn update_and_backup_stay_in_the_opened_directory() {
+    fn update_rejects_a_replaced_profile_directory() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
         let moved = root.path().join("moved");
@@ -310,19 +430,85 @@ mod tests {
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("config.toml"), "replacement").unwrap();
 
-        let backup = settings.replace("updated").unwrap().unwrap();
-        assert_eq!(
-            fs::read_to_string(moved.join(backup.file_name().unwrap())).unwrap(),
-            "original"
-        );
+        let error = settings.replace("updated").unwrap_err();
+        assert!(error.contains("profile directory changed"), "{error}");
         assert_eq!(
             fs::read_to_string(moved.join("config.toml")).unwrap(),
-            "updated"
+            "original"
         );
         assert_eq!(
             fs::read_to_string(profile.join("config.toml")).unwrap(),
             "replacement"
         );
         assert_eq!(fs::read_dir(profile).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_update_keeps_the_live_path_readable() {
+        const PROFILE: &str = "EVERETT_TEST_INTERRUPTED_SETTINGS_PROFILE";
+        const STAGING: &str = ".everett-interrupted.swap";
+        if let Some(profile) = std::env::var_os(PROFILE) {
+            let settings = SettingsFile::open(Path::new(&profile), "hooks.json").unwrap();
+            let original = settings.directory.read_for_move(settings.name).unwrap();
+            let staged = settings
+                .stage(STAGING, b"updated", settings.permissions.as_ref())
+                .unwrap();
+            settings.publish(&staged, STAGING, Some(&original)).unwrap();
+            // Exit before the installer can finish moving the displaced file.
+            std::process::exit(73);
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hooks.json");
+        fs::write(&path, "original").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "install::settings::tests::interrupted_update_keeps_the_live_path_readable",
+            ])
+            .env(PROFILE, directory.path())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(73), "{result:?}");
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        assert_eq!(
+            fs::read_to_string(directory.path().join(STAGING)).unwrap(),
+            "original"
+        );
+        let snapshot = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("hooks.json.everett-bak-")
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(snapshot).unwrap(), "original");
+        let retry = SettingsFile::open(directory.path(), "hooks.json").unwrap();
+        assert_eq!(retry.text, "updated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_is_immutable_to_a_writer_with_the_displaced_file_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hooks.json");
+        fs::write(&path, "original").unwrap();
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let settings = SettingsFile::open(directory.path(), "hooks.json").unwrap();
+
+        let backup = settings.replace("updated").unwrap().unwrap();
+        writer.write_all(b" plus later edits").unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), "original");
+        assert_eq!(fs::read_to_string(path).unwrap(), "updated");
+        assert!(fs::read_dir(directory.path()).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            entry.file_name().to_string_lossy().contains(".displaced-")
+                && fs::read_to_string(entry.path()).unwrap() == "original plus later edits"
+        }));
     }
 }

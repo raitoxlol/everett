@@ -182,17 +182,54 @@ fn powershell_codex_resume(cwd: &str, id: &str, text: &str, home: Option<&str>) 
         quoted
     }
 
-    let resume = format!("& codex resume {} {}", literal(id), literal(text));
-    let resume = match home {
-        Some(home) => format!(
-            "$previousCodexHome = $env:CODEX_HOME; try {{ $env:CODEX_HOME = {}; {resume} }} finally {{ $env:CODEX_HOME = $previousCodexHome }}",
-            literal(home)
-        ),
-        None => resume,
-    };
+    let home = home.map_or_else(String::new, |home| {
+        format!("\n        $start.EnvironmentVariables['CODEX_HOME'] = {}", literal(home))
+    });
+    // ProcessStartInfo.Arguments uses Windows command-line quoting directly.
+    // This also works on Windows PowerShell, whose native binder drops quotes.
     format!(
-        "& {{ Push-Location -LiteralPath {} -ErrorAction Stop; try {{ {resume} }} finally {{ Pop-Location }} }}",
-        literal(cwd)
+        r#"& {{
+    Push-Location -LiteralPath {} -ErrorAction Stop
+    try {{
+        $codex = Get-Command codex -CommandType Application,ExternalScript -TotalCount 1 -ErrorAction Stop
+        $executable = $codex.Path
+        $nativeArgs = @('resume', {}, {})
+        if ([IO.Path]::GetExtension($executable) -ne '.exe') {{
+            $shim = Split-Path -LiteralPath $executable
+            $entry = Join-Path $shim 'node_modules\@openai\codex\bin\codex.js'
+            if (!(Test-Path -LiteralPath $entry -PathType Leaf)) {{
+                $entry = Join-Path (Split-Path -LiteralPath $shim) '@openai\codex\bin\codex.js'
+            }}
+            if (!(Test-Path -LiteralPath $entry -PathType Leaf)) {{
+                throw "Could not locate codex.exe or the Codex npm launcher for $executable"
+            }}
+            $executable = Join-Path $shim 'node.exe'
+            if (!(Test-Path -LiteralPath $executable -PathType Leaf)) {{
+                $executable = (Get-Command node.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Path
+            }}
+            $nativeArgs = @($entry) + $nativeArgs
+        }}
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $executable
+        $start.UseShellExecute = $false
+        $start.WorkingDirectory = $PWD.ProviderPath
+        $start.Arguments = ($nativeArgs | ForEach-Object {{
+            '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)\z', '$1$1') + '"'
+        }}) -join ' '{home}
+        $process = [Diagnostics.Process]::Start($start)
+        try {{
+            $process.WaitForExit()
+            $global:LASTEXITCODE = $process.ExitCode
+        }} finally {{
+            $process.Dispose()
+        }}
+    }} finally {{
+        Pop-Location
+    }}
+}}"#,
+        literal(cwd),
+        literal(id),
+        literal(text)
     )
 }
 

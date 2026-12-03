@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
@@ -59,6 +59,46 @@ fn repair_removes_other_spellings_of_codex_home() {
         profile.canonicalize().unwrap().to_str()
     );
     assert_eq!(env["EXTRA"].as_str(), Some("keep"));
+
+    let backup = fs::read_dir(&profile)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("config.toml.everett-bak-")
+        })
+        .unwrap();
+    assert_eq!(fs::read(backup).unwrap(), conflicting.as_bytes());
+}
+
+fn build_native_codex_stub(directory: &Path) -> PathBuf {
+    let source = directory.join("codex-stub.rs");
+    let executable = directory.join("codex.exe");
+    fs::write(
+        &source,
+        r#"
+fn main() {
+    let mut observed = vec![
+        std::env::var("CODEX_HOME").unwrap(),
+        std::env::current_dir().unwrap().into_os_string().into_string().unwrap(),
+    ];
+    observed.extend(std::env::args().skip(1));
+    std::fs::write(std::env::var_os("CODEX_TEST_CAPTURE").unwrap(), observed.join("\0")).unwrap();
+    std::process::exit(23);
+}
+"#,
+    )
+    .unwrap();
+    let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg(source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    executable
 }
 
 #[test]
@@ -67,7 +107,7 @@ fn powershell_resumes_codex_with_the_selected_home_and_restores_the_shell() {
     let cwd = directory.path().join("Bob's [project]");
     fs::create_dir(&cwd).unwrap();
     let home = directory.path().join("Bob's $codex");
-    let text = "Quartz pipeline migration for 'Bob' and \"Alice\"";
+    let text = "Quartz pipeline migration for 'Bob' and \"Alice\" & %PATH% \\\"quoted\\\" 雪\\";
     let id = "session-id";
     let sessions = home.join("sessions/2026/12/04");
     fs::create_dir_all(&sessions).unwrap();
@@ -93,41 +133,92 @@ fn powershell_resumes_codex_with_the_selected_home_and_restores_the_shell() {
     assert_eq!(route["decision"], "SESSION", "{route}");
     assert_eq!(route["session"]["id"], id);
     let command = route["command"].as_str().unwrap();
+
+    let native = directory.path().join("native");
+    let npm = directory.path().join("npm");
+    let later = directory.path().join("later on PATH");
+    fs::create_dir(&later).unwrap();
+    fs::write(later.join("codex.exe"), "unexpected Codex executable").unwrap();
+    fs::create_dir(&native).unwrap();
+    let stub = build_native_codex_stub(&native);
+    let npm_entry = npm.join(r"node_modules\@openai\codex\bin\codex.js");
+    fs::create_dir_all(npm_entry.parent().unwrap()).unwrap();
+    fs::write(&npm_entry, "").unwrap();
+    fs::write(npm.join("codex.ps1"), "throw 'npm shim invoked'").unwrap();
+    fs::copy(stub, npm.join("node.exe")).unwrap();
+
     let script = directory.path().join("resume.ps1");
     fs::write(
         &script,
         format!(
             "\u{feff}$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$env:Path = @($env:CODEX_TEST_BIN, $env:CODEX_TEST_LATER_BIN, $env:Path) -join [IO.Path]::PathSeparator
 $env:CODEX_HOME = 'before'
-function codex {{ @{{ home = $env:CODEX_HOME; cwd = $PWD.Path; argv = $args }} | ConvertTo-Json -Compress }}
 {command}
 $env:CODEX_HOME
 $PWD.Path
+$LASTEXITCODE
 "
         ),
     )
     .unwrap();
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&script)
-        .current_dir(directory.path())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let mut lines = stdout.lines();
-    let observed: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    assert_eq!(
-        observed,
-        json!({"home": home.canonicalize().unwrap(), "cwd": cwd, "argv": ["resume", id, text]})
-    );
-    assert_eq!(lines.next(), Some("before"));
-    assert_eq!(lines.next(), directory.path().to_str());
+
+    let capture = directory.path().join("codex-capture");
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        for bin in [&native, &npm] {
+            let output = Command::new(shell)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script)
+                .current_dir(directory.path())
+                .env("CODEX_TEST_BIN", bin)
+                .env("CODEX_TEST_LATER_BIN", &later)
+                .env("CODEX_TEST_CAPTURE", &capture)
+                .output();
+            let output = match output {
+                Err(error)
+                    if shell == "pwsh.exe" && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    eprintln!("PowerShell 7 unavailable");
+                    break;
+                }
+                output => output.unwrap(),
+            };
+            assert!(output.status.success(), "{shell} {bin:?}: {output:?}");
+            let observed = fs::read_to_string(&capture).unwrap();
+            fs::remove_file(&capture).unwrap();
+            let mut fields = observed.split('\0');
+            assert_eq!(fields.next(), home.canonicalize().unwrap().to_str());
+            assert_eq!(
+                Path::new(fields.next().unwrap()).canonicalize().unwrap(),
+                cwd.canonicalize().unwrap(),
+                "{shell} {bin:?}"
+            );
+            if bin == &npm {
+                assert_eq!(
+                    Path::new(fields.next().unwrap()).canonicalize().unwrap(),
+                    npm_entry.canonicalize().unwrap()
+                );
+            }
+            assert_eq!(
+                fields.collect::<Vec<_>>(),
+                ["resume", id, text],
+                "{shell} {bin:?}"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let mut lines = stdout.lines();
+            assert_eq!(lines.next(), Some("before"));
+            assert_eq!(
+                Path::new(lines.next().unwrap()).canonicalize().unwrap(),
+                directory.path().canonicalize().unwrap()
+            );
+            assert_eq!(lines.next(), Some("23"));
+        }
+    }
 }
