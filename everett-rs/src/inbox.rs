@@ -980,7 +980,7 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
-/// ids still on disk, and reap stale live records.
+/// ids still on disk.
 fn compact(session_id: &str, target: &Path) {
     // An absent queue may be restored with records whose acknowledgements still apply.
     let Ok(Some(messages)) = read_inbox_if_present(session_id, false) else { return };
@@ -1018,7 +1018,6 @@ fn compact(session_id: &str, target: &Path) {
             }
         }
     }
-    reap_stale(now);
 }
 
 fn reap_stale(now: f64) {
@@ -1081,6 +1080,7 @@ pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
         record_hops(session_id, max_hops);
     }
     compact(session_id, &target);
+    reap_stale(now());
     text
 }
 

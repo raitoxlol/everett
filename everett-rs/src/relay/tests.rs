@@ -1202,6 +1202,96 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
 }
 
 #[test]
+fn receiver_defers_wakes_until_inbox_files_are_readable() {
+    if !crate::test_support::isolated("relay::tests::receiver_defers_wakes_until_inbox_files_are_readable") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("PATH", home.path());
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (sender, receiver) = devices();
+    configure(&receiver, vec![sender.device.clone(), receiver.device.clone()]);
+    crate::storage::private_dir(&root()).unwrap();
+    let cwd = fs::canonicalize(home.path()).unwrap();
+    let [claimed_session, pending_session] = [
+        "38cab978-79c0-4f42-9aee-5c30d8aa6e4c",
+        "38cab978-79c0-4f42-9aee-5c30d8aa6e4d",
+    ];
+    let allow = [claimed_session, pending_session].map(|session_id| {
+        json!({"session_id":session_id, "cwd":cwd, "sender_device_id":sender.device.device_id})
+    });
+    write(
+        &root().join("receiver-wake.json"),
+        &json!({"version":1,"enabled":true,"allow":allow}),
+    )
+    .unwrap();
+    let now = milliseconds();
+    let [claimed_id, pending_id] = [claimed_session, pending_session].map(|session_id| {
+        let envelope = sender
+            .seal(
+                &receiver.device,
+                session_id,
+                &Payload::Inbox {
+                    session: session_id.into(),
+                    harness: "claude".into(),
+                    text: "verified fixture body".into(),
+                    from: "sender-session".into(),
+                    from_harness: "claude".into(),
+                    from_card: String::new(),
+                    reply_to: String::new(),
+                    hops: 1,
+                    external_untrusted: false,
+                },
+                now,
+                TTL,
+                None,
+                None,
+            )
+            .unwrap();
+        import_inner(&receiver, &envelope, &Attestation::default(), now, true).unwrap();
+        local_message_id(&envelope)
+    });
+    inbox::mark_done(claimed_session, &[&claimed_id]);
+    let done = inbox::inbox_dir().join(format!("{claimed_session}.done"));
+    let queue = inbox::path(pending_session).unwrap();
+    let files = [done, queue].map(|path| {
+        let backup = path.with_extension("backup");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        (path, backup)
+    });
+
+    drain_receiver_wakes(&receiver).unwrap();
+    let pending_reason = |id: &str| {
+        receiver_wake::pending(&root(), milliseconds())
+            .unwrap()
+            .into_iter()
+            .find(|job| job.imported.local_id == id)
+            .and_then(|job| match job.state {
+                receiver_wake::State::Deferred { reason, .. } => Some(reason),
+                _ => None,
+            })
+    };
+    let ack_error = pending_reason(&claimed_id);
+    let queue_error = pending_reason(&pending_id);
+    assert!(
+        ack_error.as_ref().is_some_and(|reason| reason.starts_with("cannot read inbox acknowledgements"))
+            && queue_error.as_ref().is_some_and(|reason| reason.starts_with("cannot read inbox for")),
+        "expected both wakes deferred due to read errors, got ack={ack_error:?}, queue={queue_error:?}"
+    );
+
+    for (path, backup) in files {
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, path).unwrap();
+    }
+    drain_receiver_wakes(&receiver).unwrap();
+    assert_eq!(pending_reason(&claimed_id), None);
+    assert_eq!(pending_reason(&pending_id).as_deref(), Some("Claude Code is not on PATH."));
+}
+
+#[test]
 fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1264,12 +1354,12 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
     let job = receiver_wake::pending(&root(), milliseconds())
         .unwrap()
         .remove(0);
-    assert!(receiver_inbox_pending(&job));
+    assert!(receiver_inbox_pending(&job).unwrap());
     let mut changed_digest = job.clone();
     changed_digest.imported.digest = "e".repeat(64);
-    assert!(!receiver_inbox_pending(&changed_digest));
+    assert!(!receiver_inbox_pending(&changed_digest).unwrap());
     inbox::take(session_id);
-    assert!(!receiver_inbox_pending(&job));
+    assert!(!receiver_inbox_pending(&job).unwrap());
     receiver_wake::skip(
         &root(),
         &local_id,

@@ -2057,13 +2057,7 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
         if !receiver_job_allowed(&policy, imported) {
             continue;
         }
-        if !receiver_inbox_pending(&job) {
-            crate::receiver_wake::skip(
-                &receiver_root,
-                &imported.local_id,
-                "verified inbox row was already consumed or its digest changed",
-                now,
-            )?;
+        if !check_receiver_inbox(&receiver_root, &job, now)? {
             continue;
         }
         if trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err() {
@@ -2091,13 +2085,7 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
         {
             continue;
         }
-        if !receiver_inbox_pending(&job) {
-            crate::receiver_wake::skip(
-                &receiver_root,
-                &imported.local_id,
-                "verified inbox row was already consumed or its digest changed",
-                milliseconds(),
-            )?;
+        if !check_receiver_inbox(&receiver_root, &job, milliseconds())? {
             continue;
         }
         let outcome = crate::receiver_wake::attempt(
@@ -2132,14 +2120,29 @@ fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate:
     })
 }
 
-fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> bool {
-    crate::inbox::pending(&job.imported.session_id, None)
+fn check_receiver_inbox(root: &Path, job: &crate::receiver_wake::Job, now: i64) -> Result<bool> {
+    let local_id = &job.imported.local_id;
+    match receiver_inbox_pending(job) {
+        Ok(true) => return Ok(true),
+        Ok(false) => crate::receiver_wake::skip(
+            root,
+            local_id,
+            "verified inbox row was already consumed or its digest changed",
+            now,
+        )?,
+        Err(error) => crate::receiver_wake::defer(root, local_id, &error.message, now)?,
+    }
+    Ok(false)
+}
+
+fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<bool> {
+    Ok(inbox::read_pending(&job.imported.session_id)?
         .iter()
         .any(|message| {
             message.get("id").and_then(Value::as_str) == Some(&job.imported.local_id)
                 && message.get("relay_digest").and_then(Value::as_str)
                     == Some(&job.imported.digest)
-        })
+        }))
 }
 
 fn local_message_id(envelope: &Envelope) -> String {

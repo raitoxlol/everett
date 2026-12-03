@@ -81,6 +81,30 @@ fn pi_hook_preserves_acknowledgments_while_queue_is_absent() {
     assert!(hook().is_empty());
 }
 
+#[test]
+fn pi_hook_reaps_stale_live_records_without_a_queue() {
+    use std::time::{Duration, SystemTime};
+
+    let fx = fixture();
+    let stale = fx.write(".everett/inbox/live/stale.json", "{}");
+    let fresh = fx.write(".everett/inbox/live/fresh.json", "{}");
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs_f64(everett::inbox::LIVE_TTL + 60.0))
+        .unwrap();
+    let queue = fx.home().join(".everett/inbox/worker.jsonl");
+    assert!(!queue.exists());
+
+    let out = fx.run(&["hook", "pi_inbox", "worker"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(fx.stdout(&out).is_empty());
+    assert!(!stale.exists(), "hook left the stale live record on disk");
+    assert!(fresh.is_file());
+    assert!(!queue.exists());
+}
+
 fn run_claude_inbox_hook(fx: &common::Fixture) -> String {
     let out = fx.run_stdin(
         &["hook", "claude_inbox"],
