@@ -388,7 +388,15 @@ fn read_acknowledgments(path: &Path) -> Result<String> {
     match crate::storage::open_regular_read(path).and_then(|mut file| file.read_to_string(&mut body)) {
         Ok(_) => Ok(body),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}"))),
+        Err(error) => {
+            #[cfg(test)]
+            claim_tests::ACK_READ_FAILURE.with(|hook| {
+                if let Some(repair) = hook.take() {
+                    repair(path);
+                }
+            });
+            Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}")))
+        }
     }
 }
 
@@ -1057,10 +1065,11 @@ pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
     let Ok(_guard) = lock_file(&target) else {
         return String::new();
     };
-    let pending_msgs: Vec<_> = pending(session_id, None)
-        .into_iter()
-        .filter(|m| !m.get("id").and_then(Value::as_str).is_some_and(|id| excluded.contains(id)))
-        .collect();
+    let Ok(mut pending_msgs) = read_pending(session_id) else {
+        reap_stale(now());
+        return String::new();
+    };
+    pending_msgs.retain(|m| !m.get("id").and_then(Value::as_str).is_some_and(|id| excluded.contains(id)));
     let (text, ids) = render(&pending_msgs, None);
     if !ids.is_empty() {
         let acknowledged: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -1318,6 +1327,52 @@ pub fn live(session_id: &str) -> Option<Map<String, Value>> {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+    use std::cell::Cell;
+
+    type AckRepair = fn(&Path);
+
+    thread_local! {
+        pub(super) static ACK_READ_FAILURE: Cell<Option<AckRepair>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn hook_waits_for_next_pickup_when_ack_read_fails() {
+        if !crate::test_support::isolated("inbox::claim_tests::hook_waits_for_next_pickup_when_ack_read_fails") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let session = "worker";
+        let delivered = post(session, "Already delivered", HUMAN, "message", "", 0, "", "", None).unwrap();
+        let waiting = post(session, "Still waiting", HUMAN, "message", "", 0, "", "", None).unwrap();
+        let delivered_id = delivered["id"].as_str().unwrap();
+        let waiting_id = waiting["id"].as_str().unwrap();
+        let done = done_path(session);
+        mark_done(session, &[delivered_id]);
+        fs::rename(&done, done.with_extension("backup")).unwrap();
+        fs::create_dir(&done).unwrap();
+        let stale = live_path("stale");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        let live = fs::File::create(&stale).unwrap();
+        live.set_modified(std::time::SystemTime::now() - Duration::from_secs_f64(LIVE_TTL + 60.0))
+            .unwrap();
+        drop(live);
+
+        ACK_READ_FAILURE.with(|hook| hook.set(Some(|path| {
+            fs::remove_dir(path).unwrap();
+            fs::rename(path.with_extension("backup"), path).unwrap();
+        })));
+        let blocked = take(session);
+        assert!(blocked.is_empty(), "pickup rendered messages after a failed read: {blocked}");
+        assert!(!stale.exists(), "pickup left a stale live record after a failed read");
+        assert_eq!(fs::read_to_string(&done).unwrap(), format!("{delivered_id}\n"));
+
+        let recovered = take(session);
+        assert!(recovered.contains("Still waiting"), "{recovered}");
+        assert!(!recovered.contains("Already delivered"), "{recovered}");
+        assert_eq!(fs::read_to_string(&done).unwrap(), format!("{delivered_id}\n{waiting_id}\n"));
+        assert!(take(session).is_empty());
+    }
 
     #[test]
     fn claim_reports_read_errors_after_selection() {

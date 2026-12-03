@@ -1292,6 +1292,80 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
 }
 
 #[test]
+fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
+    if !crate::test_support::isolated("relay::tests::receiver_retries_later_wakes_when_an_inbox_blocks_a_batch") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("PATH", home.path());
+    let (sender, receiver) = devices();
+    configure(&receiver, vec![sender.device.clone(), receiver.device.clone()]);
+    crate::storage::private_dir(&root()).unwrap();
+    let cwd = fs::canonicalize(home.path()).unwrap().to_str().unwrap().to_owned();
+    let blocked = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
+    let healthy = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
+    let allow = [blocked, healthy].map(|session_id| {
+        json!({"session_id":session_id, "cwd":cwd, "sender_device_id":sender.device.device_id})
+    });
+    write(
+        &root().join("receiver-wake.json"),
+        &json!({"version":1, "enabled":true, "allow":allow}),
+    )
+    .unwrap();
+
+    let now = milliseconds();
+    let digest = "a".repeat(64);
+    let healthy_id = format!("relay-{:064x}", 32);
+    for index in 0..=32 {
+        let session_id = if index == 32 { healthy } else { blocked };
+        let imported = receiver_wake::Imported {
+            local_id: format!("relay-{index:064x}"),
+            digest: digest.clone(),
+            relay_message_id: format!("message-{index}"),
+            reply_to: None,
+            sender_session: "sender-session".into(),
+            sender_harness: "claude".into(),
+            relay_parent_owner: None,
+            relay_parent_message_id: None,
+            owner: receiver.device.owner.clone(),
+            sender_owner: sender.device.owner.clone(),
+            recipient_owner: receiver.device.owner.clone(),
+            sender_device_id: sender.device.device_id.clone(),
+            recipient_device_id: receiver.device.device_id.clone(),
+            grant_id: None,
+            session_id: session_id.into(),
+            harness: "claude".into(),
+            cwd: cwd.clone(),
+            expires_at: now + TTL,
+            hops: 1,
+            external: false,
+        };
+        assert!(receiver_wake::schedule(&root(), imported, now - 1).unwrap());
+    }
+    inbox::post(
+        healthy, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+        Some(serde_json::from_value(json!({"id":healthy_id, "relay_digest":digest})).unwrap()),
+    )
+    .unwrap();
+    fs::create_dir(inbox::path(blocked).unwrap()).unwrap();
+
+    let healthy_reason = || {
+        let job = receiver_wake::pending(&root(), milliseconds()).unwrap()
+            .into_iter().find(|job| job.imported.local_id == healthy_id).unwrap();
+        match job.state {
+            receiver_wake::State::Deferred { reason, .. } => reason,
+            state => panic!("unexpected wake state: {state:?}"),
+        }
+    };
+    drain_receiver_wakes(&receiver).unwrap();
+    assert_eq!(healthy_reason(), "new verified import");
+    drain_receiver_wakes(&receiver).unwrap();
+    assert_eq!(healthy_reason(), "Claude Code is not on PATH.");
+}
+
+#[test]
 fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
     use std::os::unix::fs::PermissionsExt;
 

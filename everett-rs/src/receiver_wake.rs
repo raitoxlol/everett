@@ -264,6 +264,11 @@ pub fn pending(root: &Path, now: i64) -> Result<Vec<Job>> {
             jobs.push(job);
         }
     }
+    // Check older jobs first so repeated deferrals leave room in the next batch.
+    jobs.sort_by_key(|job| match job.state {
+        State::Deferred { checked_at, .. } => checked_at,
+        _ => i64::MAX,
+    });
     Ok(jobs)
 }
 
