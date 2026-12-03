@@ -40,7 +40,7 @@
 
 ## Quickstart
 
-Everett is one native binary for macOS and Linux. Have at least one harness CLI on your PATH.
+Everett is one native binary for macOS, Linux, and Windows x64. Have at least one harness CLI on your PATH.
 Local CLI sessions, routing, inboxes, hooks, MCP registration, and SSH peers need no account.
 Calling Everett MCP tools requires `everett login` in the same Everett profile.
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
@@ -48,18 +48,24 @@ The hosted relay is `https://relay.raitox.tech`. Account identity stays
 account policy. The repository's public deployment profile enables separate
 GitHub account namespaces; self-hosted deployments can restrict enrollment to one owner.
 
-### Windows x64 beta
+### Windows x64
 
-Download the `everett-windows-x64-beta` artifact from a passing **Windows beta**
-job in the repository's **Rust binary** workflow. Extract `everett.exe` to a
-folder on your PATH, or build it on Windows with
-`cargo build --locked --manifest-path everett-rs/Cargo.toml`.
+Download the Windows zip and its SHA-256 checksum from [the release page](https://github.com/raitoxlol/everett/releases).
+Extract `everett.exe` to a folder on your PATH. When working from a source checkout, you can also use the PowerShell installer.
 
-The beta covers local session listing, local routing, and stdio MCP inbox
-messaging with Claude Code. Run `everett login`, then register the binary with
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The installer verifies the archive and places the executable at
+`$env:LOCALAPPDATA\Everett\bin\everett.exe`. Add that folder to your PATH or
+pass the full path when registering Everett with your harness.
+
+Run `everett login` for MCP access, then register Everett in Claude Code with
 `claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
-a local session. Claude terminal wake, tunnel watch, and nightly scheduling
-are unavailable on Windows. The shell installer is for macOS and Linux.
+a local session. Windows CI verifies listing, routing, and the inbox round trip
+with a Claude Code fixture. Claude terminal wake, tunnel watch, and nightly
+scheduling are unavailable on Windows.
 
 To install and configure local agents without browser sign-in:
 

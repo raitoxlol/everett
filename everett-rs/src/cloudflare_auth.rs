@@ -739,6 +739,15 @@ fn show(identity: &Value, json_output: bool) {
     }
 }
 
+#[cfg(windows)]
+fn open_browser(pending: &Pending) -> Result<()> {
+    if crate::auth::open_browser(&pending.verification_uri_complete).is_err() {
+        eprintln!("Could not open the browser. Open the link above on any device.");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn open_browser(pending: &Pending) -> Result<()> {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let mut child = match std::process::Command::new(opener)

@@ -34,8 +34,8 @@ jobs:
         # Tunnel watchdog tests use real process deadlines and need a serial runner.
         run: cargo test --locked -- --test-threads=1
 
-  windows-beta:
-    name: Windows beta
+  windows:
+    name: Windows x64 release qualification
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,12 +43,29 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked --manifest-path everett-rs/Cargo.toml
-      - run: python scripts/verify-local-mcp.py everett-rs/target/debug/everett.exe
-      - uses: actions/upload-artifact@v4
         with:
-          name: everett-windows-x64-beta
-          path: everett-rs/target/debug/everett.exe
+          targets: x86_64-pc-windows-msvc
+      - name: Build Windows x64 release executable
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
+      - name: Package the executable
+        run: python scripts/package-windows.py everett-rs/target/x86_64-pc-windows-msvc/release/everett.exe dist
+      - name: Install from the archive and qualify the installed executable
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'Everett install'
+          $archive = 'dist/everett-x86_64-pc-windows-msvc.zip'
+          ./install.ps1 -Archive $archive -InstallDir $install
+          ./install.ps1 -Archive $archive -InstallDir $install
+          $exe = Join-Path $install 'everett.exe'
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notcontains "revision: $env:GITHUB_SHA" -or $version -notcontains 'dirty: false') {
+            throw "Unexpected Windows release version: $version"
+          }
+          python scripts/verify-local-mcp.py $exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: everett-x86_64-pc-windows-msvc
+          path: dist/everett-*.zip*
 
   msrv:
     runs-on: ubuntu-latest
@@ -185,7 +202,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -245,3 +262,33 @@ jobs:
           grep -Fx "dirty: false" version.txt
           cd "$GITHUB_WORKSPACE/everett-rs"
           cargo test --locked --test release_journey
+
+
+  verify-public-windows:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify and install the public Windows asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = 'everett-x86_64-pc-windows-msvc.zip'
+          $assetDir = Join-Path $env:RUNNER_TEMP 'Everett assets'
+          gh release download $env:GITHUB_REF_NAME --pattern "$archive*" --dir $assetDir --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Windows asset download failed' }
+          $asset = Join-Path $assetDir $archive
+          gh attestation verify $asset --repo $env:GITHUB_REPOSITORY --source-digest $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Windows asset provenance did not verify' }
+          $install = Join-Path $env:RUNNER_TEMP 'Everett public install'
+          ./install.ps1 -Archive $asset -InstallDir $install
+          $exe = Join-Path $install 'everett.exe'
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notcontains "revision: $env:GITHUB_SHA" -or $version -notcontains 'dirty: false') {
+            throw "Unexpected Windows release version: $version"
+          }
+          python scripts/verify-local-mcp.py $exe

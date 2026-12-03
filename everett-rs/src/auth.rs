@@ -30,3 +30,23 @@ pub fn hostname() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "this device".to_string())
 }
+
+#[cfg(windows)]
+pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    if url[..url.len() - 1].contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid browser URL"));
+    }
+    // ShellExecuteW opens the URL through the user's registered handler.
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), windows_sys::core::w!("open"), url.as_ptr(),
+            null(), null(), SW_SHOWNORMAL)
+    } as isize;
+    if result <= 32 {
+        return Err(std::io::Error::other(format!("browser launch failed (ShellExecuteW code {result})")));
+    }
+    Ok(())
+}
