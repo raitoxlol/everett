@@ -54,6 +54,7 @@ jobs:
         working-directory: .
         run: |
           export PATH="$PWD/everett-rs/target/release:$PATH"
+          test -x "$PWD/everett-rs/target/release/everett"
           test "$(command -v everett)" = "$PWD/everett-rs/target/release/everett"
           python3 -m unittest discover -s plugins/everett-claude/tests -p 'test_*.py' -v
       - name: Verify local plugin installation against the release binary
