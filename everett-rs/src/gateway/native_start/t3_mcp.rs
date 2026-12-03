@@ -69,17 +69,17 @@ pub(super) fn launch(
         return Err("t3_model_or_effort_unavailable".into());
     }
 
+    let mut launch_args = json!({
+        "projectId":policy.project_id, "title":"Everett owner request", "message":message,
+        "clientRequestId":request_id,
+        "modelSelection":{"instanceId":policy.provider,"model":selection.model,
+            "options":[{"id":EFFORT_OPTION,"value":effort}]}
+    });
+    if let Some(runtime_mode) = policy.runtime_mode {
+        launch_args["runtimeMode"] = json!(runtime_mode);
+    }
     let receipt = session
-        .call(
-            3,
-            "t3_thread_launch",
-            json!({
-                "projectId":policy.project_id, "title":"Everett owner request", "message":message,
-                "clientRequestId":request_id,
-                "modelSelection":{"instanceId":policy.provider,"model":selection.model,
-                    "options":[{"id":EFFORT_OPTION,"value":effort}]}
-            }),
-        )
+        .call(3, "t3_thread_launch", launch_args)
         .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
     if receipt["projectId"] != policy.project_id
         || ["threadId", "runId"]
@@ -110,6 +110,27 @@ pub(super) fn launch(
         return Err(LaunchError::Unconfirmed(
             DispatchDiagnostic::T3EffectiveSelectionMismatch,
         ));
+    }
+    if let Some(runtime_mode) = policy.runtime_mode {
+        let expected = json!(runtime_mode);
+        let observed = if receipt.get("runtimeMode").is_some_and(Value::is_string) {
+            receipt["runtimeMode"].clone()
+        } else {
+            let status = session
+                .call(4, "t3_thread_read", json!({
+                    "threadId":receipt["threadId"], "limit":1, "maxCharsPerItem":1, "runLimit":1
+                }))
+                .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
+            if status["thread"]["threadId"] != receipt["threadId"]
+                || status["thread"]["projectId"] != receipt["projectId"]
+            {
+                return Err(LaunchError::Unconfirmed(DispatchDiagnostic::DestinationMismatchOrMissingRun));
+            }
+            status["thread"]["runtimeMode"].clone()
+        };
+        if observed != expected {
+            return Err(LaunchError::Unconfirmed(DispatchDiagnostic::T3EffectiveRuntimeModeMismatch));
+        }
     }
     Ok(receipt)
 }
