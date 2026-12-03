@@ -46,7 +46,7 @@ export const groups = [
     title: 'Using Everett',
     pages: [
       { slug: 'routing', title: 'Routing', file: 'README.md', sections: ['Routing'],
-        summary: 'Local BM25 and Jev routers, the SESSION / NEW / ASK decision, and key lookup order.',
+        summary: 'Local lexical and Jev routers, the SESSION / NEW / ASK decision, and key lookup order.',
         readWhen: 'You need to know how Everett picks the session a request continues.' },
       { slug: 'live-delivery', title: 'Sending and live delivery', file: 'README.md', sections: ['Live delivery'],
         summary: 'Ping, explicit wake, inbox format, hook injection, replies, and safety rails.',

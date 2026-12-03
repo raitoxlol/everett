@@ -337,9 +337,9 @@ pub fn run(hours: f64) -> i32 {
         None => "an unknown source",
     };
     if key.is_empty() {
-        line(&mut warnings, Some(true), "router: local BM25 (no Jev key; routing stays on this machine)");
+        line(&mut warnings, Some(true), "router: local lexical matching (no Jev key; routing stays on this machine)");
     } else if forced == "local" {
-        line(&mut warnings, Some(true), "router: local BM25 (router = local is set; the Jev key is not used)");
+        line(&mut warnings, Some(true), "router: local lexical matching (router = local is set; the Jev key is not used)");
     } else {
         match crate::route::check_key(&key) {
             Ok(()) => line(

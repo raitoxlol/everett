@@ -111,9 +111,9 @@ fn mcp_routes_by_first_request_of_titled_session() {
 #[test]
 fn cli_route_keeps_recipient_with_unrelated_opening_request() {
     let fx = fixture();
-    write_claude_session(&fx, "c-1", &["the"], Some("zirconium"));
+    write_claude_session(&fx, "c-1", &["the"], Some("zirconium hafnium"));
     write_claude_session(&fx, "c-2", &["the"], Some("zirconium telemetry dashboard"));
-    let args = ["route", "zirconium", "--router", "local", "--json"];
+    let args = ["route", "zirconium hafnium", "--router", "local", "--json"];
 
     let baseline = parse(&fx.run(&args));
     assert_eq!(baseline["decision"], "SESSION", "{baseline}");
@@ -123,7 +123,7 @@ fn cli_route_keeps_recipient_with_unrelated_opening_request() {
         &fx,
         "c-1",
         &["Review dashboard networking storage imports accounts reports queries settings notifications", "the"],
-        Some("zirconium"),
+        Some("zirconium hafnium"),
     );
     let route = parse(&fx.run(&args));
     assert_eq!(route["decision"], "SESSION", "{route}");
@@ -184,7 +184,7 @@ fn cli_route_stays_ambiguous_when_title_repeats_unrelated_opening_terms() {
     let args = ["route", "zirconium", "--router", "local", "--json"];
     let baseline = parse(&fx.run(&args));
     assert_eq!(baseline["decision"], "ASK", "{baseline}");
-    assert_eq!(baseline["confidence"], 0.581);
+    assert_eq!(baseline["confidence"], 0.55);
 
     write_claude_session(&fx, "c-1", &opening, Some("Telemetry storage imports reports"));
     let route = parse(&fx.run(&args));
@@ -221,11 +221,17 @@ fn cli_route_stays_ambiguous_when_title_adds_opening_match() {
 }
 
 #[test]
-fn cli_route_preserves_untitled_single_request_match() {
+fn cli_route_counts_a_single_untitled_request_once() {
     let fx = fixture();
     write_claude_session(&fx, "c-1", &["zirconium"], None);
     write_claude_session(&fx, "c-2", &["zirconium", "the"], None);
-    let route = parse(&fx.run(&["route", "zirconium", "--router", "local", "--json"]));
+    let args = ["route", "zirconium", "--router", "local", "--json"];
+    let tied = parse(&fx.run(&args));
+    assert_eq!(tied["decision"], "ASK", "{tied}");
+    assert_eq!(tied["confidence"], 0.55);
+
+    write_claude_session(&fx, "c-2", &["maintenance", "the"], None);
+    let route = parse(&fx.run(&args));
     assert_eq!(route["decision"], "SESSION", "{route}");
     assert_eq!(route["session"]["id"], "c-1");
 }

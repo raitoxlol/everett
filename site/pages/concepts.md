@@ -38,8 +38,9 @@ look-back window. Agent-written and missing cards are left alone.
 | `NEW` | No session matches | Nothing, unless `--spawn` |
 | `ASK` | Several sessions are close | Nothing; returns `candidates` |
 
-The **local** router uses BM25 over cards, titles, requests, and project names, weighted by recency,
-with no network. T3 and Claude worktree sessions use their repository name, not the
+The **local** router counts each matching term once per session across cards, titles,
+requests, and project names. It gives more weight to rarer terms and more recent
+sessions. T3 and Claude worktree sessions use their repository name, not the
 worktree folder's name; other working folders use their own name. Home directories
 and Codex app chat folders are not projects. Project-name boosts match consecutive
 words in order, ignoring case and punctuation (`web-mesh` matches `web mesh`, not

@@ -197,7 +197,7 @@ everett onboard --yes --schedule-merge      # also schedule nightly `everett tru
 ```
 
 **Smarter routing (optional).** Jev ([typesafe.ai](https://typesafe.ai)) picks the right session
-when many are running; without it, routing uses local BM25 matching without network calls.
+when many are running; without it, routing matches session terms locally without network calls.
 Harness resumes and LLM memory merges use their model providers. The onboarding step offers
 "paste a key" or "skip" -- if a key is already found
 (`TYPESAFE_API_KEY` or `~/.everett/config.toml`), it shows "Jev key found ✓
@@ -606,7 +606,7 @@ Everett knows what each session is doing, not just what it was about.
 
 Everett has two routers with the same output:
 
-- **local** (default without a key): BM25 lexical scoring of the request against each session's card, title, first and last request, and project name, weighted by recency. It needs no network. A clear lead gives `SESSION`, a tie gives `ASK`, and no overlap gives `NEW`.
+- **local** (default without a key) matches request terms against each session's card, title, first and last request, and project name. Each matching term counts once per session, including when it appears in several fields. Rarer terms and more recent sessions carry more weight. A clear lead gives `SESSION`, a tie gives `ASK`, and no overlap gives `NEW`.
 - **jev** (default when a key is set): the [Jev](https://typesafe.ai) System One model makes a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
 
 Session project names use the repository behind T3 and Claude worktrees, not the

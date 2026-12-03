@@ -100,7 +100,7 @@ everett route "cap upload retries at 5 and add a test"
 
 Routing answers `SESSION` (one clear match — `send` would deliver there), `NEW` (no match), or
 `ASK` (several close candidates — `send` delivers nothing and returns the candidates). See
-[Routing](/routing/) for the local BM25 router and the optional Jev router.
+[Routing](/routing/) for the local lexical router and the optional Jev router.
 
 ## 6. Send a request from one agent to the other
 

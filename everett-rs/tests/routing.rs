@@ -1,4 +1,4 @@
-use everett::route::{is_coordinator, local_route, relevant_sessions, route_with};
+use everett::route::{is_coordinator, local_route, rank, relevant_sessions, route_with};
 use everett::session::{now, Session};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -231,6 +231,111 @@ fn title_echoing_the_opening_does_not_add_to_a_latest_request_match() {
         ),
         |session| session.title = "Zirconium storage dashboard reports".into(),
     );
+}
+
+#[test]
+fn unequal_length_opening_echo_preserves_card_scores() {
+    let mut sessions = opening_match_pair(
+        "Maintenance",
+        "the",
+        "Zirconium storage dashboard provisioning networking reports",
+    );
+    for session in &mut sessions {
+        session.cwd.clear();
+        session.card = "zirconium zirconium zirconium".into();
+    }
+    let at = Some(sessions[0].last_active);
+    let baseline = rank("zirconium", &sessions, at);
+    let original = local_route("zirconium", &sessions, at, None);
+    assert_eq!(original["decision"], "ASK", "{original:?}");
+    assert_eq!(original["confidence"], 0.55);
+
+    sessions[0].last_user = sessions[0].first_user.clone();
+    let result = local_route("zirconium", &sessions, at, None);
+    assert_eq!(result["decision"], "ASK", "{result:?}");
+    assert_eq!(result["confidence"], original["confidence"]);
+    assert_eq!(rank("zirconium", &sessions, at), baseline);
+}
+
+#[test]
+fn unrelated_echo_preserves_project_term_scores() {
+    let mut sessions = opening_match_pair(
+        "Maintenance",
+        "the",
+        "storage dashboard provisioning networking reports",
+    );
+    for session in &mut sessions {
+        session.cwd = "/work/zirconium-lab".into();
+    }
+    let at = Some(sessions[0].last_active);
+    for query in ["zirconium", "zirconium lab"] {
+        let baseline = rank(query, &sessions, at);
+        assert!(baseline[0].0 > 0.0);
+        let mut echoed = sessions.clone();
+        echoed[0].last_user = echoed[0].first_user.clone();
+        assert_eq!(rank(query, &echoed, at), baseline);
+    }
+}
+
+#[test]
+fn adding_common_query_terms_to_the_opening_preserves_the_winner() {
+    let common = "storage status dashboard telemetry accounts reports notifications provisioning";
+    let query = format!("zirconium hafnium {common}");
+    let mut sessions = vec![
+        session("claude", "winner", "", 0.0, "Maintenance", "", "zirconium hafnium", ""),
+        session("claude", "older", "", 0.0, "Zirconium", "", "", ""),
+    ];
+    let at = sessions[0].last_active;
+    sessions[1].last_active = at - 72.0 * 3600.0 * (1.0 / 0.54 - 1.0);
+    for i in 0..40 {
+        let mut background =
+            session("claude", &format!("background-{i}"), "", 0.0, "Maintenance", "", common, "");
+        background.last_active = at;
+        sessions.push(background);
+    }
+    let at = Some(at);
+    let baseline = rank(&query, &sessions, at);
+    let rare_score = rank("zirconium hafnium", &sessions, at)[0].0;
+    assert_eq!((&*baseline[0].1, baseline[0].2), ("s0", 0.2));
+    let original = local_route(&query, &sessions, at, None);
+    assert_eq!(original["session"]["id"], "winner", "{original:?}");
+
+    sessions[0].first_user.clone_from(&query);
+    let updated = rank(&query, &sessions, at);
+    let new_winner = updated.iter().find(|(_, key, _)| key == "s0").unwrap();
+    let result = local_route(&query, &sessions, at, None);
+    assert_eq!(new_winner.2, 1.0);
+    assert!(
+        new_winner.0 > baseline[0].0,
+        "{:?} -> {:?}, {result:?}",
+        baseline[0], new_winner
+    );
+    assert_eq!(rank("zirconium hafnium", &sessions, at)[0].0, rare_score);
+    assert_eq!(&*updated[0].1, "s0");
+    assert_eq!(result["session"]["id"], "winner", "{result:?}");
+}
+
+#[test]
+fn mixed_titles_use_the_same_scale_for_duplicate_matches() {
+    let context = "dashboard telemetry networking storage imports accounts reports queries settings \
+                   notifications indexes models sensors alarms controls serial buffers timing planner cache";
+    let mut sessions = [
+        session("claude", "untitled", "", 0.0, "", context, "zirconium", "zirconium"),
+        session("claude", "titled", "", 0.0, "zirconium", context, "maintenance", "maintenance"),
+    ];
+    let at = Some(sessions[0].last_active);
+    sessions[1].last_active = sessions[0].last_active;
+
+    let tied = local_route("zirconium", &sessions, at, None);
+    assert_eq!(tied["decision"], "ASK", "{tied:?}");
+    assert_eq!(tied["confidence"], 0.55);
+    let ranked = rank("zirconium", &sessions, at);
+    assert_eq!(ranked[0].0, ranked[1].0);
+    assert_eq!(ranked[0].2, ranked[1].2);
+
+    sessions[0].last_user = "zirconium hafnium".into();
+    let distinct_match = local_route("zirconium hafnium", &sessions, at, None);
+    assert_eq!(distinct_match["session"]["id"], "untitled", "{distinct_match:?}");
 }
 
 #[test]
