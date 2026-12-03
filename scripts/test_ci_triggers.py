@@ -1,28 +1,97 @@
 #!/usr/bin/env python3
 """Keep branch pushes from duplicating pull-request CI runs."""
 
-import re
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _scalar(text):
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _inline_list(text):
+    text = text.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        return None
+    inner = text[1:-1].strip()
+    return [] if not inner else [_scalar(part) for part in inner.split(",")]
+
+
+def trigger_events(path):
+    """Parse the small mapping subset used by these workflow trigger blocks."""
+    events = {}
+    in_on = False
+    event = None
+    key = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            if in_on:
+                break
+            in_on = stripped == "on:"
+            continue
+        if not in_on:
+            continue
+        if indent == 2:
+            name, _, value = stripped.partition(":")
+            event = name
+            key = None
+            events[event] = {}
+            if value.strip():
+                events[event] = _scalar(value)
+            continue
+        if event is None or not isinstance(events[event], dict):
+            continue
+        if indent == 4 and not stripped.startswith("- "):
+            name, _, value = stripped.partition(":")
+            key = name
+            parsed = _inline_list(value)
+            events[event][key] = parsed if parsed is not None else ([] if not value.strip() else _scalar(value))
+            continue
+        if key and indent > 4 and stripped.startswith("- "):
+            current = events[event].setdefault(key, [])
+            if isinstance(current, list):
+                current.append(_scalar(stripped[2:]))
+    return events
+
+
 class CiTriggerTests(unittest.TestCase):
-    def test_release_journey_pushes_only_main(self):
-        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn(
-            "on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:",
-            text,
-        )
+    def test_release_journey_pushes_only_main_and_release_tags(self):
+        events = trigger_events(ROOT / ".github/workflows/ci.yml")
+        self.assertIn("pull_request", events)
+        self.assertIn("workflow_dispatch", events)
+        push = events.get("push", {})
+        self.assertEqual(["main"], push.get("branches"))
+        self.assertEqual(["v*"], push.get("tags"))
 
     def test_cloudflare_pushes_only_main(self):
-        text = (ROOT / ".github/workflows/cloudflare.yml").read_text(encoding="utf-8")
-        self.assertRegex(
-            text,
-            r"(?m)^on:\n  push:\n    branches: \[main\]\n  pull_request:\n  workflow_dispatch:\n  workflow_call:",
-        )
-        self.assertNotIn("branches: ['**']", text)
+        events = trigger_events(ROOT / ".github/workflows/cloudflare.yml")
+        self.assertIn("pull_request", events)
+        self.assertIn("workflow_dispatch", events)
+        self.assertIn("workflow_call", events)
+        push = events.get("push", {})
+        self.assertEqual(["main"], push.get("branches"))
+        self.assertNotIn("tags", push)
+
+    def test_trigger_parser_accepts_block_lists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "workflow.yml"
+            fixture.write_text(
+                "name: fixture\non:\n  push:\n    branches:\n      - main\n    tags:\n      - 'v*'\n  pull_request:\n",
+                encoding="utf-8",
+            )
+            push = trigger_events(fixture)["push"]
+            self.assertEqual(["main"], push["branches"])
+            self.assertEqual(["v*"], push["tags"])
 
 
 if __name__ == "__main__":
