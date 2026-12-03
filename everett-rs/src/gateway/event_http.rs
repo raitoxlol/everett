@@ -262,6 +262,14 @@ pub(super) async fn pump(state: HttpBoundary) {
                                 events.revoke(&lease);
                                 return;
                             };
+                            let store = events.clone();
+                            let candidate = lease.clone();
+                            if !matches!(
+                                tokio::task::spawn_blocking(move || store.prepare_delivery(&candidate)).await,
+                                Ok(Ok(true))
+                            ) {
+                                return;
+                            }
                             match verifier.verify(token).await {
                                 Ok(a)
                                     if !state
@@ -293,7 +301,14 @@ pub(super) async fn pump(state: HttpBoundary) {
                         let _ = tokio::task::spawn_blocking(move || store.revoke(&lease)).await;
                         return;
                     }
-                    let _ = tokio::task::spawn_blocking(move || store.deliver(&lease)).await;
+                    let oauth = agent.is_some();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if oauth {
+                            store.deliver_due(&lease)
+                        } else {
+                            store.deliver(&lease)
+                        }
+                    }).await;
                 }
             })
             .await;

@@ -615,23 +615,30 @@ impl Events {
         }
         Ok(())
     }
-    pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
+    /// Stage inbox messages locally and report whether there is a delivery to authorize.
+    pub fn prepare_delivery(&self, lease: &Lease) -> Result<bool, Failure> {
         let mut db = self.db.lock().map_err(|_| storage())?;
-        self.flush_acknowledgments(&db, None)?;
-        let record:Option<(String,String,Option<String>,i64,i64,String)>=db.query_row("SELECT url,secret,previous,rotation_until,created,revision FROM subscriptions WHERE id=? AND owner=? AND expires>? AND token IS ? AND blocked=''",params![lease.id,lease.principal.owner,now(),lease.principal.token],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|_|storage())?;
-        let Some((url, key, previous, rotation, created, revision)) = record else {
-            return Ok(());
+        let tx = db.transaction().map_err(|_| storage())?;
+        let created: Option<i64> = tx.query_row(
+            "SELECT created FROM subscriptions
+             WHERE id=? AND owner=? AND agent=? AND expires>? AND token IS ? AND blocked=''",
+            params![lease.id, lease.principal.owner, lease.principal.agent, now(), lease.principal.token],
+            |row| row.get(0),
+        ).optional().map_err(|_| storage())?;
+        let Some(created) = created else {
+            return Ok(false);
         };
         if !crate::inbox::valid_id(&lease.principal.agent) {
             return Err(storage());
         }
         let inbox = crate::inbox::path_in(&self.home, &lease.principal.agent);
-        let mut reader: Box<dyn BufRead> = match File::open(inbox) {
-            Ok(file) => Box::new(BufReader::new(file)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Box::new(std::io::empty()),
+        let mut reader = match crate::storage::open_regular_read(&inbox) {
+            Ok(file) => BufReader::new(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Self::has_due_delivery(&tx, &lease.id);
+            }
             Err(_) => return Err(storage()),
         };
-        let tx = db.transaction().map_err(|_| storage())?;
         let count: i64 = tx
             .query_row(
                 "SELECT count(*) FROM deliveries WHERE subscription=?",
@@ -692,7 +699,44 @@ impl Events {
             }
             remaining-=tx.execute("INSERT OR IGNORE INTO deliveries(subscription,message,event,body) VALUES(?,?,?,?)",params![lease.id,mid,event,body]).map_err(|_|storage())? as i64;
         }
+        let due = Self::has_due_delivery(&tx, &lease.id)?;
         tx.commit().map_err(|_| storage())?;
+        Ok(due)
+    }
+
+    fn has_due_delivery(db: &Connection, id: &str) -> Result<bool, Failure> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE subscription=? AND done=0 AND next<=?)",
+            params![id, now()],
+            |row| row.get(0),
+        ).map_err(|_| storage())
+    }
+
+    pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
+        if self.prepare_delivery(lease)? {
+            self.deliver_due(lease)?;
+        }
+        Ok(())
+    }
+
+    pub fn deliver_due(&self, lease: &Lease) -> Result<(), Failure> {
+        let mut db = self.db.lock().map_err(|_| storage())?;
+        self.flush_acknowledgments(&db, None)?;
+        let record = db.query_row(
+            "SELECT url,secret,previous,rotation_until,revision FROM subscriptions
+             WHERE id=? AND owner=? AND agent=? AND expires>? AND token IS ? AND blocked=''",
+            params![lease.id, lease.principal.owner, lease.principal.agent, now(), lease.principal.token],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            )),
+        ).optional().map_err(|_| storage())?;
+        let Some((url, key, previous, rotation, revision)) = record else {
+            return Ok(());
+        };
         let rows = {
             let mut s=db.prepare("SELECT message,event,body FROM deliveries WHERE subscription=? AND done=0 AND next<=? LIMIT 1").map_err(|_|storage())?;
             let rows = s
