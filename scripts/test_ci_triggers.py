@@ -82,12 +82,13 @@ def concurrency_settings(path):
     return settings
 
 
-def render_group(template, workflow, event, ref, build_artifacts=""):
+def render_group(template, workflow, event, ref, build_artifacts="", caller_run_id=""):
     return (
         template.replace("${{ github.workflow }}", workflow)
         .replace("${{ github.event_name }}", event)
         .replace("${{ github.ref }}", ref)
         .replace("${{ inputs.build_artifacts }}", build_artifacts)
+        .replace("${{ inputs.caller_run_id }}", caller_run_id)
     )
 
 
@@ -170,6 +171,18 @@ class CiTriggerTests(unittest.TestCase):
         )
         cancel = settings.get("cancel-in-progress", "")
         self.assertEqual("${{ ! startsWith(github.ref, 'refs/tags/') }}", cancel)
+
+    def test_reusable_relay_uses_caller_run_id_not_standalone_key(self):
+        settings = concurrency_settings(ROOT / ".github/workflows/cloudflare.yml")
+        group = settings.get("group", "")
+        self.assertIn("${{ inputs.caller_run_id }}", group)
+        context = {"workflow": "Rust binary", "event": "workflow_dispatch", "ref": "refs/heads/main"}
+        standalone = render_group(group, **context, caller_run_id="")
+        reusable = render_group(group, **context, caller_run_id="12345")
+        self.assertNotEqual(standalone, reusable)
+        self.assertIn("12345", reusable)
+        rust = (ROOT / ".github/workflows/rust.yml").read_text(encoding="utf-8")
+        self.assertIn("caller_run_id: ${{ github.run_id }}", rust)
 
 
 if __name__ == "__main__":
