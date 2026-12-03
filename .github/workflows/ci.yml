@@ -32,9 +32,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test the Pi extension tool bridge
+      - name: Test the OMP and Pi extensions
         working-directory: .
-        run: node --test everett-rs/tests/pi_session_start.test.mjs
+        run: node --test everett-rs/tests/omp_session_start.test.mjs everett-rs/tests/pi_session_start.test.mjs
       - name: Verify bounded host and poll-health evidence
         working-directory: .
         run: python3 -m unittest discover -s scripts -p test_diagnose_tunnel_host.py -v
@@ -50,6 +50,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the release binary
         run: cargo build --release --locked
+      - name: Verify the Claude plugin against the release binary
+        working-directory: .
+        run: |
+          export PATH="$PWD/everett-rs/target/release:$PATH"
+          test -x "$PWD/everett-rs/target/release/everett"
+          test "$(command -v everett)" = "$PWD/everett-rs/target/release/everett"
+          python3 -m unittest discover -s plugins/everett-claude/tests -p 'test_*.py' -v
       - name: Verify local plugin installation against the release binary
         working-directory: .
         env:
