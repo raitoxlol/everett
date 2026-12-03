@@ -17,7 +17,6 @@ use crate::session::now;
 pub const DETECTABLE: &[&str] = &["pi", "omp", "devin", "hermes"];
 const INTERPRETERS: &[&str] = &["node", "nodejs", "bun", "deno", "python", "python3", "sh", "bash", "zsh", "dash"];
 /// Seconds of clock and `ps etime` rounding tolerated when comparing start times.
-#[cfg(any(unix, test))]
 const SLACK: f64 = 2.0;
 const MAX_DEPTH: usize = 16;
 
