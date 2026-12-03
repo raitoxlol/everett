@@ -487,6 +487,9 @@ pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<St
     }
     let (merged, added, migrated) = merge(&data, harness, events)?;
     if added.is_empty() && migrated.is_empty() && !needs_schema {
+        if let Some(settings) = &settings {
+            settings.confirm_unchanged()?;
+        }
         return Ok(format!("{}: already installed ({})", harness, path.display()));
     }
     let saved = if let Some(settings) = settings {
@@ -938,16 +941,18 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     if harness == "hermes" {
         return Err("Install the native plugin with `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes` (or use `everett install-mcp --hermes` for the manual YAML snippet).".into());
     }
-    let settings = if harness == "codex" {
-        Some(open_codex_settings("config.toml")?)
-    } else if TOML_MCP.contains(&harness) {
-        let path = mcp_path(harness);
-        let parent = path.parent().expect("MCP config has a parent directory");
-        Some(SettingsFile::open(parent, "config.toml")?)
-    } else {
-        None
+    let requested_path = mcp_path(harness);
+    let settings = match harness {
+        "codex" => Some(open_codex_settings("config.toml")?),
+        "grok" if !fs::symlink_metadata(&requested_path)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+        {
+            let parent = requested_path.parent().expect("Grok config has a parent directory");
+            Some(SettingsFile::open(parent, "config.toml")?)
+        }
+        _ => None,
     };
-    let path = settings.as_ref().map_or_else(|| mcp_path(harness), |file| file.path.clone());
+    let path = settings.as_ref().map_or(requested_path, |file| file.path.clone());
     let codex_home = if harness == "codex" {
         let home = path.parent().expect("Codex config has a profile directory");
         Some(home.to_str().ok_or_else(|| {
@@ -956,8 +961,12 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
     } else {
         None
     };
-    let data = match &settings {
-        Some(settings) => parse_mcp_toml(&settings.text)?,
+    // A symlinked Grok config keeps the legacy read-and-replace behavior.
+    let grok_text = (harness == "grok" && settings.is_none())
+        .then(|| read_mcp_toml(&path))
+        .transpose()?;
+    let data = match settings.as_ref().map(|file| file.text.as_str()).or(grok_text.as_deref()) {
+        Some(text) => parse_mcp_toml(text)?,
         None => load(&path)?,
     };
     let old = mcp_entry(harness, &data)?;
@@ -975,6 +984,9 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
             fixed.insert("schema_version".into(), json!(1));
             backup(&path);
             write_json(&path, &fixed).map_err(|e| e.to_string())?;
+        }
+        if let Some(settings) = &settings {
+            settings.confirm_unchanged()?;
         }
         return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
     }
@@ -996,12 +1008,19 @@ pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, Str
         entry.remove("transport");
     }
     if !needs_schema && old_entry == Some(&entry) {
+        if let Some(settings) = &settings {
+            settings.confirm_unchanged()?;
+        }
         return Ok(format!("{}: everett MCP server already registered ({})", harness, path.display()));
     }
     let saved;
     if let Some(settings) = settings {
         let updated = update_toml_entry(&settings.text, old_entry.unwrap_or(&empty_entry), &entry)?;
         saved = settings.replace(&updated)?;
+    } else if let Some(text) = grok_text {
+        let updated = update_toml_entry(&text, old_entry.unwrap_or(&empty_entry), &entry)?;
+        saved = backup(&path);
+        write_preserving_mode(&path, &updated).map_err(|error| error.to_string())?;
     } else {
         let mut data = data.clone();
         if harness == "muse" && data.get("schema_version").is_none() {

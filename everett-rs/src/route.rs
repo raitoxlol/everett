@@ -182,9 +182,7 @@ fn powershell_codex_resume(cwd: &str, id: &str, text: &str, home: Option<&str>) 
         quoted
     }
 
-    let home = home.map_or_else(String::new, |home| {
-        format!("\n        $start.EnvironmentVariables['CODEX_HOME'] = {}", literal(home))
-    });
+    let home = home.map_or_else(|| "$null".into(), literal);
     // ProcessStartInfo.Arguments uses Windows command-line quoting directly.
     // This also works on Windows PowerShell, whose native binder drops quotes.
     format!(
@@ -194,14 +192,38 @@ fn powershell_codex_resume(cwd: &str, id: &str, text: &str, home: Option<&str>) 
         $codex = Get-Command codex -CommandType Application,ExternalScript -TotalCount 1 -ErrorAction Stop
         $executable = $codex.Path
         $nativeArgs = @('resume', {}, {})
-        if ([IO.Path]::GetExtension($executable) -ne '.exe') {{
+        $selectedHome = {home}
+        $extension = [IO.Path]::GetExtension($executable)
+        if ($extension -ne '.exe') {{
             $shim = Split-Path -LiteralPath $executable
-            $entry = Join-Path $shim 'node_modules\@openai\codex\bin\codex.js'
-            if (!(Test-Path -LiteralPath $entry -PathType Leaf)) {{
-                $entry = Join-Path (Split-Path -LiteralPath $shim) '@openai\codex\bin\codex.js'
+            $entry = $null
+            if ($extension -in '.ps1', '.cmd') {{
+                $source = [string](Get-Content -LiteralPath $executable -Raw -ErrorAction Stop)
+                foreach ($target in 'node_modules/@openai/codex/bin/codex.js', '../@openai/codex/bin/codex.js') {{
+                    $psTarget = '"$basedir/' + $target + '"'
+                    $cmdTarget = '"%dp0%\' + $target.Replace('/', '\') + '"'
+                    if (($extension -eq '.ps1' -and
+                         $source.Contains('$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent') -and
+                         $source.Contains($psTarget + ' $args')) -or
+                        ($extension -eq '.cmd' -and $source.Contains('CALL :find_dp0') -and
+                         $source.Contains($cmdTarget + ' %*'))) {{
+                        $candidate = Join-Path $shim $target
+                        if (Test-Path -LiteralPath $candidate -PathType Leaf) {{
+                            $entry = $candidate
+                            break
+                        }}
+                    }}
+                }}
             }}
-            if (!(Test-Path -LiteralPath $entry -PathType Leaf)) {{
-                throw "Could not locate codex.exe or the Codex npm launcher for $executable"
+            if ($null -eq $entry) {{
+                $previousHome = $env:CODEX_HOME
+                try {{
+                    if ($null -ne $selectedHome) {{ $env:CODEX_HOME = $selectedHome }}
+                    & $executable @nativeArgs
+                }} finally {{
+                    if ($null -ne $selectedHome) {{ $env:CODEX_HOME = $previousHome }}
+                }}
+                return
             }}
             $executable = Join-Path $shim 'node.exe'
             if (!(Test-Path -LiteralPath $executable -PathType Leaf)) {{
@@ -215,7 +237,8 @@ fn powershell_codex_resume(cwd: &str, id: &str, text: &str, home: Option<&str>) 
         $start.WorkingDirectory = $PWD.ProviderPath
         $start.Arguments = ($nativeArgs | ForEach-Object {{
             '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)\z', '$1$1') + '"'
-        }}) -join ' '{home}
+        }}) -join ' '
+        if ($null -ne $selectedHome) {{ $start.EnvironmentVariables['CODEX_HOME'] = $selectedHome }}
         $process = [Diagnostics.Process]::Start($start)
         try {{
             $process.WaitForExit()

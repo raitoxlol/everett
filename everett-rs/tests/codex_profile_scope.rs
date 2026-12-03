@@ -530,6 +530,25 @@ fn codex_mcp_apply_updates_an_inline_server_map() {
 }
 
 #[test]
+fn grok_mcp_installs_from_a_symlinked_config() {
+    let fx = fixture();
+    let grok = fx.home().join(".grok");
+    fs::create_dir(&grok).unwrap();
+    let target = fx.home().join("shared.toml");
+    let original = "# shared defaults\nmodel = 'custom'\n";
+    fs::write(&target, original).unwrap();
+    let config = grok.join("config.toml");
+    symlink(&target, &config).unwrap();
+
+    run(&fx, None, &["install-mcp", "--grok", "--apply"]);
+
+    let updated = fs::read_to_string(&config).unwrap();
+    assert!(updated.starts_with(original));
+    assert!(updated.contains("[mcp_servers.everett]"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+}
+
+#[test]
 fn codex_mcp_repair_refuses_a_symlinked_config() {
     let fx = fixture();
     let custom = fx.home().join(CUSTOM_ROOT);

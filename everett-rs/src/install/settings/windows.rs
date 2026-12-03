@@ -5,28 +5,30 @@ use std::mem::size_of;
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
     fs::{MetadataExt, OpenOptionsExt},
-    io::{AsRawHandle, FromRawHandle},
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
-    FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DELETE_ON_CLOSE,
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
     FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NTCREATEFILE_CREATE_DISPOSITION,
 };
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    CommitTransaction, CreateFileTransactedW, CreateTransaction, FileDispositionInfo,
+    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, MoveFileTransactedW,
     SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, SYNCHRONIZE, VOLUME_NAME_DOS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -228,19 +230,59 @@ impl Directory {
         )
     }
 
+    pub(super) fn replace(
+        &self,
+        staged: &mut File,
+        staging: &str,
+        live: &Path,
+        expected: &File,
+        check_snapshot: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let staging_path = live.with_file_name(staging);
+        let displaced_path = live.with_file_name(format!(
+            ".everett-{}.displaced-{}",
+            live.file_name()
+                .expect("settings file name")
+                .to_string_lossy(),
+            uuid::Uuid::new_v4().simple(),
+        ));
+
+        // TxF admits ordinary readers but conflicts with writable handles.
+        let staged_read = self.read(staging)?;
+        if !self.same_file(staged, &staged_read)? {
+            return Err(super::settings_changed());
+        }
+        drop(std::mem::replace(staged, staged_read));
+
+        // The transaction pins the files and directory through both renames.
+        // Readers continue to see the original live name until it commits.
+        let transaction = Transaction::new()?;
+        let mut original = transaction.open_writer(live)?;
+        let candidate = transaction.open_writer(&staging_path)?;
+        if !self.same_file(expected, &original)? || !self.same_file(staged, &candidate)? {
+            return Err(super::settings_changed());
+        }
+        check_snapshot(&mut original)?;
+        self.verify_path(live.parent().expect("profile directory"))?;
+
+        transaction.move_file(live, &displaced_path)?;
+        transaction.move_file(&staging_path, live)?;
+        // Reopen both transactional names before commit. If the pathname
+        // moved before the first rename pinned it, neither move may publish.
+        let displaced = transaction.open_writer(&displaced_path)?;
+        let published = transaction.open_writer(live)?;
+        if !self.same_file(&original, &displaced)? || !self.same_file(&candidate, &published)? {
+            return Err(super::settings_changed());
+        }
+        self.verify_path(live.parent().expect("profile directory"))?;
+        drop(displaced);
+        drop(published);
+        drop(original);
+        drop(candidate);
+        transaction.commit()
+    }
+
     pub(super) fn rename(&self, file: &File, _name: &str, destination: &str) -> io::Result<()> {
-        self.rename_file(file, destination, 0)
-    }
-
-    pub(super) fn replace(&self, file: &File, _name: &str, destination: &str) -> io::Result<()> {
-        self.rename_file(
-            file,
-            destination,
-            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
-        )
-    }
-
-    fn rename_file(&self, file: &File, destination: &str, flags: u32) -> io::Result<()> {
         // FILE_RENAME_INFORMATION with room for a settings filename and backup suffix.
         #[repr(C)]
         struct RenameInformation {
@@ -250,7 +292,7 @@ impl Directory {
             name: [u16; 64],
         }
         let mut info = RenameInformation {
-            flags,
+            flags: 0,
             root_directory: self.file.as_raw_handle(),
             name_length: 0,
             name: [0; 64],
@@ -271,26 +313,114 @@ impl Directory {
                 &mut IO_STATUS_BLOCK::default(),
                 (&raw const info).cast(),
                 size_of::<RenameInformation>() as u32,
-                if flags == 0 {
-                    FileRenameInformation
-                } else {
-                    FileRenameInformationEx
-                },
+                FileRenameInformation,
             )
         })
     }
 
-    pub(super) fn discard(&self, file: &File, _name: &str) {
+    pub(super) fn retract(&self, file: &File, _staging: &str, live: &str) -> io::Result<()> {
+        self.remove_owned(file, live)
+    }
+
+    pub(super) fn discard(&self, file: &File, name: &str) {
+        let _ = self.remove_owned(file, name);
+    }
+
+    fn remove_owned(&self, file: &File, name: &str) -> io::Result<()> {
+        let current = match self.open_child(
+            OsStr::new(name),
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_WRITE_THROUGH,
+            SHARE_ALL,
+        ) {
+            Ok(current) => current,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !self.same_file(file, &current)? {
+            return Ok(());
+        }
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // The file and disposition buffer live through the call.
-        unsafe {
+        // Delete via the verified file handle, even if the name has since changed.
+        win_result(unsafe {
             SetFileInformationByHandle(
-                file.as_raw_handle(),
+                current.as_raw_handle(),
                 FileDispositionInfo,
                 (&raw const info).cast(),
                 size_of::<FILE_DISPOSITION_INFO>() as u32,
-            );
+            )
+        })
+    }
+}
+
+// Closing an uncommitted KTM handle rolls the transaction back.
+struct Transaction(OwnedHandle);
+
+impl Transaction {
+    fn new() -> io::Result<Self> {
+        // All optional attributes and the description use their default values.
+        let handle = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null_mut()) };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
         }
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    fn open_writer(&self, path: &Path) -> io::Result<File> {
+        let name = wide_path(path);
+        // The name and transaction handle live through this open.
+        let handle = unsafe {
+            CreateFileTransactedW(
+                name.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                SHARE_ALL,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+                null_mut(),
+                self.0.as_raw_handle(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let from = wide_path(from);
+        let to = wide_path(to);
+        // Both names and the transaction handle live through the rename.
+        win_result(unsafe {
+            MoveFileTransactedW(
+                from.as_ptr(),
+                to.as_ptr(),
+                None,
+                null_mut(),
+                0,
+                self.0.as_raw_handle(),
+            )
+        })
+    }
+
+    fn commit(self) -> io::Result<()> {
+        // Synchronous commit completes before the transaction handle is closed.
+        win_result(unsafe { CommitTransaction(self.0.as_raw_handle()) })
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+fn win_result(success: i32) -> io::Result<()> {
+    if success == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

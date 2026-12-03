@@ -102,8 +102,26 @@ impl SettingsFile {
     }
 
     pub(super) fn replace(self, text: &str) -> Result<Option<PathBuf>, String> {
-        self.replace_inner(text)
+        self.replace_inner(text, || {})
             .map_err(|error| format!("cannot update {}: {error}", self.path.display()))
+    }
+
+    pub(super) fn confirm_unchanged(&self) -> Result<(), String> {
+        let confirm = || {
+            let mut current = self.directory.read(self.name)?;
+            self.check_snapshot(&mut current)?;
+            self.sync_publication(&current)?;
+            self.verify_profile()
+        };
+        confirm().map_err(|error| format!("cannot confirm {}: {error}", self.path.display()))
+    }
+
+    fn sync_publication(&self, _file: &File) -> io::Result<()> {
+        #[cfg(unix)]
+        self.directory.sync()?;
+        #[cfg(target_vendor = "apple")]
+        sync_file(_file)?;
+        Ok(())
     }
 
     fn verify_profile(&self) -> io::Result<()> {
@@ -116,22 +134,26 @@ impl SettingsFile {
         })
     }
 
-    fn replace_inner(&self, text: &str) -> io::Result<Option<PathBuf>> {
+    fn replace_inner(
+        &self,
+        text: &str,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<Option<PathBuf>> {
         self.verify_profile()?;
         let original = if self.permissions.is_some() {
-            let mut file = self.directory.read_for_move(self.name)?;
+            let mut file = self.directory.read(self.name)?;
             self.check_snapshot(&mut file)?;
             Some(file)
         } else {
             None
         };
         let name = format!(".everett-{}.swap", uuid::Uuid::new_v4());
-        let staged = self
+        let mut staged = self
             .stage(&name, text.as_bytes(), self.permissions.as_ref())
             .map_err(|error| {
                 io::Error::new(error.kind(), format!("cannot stage settings ({error})"))
             })?;
-        let backup = match self.publish(&staged, &name, original.as_ref()) {
+        let backup = match self.publish(&mut staged, &name, original.as_ref(), before_publish) {
             Ok(backup) => backup,
             Err(error) => {
                 self.directory.discard(&staged, &name);
@@ -140,14 +162,23 @@ impl SettingsFile {
         };
 
         #[cfg(unix)]
-        if let Some(original) = original {
-            self.finish_exchange(&staged, &name, &original)?;
+        if let Some(original) = &original {
+            self.finish_exchange(&staged, &name, original)?;
         }
-        #[cfg(unix)]
-        self.directory.sync()?;
-        #[cfg(target_vendor = "apple")]
-        sync_file(&staged)?;
-        self.verify_profile()?;
+        let finished = self.sync_publication(&staged);
+        if let Err(error) = self.verify_profile() {
+            if original.is_none() {
+                self.directory
+                    .retract(&staged, &name, self.name)
+                    .map_err(|rollback| {
+                        io::Error::other(format!(
+                            "{error}; cannot retract new settings ({rollback})"
+                        ))
+                    })?;
+            }
+            return Err(error);
+        }
+        finished?;
         let published = self
             .directory
             .read(self.name)
@@ -166,9 +197,10 @@ impl SettingsFile {
 
     fn publish(
         &self,
-        staged: &File,
+        staged: &mut File,
         name: &str,
         original: Option<&File>,
+        before_publish: impl FnOnce(),
     ) -> io::Result<Option<PathBuf>> {
         // Persist the snapshot and both staging names before replacing the live file.
         let backup = self
@@ -186,8 +218,20 @@ impl SettingsFile {
             self.check_snapshot(&mut current)?;
         }
         self.verify_profile()?;
-        if original.is_some() {
-            self.directory.replace(staged, name, self.name)
+        before_publish();
+        if let Some(original) = original {
+            #[cfg(unix)]
+            let result = {
+                let _ = original;
+                self.directory.replace(staged, name, self.name)
+            };
+            #[cfg(windows)]
+            let result = self
+                .directory
+                .replace(staged, name, &self.path, original, |file| {
+                    self.check_snapshot(file)
+                });
+            result
         } else {
             self.directory.rename(staged, name, self.name)
         }
@@ -343,6 +387,110 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_rejects_a_competing_publish_after_the_snapshot_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = directory.path().join("hooks.json");
+        let incoming = directory.path().join("incoming.json");
+        fs::write(&live, "original").unwrap();
+        fs::write(&incoming, "competing settings").unwrap();
+        let settings = SettingsFile::open(directory.path(), "hooks.json").unwrap();
+
+        let result = settings.replace_inner("install", || {
+            fs::rename(&live, directory.path().join("old.json")).unwrap();
+            fs::rename(&incoming, &live).unwrap();
+        });
+        let actual = fs::read_to_string(live).unwrap();
+        assert!(
+            result.is_err(),
+            "installer returned {result:?}, live settings are {actual:?}"
+        );
+        assert_eq!(actual, "competing settings");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noop_install_retries_a_failed_publication_sync() {
+        const PROFILE: &str = "EVERETT_TEST_RETRY_PUBLICATION_PROFILE";
+        const TEST: &str =
+            "install::settings::tests::noop_install_retries_a_failed_publication_sync";
+        if let Some(profile) = std::env::var_os(PROFILE) {
+            let profile = Path::new(&profile);
+            type Install = fn() -> Result<String, String>;
+            let cases: [(&str, &str, &[Install]); 2] = [
+                (
+                    "hooks.json",
+                    r#"{"hooks":{}}"#,
+                    &[|| crate::install::apply("codex", None)],
+                ),
+                (
+                    "config.toml",
+                    "model = 'custom'\n",
+                    &[
+                        || crate::install::apply_mcp("codex", false),
+                        || crate::install::apply_mcp("codex", true),
+                    ],
+                ),
+            ];
+            for (name, original, installers) in cases {
+                let live = profile.join(name);
+                fs::write(&live, original).unwrap();
+                platform::SYNC_FAILURE_AFTER.set(Some(1));
+                assert!(installers[0]().unwrap_err().contains("Input/output error"));
+                let published = fs::read_to_string(&live).unwrap();
+                assert_ne!(published, original);
+
+                for install in installers {
+                    platform::SYNC_FAILURE_AFTER.set(Some(0));
+                    let error = install().unwrap_err();
+                    assert!(error.contains("Input/output error"), "{name}: {error}");
+                    assert!(install().unwrap().contains("already"));
+                    assert_eq!(fs::read_to_string(&live).unwrap(), published);
+                }
+            }
+            return;
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let test_exe = std::env::current_exe().unwrap();
+        let bin = tempfile::tempdir_in(test_exe.parent().unwrap()).unwrap();
+        let everett = bin.path().join("everett");
+        // MCP status validates the launcher's executable name.
+        fs::hard_link(test_exe, &everett).unwrap();
+        let result = std::process::Command::new(everett)
+            .args(["--exact", TEST])
+            .env(PROFILE, profile.path())
+            .env("CODEX_HOME", profile.path())
+            .env("HOME", profile.path())
+            .env("EVERETT_HOME", profile.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_install_retracts_publication_if_profile_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let moved = root.path().join("moved");
+        let settings = SettingsFile::open(&profile, "hooks.json").unwrap();
+        let result = settings.replace_inner("install", || {
+            fs::rename(&profile, &moved).unwrap();
+            fs::create_dir(&profile).unwrap();
+            fs::write(profile.join("hooks.json"), "new profile").unwrap();
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("profile directory changed"));
+        assert_eq!(
+            fs::read_to_string(profile.join("hooks.json")).unwrap(),
+            "new profile"
+        );
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    }
+
     #[test]
     fn update_rejects_a_replaced_settings_snapshot() {
         let directory = tempfile::tempdir().unwrap();
@@ -394,6 +542,7 @@ mod tests {
         let settings = SettingsFile::open(directory.path(), "hooks.json").unwrap();
         let first = settings.replace("next").unwrap().unwrap();
         let settings = SettingsFile::open(directory.path(), "hooks.json").unwrap();
+        settings.confirm_unchanged().unwrap();
         let second = settings.replace("updated").unwrap().unwrap();
 
         assert_ne!(first, second);
@@ -470,10 +619,12 @@ mod tests {
         if let Some(profile) = std::env::var_os(PROFILE) {
             let settings = SettingsFile::open(Path::new(&profile), "hooks.json").unwrap();
             let original = settings.directory.read_for_move(settings.name).unwrap();
-            let staged = settings
+            let mut staged = settings
                 .stage(STAGING, b"updated", settings.permissions.as_ref())
                 .unwrap();
-            settings.publish(&staged, STAGING, Some(&original)).unwrap();
+            settings
+                .publish(&mut staged, STAGING, Some(&original), || {})
+                .unwrap();
             // Exit before the installer can finish moving the displaced file.
             std::process::exit(73);
         }

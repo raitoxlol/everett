@@ -4,7 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use everett::{session, timefmt};
 use serde_json::{json, Value};
+
+// Compile these settings tests without the unrelated Unix-only library tests.
+#[path = "../src/install/settings.rs"]
+mod settings;
 
 fn everett(home: &Path, codex_home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_everett"));
@@ -136,6 +141,9 @@ fn powershell_resumes_codex_with_the_selected_home_and_restores_the_shell() {
 
     let native = directory.path().join("native");
     let npm = directory.path().join("npm");
+    let local = directory.path().join(r"project\node_modules");
+    let npm_cmd = local.join(".bin");
+    let wrapper = directory.path().join("standalone");
     let later = directory.path().join("later on PATH");
     fs::create_dir(&later).unwrap();
     fs::write(later.join("codex.exe"), "unexpected Codex executable").unwrap();
@@ -144,8 +152,38 @@ fn powershell_resumes_codex_with_the_selected_home_and_restores_the_shell() {
     let npm_entry = npm.join(r"node_modules\@openai\codex\bin\codex.js");
     fs::create_dir_all(npm_entry.parent().unwrap()).unwrap();
     fs::write(&npm_entry, "").unwrap();
-    fs::write(npm.join("codex.ps1"), "throw 'npm shim invoked'").unwrap();
-    fs::copy(stub, npm.join("node.exe")).unwrap();
+    fs::write(
+        npm.join("codex.ps1"),
+        r#"
+$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent
+if ($false) { & "$basedir/node.exe" "$basedir/node_modules/@openai/codex/bin/codex.js" $args }
+throw 'npm shim invoked'
+"#,
+    )
+    .unwrap();
+    fs::copy(&stub, npm.join("node.exe")).unwrap();
+
+    let local_entry = local.join(r"@openai\codex\bin\codex.js");
+    fs::create_dir_all(local_entry.parent().unwrap()).unwrap();
+    fs::write(&local_entry, "").unwrap();
+    fs::create_dir(&npm_cmd).unwrap();
+    fs::copy(stub, npm_cmd.join("node.exe")).unwrap();
+    fs::write(
+        npm_cmd.join("codex.cmd"),
+        "@exit /b 19\r\nCALL :find_dp0\r\nnode \"%dp0%\\..\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+    )
+    .unwrap();
+
+    fs::create_dir(&wrapper).unwrap();
+    fs::write(
+        wrapper.join("codex.ps1"),
+        r#"
+$observed = @($env:CODEX_HOME, $PWD.Path) + $args
+[IO.File]::WriteAllText($env:CODEX_TEST_CAPTURE, ($observed -join [char]0))
+exit 23
+"#,
+    )
+    .unwrap();
 
     let script = directory.path().join("resume.ps1");
     fs::write(
@@ -166,7 +204,12 @@ $LASTEXITCODE
 
     let capture = directory.path().join("codex-capture");
     for shell in ["powershell.exe", "pwsh.exe"] {
-        for bin in [&native, &npm] {
+        for (bin, entry) in [
+            (&native, None),
+            (&npm, Some(&npm_entry)),
+            (&npm_cmd, Some(&local_entry)),
+            (&wrapper, None),
+        ] {
             let output = Command::new(shell)
                 .args([
                     "-NoProfile",
@@ -200,10 +243,10 @@ $LASTEXITCODE
                 cwd.canonicalize().unwrap(),
                 "{shell} {bin:?}"
             );
-            if bin == &npm {
+            if let Some(entry) = entry {
                 assert_eq!(
                     Path::new(fields.next().unwrap()).canonicalize().unwrap(),
-                    npm_entry.canonicalize().unwrap()
+                    entry.canonicalize().unwrap()
                 );
             }
             assert_eq!(

@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
+use rustix::fs::{fstat, mkdirat, open, openat, statat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -11,6 +11,13 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 pub(super) struct Directory(File);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SYNC_FAILURE_AFTER: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
 
 impl Directory {
     pub(super) fn open_or_create(path: &Path) -> io::Result<Self> {
@@ -104,6 +111,20 @@ impl Directory {
     }
 
     pub(super) fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if SYNC_FAILURE_AFTER.with(|remaining| match remaining.get() {
+            Some(0) => {
+                remaining.set(None);
+                true
+            }
+            Some(count) => {
+                remaining.set(Some(count - 1));
+                false
+            }
+            None => false,
+        }) {
+            return Err(Errno::IO.into());
+        }
         self.0.sync_all()
     }
 
@@ -182,6 +203,31 @@ impl Directory {
                 "atomic settings exchange is unavailable on this platform",
             ))
         }
+    }
+
+    pub(super) fn retract(&self, file: &File, staging: &str, live: &str) -> io::Result<()> {
+        let staged = fstat(file)?;
+        let owns = |name| match statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(entry) => Ok(entry.st_dev == staged.st_dev && entry.st_ino == staged.st_ino),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(io::Error::from(error)),
+        };
+        if !owns(live)? {
+            return Ok(());
+        }
+        // Move aside the actual live entry before deciding whether to remove it.
+        // A writer that raced the identity check keeps its file, even if restoring
+        // the original name would overwrite another writer's publication.
+        self.rename(file, live, staging)?;
+        if owns(staging)? {
+            unlinkat(&self.0, staging, AtFlags::empty())?;
+        } else if let Err(error) = self.rename(file, staging, live) {
+            self.sync()?;
+            return Err(io::Error::other(format!(
+                "concurrent settings retained at {staging}: {error}"
+            )));
+        }
+        self.sync()
     }
 
     pub(super) fn discard(&self, _file: &File, name: &str) {
