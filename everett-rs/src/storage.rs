@@ -120,15 +120,15 @@ pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut temp =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(|| bad("missing parent"))?)
-            .map_err(io_error)?;
+    let parent = path.parent().ok_or_else(|| bad("missing parent"))?;
+    #[cfg(unix)]
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+    #[cfg(windows)]
+    let mut temp = windows::private_temp_file(parent).map_err(io_error)?;
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(io_error)?;
-    #[cfg(windows)]
-    windows::protect_file(temp.path()).map_err(io_error)?;
     temp.write_all(bytes).map_err(io_error)?;
     temp.as_file().sync_all().map_err(io_error)?;
     temp.persist(path).map_err(|e| io_error(e.error))?;

@@ -22,7 +22,8 @@ use windows_sys::Win32::{
         PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileType, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
+        CreateDirectoryW, CreateFileW, GetFileType, CREATE_NEW, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_ALWAYS, SECURITY_SQOS_PRESENT, WRITE_DAC,
@@ -217,24 +218,22 @@ fn security_attributes(descriptor: &LocalAllocation) -> SECURITY_ATTRIBUTES {
     }
 }
 
-pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
-    let descriptor = descriptor(false)?;
-    let attributes = security_attributes(&descriptor);
+fn open_with_descriptor(
+    path: &Path,
+    access: u32,
+    disposition: FILE_CREATION_DISPOSITION,
+    descriptor: &LocalAllocation,
+) -> io::Result<(File, bool)> {
+    let attributes = security_attributes(descriptor);
     let wide = wide_path(path)?;
-    let access = if append {
-        FILE_APPEND_DATA | FILE_GENERIC_READ
-    } else {
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE
-    };
-    // OPEN_ALWAYS applies the protected descriptor at creation and leaves any existing
-    // contents intact. The same handle is used to check and protect an existing file.
+    // The path and descriptor stay alive for the call, which returns an owned handle.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            access | WRITE_DAC,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &attributes,
-            OPEN_ALWAYS,
+            disposition,
             FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT,
             null_mut(),
         )
@@ -244,6 +243,27 @@ pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
     }
     let created = unsafe { windows_sys::Win32::Foundation::GetLastError() } != ERROR_ALREADY_EXISTS;
     let file = unsafe { File::from_raw_handle(handle) };
+    Ok((file, created))
+}
+
+pub(super) fn private_temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let descriptor = descriptor(false)?;
+    // The process token's default owner can be a group. Set the owner and DACL at creation.
+    tempfile::Builder::new().make_in(dir, |path| {
+        open_with_descriptor(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE, CREATE_NEW, &descriptor)
+            .map(|(file, _)| file)
+    })
+}
+
+pub(super) fn open_private(path: &Path, append: bool) -> io::Result<File> {
+    let descriptor = descriptor(false)?;
+    let access = if append {
+        FILE_APPEND_DATA | FILE_GENERIC_READ
+    } else {
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    };
+    // OPEN_ALWAYS uses the descriptor at creation and leaves existing contents intact.
+    let (file, created) = open_with_descriptor(path, access | WRITE_DAC, OPEN_ALWAYS, &descriptor)?;
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
         return Err(io::Error::other("expected a disk file"));
     }
