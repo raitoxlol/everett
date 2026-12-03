@@ -134,6 +134,38 @@ fn opening_that_reorders_latest_request_tokens_keeps_routing_ambiguous() {
     );
 }
 
+#[test]
+fn opening_that_repeats_a_title_query_term_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Zirconium telemetry", "Review dashboard provisioning notes",
+        "Zirconium telemetry", "Zirconium telemetry zirconium",
+    );
+}
+
+#[test]
+fn opening_that_repeats_a_title_non_query_term_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Zirconium telemetry", "Review dashboard provisioning notes",
+        "Zirconium telemetry", "Zirconium telemetry telemetry",
+    );
+}
+
+#[test]
+fn opening_that_repeats_a_latest_request_query_term_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Review dashboard provisioning notes", "Zirconium telemetry",
+        "Zirconium telemetry", "Zirconium telemetry zirconium",
+    );
+}
+
+#[test]
+fn opening_that_repeats_a_latest_request_non_query_term_keeps_routing_ambiguous() {
+    assert_opening_change_keeps_routing_ambiguous(
+        "Review dashboard provisioning notes", "Zirconium telemetry",
+        "Zirconium telemetry", "Zirconium telemetry telemetry",
+    );
+}
+
 fn choose(option: &str, confidence: f64) -> Map<String, Value> {
     json!({"choice": option, "confidence": confidence}).as_object().unwrap().clone()
 }
