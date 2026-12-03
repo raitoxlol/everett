@@ -51,7 +51,7 @@ foreach ($rule in $rules) {
     )
 
 
-def scenario(exe, home, issuer):
+def scenario(exe, home, issuer, claude=None):
     env = {
         key: value for key, value in os.environ.items()
         if key.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE"}
@@ -118,6 +118,29 @@ def scenario(exe, home, issuer):
     }), encoding="utf-8")
     credential.chmod(0o600)
 
+    if claude is not None:
+        run("install-mcp", "--claude", "--apply")
+        config = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+        launcher = config["mcpServers"]["everett"]
+        assert Path(launcher["command"]).resolve() == exe, launcher
+        assert launcher["args"] == ["mcp"], launcher
+        claude_env = {
+            **env,
+            "CLAUDE_CONFIG_DIR": str(home),
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "NO_COLOR": "1",
+        }
+        if os.name == "nt":
+            bash = Path(os.environ["ProgramFiles"]) / "Git" / "bin" / "bash.exe"
+            claude_env["CLAUDE_CODE_GIT_BASH_PATH"] = str(bash.resolve(strict=True))
+        checked = subprocess.run(
+            [str(claude), "mcp", "get", "everett"],
+            cwd=home,
+            env=claude_env,
+            capture_output=True, text=True, encoding="utf-8", timeout=40,
+        )
+        assert checked.returncode == 0 and "Connected" in checked.stdout, checked
+
     sessions = json.loads(run("ls", "--json"))
     assert {session["id"] for session in sessions} == {SENDER, RECIPIENT}, sessions
     route = json.loads(run("route", TOPIC, "--router", "local", "--json"))
@@ -146,12 +169,13 @@ def scenario(exe, home, issuer):
 
 def main():
     executable = Path(sys.argv[1]).resolve(strict=True)
+    claude = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(prefix="everett local ") as directory:
         with HTTPServer(("127.0.0.1", 0), Issuer) as server:
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                scenario(executable, Path(directory), f"http://127.0.0.1:{server.server_port}")
+                scenario(executable, Path(directory), f"http://127.0.0.1:{server.server_port}", claude)
             finally:
                 server.shutdown()
                 worker.join()
