@@ -50,6 +50,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Test Windows relay reconciliation cache
+        run: >-
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib --
+          --exact relay::tests::idle_reconciliation_reads_history_only_on_the_first_tick
+          relay::tests::reconciliation_retries_claims_and_detects_inbox_replacements
       - name: Build Windows x64 release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
       - name: Check Windows Codex profile installation and resume

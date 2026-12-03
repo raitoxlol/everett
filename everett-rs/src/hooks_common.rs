@@ -519,14 +519,15 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
-    fn set_mtime(path: &Path, sec: i64, nsec: i64) {
-        let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let times = [
-            libc::timespec { tv_sec: sec, tv_nsec: nsec },
-            libc::timespec { tv_sec: sec, tv_nsec: nsec },
-        ];
-        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
-        assert_eq!(rc, 0);
+    fn set_mtime(path: &Path, sec: u64, nsec: u32) {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::new(sec, nsec))
+            .unwrap();
     }
 
     #[test]

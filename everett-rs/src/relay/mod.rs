@@ -2799,7 +2799,9 @@ async fn signed_observation(
     Ok(())
 }
 
-/// Keeps one version per settled file for the lifetime of this daemon identity.
+const OUTGOING_CACHE_CAP: usize = 4096;
+
+/// Stores file versions for settled records to avoid repeated JSON reads.
 #[derive(Default)]
 struct ReconcileCache {
     inboxes: HashMap<PathBuf, InboxVersion>,
@@ -2912,8 +2914,14 @@ async fn reconcile(
     let outgoing = crate::paths::glob(&root().join("outgoing"), "*.json");
     cache.outgoing.retain(|path, _| outgoing.binary_search(path).is_ok());
     for path in outgoing {
-        let version = FileVersion::read(&path).ok();
-        if let Some(cached) = cache.outgoing.get(&path) {
+        let cached = cache.outgoing.get(&path);
+        // Keep admitted entries in place. At capacity, uncached paths go straight to JSON.
+        let version = if cached.is_some() || cache.outgoing.len() < OUTGOING_CACHE_CAP {
+            FileVersion::read(&path).ok()
+        } else {
+            None
+        };
+        if let Some(cached) = cached {
             let now = milliseconds();
             // An expired, unposted row can become eligible after a clock correction.
             if Some(cached.version) == version

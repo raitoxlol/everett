@@ -1,5 +1,7 @@
 use super::*;
 use crate::receiver_wake;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 
 static NATIVE_DEVICES: Mutex<Vec<Device>> = Mutex::new(vec![]);
@@ -92,9 +94,9 @@ pub(super) fn observe_receiver_attachment_transition(job: &receiver_wake::Job) {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn stage_unlink_fsync_failure_restores_private_ciphertext_for_retry() {
-    use std::os::unix::fs::PermissionsExt;
     let (a, b) = devices();
     let envelope = a
         .seal(&b.device, "synthetic", &payload(1), 1000, TTL, None, None)
@@ -935,7 +937,11 @@ fn idle_reconciliation_reads_history_only_on_the_first_tick() {
             state: State::Queued,
             reply_pending: None,
         };
-        write(&root().join("outgoing").join(format!("{id}.json")), &out).unwrap();
+        crate::storage::save(
+            &root().join("outgoing").join(format!("{id}.json")),
+            &serde_json::to_vec(&out).unwrap(),
+        )
+        .unwrap();
     }
 
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -955,6 +961,79 @@ fn idle_reconciliation_reads_history_only_on_the_first_tick() {
     eprintln!("{TICKS} ticks: {} inbox and {} outgoing JSON file reads (first tick: {}, {})",
         total.0, total.1, first_tick.0, first_tick.1);
     assert_eq!(total, first_tick);
+}
+
+#[test]
+fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
+    if !crate::test_support::isolated(
+        "relay::tests::reconciliation_caps_outgoing_history_without_evicting_cached_records",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    let (sender, recipient) = devices();
+    let outgoing = root().join("outgoing");
+    crate::storage::private_dir(&outgoing).unwrap();
+    let envelope = sender
+        .seal(&recipient.device, "fixture", &payload(1), milliseconds(), TTL, None, None)
+        .unwrap();
+    let mut record = Outgoing {
+        peer: "id:agent-b".into(),
+        envelope,
+        digest: "fixture".into(),
+        session: "sender".into(),
+        harness: "claude".into(),
+        posted: true,
+        direct: None,
+        posted_at: None,
+        replied_at: None,
+        relay_evidence: None,
+        state: State::Replied,
+        reply_pending: None,
+    };
+    let settled = serde_json::to_vec(&record).unwrap();
+    for index in 0..OUTGOING_CACHE_CAP {
+        crate::storage::save(&outgoing.join(format!("seed-{index}.json")), &settled).unwrap();
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![]);
+    let mut rejected = RejectedCache::new();
+    let mut cache = ReconcileCache::default();
+    let mut tick = |cache: &mut ReconcileCache| {
+        queue::JSON_FILE_READS.set(0);
+        let busy = rt.block_on(reconcile(&mut client, &sender, &mut rejected, cache)).unwrap();
+        (busy, queue::JSON_FILE_READS.get())
+    };
+    assert_eq!(tick(&mut cache), (false, OUTGOING_CACHE_CAP));
+    assert_eq!(cache.outgoing.len(), OUTGOING_CACHE_CAP);
+
+    // These sort before the cached records and must not displace them.
+    const OVERFLOW: usize = 64;
+    for index in 0..OVERFLOW {
+        crate::storage::save(&outgoing.join(format!("excess-{index}.json")), &settled).unwrap();
+    }
+    for _ in 0..3 {
+        let result = tick(&mut cache);
+        eprintln!("{} records retained, {} JSON reads", cache.outgoing.len(), result.1);
+        assert_eq!(cache.outgoing.len(), OUTGOING_CACHE_CAP);
+        assert_eq!(result, (false, OVERFLOW));
+    }
+
+    // An uncached record still contributes to polling activity.
+    record.envelope = sender
+        .seal(&recipient.device, "active", &payload(1), milliseconds(), TTL, None, None)
+        .unwrap();
+    record.state = State::Queued;
+    crate::storage::save(&outgoing.join("excess-0.json"), &serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(tick(&mut cache), (true, OVERFLOW));
+
+    fs::remove_file(outgoing.join("seed-0.json")).unwrap();
+    assert_eq!(tick(&mut cache), (true, OVERFLOW));
+    assert_eq!(cache.outgoing.len(), OUTGOING_CACHE_CAP);
+    assert_eq!(tick(&mut cache), (true, OVERFLOW - 1));
+    assert!(client.calls.is_empty());
 }
 
 #[test]
@@ -996,10 +1075,12 @@ fn reconciliation_retries_claims_and_detects_inbox_replacements() {
     assert!(!tick(&mut client, &mut rejected, &mut cache));
     assert!(!tick(&mut client, &mut rejected, &mut cache));
     assert!(client.calls.is_empty());
-    inbox::mark_done(session, &["local-id"]);
+    crate::storage::save(&inbox::done_path(session), b"local-id\n").unwrap();
     assert!(tick(&mut client, &mut rejected, &mut cache));
     assert!(tick(&mut client, &mut rejected, &mut cache));
+    inbox::JSON_FILE_READS.set(0);
     assert!(!tick(&mut client, &mut rejected, &mut cache));
+    assert_eq!(inbox::JSON_FILE_READS.get(), 0);
     assert_eq!(client.calls.len(), 2);
 
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -1010,6 +1091,7 @@ fn reconciliation_retries_claims_and_detects_inbox_replacements() {
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
     assert!(tick(&mut client, &mut rejected, &mut cache));
     assert!(!tick(&mut client, &mut rejected, &mut cache));
+    assert_eq!(inbox::JSON_FILE_READS.get(), 1);
     let observed: Vec<_> = client.calls.iter().map(|(_, args)| {
         assert_eq!(args["state"], "claimed");
         assert_eq!(args["senderOwner"], sender.device.owner);
@@ -1500,8 +1582,6 @@ fn legacy_correlated_reply_stays_dormant_unless_already_published() {
 
 #[test]
 fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
-    use std::os::unix::fs::PermissionsExt;
-
     if !crate::test_support::isolated("relay::tests::signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once") {
         return;
     }
@@ -1536,6 +1616,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
         &json!({"version":1,"enabled":false,"allow":[{"session_id":session_id,"cwd":cwd,"sender_device_id":a.device.device_id}]}),
     )
     .unwrap();
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&policy_path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -3208,8 +3289,6 @@ fn receiver_rechecks_sender_trust_after_claude_preparation() {
 
 #[test]
 fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
-    use std::os::unix::fs::PermissionsExt;
-
     if !crate::test_support::isolated("relay::tests::receiver_skips_consumed_or_digest_changed_inbox_rows") {
         return;
     }
@@ -3227,6 +3306,7 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
         .to_string();
     let policy_path = root().join("receiver-wake.json");
     write(&policy_path, &json!({"version":1,"enabled":true,"allow":[{"session_id":session_id,"cwd":cwd,"sender_device_id":"mac-device"}]})).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&policy_path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -3304,8 +3384,6 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
 
 #[test]
 fn imported_external_inbox_posts_one_webhook_without_the_message_text() {
-    use std::os::unix::fs::PermissionsExt;
-
     if !crate::test_support::isolated(
         "relay::tests::imported_external_inbox_posts_one_webhook_without_the_message_text",
     ) {
@@ -3333,8 +3411,7 @@ fn imported_external_inbox_posts_one_webhook_without_the_message_text() {
     crate::adapters::external::register("ext-grok-acceptance", "grok-bot", "Grok", "/work", None, false)
         .unwrap();
     let bearer = home.path().join("webhook.key");
-    fs::write(&bearer, "test-sender-key-0123456789").unwrap();
-    fs::set_permissions(&bearer, fs::Permissions::from_mode(0o600)).unwrap();
+    crate::storage::save(&bearer, b"test-sender-key-0123456789").unwrap();
     let policy = json!({
         "version": 1,
         "enabled": true,

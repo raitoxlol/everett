@@ -443,6 +443,7 @@ pub fn open_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     fn member(owner: &str, id: &str, signing: u8, encryption: u8) -> (ThreadMember, Keys) {
         let keys = Keys::new(
@@ -584,10 +585,13 @@ mod tests {
         .unwrap();
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("private text"));
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        assert!(crate::storage::path_is_private(&path));
         let retry = persist_outgoing(
             &path,
             &ak,

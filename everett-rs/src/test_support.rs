@@ -7,13 +7,19 @@ pub(crate) fn isolated(name: &str) -> bool {
         eprintln!("{receipt}");
         return true;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("EVERETT_TEST_ISOLATED", name)
-        .output()
-        .unwrap();
+        .env("EVERETT_TEST_ISOLATED", name);
+    #[cfg(windows)]
+    for name in ["SystemRoot", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "isolated test {name} failed: {}\n{}",
