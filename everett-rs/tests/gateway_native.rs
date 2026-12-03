@@ -607,7 +607,9 @@ fn native_start_policy_and_journal_fail_closed() {
         ("project_id",json!("--injected-flag")),("model",json!("")),("provider",json!("")),("unexpected",json!(true)),
         ("approved_projects",json!({"default":{"project_id":"p","provider":"v"}})),
         ("approved_projects",json!({"bad":{"project_id":"--flag","provider":"v"}})),
-        ("approved_projects",json!({"bad":{"project_id":"p","provider":""}}))] {
+        ("approved_projects",json!({"bad":{"project_id":"p","provider":""}})),
+        ("runtime_mode",json!("full-access")),
+        ("approved_projects",json!({"bad":{"project_id":"p","provider":"v","runtime_mode":"auto"}}))] {
         let mut bad=cfg.clone();bad["native_start"][key]=value;
         let path=c.config_path(&bad);assert_eq!(c.gateway_code(&path),Some(2));
     }

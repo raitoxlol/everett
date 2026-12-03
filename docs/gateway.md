@@ -366,6 +366,15 @@ that receipt to report the same provider instance, model, and effort. Some T3
 CLI versions can submit model options through `--option`. Their start receipts
 only carry project, thread and run IDs.
 
+To pin the launched thread's execution autonomy, also configure
+`"runtime_mode": "full-access"` (or `approval-required`, `auto-accept-edits`, or
+`auto`). This is owner policy, never a caller-controlled tool argument. With MCP
+transport configured, Everett passes T3's `runtimeMode` launch field and reads
+the launched thread before confirming dispatch. If T3 does not attest the pinned
+mode, Everett returns an uncertain dispatch diagnostic instead of silently
+claiming a differently privileged or approval-blocked launch. Runtime mode
+requires the attested MCP transport; legacy CLI-only launches cannot configure it.
+
 Register a chat with `everett_identity` first. Then call:
 
 ```text
@@ -392,7 +401,7 @@ or widening the original default grant. Each entry fixes both identifiers:
 ```json
 "approved_projects": {
   "everett": {"project_id":"EXACT_EVERETT_PROJECT", "provider":"EXACT_EVERETT_PROVIDER_INSTANCE"},
-  "teresis": {"project_id":"EXACT_SEPARATELY_APPROVED_PROJECT", "provider":"EXACT_APPROVED_PROVIDER_INSTANCE"}
+  "teresis": {"project_id":"EXACT_SEPARATELY_APPROVED_PROJECT", "provider":"EXACT_APPROVED_PROVIDER_INSTANCE", "runtime_mode":"auto"}
 }
 ```
 
@@ -400,13 +409,15 @@ These are configuration examples, not actual grants. There is no project lookup,
 auto-approval, directory-derived permission, or fallback. Unknown aliases and raw
 project IDs are rejected before dispatch. The reserved `default` alias and an
 omitted `project` use the original fixed project/provider. All approved projects
-use the policy's model/effort pairs and MCP endpoint; T3 preflight checks the
-selected provider instance. At most 32 aliases are accepted.
+use the policy's model/effort pairs and MCP endpoint; an entry may override the
+top-level runtime mode with its own exact `runtime_mode`, while omitted entries
+inherit the top-level value. T3 preflight checks the selected provider instance.
+At most 32 aliases are accepted.
 
 With a verified registered private identity, `everett_whoami.native_start_scope`
-reports `fixed_project`, `configured_provider`, `default_selection`, `receipt_mode`
-(`legacy` or `attested`), `default_project`, and a `projects` map with those fields
-per alias. It is omitted without a resolved private identity or exact OAuth
+reports `fixed_project`, `configured_provider`, `default_selection`, owner-pinned
+`runtime_mode` (or null), `receipt_mode` (`legacy` or `attested`),
+`default_project`, and a `projects` map with those fields per alias. It is omitted without a resolved private identity or exact OAuth
 account/client authorization. Configuration is not provider pickup evidence.
 The request namespace remains issuer/resource/account/client/registered-identity,
 never project or model. Reusing a reserved ID with changed resolved inputs or
@@ -421,8 +432,9 @@ transcript items and thread-card model/status are discarded. Status calls do not
 update receipts, dispatch, grant destinations, wake or control runs.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
-`configured_provider`, `effective_provider` (null for CLI), and `receipt_mode`;
-old receipts remain replayable.
+`configured_provider`, `effective_provider` (null for CLI), configured/effective
+runtime mode (both null for CLI), and `receipt_mode`; old receipts without these
+additive metadata fields remain replayable.
 `effective` is launch-attested selection, not executed selection. Reconciliation
 reports `executed_model` and `started_at` from the exact T3 run. Both are required
 for `pickup_confirmed`; `terminal_confirmed` includes failed/cancelled/interrupted/
