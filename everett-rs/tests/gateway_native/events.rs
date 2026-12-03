@@ -44,11 +44,17 @@ pub(super) fn introspects_only_for_delivery_work() {
     ).unwrap();
     let inbox = c.home.join(".everett/inbox/agent-a.jsonl");
     std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
-    let message = |id: &str| {
-        json!({"id":id,"to":"agent-a","ts":chrono::Utc::now().timestamp_millis() as f64 / 1000.0})
+    let message = |id: &str, harness: &str| {
+        json!({
+            "id": id,
+            "to": "agent-a",
+            "to_harness": harness,
+            "ts": chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+        })
     };
     let mut inbox = std::fs::OpenOptions::new().create_new(true).append(true).open(inbox).unwrap();
-    writeln!(inbox, "{}", message("historic")).unwrap();
+    writeln!(inbox, "{}", message("historic", "openai-dot")).unwrap();
+    writeln!(inbox, "{}", message("other-harness", "grok-bot")).unwrap();
     let calls = || *issuer.calls.lock().unwrap();
     let attempts = |id: &str| {
         db.query_row(
@@ -67,7 +73,7 @@ pub(super) fn introspects_only_for_delivery_work() {
     db.execute("UPDATE deliveries SET next=0 WHERE message='retry'", []).unwrap();
     await_condition(|| attempts("retry") == 8);
     let after_retry = calls();
-    writeln!(inbox, "{}", message("new")).unwrap();
+    writeln!(inbox, "{}", message("new", "openai-dot")).unwrap();
     await_condition(|| attempts("new") == 1);
 
     assert_eq!(
