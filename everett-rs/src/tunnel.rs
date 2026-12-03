@@ -13,6 +13,7 @@
 //! snapshot preserves fresh polling connections: killing one can strand requests.
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -22,11 +23,17 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 use regex::Regex;
+#[cfg(unix)]
 use wait_timeout::ChildExt;
+
+#[cfg(windows)]
+mod windows;
 
 const PASS_ENV: &[&str] = &[
     "PATH",
@@ -55,6 +62,18 @@ const PASS_ENV: &[&str] = &[
     "ALL_PROXY",
     "all_proxy",
     "EVERETT_HOME",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
 ];
 
 const FILE_KEYS: &[&str] = &[
@@ -187,7 +206,13 @@ pub fn run(config: WatchConfig) -> i32 {
         }
     }
     let env = child_env_from(parsed, &inherited_allowlist());
+    #[cfg(unix)]
     install_stop_handler();
+    #[cfg(windows)]
+    if let Err(error) = windows::install_stop_handler() {
+        eprintln!("everett tunnel: could not register the console stop handler: {error}");
+        return 4;
+    }
     let mut restarts = 0u32;
     loop {
         if stop_requested() {
@@ -269,6 +294,8 @@ enum StopReason {
 
 struct Supervised {
     child: Child,
+    #[cfg(windows)]
+    job: Option<windows::Job>,
     rx: Receiver<String>,
     readers: Vec<JoinHandle<()>>,
     reaped: bool,
@@ -378,6 +405,7 @@ fn spawn_client(config: &WatchConfig, env: &HashMap<String, String>) -> Result<S
         // documented CLI option as well, rather than relying on profile/env precedence.
         cmd.args(["--control-plane.tunnel-id", &env["CONTROL_PLANE_TUNNEL_ID"]]);
     }
+    #[cfg(unix)]
     // SAFETY: runs in the forked child before exec, where no other threads exist.
     unsafe {
         cmd.pre_exec(|| {
@@ -395,12 +423,16 @@ fn spawn_client(config: &WatchConfig, env: &HashMap<String, String>) -> Result<S
             Ok(())
         });
     }
+    #[cfg(unix)]
     let mut child = cmd.spawn().map_err(|error| {
         format!(
             "cannot start tunnel-client ({}): {error}",
             config.tunnel_client.display()
         )
     })?;
+    #[cfg(windows)]
+    let (mut child, job) = windows::Job::spawn(&mut cmd)
+        .map_err(|error| format!("cannot supervise tunnel-client ({}): {error}", config.tunnel_client.display()))?;
     let stdout = child
         .stdout
         .take()
@@ -413,6 +445,8 @@ fn spawn_client(config: &WatchConfig, env: &HashMap<String, String>) -> Result<S
     let readers = vec![pump(stdout, tx.clone()), pump(stderr, tx)];
     Ok(Supervised {
         child,
+        #[cfg(windows)]
+        job: Some(job),
         rx,
         readers,
         reaped: false,
@@ -446,6 +480,7 @@ where
     })
 }
 
+#[cfg(unix)]
 fn ensure_stopped(supervised: &mut Supervised) -> i32 {
     let code = if supervised.reaped {
         0
@@ -465,6 +500,7 @@ fn ensure_stopped(supervised: &mut Supervised) -> i32 {
     code
 }
 
+#[cfg(unix)]
 fn signal_and_wait(supervised: &mut Supervised) -> i32 {
     signal_group(supervised.child.id(), libc::SIGTERM);
     match supervised.child.wait_timeout(Duration::from_secs(2)) {
@@ -485,6 +521,7 @@ fn signal_and_wait(supervised: &mut Supervised) -> i32 {
     code
 }
 
+#[cfg(unix)]
 fn signal_group(pid: u32, signal: i32) {
     let Ok(pid) = i32::try_from(pid) else {
         return;
@@ -493,6 +530,20 @@ fn signal_group(pid: u32, signal: i32) {
     unsafe {
         libc::kill(-pid, signal);
     }
+}
+
+#[cfg(windows)]
+fn ensure_stopped(supervised: &mut Supervised) -> i32 {
+    if let Some(job) = supervised.job.take() {
+        if let Err(error) = job.terminate() {
+            eprintln!("everett tunnel: job termination failed: {error}; closing the job");
+        }
+    }
+    let code = supervised.child.wait().map(exit_code).unwrap_or(-1);
+    for handle in supervised.readers.drain(..) {
+        let _ = handle.join();
+    }
+    code
 }
 
 fn validate_config(config: &WatchConfig) -> Result<(), String> {
@@ -532,6 +583,7 @@ fn valid_profile(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+#[cfg(unix)]
 pub fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let meta =
         fs::symlink_metadata(path).map_err(|_| "cannot read env file metadata".to_string())?;
@@ -551,6 +603,22 @@ pub fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut raw = String::new();
     File::open(path)
         .and_then(|mut file| file.read_to_string(&mut raw))
+        .map_err(|_| "cannot read env file".to_string())?;
+    if raw.len() > MAX_ENV_FILE {
+        return Err("env file is too large".into());
+    }
+    parse_env_file(&raw)
+}
+
+#[cfg(windows)]
+pub fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let file = crate::storage::open_regular_read(path)
+        .map_err(|_| "cannot open a regular tunnel env file".to_string())?;
+    if !crate::storage::file_is_private(&file) {
+        return Err("env file must grant access only to the current user and SYSTEM".into());
+    }
+    let mut raw = String::new();
+    file.take(MAX_ENV_FILE as u64 + 1).read_to_string(&mut raw)
         .map_err(|_| "cannot read env file".to_string())?;
     if raw.len() > MAX_ENV_FILE {
         return Err("env file is too large".into());
@@ -648,6 +716,7 @@ fn inherited_allowlist() -> HashMap<String, String> {
     inherited
 }
 
+#[cfg(unix)]
 fn install_stop_handler() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -759,6 +828,7 @@ mod tests {
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), vec!["ordinary"]);
     }
 
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
     #[test]
@@ -816,6 +886,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn env_file_rejects_admin_key_loose_mode_and_unknown_names() {
         let dir = tempfile::tempdir().unwrap();
         let loose = dir.path().join("loose.env");

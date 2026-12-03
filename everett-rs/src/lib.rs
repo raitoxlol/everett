@@ -54,7 +54,6 @@ pub mod timefmt;
 pub mod trunk;
 pub mod trunk_schedule;
 pub mod tui;
-#[cfg(unix)]
 pub mod tunnel;
 
 #[cfg(test)]
