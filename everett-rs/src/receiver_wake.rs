@@ -9,6 +9,7 @@ use crate::error::{EverettError, Result};
 
 const POLICY_FILE: &str = "receiver-wake.json";
 const JOBS_DIR: &str = "receiver-wake/jobs";
+#[cfg(unix)]
 const ATTEMPT_ROLLED_BACK: i32 = 6;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -248,7 +249,6 @@ pub fn schedule(root: &Path, imported: Imported, now: i64) -> Result<bool> {
             },
         },
     )?;
-    sync_dir(&dir)?;
     Ok(true)
 }
 
@@ -302,8 +302,11 @@ pub fn begin_attempt(root: &Path, local_id: &str, now: i64) -> Result<bool> {
         return Ok(false);
     }
 
-    let deferred = std::mem::replace(&mut job.state, State::Attempting { started_at: now });
+    #[cfg(unix)]
+    let deferred = job.state.clone();
+    job.state = State::Attempting { started_at: now };
     save_job(&path, &job)?;
+    #[cfg(unix)]
     if let Err(sync_error) = sync_dir(&dir) {
         // The rename is visible even though its durability is unconfirmed.
         // Restore the original state before recovery can read the ledger.
@@ -367,6 +370,7 @@ pub(crate) fn attempt<P>(
         Ok(true) => {}
         Ok(false) => return Ok(None),
         // The original deferred record is already durable. Keep draining other jobs.
+        #[cfg(unix)]
         Err(error) if error.code == ATTEMPT_ROLLED_BACK => {
             return Ok(Some(AttemptOutcome::Deferred(error.message)));
         }
@@ -410,10 +414,9 @@ fn read(path: &Path) -> Result<Job> {
 
 fn write(path: &Path, job: &Job) -> Result<()> {
     save_job(path, job)?;
-    sync_dir(
-        path.parent()
-            .ok_or_else(|| bad("missing ledger directory"))?,
-    )
+    #[cfg(unix)]
+    sync_dir(path.parent().ok_or_else(|| bad("missing ledger directory"))?)?;
+    Ok(())
 }
 
 fn save_job(path: &Path, job: &Job) -> Result<()> {
@@ -421,20 +424,27 @@ fn save_job(path: &Path, job: &Job) -> Result<()> {
     if FAIL_LEDGER_SAVE.replace(false) {
         return Err(bad("injected failure before ledger rename"));
     }
-    crate::storage::save(path, &serde_json::to_vec_pretty(job).map_err(bad)?)
+    let bytes = serde_json::to_vec_pretty(job).map_err(bad)?;
+    #[cfg(unix)]
+    let result = crate::storage::save(path, &bytes);
+    #[cfg(windows)]
+    let result = crate::storage::save_durable(path, &bytes);
+    result
 }
 
 #[cfg(test)]
 thread_local! {
     static FAIL_LEDGER_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(unix)]
     static FAIL_LEDGER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fail_next_ledger_sync() {
     FAIL_LEDGER_SYNC.set(true);
 }
 
+#[cfg(unix)]
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(test)]
     if FAIL_LEDGER_SYNC.replace(false) {

@@ -2,9 +2,7 @@ pub(crate) mod t3_dispatch;
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-#[cfg(unix)]
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -170,10 +168,10 @@ fn append_locked_until(target: &Path, line: &str, deadline: Option<Instant>) -> 
         crate::storage::private_dir(parent)?;
     }
     let mut f = crate::storage::open_private_append(target)
-        .map_err(|e| EverettError::new(2, format!("cannot write {}: {e}", target.display())))?;
+        .map_err(|error| inbox_write_error(target, error))?;
     check_deadline(deadline)?;
     f.write_all(line.as_bytes())
-        .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))
+        .map_err(|error| inbox_write_error(target, error))
 }
 
 fn append(target: &Path, line: &str) -> Result<()> {
@@ -388,6 +386,42 @@ pub(crate) fn post_with_deadline(
     extra: Option<Map<String, Value>>,
     deadline: Option<Instant>,
 ) -> Result<Map<String, Value>> {
+    post_inner(
+        to, text, sender, kind, reply_to, hops, from_harness, from_card, extra, deadline, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_relay(
+    to: Recipient<'_>,
+    text: &str,
+    sender: &str,
+    kind: &str,
+    reply_to: &str,
+    hops: i64,
+    from_harness: &str,
+    from_card: &str,
+    extra: Map<String, Value>,
+) -> Result<Map<String, Value>> {
+    post_inner(
+        to, text, sender, kind, reply_to, hops, from_harness, from_card, Some(extra), None, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_inner(
+    to: Recipient<'_>,
+    text: &str,
+    sender: &str,
+    kind: &str,
+    reply_to: &str,
+    hops: i64,
+    from_harness: &str,
+    from_card: &str,
+    extra: Option<Map<String, Value>>,
+    deadline: Option<Instant>,
+    durable: bool,
+) -> Result<Map<String, Value>> {
     let text = text.trim();
     if text.is_empty() {
         return Err(EverettError::new(2, "The message is empty."));
@@ -422,13 +456,52 @@ pub(crate) fn post_with_deadline(
     }
     let target = path(to.id)?;
     let line = serde_json::to_string(&message).unwrap() + "\n";
-    if let Some(deadline) = deadline {
-        let _guard = lock_file_until(&target, deadline)?;
-        append_locked_until(&target, &line, Some(deadline))?;
+    let _guard = if let Some(deadline) = deadline {
+        lock_file_until(&target, deadline)?
     } else {
-        append(&target, &line)?;
+        lock_file(&target)?
+    };
+    #[cfg(windows)]
+    if durable {
+        match target.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Publish a new inbox name with a write-through rename.
+                crate::storage::save_durable(&target, line.as_bytes())?;
+                return Ok(message);
+            }
+            Err(error) => return Err(inbox_write_error(&target, error)),
+            Ok(_) => {}
+        }
+    }
+    append_locked_until(&target, &line, deadline)?;
+    if durable {
+        sync_post(&target)?;
     }
     Ok(message)
+}
+
+fn inbox_write_error(path: &Path, error: std::io::Error) -> EverettError {
+    EverettError::new(2, format!("cannot write {}: {error}", path.display()))
+}
+
+fn sync_post(path: &Path) -> Result<()> {
+    // FlushFileBuffers needs a writable file handle on Windows.
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| inbox_write_error(path, error))?;
+    #[cfg(unix)]
+    crate::storage::parent_directory(path)?
+        .sync_all()
+        .map_err(|error| inbox_write_error(path, error))?;
+    Ok(())
+}
+
+pub(crate) fn flush_relay_inbox(session_id: &str) -> Result<()> {
+    let target = path(session_id)?;
+    let _guard = lock_file(&target)?;
+    sync_post(&target)
 }
 
 fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installation: Option<&Installation>) {
@@ -1534,8 +1607,7 @@ fn persist_selected_context(bound: Recipient<'_>, rows: &[&Map<String, Value>]) 
     };
     let external = received.into_iter().any(external) || old.as_ref().is_some_and(external);
     let context = json!({"relay_sender_owner":source.get("relay_sender_owner"),"relay_message_id":source.get("relay_message_id"),"relay_owner":source.get("relay_owner"),"relay_device":source.get("relay_device"),"relay_recipient_device":source.get("relay_recipient_device"),"relay_grant_id":source.get("relay_grant_id"),"hops":hops,"external":external,"untrusted":external});
-    crate::storage::save(&target, context.to_string().as_bytes())?;
-    sync_lineage_dir(parent)
+    crate::storage::save_durable(&target, context.to_string().as_bytes())
 }
 
 /// The injection text for a batch, and the ids it actually contains (bounded).

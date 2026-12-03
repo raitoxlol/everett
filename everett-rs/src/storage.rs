@@ -1,7 +1,7 @@
-use std::fs::{File, OpenOptions};
-#[cfg(any(unix, test))]
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -133,9 +133,62 @@ pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn save_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        save(path, bytes)?;
+        parent_directory(path)?.sync_all().map_err(io_error)
+    }
+    #[cfg(windows)]
+    {
+        windows::persist_write_through(prepare_save(path, bytes)?, path).map_err(io_error)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn parent_directory(path: &Path) -> Result<File> {
+    File::open(path.parent().ok_or_else(|| bad("missing parent"))?).map_err(io_error)
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+    pub(crate) static FAIL_RETIRE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Remove a record after its delivery or mutation is durable.
+#[cfg(unix)]
+pub(crate) fn retire(path: &Path) -> Result<()> {
+    let parent = parent_directory(path)?;
+    parent.sync_all().map_err(io_error)?;
+    // Keep the bytes available for rollback after unlink without retaining a copy in memory.
+    let mut original = open_regular_read(path).map_err(io_error)?;
+    fs::remove_file(path).map_err(io_error)?;
+    let flushed = parent.sync_all();
+    #[cfg(test)]
+    let flushed = if FAIL_RETIRE_SYNC.with(|fail| fail.replace(false)) {
+        Err(std::io::Error::other("injected retirement directory fsync failure"))
+    } else {
+        flushed
+    };
+    if let Err(error) = flushed {
+        let mut bytes = Vec::new();
+        original.read_to_end(&mut bytes).map_err(io_error)?;
+        save_durable(path, &bytes)?;
+        return Err(io_error(error));
+    }
+    Ok(())
+}
+
+/// Commit removal from the active namespace before discarding the file.
 #[cfg(windows)]
-pub(crate) fn save_write_through(path: &Path, bytes: &[u8]) -> Result<()> {
-    windows::persist_write_through(prepare_save(path, bytes)?, path).map_err(io_error)
+pub(crate) fn retire(path: &Path) -> Result<()> {
+    let mut retired_name = path.as_os_str().to_owned();
+    retired_name.push(".retired");
+    let retired = Path::new(&retired_name);
+    windows::move_write_through(path, retired).map_err(io_error)?;
+    // Once retired, cleanup cannot change whether the record is retried.
+    let _ = fs::remove_file(retired);
+    Ok(())
 }
 
 fn prepare_save(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {

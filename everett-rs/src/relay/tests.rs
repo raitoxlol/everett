@@ -96,7 +96,7 @@ pub(super) fn observe_receiver_attachment_transition(job: &receiver_wake::Job) {
 
 #[cfg(unix)]
 #[test]
-fn stage_unlink_fsync_failure_restores_private_ciphertext_for_retry() {
+fn stage_retirement_fsync_failure_restores_private_ciphertext_for_retry() {
     let (a, b) = devices();
     let envelope = a
         .seal(&b.device, "synthetic", &payload(1), 1000, TTL, None, None)
@@ -116,8 +116,8 @@ fn stage_unlink_fsync_failure_restores_private_ciphertext_for_retry() {
     }
     let path = ingress.join("encrypted.json");
     write(&path, &envelope).unwrap();
-    FAIL_STAGE_DELETE_SYNC.with(|f| f.set(true));
-    assert!(remove_stage(&path, &envelope).is_err());
+    crate::storage::FAIL_RETIRE_SYNC.with(|f| f.set(true));
+    assert!(crate::storage::retire(&path).is_err());
     assert!(path.exists());
     let recovered: Envelope = read(&path).unwrap();
     assert_eq!(recovered, envelope);
@@ -127,7 +127,7 @@ fn stage_unlink_fsync_failure_restores_private_ciphertext_for_retry() {
     );
     let stored = fs::read_to_string(&path).unwrap();
     assert!(!stored.contains("private message"));
-    remove_stage(&path, &envelope).unwrap();
+    crate::storage::retire(&path).unwrap();
     assert!(!path.exists());
 }
 
@@ -1426,6 +1426,10 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     // Claimed observations use the remote ID and remote sender owner, not the
     // independently generated local inbox ID. Reconcile retries idempotently.
     inbox::take_for(inbox::Recipient::new("x-1", "codex"), &Default::default());
+    assert_eq!(
+        inbox::relay_context("x-1").unwrap()["relay_message_id"],
+        blocked.message_id
+    );
     let mut claims = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     let mut cache = ReconcileCache::default();
     let mut rejected = RejectedCache::new();
@@ -1802,8 +1806,39 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
         &json!({"version":1,"enabled":true,"allow":[{"session_id":session_id,"cwd":cwd,"sender_device_id":a.device.device_id}]}),
     )
     .unwrap();
-    import_inner(&b, &envelope, &Attestation::default(), now, true).unwrap();
     let local_id = local_message_id(&envelope);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let path = ingress.join(format!("{local_id}.json"));
+    let attestation = Attestation::default();
+    write(&path, &StagedFile::Row(Staged::new(&envelope, &attestation))).unwrap();
+
+    // The backend has accepted delivery. Block the ledger so import stops after
+    // publishing the inbox row and keeps its encrypted stage for the next poll.
+    let ledger_parent = root().join("receiver-wake");
+    fs::create_dir(&ledger_parent).unwrap();
+    let blocked = ledger_parent.join("jobs");
+    fs::write(&blocked, "not a directory").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut committed = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert!(rt
+        .block_on(publish_staged(&mut committed, &b, &path, &envelope, &attestation))
+        .is_err());
+    assert!(committed.responses.is_empty());
+    assert!(path.exists());
+    assert_eq!(inbox::read(session_id).len(), 1);
+
+    fs::remove_file(blocked).unwrap();
+    let mut restarted = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:pending", Ok(pending_page(vec![], now))),
+    ]);
+    assert!(rt
+        .block_on(receive(&mut restarted, &b, &ingress, &mut RejectedCache::new(), &mut false))
+        .unwrap());
+    assert!(restarted.responses.is_empty());
+    assert!(!path.exists());
+    assert_eq!(inbox::read(session_id).len(), 1);
     let jobs = receiver_wake::pending(&root(), now).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].imported.local_id, local_id);
@@ -3780,8 +3815,7 @@ fn legacy_bare_envelope_stage_files_still_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bare.json");
     write(&path, &envelope).unwrap();
-    let (staged, recovered, attestation) = read_staged(&path).unwrap();
-    assert!(matches!(staged, StagedFile::Bare(_)));
+    let (recovered, attestation) = read_staged(&path).unwrap();
     assert_eq!(recovered, envelope);
     assert!(attestation.inbox.is_none() && attestation.sender_device.is_none());
     let staged_path = dir.path().join("staged.json");
@@ -3794,8 +3828,7 @@ fn legacy_bare_envelope_stage_files_still_load() {
         sender_device: Some(a.device.clone()),
     })));
     write(&staged_path, &record).unwrap();
-    let (staged, recovered, attestation) = read_staged(&staged_path).unwrap();
-    assert!(matches!(staged, StagedFile::Row(_)));
+    let (recovered, attestation) = read_staged(&staged_path).unwrap();
     assert_eq!(recovered, envelope);
     assert_eq!(attestation.inbox.unwrap().session, "inbox-b");
     assert_eq!(attestation.sender_device.unwrap(), a.device);
@@ -3861,6 +3894,169 @@ fn pending_page(rows: Vec<Value>, now: i64) -> Value {
         "isDone": true,
         "continueCursor": "0",
     })
+}
+
+#[test]
+fn explicit_send_retry_rejects_shared_receipt_before_enqueue() {
+    if !crate::test_support::isolated(
+        "relay::tests::explicit_send_retry_rejects_shared_receipt_before_enqueue",
+    ) {
+        return;
+    }
+    std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
+    let home = tempfile::tempdir().unwrap();
+    let (sender, recipient) = cross_org_devices();
+    activate(home.path(), &sender, ([1; 32], [2; 32]), vec![]);
+    let address = "claude@wmm.10462";
+    let key = "receipt-retry";
+    let resolved = json!({
+        "address": address,
+        "owner": recipient.device.owner,
+        "device": recipient.device,
+        "harness": "claude",
+        "session": "inbox-b",
+        "grantId": grant(),
+    });
+    let send = || {
+        send_address_as(
+            address,
+            "same request",
+            Some(key),
+            Some("inbox-a"),
+            Some("codex"),
+        )
+    };
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        ("relay:resolveInbox", Ok(resolved.clone())),
+        ("relay:enqueue", Err("fixture lost the enqueue response")),
+    ]
+    .into();
+    assert!(send()
+        .unwrap_err()
+        .message
+        .contains("fixture lost the enqueue response"));
+
+    let path = outgoing_path(
+        &json!([sender.device.owner, sender.device.device_id]).to_string(),
+        key,
+    );
+    let bytes = fs::read(&path).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(windows)]
+    {
+        fs::remove_file(&path).unwrap();
+        crate::storage::write_legacy_outgoing_fixture(&path, &bytes, true);
+    }
+    assert!(!crate::storage::path_is_private(&path));
+
+    NATIVE_CALLS.lock().unwrap().clear();
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        ("relay:resolveInbox", Ok(resolved)),
+        ("relay:enqueue", Ok(json!({"state":"queued"}))),
+    ]
+    .into();
+    let retry = send();
+    let calls = NATIVE_CALLS.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["relay:resolveInbox"],
+        "a shared receipt must be rejected before enqueue"
+    );
+    assert!(retry.unwrap_err().message.contains("receipt"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn thread_retry_attempts_retire_only_after_backend_success() {
+    if !crate::test_support::isolated(
+        "relay::tests::thread_retry_attempts_retire_only_after_backend_success",
+    ) {
+        return;
+    }
+    std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
+    let home = tempfile::tempdir().unwrap();
+    let (sender, recipient) = cross_org_devices();
+    activate(home.path(), &sender, ([1; 32], [2; 32]), vec![]);
+    let from = "codex@nuc.10461";
+    let to = "claude@wmm.10462";
+    let thread_ref = ThreadRef {
+        creator_owner: sender.device.owner.clone(),
+        thread_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let created = json!({"threadRef": thread_ref});
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        (
+            "relay:threadCreate",
+            Err("fixture lost the create response"),
+        ),
+        ("relay:threadCreate", Ok(created.clone())),
+    ]
+    .into();
+    let create_dir = root().join("thread-create");
+    assert!(thread_create(from, to, None)
+        .unwrap_err()
+        .message
+        .contains("fixture lost the create response"));
+    assert_eq!(crate::paths::glob(&create_dir, "*.json").len(), 1);
+    assert_eq!(thread_create(from, to, None).unwrap(), created);
+    assert!(crate::paths::glob(&create_dir, "*.json").is_empty());
+
+    let members = [
+        (from, "codex", "inbox-a", sender.device.clone()),
+        (to, "claude", "inbox-b", recipient.device.clone()),
+    ]
+    .map(|(address, harness, session, device)| ThreadMember {
+        address: address.into(),
+        owner: device.owner.clone(),
+        agent_id: device.device_id.clone(),
+        harness: harness.into(),
+        session: session.into(),
+        fingerprint: device.fingerprint(),
+        grant_id: grant(),
+        device,
+    });
+    let view = json!({
+        "threadRef": thread_ref, "members": members, "createdAt": 1, "lastSeq": 0, "state": "active"
+    });
+    let posted = json!({"seq": 1});
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        ("relay:threadShow", Ok(view.clone())),
+        ("relay:threadSend", Err("fixture lost the send response")),
+        ("relay:threadShow", Ok(view)),
+        ("relay:threadSend", Ok(posted.clone())),
+    ]
+    .into();
+    let pending =
+        thread_pending_path(&sender.device.owner, &sender.device.device_id, &thread_ref).unwrap();
+    let send = || {
+        thread_send(
+            &thread_ref.creator_owner,
+            &thread_ref.thread_id,
+            "fixture",
+            None,
+        )
+    };
+    assert!(send()
+        .unwrap_err()
+        .message
+        .contains("fixture lost the send response"));
+    assert!(pending.exists());
+    assert_eq!(send().unwrap(), posted);
+    assert!(!pending.exists());
+
+    let calls = NATIVE_CALLS.lock().unwrap();
+    assert_eq!(
+        calls[0].1, calls[1].1,
+        "creation retries the same idempotency key"
+    );
+    assert_eq!(
+        calls[3].1, calls[5].1,
+        "sending retries the same signed ciphertext"
+    );
 }
 
 #[test]
@@ -4074,8 +4270,8 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
     )
     .unwrap();
     let mut client = TestClient::fake(vec![]);
-    let (staged, recovered, attestation) = read_staged(&staged_path).unwrap();
-    rt.block_on(publish_staged(&mut client, &bob, &staged_path, &staged, &recovered, &attestation)).unwrap();
+    let (recovered, attestation) = read_staged(&staged_path).unwrap();
+    rt.block_on(publish_staged(&mut client, &bob, &staged_path, &recovered, &attestation)).unwrap();
     assert!(!staged_path.exists(), "a tampered stage is refused and removed");
     assert!(inbox::read("inbox-b").is_empty() && inbox::read("tampered").is_empty());
     assert!(client.calls.is_empty());
@@ -4146,8 +4342,8 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
         ("relay:observe", Err("Cloudflare relay denied: revoked grant")),
         ("relay:whoami", Ok(json!({"owner":bob.device.owner,"deviceId":bob.device.device_id}))),
     ]);
-    let (staged, recovered, attestation) = read_staged(&staged_path).unwrap();
-    rt.block_on(publish_staged(&mut client, &bob, &staged_path, &staged, &recovered, &attestation)).unwrap();
+    let (recovered, attestation) = read_staged(&staged_path).unwrap();
+    rt.block_on(publish_staged(&mut client, &bob, &staged_path, &recovered, &attestation)).unwrap();
     assert!(!staged_path.exists());
     assert!(inbox::read("inbox-b").is_empty());
 

@@ -339,10 +339,15 @@ pub(super) fn persist_write_through(
     mut temp: tempfile::NamedTempFile,
     path: &Path,
 ) -> io::Result<()> {
-    let source = wide_path(temp.path())?;
-    let destination = wide_path(path)?;
-    // The data is already flushed. Request a write-through rename in the same
-    // directory, with cleanup of the temporary file if the rename fails.
+    move_write_through(temp.path(), path)?;
+    temp.disable_cleanup(true);
+    Ok(())
+}
+
+pub(super) fn move_write_through(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = wide_path(source)?;
+    let destination = wide_path(destination)?;
+    // The caller keeps both paths in the same directory.
     if unsafe {
         MoveFileExW(
             source.as_ptr(),
@@ -353,7 +358,6 @@ pub(super) fn persist_write_through(
     {
         return Err(io::Error::last_os_error());
     }
-    temp.disable_cleanup(true);
     Ok(())
 }
 
@@ -558,7 +562,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an ACL-capable SMB share"]
-    fn private_saves_work_over_smb() {
+    fn private_saves_and_retirement_work_over_smb() {
         let share = std::env::var_os("EVERETT_TEST_SMB_ROOT").expect("set the SMB share path");
         let dir = tempfile::tempdir_in(share).unwrap();
         let path = dir.path().join("receipt");
@@ -567,9 +571,13 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"queued");
         assert!(crate::storage::path_is_private(&path));
 
-        crate::storage::save_write_through(&path, b"posted").unwrap();
+        crate::storage::save_durable(&path, b"posted").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"posted");
         assert!(crate::storage::path_is_private(&path));
+
+        crate::storage::retire(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

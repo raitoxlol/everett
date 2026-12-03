@@ -50,17 +50,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Test Windows private storage and relay reconciliation
+      - name: Test Windows private storage and relay durability
         run: >-
           cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib --
           --exact relay::tests::idle_reconciliation_reads_history_only_on_the_first_tick
           relay::tests::reconciliation_retries_claims_and_detects_inbox_replacements
           relay::tests::reconciliation_recovers_legacy_group_owned_outgoing
+          relay::tests::polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active
+          relay::tests::relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops
+          relay::tests::signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once
+          relay::tests::cross_org_address_send_and_correlated_reply_between_two_accounts
+          relay::tests::explicit_send_retry_rejects_shared_receipt_before_enqueue
+          relay::tests::thread_retry_attempts_retire_only_after_backend_success
+          relay::thread::tests::private_retry_record_reuses_exact_pair_and_rejects_changed_text
           storage::windows::tests::legacy_owner_repair_rejects_enabled_non_admin_group
           storage::windows::tests::private_temp_file_rejects_volume_without_persistent_acls
           storage::windows::tests::private_temp_file_rejects_unapplied_acl
           storage::windows::tests::private_temp_file_rejects_unprotected_dacl
-      - name: Test Windows private saves over SMB
+      - name: Test Windows private saves and retirement over SMB
         shell: pwsh
         run: |
           $name = "everett-ci-$([guid]::NewGuid().ToString('N'))"
@@ -69,7 +76,7 @@ jobs:
           try {
             New-SmbShare -Name $name -Path $directory.FullName -FullAccess $account
             $env:EVERETT_TEST_SMB_ROOT = "\\localhost\$name"
-            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib -- --ignored --exact storage::windows::tests::private_saves_work_over_smb
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib -- --ignored --exact storage::windows::tests::private_saves_and_retirement_work_over_smb
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-SmbShare -Name $name -Force -ErrorAction SilentlyContinue

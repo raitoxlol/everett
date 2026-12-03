@@ -375,11 +375,7 @@ pub fn persist_outgoing(
             post: post.clone(),
         };
         let serialized = serde_json::to_vec(&record).map_err(bad)?;
-        crate::storage::save(path, &serialized)?;
-        std::fs::File::open(parent)
-            .map_err(bad)?
-            .sync_all()
-            .map_err(bad)?;
+        crate::storage::save_durable(path, &serialized)?;
         post
     };
     drop(lock);

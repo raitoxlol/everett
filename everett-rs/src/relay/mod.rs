@@ -282,22 +282,8 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&fs::read(path).map_err(bad)?).map_err(bad)
 }
 
-#[cfg(windows)]
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    crate::storage::save_write_through(path, &serde_json::to_vec_pretty(value).map_err(bad)?)
-}
-
-#[cfg(unix)]
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    crate::storage::save(path, &serde_json::to_vec_pretty(value).map_err(bad)?)?;
-    // Atomic rename alone is not durable across a power loss.
-    fs::File::open(
-        path.parent()
-            .ok_or_else(|| bad("missing parent directory"))?,
-    )
-    .map_err(bad)?
-    .sync_all()
-    .map_err(bad)
+    crate::storage::save_durable(path, &serde_json::to_vec_pretty(value).map_err(bad)?)
 }
 
 fn peer_path(name: &str) -> Result<PathBuf> {
@@ -874,11 +860,7 @@ pub fn thread_create(
         json!({"fromAddress":from_address,"toAddress":to_address,"idempotencyKey":key}),
         false,
     )?;
-    fs::remove_file(&path).map_err(bad)?;
-    fs::File::open(directory)
-        .map_err(bad)?
-        .sync_all()
-        .map_err(bad)?;
+    crate::storage::retire(&path)?;
     drop(lock);
     Ok(result)
 }
@@ -955,14 +937,7 @@ pub fn thread_send(
         false,
     )?;
     if let Some(path) = &pending_path {
-        fs::remove_file(path).map_err(bad)?;
-        fs::File::open(
-            path.parent()
-                .ok_or_else(|| bad("missing thread send retry directory"))?,
-        )
-        .map_err(bad)?
-        .sync_all()
-        .map_err(bad)?;
+        crate::storage::retire(path)?;
     }
     drop(pending_lock);
     Ok(result)
@@ -1438,10 +1413,12 @@ fn reuse_outgoing(
     keys: &Keys,
     pin: &Paired,
 ) -> Result<Option<Outgoing>> {
-    if !path.exists() {
-        return Ok(None);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(bad(error)),
+        Ok(_) => {}
     }
-    let existing: Outgoing = read(path)?;
+    let existing = outgoing_receipt(path)?;
     if existing.digest != digest
         || existing.envelope.owner != keys.device.owner
         || existing.envelope.recipient_owner != pin.device.owner
@@ -1458,6 +1435,10 @@ fn reuse_outgoing(
     Ok(Some(existing))
 }
 
+fn outgoing_receipt(path: &Path) -> Result<Outgoing> {
+    queue::read_outgoing(path).ok_or_else(|| bad("local outgoing receipt is unreadable"))
+}
+
 async fn post(client: &mut RelayClient, path: &Path, outgoing: &Outgoing) -> Result<Value> {
     if outgoing.envelope.owner != outgoing.envelope.recipient_owner {
         crate::access::check_outgoing_cross_org()?;
@@ -1469,7 +1450,7 @@ async fn post(client: &mut RelayClient, path: &Path, outgoing: &Outgoing) -> Res
     )
     .await?;
     let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-    let mut current: Outgoing = read(path)?;
+    let mut current = outgoing_receipt(path)?;
     if !current.posted {
         current.posted = true;
         current.posted_at = Some(milliseconds());
@@ -1479,12 +1460,12 @@ async fn post(client: &mut RelayClient, path: &Path, outgoing: &Outgoing) -> Res
 }
 
 async fn observe_reply(client: &mut RelayClient, keys: &Keys, path: &Path) -> Result<()> {
-    let out: Outgoing = read(path)?;
+    let out = outgoing_receipt(path)?;
     if out.posted {
         if let Some(parent) = out.reply_pending {
             signed_observation(client, keys, &parent.owner, &parent.message_id, "replied").await?;
             let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-            let mut current: Outgoing = read(path)?;
+            let mut current = outgoing_receipt(path)?;
             current.reply_pending = None;
             write(path, &current)?;
         }
@@ -2090,7 +2071,9 @@ fn import_ingress(
             if !publish {
                 return Ok(ImportCheck::Ready(installation));
             }
-            if existing.is_none() {
+            if existing.is_some() {
+                inbox::flush_relay_inbox(&session)?;
+            } else {
                 let external = envelope.owner != envelope.recipient_owner || external_untrusted;
                 let mut extra_value = json!({"id":local_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
                 if attested {
@@ -2100,7 +2083,7 @@ fn import_ingress(
                     extra_value["relay_sender_device"] = json!(attestation.sender_device);
                 }
                 let extra = serde_json::from_value(extra_value).map_err(bad)?;
-                inbox::post_to(
+                inbox::post_relay(
                     recipient,
                     &text,
                     &format!("{}/{from_harness}/{from}", envelope.from_device),
@@ -2113,20 +2096,9 @@ fn import_ingress(
                     hops,
                     &from_harness,
                     &from_card,
-                    Some(extra),
+                    extra,
                 )?;
             }
-            // Retry paths also sync: a previous append may have succeeded before
-            // a file/directory fsync failed. Never discard its sole encrypted stage
-            // until BOTH the plaintext file and its directory entry are durable.
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .open(inbox::path(&session)?)
-                .map_err(bad)?;
-            file.sync_all().map_err(bad)?;
-            fs::File::open(inbox::inbox_dir())
-                .and_then(|f| f.sync_all())
-                .map_err(bad)?;
             if reply_to.is_empty() {
                 record_receiver_import(
                     keys,
@@ -3159,7 +3131,7 @@ async fn publish_staged(
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
             if !matches!(error.code, INBOX_UNAVAILABLE | 6) {
-                remove_stage(path, staged)?;
+                crate::storage::retire(path)?;
             }
             return Ok(StagePublication::Inactive);
         }
@@ -3177,7 +3149,7 @@ async fn publish_staged(
             // A sender rotation/revocation or grant revocation must not shut down
             // unrelated chats. Independently verify OUR authoritative identity.
             if check_own_identity(client, keys).await? {
-                remove_stage(path, staged)?;
+                crate::storage::retire(path)?;
             }
             return Ok(StagePublication::Inactive);
         }
@@ -3194,30 +3166,6 @@ async fn publish_staged(
     }
 }
 
-fn remove_stage(path: &Path, staged: &impl Serialize) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| bad("missing stage parent"))?;
-    // Fail before unlinking if the directory cannot be durably flushed.
-    fs::File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(bad)?;
-    fs::remove_file(path).map_err(bad)?;
-    let flushed = fs::File::open(parent).and_then(|f| f.sync_all());
-    #[cfg(test)]
-    let flushed = if tests::FAIL_STAGE_DELETE_SYNC.with(|f| f.replace(false)) {
-        Err(std::io::Error::other(
-            "injected stage-directory fsync failure",
-        ))
-    } else {
-        flushed
-    };
-    if let Err(error) = flushed {
-        // Keep recoverable ciphertext on a failed deletion fsync. Publication is
-        // idempotent, so retrying this stage cannot duplicate the local message.
-        write(path, staged)?;
-        return Err(bad(error));
-    }
-    Ok(())
-}
 fn denied(error: &EverettError) -> bool {
     error.message.starts_with("Cloudflare relay denied")
 }
@@ -3234,7 +3182,7 @@ fn finish_staged(
         // Auth/grant/key revocation is terminal for cached query data. Network/timeouts
         // retain only encrypted staging, so an uncertain committed delivery can recover.
         if denied(&error) {
-            remove_stage(path, staged)?;
+            crate::storage::retire(path)?;
         }
         return Err(error);
     }
@@ -3245,7 +3193,7 @@ fn finish_staged(
     match import_ingress(keys, envelope, attestation, milliseconds().min(envelope.expires_at.saturating_sub(1)), true, source)? {
         ImportCheck::Dormant(reason) => Ok(StagePublication::Dormant(reason)),
         ImportCheck::Ready(_) => {
-            remove_stage(path, staged)?;
+            crate::storage::retire(path)?;
             Ok(StagePublication::Published)
         }
     }
@@ -3588,10 +3536,10 @@ pub fn run() -> Result<Value> {
     });
     if outcome.as_ref().err().is_some_and(denied) {
         for path in crate::paths::glob(&ingress, "*.json") {
-            if let Ok((staged, envelope, _)) = read_staged(&path) {
+            if let Ok((_, envelope, _)) = read_staged(&path) {
                 if envelope.recipient_owner == owner && envelope.to_device == keys.device.device_id
                 {
-                    remove_stage(&path, &staged)?;
+                    crate::storage::retire(&path)?;
                 }
             }
         }
