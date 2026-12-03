@@ -78,7 +78,7 @@ pub fn path(session_id: &str) -> Result<PathBuf> {
     Ok(path_in(&home(), session_id))
 }
 
-fn done_path(session_id: &str) -> PathBuf {
+pub(crate) fn done_path(session_id: &str) -> PathBuf {
     inbox_dir().join(format!("{}.done", session_id))
 }
 
@@ -546,7 +546,12 @@ fn read_queue_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static JSON_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
     Ok(read_inbox_if_present(session_id, strict)?.unwrap_or_default())
 }
 
@@ -560,6 +565,8 @@ fn read_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
     };
+    #[cfg(test)]
+    JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
     let mut out = Vec::new();
     for (index, line) in raw.split(|&byte| byte == b'\n').enumerate() {
         match serde_json::from_slice::<Value>(line) {
@@ -762,7 +769,7 @@ fn acknowledge_locked(session_id: &str, mut body: String, ids: &[&str]) -> Resul
     Ok(())
 }
 
-fn read_acknowledgments(path: &Path) -> Result<String> {
+pub(crate) fn read_acknowledgments(path: &Path) -> Result<String> {
     let mut body = String::new();
     match crate::storage::open_regular_read(path).and_then(|mut file| file.read_to_string(&mut body)) {
         Ok(_) => Ok(body),

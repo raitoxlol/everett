@@ -1,5 +1,6 @@
 pub mod crypto;
 mod diagnostics;
+mod file_version;
 mod notifications;
 pub(crate) mod queue;
 pub(crate) mod receiver;
@@ -21,6 +22,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -29,6 +31,7 @@ use crate::adapters::hermes::Installation;
 use crate::error::{EverettError, Result};
 use crate::{inbox, peer, send, session};
 use crypto::{Device, Envelope, Keys, Parent};
+use file_version::FileVersion;
 use thread::{StoredThreadMessage, ThreadMember, ThreadRef};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -2796,12 +2799,67 @@ async fn signed_observation(
     Ok(())
 }
 
-async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut RejectedCache) -> Result<bool> {
+/// Keeps one version per settled file for the lifetime of this daemon identity.
+#[derive(Default)]
+struct ReconcileCache {
+    inboxes: HashMap<PathBuf, InboxVersion>,
+    outgoing: HashMap<PathBuf, SettledOutgoing>,
+}
+
+#[derive(PartialEq, Eq)]
+struct InboxVersion {
+    messages: FileVersion,
+    done: Option<FileVersion>,
+}
+
+impl InboxVersion {
+    fn read(path: &Path, done_path: &Path) -> Option<Self> {
+        let messages = FileVersion::read(path).ok()?;
+        let done = match FileVersion::read(done_path) {
+            Ok(version) => Some(version),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(Self { messages, done })
+    }
+}
+
+struct SettledOutgoing {
+    version: FileVersion,
+    activity: Range<i64>,
+    unposted_expires_at: Option<i64>,
+}
+
+async fn reconcile(
+    client: &mut RelayClient,
+    keys: &Keys,
+    rejected: &mut RejectedCache,
+    cache: &mut ReconcileCache,
+) -> Result<bool> {
     let mut busy = false;
-    for path in crate::paths::glob(&inbox::inbox_dir(), "*.jsonl") {
-        let session = path.file_stem().unwrap_or_default().to_string_lossy();
-        let done = inbox::done_ids(&session);
-        for message in inbox::read(&session) {
+    let inboxes = crate::paths::glob(&inbox::inbox_dir(), "*.jsonl");
+    cache.inboxes.retain(|path, _| inboxes.binary_search(path).is_ok());
+    for path in inboxes {
+        let session = path.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl")).unwrap_or_default();
+        if !inbox::valid_id(session) {
+            continue;
+        }
+        let done_path = inbox::done_path(session);
+        let version = InboxVersion::read(&path, &done_path);
+        if version.as_ref().is_some_and(|before| cache.inboxes.get(&path) == Some(before)) {
+            continue;
+        }
+        cache.inboxes.remove(&path);
+        let Ok(done) = inbox::read_acknowledgments(&done_path) else {
+            continue;
+        };
+        let done: HashSet<_> = done.split_whitespace().collect();
+        let Ok(messages) = inbox::read_inbox(session, false) else {
+            continue;
+        };
+        let mut settled = true;
+        for message in messages {
             let Some(mid) = message.get("id").and_then(Value::as_str) else {
                 continue;
             };
@@ -2835,6 +2893,7 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                 if let Err(error) =
                     signed_observation(client, keys, sender_owner, remote_mid, "claimed").await
                 {
+                    settled = false;
                     if denied(&error) {
                         check_own_identity(client, keys).await?;
                     }
@@ -2843,8 +2902,28 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                 crate::storage::save(&marker, b"observed")?;
             }
         }
+        // An observation can yield while another process changes the inbox.
+        if let Some(version) = version.filter(|before| {
+            settled && InboxVersion::read(&path, &done_path).as_ref() == Some(before)
+        }) {
+            cache.inboxes.insert(path, version);
+        }
     }
-    for path in crate::paths::glob(&root().join("outgoing"), "*.json") {
+    let outgoing = crate::paths::glob(&root().join("outgoing"), "*.json");
+    cache.outgoing.retain(|path, _| outgoing.binary_search(path).is_ok());
+    for path in outgoing {
+        let version = FileVersion::read(&path).ok();
+        if let Some(cached) = cache.outgoing.get(&path) {
+            let now = milliseconds();
+            // An expired, unposted row can become eligible after a clock correction.
+            if Some(cached.version) == version
+                && cached.unposted_expires_at.is_none_or(|expires_at| now >= expires_at)
+            {
+                busy |= cached.activity.contains(&now);
+                continue;
+            }
+            cache.outgoing.remove(&path);
+        }
         let Some(out) = queue::read_record::<Outgoing>(&path) else {
             let now = milliseconds();
             let id = format!("local-outgoing:{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
@@ -2857,13 +2936,13 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
         let own = out.envelope.owner == keys.device.owner
             && out.envelope.from_device == keys.device.device_id
             && out.envelope.sender_fingerprint == keys.device.fingerprint();
-        if own && out.posted && out.state != State::Replied
-            && out.envelope.created_at <= now
-            && out.envelope.created_at > now.saturating_sub(OUTGOING_ACTIVITY_MS)
-            && out.envelope.expires_at > now
-        {
-            busy = true;
-        }
+        let activity = if own && out.posted && out.state != State::Replied {
+            let end = out.envelope.created_at.saturating_add(OUTGOING_ACTIVITY_MS);
+            out.envelope.created_at..end.min(out.envelope.expires_at)
+        } else {
+            0..0
+        };
+        busy |= activity.contains(&now);
         if own
             && ((!out.posted && out.envelope.expires_at > now)
                 || (out.posted && out.reply_pending.is_some()))
@@ -2909,6 +2988,17 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                     check_own_identity(client, keys).await?;
                 }
             }
+        } else if let Some(version) =
+            version.filter(|before| FileVersion::read(&path).ok().as_ref() == Some(before))
+        {
+            cache.outgoing.insert(
+                path,
+                SettledOutgoing {
+                    version,
+                    activity,
+                    unposted_expires_at: (own && !out.posted).then_some(out.envelope.expires_at),
+                },
+            );
         }
     }
     Ok(busy)
@@ -3382,6 +3472,7 @@ async fn run_native(
         if push { "push notifications; no idle inbox polling" } else { "explicit legacy polling; recurring request cost" }
     );
     let mut rejected = RejectedCache::new();
+    let mut reconciliation = ReconcileCache::default();
     let mut delay = 5;
     let mut polling = PollSchedule::new(tokio::time::Instant::now());
     let mut registered = false;
@@ -3428,7 +3519,7 @@ async fn run_native(
                     retry_at = None;
                 }
             }
-            if reconcile(&mut client, keys, &mut rejected).await? && !push {
+            if reconcile(&mut client, keys, &mut rejected, &mut reconciliation).await? && !push {
                 polling.activity(tokio::time::Instant::now());
             }
             drain_receiver_wakes(keys, &mut receiver_wakes)?;

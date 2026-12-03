@@ -890,6 +890,135 @@ fn polling_activity_counts_only_successful_ingress_publication() {
 }
 
 #[test]
+fn idle_reconciliation_reads_history_only_on_the_first_tick() {
+    use std::fmt::Write;
+
+    if !crate::test_support::isolated(
+        "relay::tests::idle_reconciliation_reads_history_only_on_the_first_tick",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    let (a, b) = devices();
+    const INBOXES: usize = 8;
+    const OUTGOING: usize = 16;
+    const TICKS: usize = 720;
+    crate::storage::private_dir(&inbox::inbox_dir()).unwrap();
+    crate::storage::private_dir(&root().join("outgoing")).unwrap();
+    for number in 0..INBOXES {
+        let session = format!("session-{number}");
+        let mut body = String::new();
+        for row in 0..16 {
+            writeln!(
+                body,
+                "{}",
+                json!({"id":format!("message-{row}"),"text":"inbox history"}),
+            ).unwrap();
+        }
+        crate::storage::save(&inbox::path(&session).unwrap(), body.as_bytes()).unwrap();
+    }
+    for number in 0..OUTGOING {
+        let id = format!("posted-{number}");
+        let out = Outgoing {
+            peer: "id:agent-b".into(),
+            envelope: a.seal(&b.device, &id, &payload(1), milliseconds() - TTL, TTL, None, None).unwrap(),
+            digest: "fixture".into(),
+            session: "sender".into(),
+            harness: "claude".into(),
+            posted: true,
+            direct: None,
+            posted_at: None,
+            replied_at: None,
+            relay_evidence: None,
+            state: State::Queued,
+            reply_pending: None,
+        };
+        write(&root().join("outgoing").join(format!("{id}.json")), &out).unwrap();
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![]);
+    let mut rejected = RejectedCache::new();
+    let mut cache = ReconcileCache::default();
+    inbox::JSON_FILE_READS.set(0);
+    queue::JSON_FILE_READS.set(0);
+    assert!(!rt.block_on(reconcile(&mut client, &a, &mut rejected, &mut cache)).unwrap());
+    let first_tick = (inbox::JSON_FILE_READS.get(), queue::JSON_FILE_READS.get());
+    assert_eq!(first_tick, (INBOXES, OUTGOING));
+    for _ in 1..TICKS {
+        assert!(!rt.block_on(reconcile(&mut client, &a, &mut rejected, &mut cache)).unwrap());
+    }
+    assert!(client.calls.is_empty());
+    let total = (inbox::JSON_FILE_READS.get(), queue::JSON_FILE_READS.get());
+    eprintln!("{TICKS} ticks: {} inbox and {} outgoing JSON file reads (first tick: {}, {})",
+        total.0, total.1, first_tick.0, first_tick.1);
+    assert_eq!(total, first_tick);
+}
+
+#[test]
+fn reconciliation_retries_claims_and_detects_inbox_replacements() {
+    if !crate::test_support::isolated(
+        "relay::tests::reconciliation_retries_claims_and_detects_inbox_replacements",
+    ) {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    let (sender, receiver) = devices();
+    crate::storage::private_dir(&inbox::inbox_dir()).unwrap();
+    crate::storage::private_dir(&root()).unwrap();
+
+    let session = "receiver";
+    let path = inbox::path(session).unwrap();
+    let row = |remote_id| json!({
+        "id": "local-id", "text": "fixture", "relay_owner": receiver.device.owner,
+        "relay_sender_owner": sender.device.owner, "relay_recipient_device": receiver.device.device_id,
+        "relay_message_id": remote_id,
+    });
+    let first = row("remote-a").to_string();
+    crate::storage::save(&path, first.as_bytes()).unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![
+        ("relay:observe", Err("network")),
+        ("relay:observe", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    let mut rejected = RejectedCache::new();
+    let mut cache = ReconcileCache::default();
+    let tick = |client: &mut TestClient, rejected: &mut RejectedCache, cache: &mut ReconcileCache| {
+        rt.block_on(reconcile(client, &receiver, rejected, cache)).unwrap()
+    };
+
+    assert!(!tick(&mut client, &mut rejected, &mut cache));
+    assert!(!tick(&mut client, &mut rejected, &mut cache));
+    assert!(client.calls.is_empty());
+    inbox::mark_done(session, &["local-id"]);
+    assert!(tick(&mut client, &mut rejected, &mut cache));
+    assert!(tick(&mut client, &mut rejected, &mut cache));
+    assert!(!tick(&mut client, &mut rejected, &mut cache));
+    assert_eq!(client.calls.len(), 2);
+
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let replacement = row("remote-b").to_string();
+    assert_eq!(replacement.len(), first.len());
+    crate::storage::save(&path, replacement.as_bytes()).unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    assert!(tick(&mut client, &mut rejected, &mut cache));
+    assert!(!tick(&mut client, &mut rejected, &mut cache));
+    let observed: Vec<_> = client.calls.iter().map(|(_, args)| {
+        assert_eq!(args["state"], "claimed");
+        assert_eq!(args["senderOwner"], sender.device.owner);
+        args["messageId"].as_str().unwrap()
+    }).collect();
+    assert_eq!(observed, ["remote-a", "remote-a", "remote-b"]);
+}
+
+#[test]
 fn newly_posted_local_requests_keep_polling_active_without_reposting() {
     if !crate::test_support::isolated("relay::tests::newly_posted_local_requests_keep_polling_active_without_reposting") {
         return;
@@ -904,6 +1033,7 @@ fn newly_posted_local_requests_keep_polling_active_without_reposting() {
     let path = root().join("outgoing/posted.json");
     crate::storage::private_dir(path.parent().unwrap()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut cache = ReconcileCache::default();
     for (age, state, active) in [
         (0, State::Queued, true),
         (61_000, State::Queued, false),
@@ -919,7 +1049,12 @@ fn newly_posted_local_requests_keep_polling_active_without_reposting() {
         write(&path, &out).unwrap();
         let before = fs::read(&path).unwrap();
         let mut client = TestClient::fake(vec![]);
-        assert_eq!(rt.block_on(reconcile(&mut client, &a, &mut RejectedCache::new())).unwrap(), active);
+        let mut rejected = RejectedCache::new();
+        queue::JSON_FILE_READS.set(0);
+        for _ in 0..2 {
+            assert_eq!(rt.block_on(reconcile(&mut client, &a, &mut rejected, &mut cache)).unwrap(), active);
+        }
+        assert_eq!(queue::JSON_FILE_READS.get(), 1);
         assert!(client.calls.is_empty());
         assert_eq!(fs::read(&path).unwrap(), before);
     }
@@ -1060,11 +1195,13 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     // independently generated local inbox ID. Reconcile retries idempotently.
     inbox::take_for(inbox::Recipient::new("x-1", "codex"), &Default::default());
     let mut claims = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
-    assert!(rt.block_on(reconcile(&mut claims, &b, &mut RejectedCache::new())).unwrap());
+    let mut cache = ReconcileCache::default();
+    let mut rejected = RejectedCache::new();
+    assert!(rt.block_on(reconcile(&mut claims, &b, &mut rejected, &mut cache)).unwrap());
     assert_eq!(claims.calls[0].1["state"], "claimed");
     assert_eq!(claims.calls[0].1["messageId"], blocked.message_id);
     assert_eq!(claims.calls[0].1["senderOwner"], a.device.owner);
-    assert!(!rt.block_on(reconcile(&mut claims, &b, &mut RejectedCache::new())).unwrap());
+    assert!(!rt.block_on(reconcile(&mut claims, &b, &mut rejected, &mut cache)).unwrap());
     assert!(claims.responses.is_empty());
     let mut replies = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     rt.block_on(signed_observation(
@@ -1129,29 +1266,45 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
         None,
     )
     .unwrap();
+    // Prime the cache with a settled record at the same path before queuing the reply.
+    let mut settled = outgoing.clone();
+    settled.posted = true;
+    settled.state = State::Replied;
+    settled.reply_pending = None;
+    write(&path, &settled).unwrap();
+    assert!(!rt.block_on(reconcile(&mut claims, &b, &mut rejected, &mut cache)).unwrap());
+    write(&path, &outgoing).unwrap();
+
     let mut unavailable = TestClient::fake(vec![("relay:enqueue", Err("network"))]);
     assert!(rt
         .block_on(post(&mut unavailable, &path, &outgoing))
         .is_err());
+    assert!(!read::<Outgoing>(&path).unwrap().posted);
+    let mut retry_enqueue = TestClient::fake(vec![
+        ("relay:device", Ok(json!(a.device))),
+        ("relay:enqueue", Err("network")),
+    ]);
+    assert!(rt.block_on(reconcile(&mut retry_enqueue, &b, &mut rejected, &mut cache)).unwrap());
+    assert_eq!(retry_enqueue.calls.len(), 2);
     assert!(!read::<Outgoing>(&path).unwrap().posted);
     let mut lost_observation = TestClient::fake(vec![
         ("relay:device", Ok(json!(a.device))),
         ("relay:enqueue", Ok(json!({}))),
         ("relay:observe", Err("network")),
     ]);
-    rt.block_on(reconcile(&mut lost_observation, &b, &mut RejectedCache::new())).unwrap();
+    rt.block_on(reconcile(&mut lost_observation, &b, &mut rejected, &mut cache)).unwrap();
     let persisted: Outgoing = read(&path).unwrap();
     assert!(persisted.posted && persisted.reply_pending.is_some());
     let mut recovered = TestClient::fake(vec![
         ("relay:device", Ok(json!(a.device))),
         ("relay:observe", Ok(json!({}))),
     ]);
-    rt.block_on(reconcile(&mut recovered, &b, &mut RejectedCache::new())).unwrap();
+    rt.block_on(reconcile(&mut recovered, &b, &mut rejected, &mut cache)).unwrap();
     assert_eq!(recovered.calls[1].1["state"], "replied");
     assert_eq!(recovered.calls[1].1["messageId"], blocked.message_id);
     assert_eq!(recovered.calls[1].1["senderOwner"], a.device.owner);
     assert!(read::<Outgoing>(&path).unwrap().reply_pending.is_none());
-    rt.block_on(reconcile(&mut recovered, &b, &mut RejectedCache::new())).unwrap();
+    rt.block_on(reconcile(&mut recovered, &b, &mut rejected, &mut cache)).unwrap();
     assert_eq!(recovered.calls.len(), 2);
 }
 
@@ -3918,7 +4071,7 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(reconcile(&mut client, &bob, &mut RejectedCache::new()))
+    rt.block_on(reconcile(&mut client, &bob, &mut RejectedCache::new(), &mut ReconcileCache::default()))
         .unwrap();
     let still_unposted: Outgoing = read(&reply_path).unwrap();
     assert!(!still_unposted.posted);

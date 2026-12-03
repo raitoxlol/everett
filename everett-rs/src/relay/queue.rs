@@ -7,6 +7,11 @@ use serde::de::DeserializeOwned;
 
 const FILE_LIMIT: u64 = 256 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static JSON_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let file = crate::storage::open_regular_read(path)
         .ok()?;
@@ -19,5 +24,7 @@ pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
     if bytes.len() as u64 > FILE_LIMIT {
         return None;
     }
+    #[cfg(test)]
+    JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
     serde_json::from_slice(&bytes).ok()
 }
