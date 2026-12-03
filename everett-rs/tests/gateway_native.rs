@@ -1810,6 +1810,7 @@ const CASES: &[Case] = &[
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
     ("events_verified_token_lease", events_acceptance::verified_token_lease),
     ("events_introspects_only_for_delivery_work", events_acceptance::introspects_only_for_delivery_work),
+    ("events_revokes_due_retry_when_inbox_staging_fails", events_acceptance::revokes_due_retry_when_inbox_staging_fails),
     ("events_identity_and_lifetime", events_acceptance::identity_and_lifetime),
     ("events_catalog_is_authenticated_and_scoped", events_catalog_is_authenticated_and_scoped),
     ("whoami_provenance_gateway", whoami_provenance::gateway),

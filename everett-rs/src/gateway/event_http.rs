@@ -1,5 +1,5 @@
 use super::*;
-use crate::gateway_events::{Events, Failure, Principal};
+use crate::gateway_events::{DeliveryWork, Events, Failure, Principal};
 use rmcp::transport::common::http_header::{HEADER_MCP_METHOD, HEADER_MCP_PROTOCOL_VERSION};
 
 fn principal(
@@ -255,8 +255,8 @@ pub(super) async fn pump(state: HttpBoundary) {
                         return;
                     }
                     let access = credentials["access"].as_str().map(str::to_owned);
-                    let agent = match &state.auth {
-                        HttpAuth::Bearer(_) => None,
+                    let (agent, work) = match &state.auth {
+                        HttpAuth::Bearer(_) => (None, DeliveryWork::StageInbox),
                         HttpAuth::OAuth(verifier) => {
                             let Some(token) = access.clone() else {
                                 events.revoke(&lease);
@@ -264,12 +264,12 @@ pub(super) async fn pump(state: HttpBoundary) {
                             };
                             let store = events.clone();
                             let candidate = lease.clone();
-                            if !matches!(
-                                tokio::task::spawn_blocking(move || store.prepare_delivery(&candidate)).await,
-                                Ok(Ok(true))
-                            ) {
+                            let Ok(Ok(Some(work))) =
+                                tokio::task::spawn_blocking(move || store.prepare_delivery(&candidate))
+                                    .await
+                            else {
                                 return;
-                            }
+                            };
                             match verifier.verify(token).await {
                                 Ok(a)
                                     if !state
@@ -278,7 +278,7 @@ pub(super) async fn pump(state: HttpBoundary) {
                                         .destinations
                                         .contains(&a.agent_id) =>
                                 {
-                                    Some(a)
+                                    (Some(a), work)
                                 }
                                 Err((StatusCode::SERVICE_UNAVAILABLE, _)) => return,
                                 _ => {
@@ -301,14 +301,11 @@ pub(super) async fn pump(state: HttpBoundary) {
                         let _ = tokio::task::spawn_blocking(move || store.revoke(&lease)).await;
                         return;
                     }
-                    let oauth = agent.is_some();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if oauth {
-                            store.deliver_due(&lease)
-                        } else {
-                            store.deliver(&lease)
-                        }
-                    }).await;
+                    let _ = tokio::task::spawn_blocking(move || match work {
+                        DeliveryWork::StageInbox => store.deliver(&lease),
+                        DeliveryWork::DeliverDue => store.deliver_due(&lease),
+                    })
+                    .await;
                 }
             })
             .await;

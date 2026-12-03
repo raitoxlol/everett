@@ -125,6 +125,16 @@ pub(super) struct Lease {
     pub principal: Principal,
 }
 
+pub(super) enum DeliveryWork {
+    StageInbox,
+    DeliverDue,
+}
+
+enum Staging {
+    BeforeAuthorization,
+    Authorized,
+}
+
 #[derive(Debug)]
 pub(super) struct Failure {
     pub code: i32,
@@ -615,8 +625,16 @@ impl Events {
         }
         Ok(())
     }
-    /// Stage inbox messages locally and report whether there is a delivery to authorize.
-    pub fn prepare_delivery(&self, lease: &Lease) -> Result<bool, Failure> {
+    /// Find work that requires OAuth verification before delivery or capacity blocking.
+    pub fn prepare_delivery(&self, lease: &Lease) -> Result<Option<DeliveryWork>, Failure> {
+        self.stage_delivery(lease, Staging::BeforeAuthorization)
+    }
+
+    fn stage_delivery(
+        &self,
+        lease: &Lease,
+        staging: Staging,
+    ) -> Result<Option<DeliveryWork>, Failure> {
         let mut db = self.db.lock().map_err(|_| storage())?;
         let tx = db.transaction().map_err(|_| storage())?;
         let created: Option<i64> = tx.query_row(
@@ -626,8 +644,13 @@ impl Events {
             |row| row.get(0),
         ).optional().map_err(|_| storage())?;
         let Some(created) = created else {
-            return Ok(false);
+            return Ok(None);
         };
+        if matches!(staging, Staging::BeforeAuthorization)
+            && Self::has_due_delivery(&tx, &lease.id)?
+        {
+            return Ok(Some(DeliveryWork::StageInbox));
+        }
         if !crate::inbox::valid_id(&lease.principal.agent) {
             return Err(storage());
         }
@@ -635,7 +658,7 @@ impl Events {
         let mut reader = match crate::storage::open_regular_read(&inbox) {
             Ok(file) => BufReader::new(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Self::has_due_delivery(&tx, &lease.id);
+                return Ok(Self::has_due_delivery(&tx, &lease.id)?.then_some(DeliveryWork::DeliverDue));
             }
             Err(_) => return Err(storage()),
         };
@@ -647,25 +670,17 @@ impl Events {
             )
             .map_err(|_| storage())?;
         let mut remaining = 10000 - count;
-        loop {
+        let capacity = loop {
             let mut line = Vec::new();
             let size = (&mut reader)
                 .take(8 * 1024 * 1024 + 1)
                 .read_until(b'\n', &mut line)
                 .map_err(|_| storage())?;
             if size == 0 {
-                break;
+                break None;
             }
             if size > 8 * 1024 * 1024 {
-                tx.execute(
-                    "UPDATE subscriptions SET blocked='record_capacity' WHERE id=?",
-                    [&lease.id],
-                )
-                .map_err(|_| storage())?;
-                tx.commit().map_err(|_| storage())?;
-                return Err(invalid(
-                    "event_capacity_exceeded_unsubscribe_and_resubscribe",
-                ));
+                break Some("record_capacity");
             }
             let Ok(m) = serde_json::from_slice::<Value>(&line) else {
                 continue;
@@ -687,21 +702,27 @@ impl Events {
                 if known {
                     continue;
                 }
-                tx.execute(
-                    "UPDATE subscriptions SET blocked='capacity' WHERE id=?",
-                    [&lease.id],
-                )
-                .map_err(|_| storage())?;
-                tx.commit().map_err(|_| storage())?;
-                return Err(invalid(
-                    "event_capacity_exceeded_unsubscribe_and_resubscribe",
-                ));
+                break Some("capacity");
             }
             remaining-=tx.execute("INSERT OR IGNORE INTO deliveries(subscription,message,event,body) VALUES(?,?,?,?)",params![lease.id,mid,event,body]).map_err(|_|storage())? as i64;
+        };
+        if let Some(reason) = capacity {
+            if matches!(staging, Staging::BeforeAuthorization) {
+                return Ok(Some(DeliveryWork::StageInbox));
+            }
+            tx.execute(
+                "UPDATE subscriptions SET blocked=? WHERE id=?",
+                params![reason, lease.id],
+            )
+            .map_err(|_| storage())?;
+            tx.commit().map_err(|_| storage())?;
+            return Err(invalid(
+                "event_capacity_exceeded_unsubscribe_and_resubscribe",
+            ));
         }
         let due = Self::has_due_delivery(&tx, &lease.id)?;
         tx.commit().map_err(|_| storage())?;
-        Ok(due)
+        Ok(due.then_some(DeliveryWork::DeliverDue))
     }
 
     fn has_due_delivery(db: &Connection, id: &str) -> Result<bool, Failure> {
@@ -713,7 +734,7 @@ impl Events {
     }
 
     pub fn deliver(&self, lease: &Lease) -> Result<(), Failure> {
-        if self.prepare_delivery(lease)? {
+        if self.stage_delivery(lease, Staging::Authorized)?.is_some() {
             self.deliver_due(lease)?;
         }
         Ok(())

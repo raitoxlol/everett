@@ -1,10 +1,9 @@
 use super::*;
 use rusqlite::{params, Connection};
 
-pub(super) fn introspects_only_for_delivery_work() {
+fn oauth_delivery_fixture() -> (Ctx, FakeIssuer, Connection) {
     let c = ctx();
     let issuer = fake_issuer();
-    issuer.grant(&access('a'), "agent-a", json!({"everett_account":"github:alice"}));
     c.spawn_http(c.oauth_command(&json!({
         "events":true, "oauth":{"issuer":issuer.url,"resource":RESOURCE}
     })));
@@ -15,18 +14,28 @@ pub(super) fn introspects_only_for_delivery_work() {
         .unwrap();
     let db = Connection::open(path).unwrap();
     db.busy_timeout(Duration::from_secs(2)).unwrap();
+    (c, issuer, db)
+}
+
+fn seed_oauth_delivery_lease(db: &Connection, issuer: &FakeIssuer, at: i64) {
     let scope = json!([issuer.url, RESOURCE]).to_string();
     let account = json!(["github:alice", "https://chatgpt.com/oauth/client.json"]).to_string();
     let owner = json!([scope, account]).to_string();
     let credentials = json!({"access":access('a'),"handle":null}).to_string();
     let key = "whsec_BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
-    let at = chrono::Utc::now().timestamp_millis();
     // Use a URL rejected locally by the webhook transport. Delivery attempts remain observable in SQLite.
     db.execute(
         "INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified)
          VALUES('fixture',?,'agent-a',?,'https://127.0.0.1/',?,0,?,?,?)",
         params![owner, credentials, key, at - 1000, at + 60_000, at],
     ).unwrap();
+}
+
+pub(super) fn introspects_only_for_delivery_work() {
+    let (c, issuer, db) = oauth_delivery_fixture();
+    issuer.grant(&access('a'), "agent-a", json!({"everett_account":"github:alice"}));
+    let at = chrono::Utc::now().timestamp_millis();
+    seed_oauth_delivery_lease(&db, &issuer, at);
     db.execute(
         "INSERT INTO deliveries(subscription,message,event,body,attempts,next,done)
          VALUES('fixture','historic','evt_historic','{}',1,0,1),
@@ -66,6 +75,59 @@ pub(super) fn introspects_only_for_delivery_work() {
         (0, 1, 1),
         "introspection requests for an idle lease, a due retry, and a new inbox message",
     );
+}
+
+pub(super) fn revokes_due_retry_when_inbox_staging_fails() {
+    let (c, issuer, mut db) = oauth_delivery_fixture();
+    issuer.grant(&access('a'), "agent-a", json!({"active":false}));
+    let at = chrono::Utc::now().timestamp_millis();
+    let inbox = c.home.join(".everett/inbox/agent-a.jsonl");
+    std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+    let oversized = json!({
+        "id": "oversized",
+        "to": "agent-a",
+        "ts": at as f64 / 1000.0,
+        "text": "x".repeat(8 * 1024 * 1024),
+    });
+    writeln!(std::fs::File::create(inbox).unwrap(), "{oversized}").unwrap();
+
+    let tx = db.transaction().unwrap();
+    seed_oauth_delivery_lease(&tx, &issuer, at);
+    tx.execute(
+        "INSERT INTO deliveries(subscription,message,event,body,attempts,next)
+         VALUES('fixture','retry','evt_retry','{}',1,0)",
+        [],
+    ).unwrap();
+    tx.commit().unwrap();
+
+    let query_blocked = || {
+        db.query_row("SELECT blocked FROM subscriptions WHERE id='fixture'", [], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    await_condition(|| match query_blocked() {
+        Ok(blocked) => !blocked.is_empty(),
+        Err(rusqlite::Error::QueryReturnedNoRows) => true,
+        Err(err) => panic!("{err}"),
+    });
+    assert!(
+        matches!(query_blocked(), Err(rusqlite::Error::QueryReturnedNoRows)),
+        "revocation must remove the lease, got {:?}",
+        query_blocked(),
+    );
+    assert_eq!(*issuer.calls.lock().unwrap(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM deliveries WHERE subscription='fixture'", [], |r| {
+            r.get::<_, i64>(0)
+        }).unwrap(),
+        0,
+        "revocation must also remove the queued retry",
+    );
+
+    issuer.grant(&access('a'), "agent-a", json!({"everett_account":"github:alice"}));
+    seed_oauth_delivery_lease(&db, &issuer, at);
+    await_condition(|| query_blocked().unwrap() == "record_capacity");
+    assert_eq!(*issuer.calls.lock().unwrap(), 2, "check OAuth before blocking");
 }
 
 fn await_condition(check: impl Fn() -> bool) {
