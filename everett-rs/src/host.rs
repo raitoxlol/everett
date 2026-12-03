@@ -4,6 +4,7 @@
 //! Ambiguous hosts stay unbound.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::process::Command;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -16,6 +17,7 @@ use crate::session::now;
 pub const DETECTABLE: &[&str] = &["pi", "omp", "devin", "hermes"];
 const INTERPRETERS: &[&str] = &["node", "nodejs", "bun", "deno", "python", "python3", "sh", "bash", "zsh", "dash"];
 /// Seconds of clock and `ps etime` rounding tolerated when comparing start times.
+#[cfg(any(unix, test))]
 const SLACK: f64 = 2.0;
 const MAX_DEPTH: usize = 16;
 
@@ -45,6 +47,10 @@ pub fn harness_of(args: &str) -> Option<&'static str> {
     let mut tokens = args.split_whitespace();
     let first = basename(tokens.next()?);
     let named = |name: &str| -> Option<&'static str> {
+        #[cfg(windows)]
+        let name = name.to_ascii_lowercase();
+        #[cfg(windows)]
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
         let name = name.strip_suffix("-rpc").unwrap_or(name);
         crate::harness::NATIVE.iter().find(|h| **h == name).copied()
     };
@@ -83,6 +89,7 @@ pub fn parse_etime(text: &str) -> Option<f64> {
     Some(days * 86400.0 + seconds)
 }
 
+#[cfg(unix)]
 pub fn processes() -> HashMap<i32, Proc> {
     let mut out = HashMap::new();
     let Ok(output) = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,etime=,args="]).output() else {
@@ -99,6 +106,19 @@ pub fn processes() -> HashMap<i32, Proc> {
     out
 }
 
+#[cfg(windows)]
+pub fn processes() -> HashMap<i32, Proc> {
+    let timestamp = now();
+    crate::proc::windows_process_entries().into_iter().filter_map(|(pid, ppid, args)| {
+        // Win32 FILETIME counts 100 ns intervals since 1601-01-01.
+        let started = crate::proc::windows_process_start(pid)?.checked_sub(116_444_736_000_000_000)?;
+        let age = timestamp - started as f64 / 10_000_000.0;
+        Some((pid, Proc { pid, ppid, age, args }))
+    }).collect()
+}
+
+
+#[cfg(unix)]
 pub fn proc_cwd(pid: i32) -> Option<String> {
     if let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", pid)) {
         return Some(path.to_string_lossy().to_string());
@@ -110,9 +130,15 @@ pub fn proc_cwd(pid: i32) -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
+#[cfg(any(unix, test))]
 fn same_dir(a: &str, b: &str) -> bool {
     let real = |p: &str| crate::paths::realpath(std::path::Path::new(p));
     !a.is_empty() && !b.is_empty() && real(a) == real(b)
+}
+
+#[cfg(windows)]
+pub fn proc_cwd(_pid: i32) -> Option<String> {
+    None
 }
 
 /// The nearest harness process above `start`. With `want`, it must be that harness; without,
@@ -143,6 +169,10 @@ pub fn find_host_in(
         if p.ppid <= 1 || p.ppid == pid {
             break;
         }
+        #[cfg(windows)]
+        if procs.get(&p.ppid).is_none_or(|parent| parent.age < p.age) {
+            break;
+        }
         pid = p.ppid;
     }
     match want {
@@ -153,7 +183,13 @@ pub fn find_host_in(
 
 fn find_host(want: Option<&str>) -> std::result::Result<Option<Host>, String> {
     static HOST: OnceLock<std::result::Result<Option<Host>, String>> = OnceLock::new();
-    HOST.get_or_init(|| find_host_in(&processes(), std::os::unix::process::parent_id() as i32, want))
+    HOST.get_or_init(|| {
+        #[cfg(unix)]
+        let start = crate::proc::current_parent_pid();
+        #[cfg(windows)]
+        let start = std::process::id() as i32;
+        find_host_in(&processes(), start, want)
+    })
         .clone()
 }
 
@@ -178,12 +214,14 @@ pub(crate) fn live_binding(host: &Host) -> Option<String> {
     best.map(|(_, sid)| sid)
 }
 
+#[cfg(any(unix, test))]
 fn started_at(session: &crate::session::Session) -> Option<f64> {
     crate::timefmt::epoch_from_iso(&session.started)
 }
 
 /// The single session of `host.harness` created in the host's cwd since the host started.
 /// A session or host without a cwd never matches, and two or more candidates is an error.
+#[cfg(any(unix, test))]
 pub fn new_session_in_cwd<'a>(
     host: &Host,
     sessions: &'a [crate::session::Session],
@@ -220,6 +258,7 @@ pub fn new_session_in_cwd<'a>(
 }
 
 /// [`new_session_in_cwd`], when no other live process of that harness could own it.
+#[cfg(unix)]
 fn store_binding(host: &Host, procs: &HashMap<i32, Proc>) -> std::result::Result<String, String> {
     let hours = ((now() - host.started) / 3600.0 + 1.0).max(1.0);
     let sessions = crate::registry::scan(hours, false, None, &host.harness);
@@ -248,7 +287,15 @@ pub fn bind(host: &Host, procs: &HashMap<i32, Proc>) -> std::result::Result<(Str
     if let Some(sid) = live_binding(host) {
         return Ok((sid, "live record from its Everett hook".to_string()));
     }
-    store_binding(host, procs).map(|sid| (sid, format!("only new {} session in {}", host.harness, host.cwd)))
+    #[cfg(unix)]
+    {
+        store_binding(host, procs).map(|sid| (sid, format!("only new {} session in {}", host.harness, host.cwd)))
+    }
+    #[cfg(windows)]
+    {
+        let _ = procs;
+        Err("Windows requires session identity from the harness launch environment or a live hook record".into())
+    }
 }
 
 /// Identity from the host process: Ok(None) when no detectable host is above this server.

@@ -2,7 +2,6 @@
 //! operations a binding can grant and is carried over the child's stdio.
 use std::{
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -31,6 +30,27 @@ fn mcp_executable(command: &[String]) -> Option<PathBuf> {
     }
 }
 
+#[cfg(unix)]
+fn executable_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn executable_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let file = crate::storage::open_regular_read(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The file owns the handle and the output value is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    let file_id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), file_id))
+}
+
 #[derive(Clone)]
 pub(super) struct PinnedWorker {
     executable: PathBuf,
@@ -41,11 +61,11 @@ pub(super) struct PinnedWorker {
 impl PinnedWorker {
     pub(super) fn new(command: &[String]) -> Option<Self> {
         let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
-        let metadata = executable.metadata().ok()?;
+        let (device, inode) = executable_identity(&executable)?;
         let worker = Self {
             executable,
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            device,
+            inode,
         };
         worker.path_for(command)?;
         Some(worker)
@@ -55,16 +75,15 @@ impl PinnedWorker {
         if mcp_executable(command).as_ref() != Some(&self.executable) {
             return None;
         }
-        let metadata = self.executable.metadata().ok()?;
-        (metadata.dev() == self.device && metadata.ino() == self.inode)
+        (executable_identity(&self.executable)? == (self.device, self.inode))
             .then_some(self.executable.as_path())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{fs, os::unix::fs::{symlink, MetadataExt}};
 
     #[test]
     fn pinned_worker_does_not_launch_through_a_configured_alias() {

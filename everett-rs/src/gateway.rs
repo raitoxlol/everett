@@ -12,9 +12,7 @@ mod ownership_shadow;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
     io::{self, Cursor, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -40,6 +38,11 @@ use rmcp::{
     },
     ErrorData, RoleServer, ServerHandler, ServiceExt,
 };
+#[cfg(any(unix, test))]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -154,11 +157,14 @@ fn default_backend_command() -> Vec<String> {
 fn bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let read_error = |_| "cannot read boundary file";
     // A FIFO can block during open; check the opened file before reading it.
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .map_err(read_error)?;
+    #[cfg(windows)]
+    let file = crate::storage::open_regular_read(path).map_err(read_error)?;
     if !file.metadata().map_err(read_error)?.is_file() {
         return Err("boundary path must refer to a regular file".into());
     }

@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -52,9 +51,9 @@ fn scan<T: DeserializeOwned>(directory: &Path, mut inspect: impl FnMut(&Path, T)
 }
 
 fn file_state(path: &Path) -> &'static str {
-    match fs::symlink_metadata(path) {
+    match crate::storage::open_regular_read(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
-        Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o077 == 0 => {
+        Ok(file) if crate::storage::file_is_private(&file) => {
             "present"
         }
         _ => "unreadable",

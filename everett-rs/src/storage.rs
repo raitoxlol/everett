@@ -1,6 +1,12 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
+#[cfg(any(unix, test))]
+use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+#[cfg(windows)]
+mod windows;
 use std::path::Path;
 
 use fs2::FileExt;
@@ -15,12 +21,69 @@ fn io_error(error: std::io::Error) -> EverettError {
     bad(format!("peer storage: {error}"))
 }
 
+pub(crate) fn open_regular_read(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
+        };
+        // The file owns the handle for the duration of the query.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::other("expected a disk file"));
+        }
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other("refusing to read a reparse point"));
+        }
+    }
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn file_is_private(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(windows)]
+    {
+        windows::is_private(file).unwrap_or(false)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn protect_file(path: &Path) -> std::io::Result<()> {
+    windows::protect_file(path)
+}
+
+pub(crate) fn path_is_private(path: &Path) -> bool {
+    open_regular_read(path).is_ok_and(|file| file_is_private(&file))
+}
+
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
     private_dir_io(path).map_err(io_error)
 }
 
 /// Persist each new directory's link in its parent, not just its contents.
 /// Directory fsync is supported on both Linux and macOS; no Linux-only flags.
+#[cfg(unix)]
 pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if !path.is_dir() {
@@ -46,13 +109,21 @@ pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
+    windows::private_dir(path)
+}
+
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().ok_or_else(|| bad("missing parent"))?)
             .map_err(io_error)?;
+    #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(io_error)?;
+    #[cfg(windows)]
+    windows::protect_file(temp.path()).map_err(io_error)?;
     temp.write_all(bytes).map_err(io_error)?;
     temp.as_file().sync_all().map_err(io_error)?;
     temp.persist(path).map_err(|e| io_error(e.error))?;
@@ -60,14 +131,51 @@ pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn lock(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(io_error)?;
+    #[cfg(unix)]
+    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600)
+        .open(path).map_err(io_error)?;
+    #[cfg(windows)]
+    let file = open_private_lock(path).map_err(io_error)?;
     file.lock_exclusive().map_err(io_error)?;
     Ok(file)
+}
+
+
+#[cfg(windows)]
+pub(crate) fn open_private_lock(path: &Path) -> std::io::Result<File> {
+    windows::open_private(path, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_private_append(path: &Path) -> std::io::Result<File> {
+    windows::open_private(path, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn regular_read_accepts_files_and_rejects_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        fs::write(&path, "record").unwrap();
+
+        let mut contents = String::new();
+        open_regular_read(&path).unwrap().read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "record");
+        assert!(open_regular_read(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_read_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        let symlink = dir.path().join("symlink");
+        fs::write(&record, "record").unwrap();
+        std::os::unix::fs::symlink(record, &symlink).unwrap();
+        assert!(open_regular_read(&symlink).is_err());
+    }
 }

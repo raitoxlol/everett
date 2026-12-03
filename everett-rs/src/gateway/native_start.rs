@@ -2,8 +2,6 @@
 //! This does not grant general control, wake, transcript access or destinations.
 use std::{
     collections::BTreeMap,
-    fs,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     process::Stdio,
     time::Duration,
@@ -11,6 +9,11 @@ use std::{
 
 use rmcp::model::Tool;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+#[cfg(any(unix, test))]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -306,9 +309,10 @@ pub(super) async fn status(
     let request_key =
         hash(&serde_json::to_vec(&(&binding.agent_id, key)).map_err(|_| STORE_ERROR)?);
     let path = binding.home.join(".everett/gateway-starts.sqlite");
-    let meta =
-        fs::symlink_metadata(&path).map_err(|_| "no native request owned by this identity")?;
-    if !meta.file_type().is_file() || meta.permissions().mode() & 0o077 != 0 {
+    if !path.exists() {
+        return Err("no native request owned by this identity".into());
+    }
+    if !crate::storage::path_is_private(&path) {
         return Err(STORE_ERROR.into());
     }
     let con = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -523,12 +527,14 @@ fn hash(value: &[u8]) -> String {
 
 fn journal(binding: &Binding) -> Result<Connection, String> {
     let dir = binding.home.join(".everett");
+    #[cfg(unix)]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)
         .map_err(|_| STORE_ERROR)?;
     let path = dir.join("gateway-starts.sqlite");
+    #[cfg(unix)]
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -539,8 +545,12 @@ fn journal(binding: &Binding) -> Result<Connection, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(STORE_ERROR.into()),
     }
-    let meta = fs::symlink_metadata(&path).map_err(|_| STORE_ERROR)?;
-    if !meta.file_type().is_file() || meta.permissions().mode() & 0o077 != 0 {
+    #[cfg(windows)]
+    {
+        crate::storage::private_dir_io(&dir).map_err(|_| STORE_ERROR)?;
+        crate::storage::open_private_lock(&path).map_err(|_| STORE_ERROR)?;
+    }
+    if !crate::storage::path_is_private(&path) {
         return Err(STORE_ERROR.into());
     }
     let con = Connection::open(&path).map_err(|_| STORE_ERROR)?;
@@ -709,11 +719,13 @@ pub(super) async fn start(
 
 struct OwnedCli {
     child: Child,
+    #[cfg(unix)]
     group: u32,
 }
 impl Drop for OwnedCli {
     fn drop(&mut self) {
         // Only this CLI's group is owned, never the independently running T3 server/model.
+        #[cfg(unix)]
         if let Ok(group) = i32::try_from(self.group) {
             unsafe {
                 libc::kill(-group, libc::SIGKILL);
@@ -724,6 +736,7 @@ impl Drop for OwnedCli {
 }
 
 async fn launch_cli(binding: &Binding, policy: &Policy, text: &str) -> Result<Value, DispatchDiagnostic> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(&policy.command);
     command
@@ -752,10 +765,16 @@ async fn launch_cli(binding: &Binding, policy: &Policy, text: &str) -> Result<Va
             command.env(key, value);
         }
     }
+    #[cfg(unix)]
     command.as_std_mut().process_group(0);
     let child = command.spawn().map_err(|_| DispatchDiagnostic::CliUnavailable)?;
+    #[cfg(unix)]
     let group = child.id().ok_or(DispatchDiagnostic::CliUnavailable)?;
-    let mut owned = OwnedCli { child, group };
+    let mut owned = OwnedCli {
+        child,
+        #[cfg(unix)]
+        group,
+    };
     let mut stdin = owned.child.stdin.take().ok_or(DispatchDiagnostic::CliIoError)?;
     let stdout = owned.child.stdout.take().ok_or(DispatchDiagnostic::CliIoError)?;
     let operation = async {

@@ -1273,6 +1273,7 @@ fn main() {
         }
         Cmd::GatewayWorker => everett::gateway::run_internal_worker(),
         Cmd::Mcp { harness } => everett::mcp::serve(harness.as_deref()),
+        #[cfg(unix)]
         Cmd::Tunnel { action } => match action {
             TunnelCmd::Watch {
                 profile,
@@ -1296,6 +1297,12 @@ fn main() {
                 health_url,
             }),
         },
+
+        #[cfg(windows)]
+        Cmd::Tunnel { .. } => {
+            eprintln!("everett: tunnel watch is unavailable on Windows");
+            2
+        }
 
         Cmd::Gateway {
             config,

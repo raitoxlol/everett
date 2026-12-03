@@ -125,14 +125,33 @@ fn run_inner(
 
 /// `shutil.which(bin, path=...)`.
 pub fn which(bin: &str, path_env: &str) -> Option<String> {
-    for dir in path_env.split(':') {
-        let dir = if dir.is_empty() { "." } else { dir };
-        let candidate = format!("{}/{}", dir.trim_end_matches('/'), bin);
-        if std::fs::metadata(&candidate).map(|m| m.is_file()).unwrap_or(false)
-            && is_executable(&candidate)
-        {
-            return Some(candidate);
-        }
+    std::env::split_paths(path_env).find_map(|dir| {
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            &dir
+        };
+        resolve_executable(&dir.join(bin))
+    })
+}
+
+fn resolve_executable(path: &std::path::Path) -> Option<String> {
+    let name = path.to_str()?;
+    if is_executable(name) {
+        return Some(name.to_string());
+    }
+    #[cfg(windows)]
+    if path.extension().is_none() {
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        return extensions
+            .split(';')
+            .filter_map(|extension| extension.strip_prefix('.'))
+            .filter(|extension| runnable_windows_extension(extension))
+            .find_map(|extension| {
+                let candidate = path.with_extension(extension);
+                let name = candidate.to_str()?;
+                candidate.is_file().then(|| name.to_owned())
+            });
     }
     None
 }
@@ -141,13 +160,19 @@ pub fn which(bin: &str, path_env: &str) -> Option<String> {
 pub fn is_executable(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn runnable_windows_extension(extension: &str) -> bool {
+    ["com", "exe", "bat", "cmd"].iter().any(|allowed| extension.eq_ignore_ascii_case(allowed))
+}
+
+#[cfg(windows)]
 pub fn is_executable(path: &str) -> bool {
-    std::path::Path::new(path).exists()
+    let path = std::path::Path::new(path);
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(runnable_windows_extension) && path.is_file()
 }
 
 /// True when `name` runs: an executable file path, or a bare name on PATH.
@@ -155,8 +180,9 @@ pub fn executable_ok(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if name.contains('/') {
-        return std::path::Path::new(name).is_file() && is_executable(name);
+    let path = std::path::Path::new(name);
+    if name.contains('/') || (cfg!(windows) && (name.contains('\\') || path.components().count() > 1)) {
+        return resolve_executable(path).is_some();
     }
     let path_env = std::env::var("PATH").unwrap_or_default();
     which(name, &path_env).is_some()
@@ -197,13 +223,43 @@ pub fn ps_commands() -> String {
     out
 }
 
-/// `os.kill(pid, 0)`: true when the process exists (EPERM still means alive).
+/// True when the process exists.
+#[cfg(unix)]
 pub fn pid_alive(pid: i32) -> bool {
     if pid <= 1 {
         return false;
     }
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn open_process(pid: i32, access: u32) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+
+    if pid <= 1 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // OpenProcess returns an owned handle or NULL.
+    let handle = unsafe { OpenProcess(access, 0, pid as u32) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+pub fn pid_alive(pid: i32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+    match open_process(pid, PROCESS_SYNCHRONIZE) {
+        // A running process's handle stays unsignaled until it exits.
+        Ok(handle) => unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT },
+        Err(error) => error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
+    }
 }
 
 /// Kernel process start identity, including the boot identity. Unknown platforms fail closed.
@@ -245,10 +301,90 @@ pub fn process_identity(pid: i32) -> Option<String> {
         let boot = unsafe { boot.assume_init() };
         Some(format!("macos:{}:{}:{}:{}", boot.tv_sec, boot.tv_usec, info.pbi_start_tvsec, info.pbi_start_tvusec))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_process_start(pid).map(|started| format!("windows:{started}"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     None
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_process_start(pid: i32) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // All output pointers refer to live, writable FILETIME values.
+    let success = unsafe {
+        GetProcessTimes(process.as_raw_handle(), &mut creation, &mut exit, &mut kernel, &mut user)
+    };
+    if success == 0 || exit.dwHighDateTime != 0 || exit.dwLowDateTime != 0 {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_process_entries() -> Vec<(i32, i32, String)> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    // The valid snapshot is an owned kernel handle.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    // The Tool Help API writes into the supplied, sized entry.
+    let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while present != 0 {
+        let name_len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+        entries.push((
+            entry.th32ProcessID as i32,
+            entry.th32ParentProcessID as i32,
+            String::from_utf16_lossy(&entry.szExeFile[..name_len]),
+        ));
+        present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    entries
+}
+
+pub(crate) fn current_parent_pid() -> i32 {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::parent_id() as i32
+    }
+    #[cfg(windows)]
+    {
+        let pid = std::process::id() as i32;
+        parent_args(pid).map_or(0, |(parent, _)| parent)
+    }
+}
+
+#[cfg(windows)]
+pub fn parent_args(pid: i32) -> Option<(i32, String)> {
+    let (_, parent, name) = windows_process_entries().into_iter().find(|(id, _, _)| *id == pid)?;
+    if windows_process_start(parent)? > windows_process_start(pid)? {
+        return None;
+    }
+    Some((parent, name))
+}
+
+#[cfg(unix)]
 /// Parent pid and full command line of a process: `/proc` on Linux, one `ps` call elsewhere.
 pub fn parent_args(pid: i32) -> Option<(i32, String)> {
     if let (Ok(stat), Ok(cmdline)) =
@@ -271,13 +407,44 @@ pub fn parent_args(pid: i32) -> Option<(i32, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::mpsc;
 
+    #[test]
+    fn finds_a_harness_in_a_path_with_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("harness tools");
+        std::fs::create_dir(&bin).unwrap();
+        let executable = bin.join(if cfg!(windows) { "fixture.exe" } else { "fixture" });
+        std::fs::write(&executable, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let search = std::env::join_paths([tmp.path(), &bin]).unwrap();
+        let found = which("fixture", search.to_str().unwrap()).expect("fixture is on PATH");
+        assert_eq!(std::fs::canonicalize(found).unwrap(), executable.canonicalize().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_identity_requires_a_live_process() {
+        let pid = std::process::id() as i32;
+        assert!(pid_alive(pid));
+        assert!(process_identity(pid).unwrap().starts_with("windows:"));
+        assert!(!pid_alive(0));
+        assert_eq!(process_identity(0), None);
+    }
+
+    #[cfg(unix)]
     fn env() -> HashMap<String, String> {
         HashMap::from([("PATH".to_string(), std::env::var("PATH").unwrap_or_default())])
     }
 
     /// Run on a helper thread so a deadlock fails the test instead of hanging it.
+    #[cfg(unix)]
     fn within(secs: u64, command: Vec<String>, timeout: f64, input: String) -> RunOutput {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -288,6 +455,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn large_input_echoed_back_does_not_deadlock() {
         let input = "x".repeat(1 << 20);
@@ -297,6 +465,7 @@ mod tests {
         assert_eq!(out.stdout.len(), input.len());
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_holds_when_child_never_reads_large_input() {
         let input = "x".repeat(1 << 20);
@@ -306,6 +475,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
+    #[cfg(unix)]
     #[test]
     fn nan_timeout_does_not_panic() {
         run_capture(&["true".to_string()], None, &HashMap::new(), f64::NAN).unwrap();

@@ -16,6 +16,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::HashMap,
@@ -299,6 +300,7 @@ struct PrivateKeys {
 }
 
 fn daemon_lock() -> Result<fs::File> {
+    #[cfg(unix)]
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -307,6 +309,8 @@ fn daemon_lock() -> Result<fs::File> {
         .mode(0o600)
         .open(root().join("daemon.lock"))
         .map_err(bad)?;
+    #[cfg(windows)]
+    let file = crate::storage::open_private_lock(&root().join("daemon.lock")).map_err(bad)?;
     file.try_lock_exclusive()
         .map_err(|_| bad("relay already running; stop it before restarting or rotating keys"))?;
     Ok(file)

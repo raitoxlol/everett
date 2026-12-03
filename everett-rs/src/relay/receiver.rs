@@ -1,9 +1,12 @@
 //! Local receiver capability evidence. A held lease, not a version string or
 //! stale PID file, proves that the running receiver understands the policy.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use fs2::FileExt;
@@ -34,19 +37,13 @@ fn failure(message: &str) -> EverettError {
 }
 
 fn private_read(path: &Path) -> Result<Option<File>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    let file = match crate::storage::open_regular_read(path)
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(failure("local status file is not safely readable")),
     };
-    let metadata = file
-        .metadata()
-        .map_err(|_| failure("local status metadata is unavailable"))?;
-    if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+    if !crate::storage::file_is_private(&file) {
         return Err(failure("local status files must be private regular files"));
     }
     Ok(Some(file))
@@ -65,6 +62,7 @@ fn held(path: &Path) -> Result<bool> {
 
 impl Lease {
     pub(super) fn start(root: &Path, owner: &str, device: &str) -> Result<Self> {
+        #[cfg(unix)]
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -74,10 +72,10 @@ impl Lease {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(root.join(LEASE))
             .map_err(|_| failure("capability lease could not be opened"))?;
-        let metadata = lock
-            .metadata()
-            .map_err(|_| failure("capability lease metadata is unavailable"))?;
-        if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+        #[cfg(windows)]
+        let lock = crate::storage::open_private_lock(&root.join(LEASE))
+            .map_err(|_| failure("capability lease could not be opened"))?;
+        if !crate::storage::file_is_private(&lock) {
             return Err(failure("capability lease must be a private regular file"));
         }
         FileExt::try_lock_exclusive(&lock)
@@ -110,6 +108,7 @@ fn discard_status(path: &Path) {
     }
     // Unlink fails when the directory is not writable. Wipe a regular file in
     // place, without following a symlink, so the previous identity is gone.
+    #[cfg(unix)]
     let Ok(file) = OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -118,7 +117,10 @@ fn discard_status(path: &Path) {
     else {
         return;
     };
+    #[cfg(unix)]
     let _ = file.sync_all();
+    #[cfg(windows)]
+    let _ = crate::storage::save(path, b"");
 }
 
 fn capability_record(root: &Path) -> Result<Option<Record>> {
@@ -180,7 +182,7 @@ pub(crate) fn require_account_policy(root: &Path, owner: &str, device: &str) -> 
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

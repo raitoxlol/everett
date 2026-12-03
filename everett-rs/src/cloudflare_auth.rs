@@ -4,8 +4,11 @@ use crate::{auth, session};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,8 +239,12 @@ fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .map_err(|_| fail(6, "could not create the private Everett directory"))?;
     let mut temp = tempfile::NamedTempFile::new_in(root())
         .map_err(|_| fail(6, "could not create a private sign-in file"))?;
+    #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| fail(6, "could not protect the private sign-in file"))?;
+    #[cfg(windows)]
+    crate::storage::protect_file(temp.path())
         .map_err(|_| fail(6, "could not protect the private sign-in file"))?;
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|_| fail(6, "could not encode sign-in state"))?;
@@ -245,16 +252,24 @@ fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| fail(6, "could not write the private sign-in file"))?;
     temp.persist(path).map_err(|_| fail(6, "could not save the private sign-in file; approval may already be consumed; revoke it on the owner page before retrying"))?;
+    sync_directory()
+}
+
+#[cfg(unix)]
+fn sync_directory() -> Result<()> {
     File::open(root())
         .and_then(|f| f.sync_all())
         .map_err(|_| fail(6, "could not sync the private Everett directory"))
 }
 
+#[cfg(windows)]
+fn sync_directory() -> Result<()> {
+    Ok(())
+}
+
 fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => File::open(root())
-            .and_then(|f| f.sync_all())
-            .map_err(|_| fail(6, "could not sync sign-in cleanup")),
+        Ok(()) => sync_directory().map_err(|_| fail(6, "could not sync sign-in cleanup")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(fail(6, "could not remove the private sign-in file")),
     }
@@ -263,6 +278,7 @@ fn remove(path: &Path) -> Result<()> {
 fn lock() -> Result<File> {
     crate::storage::private_dir_io(&root())
         .map_err(|_| fail(6, "could not create the private Everett directory"))?;
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -270,6 +286,9 @@ fn lock() -> Result<File> {
         .write(true)
         .mode(0o600)
         .open(root().join("cloudflare-login.lock"))
+        .map_err(|_| fail(6, "could not lock Cloudflare sign-in"))?;
+    #[cfg(windows)]
+    let file = crate::storage::open_private_lock(&root().join("cloudflare-login.lock"))
         .map_err(|_| fail(6, "could not lock Cloudflare sign-in"))?;
     file.try_lock_exclusive().map_err(|_| fail(4, "another Cloudflare login is running; cancel it there or use `everett login --provider cloudflare --cancel`"))?;
     Ok(file)
@@ -544,10 +563,13 @@ pub fn whoami(stored: &Credential) -> Result<Value> {
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
+#[cfg(unix)]
 struct InterruptGuard(libc::sigaction);
+#[cfg(unix)]
 impl InterruptGuard {
     fn install() -> Result<Self> {
         // SAFETY: both sigaction records are initialized, handler only sets an atomic flag.
@@ -564,12 +586,49 @@ impl InterruptGuard {
         }
     }
 }
+#[cfg(unix)]
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
         // SAFETY: restores the initialized handler saved by install.
         unsafe {
             libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn console_interrupt(event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if matches!(event, CTRL_BREAK_EVENT | CTRL_C_EVENT) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+struct InterruptGuard;
+
+#[cfg(windows)]
+impl InterruptGuard {
+    fn install() -> Result<Self> {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        // The callback has static lifetime and only sets an atomic flag.
+        if unsafe { SetConsoleCtrlHandler(Some(console_interrupt), 1) } == 0 {
+            return Err(fail(6, "could not enable login cancellation"));
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        // Remove the exact callback installed above.
+        unsafe { SetConsoleCtrlHandler(Some(console_interrupt), 0) };
     }
 }
 

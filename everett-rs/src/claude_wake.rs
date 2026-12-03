@@ -1,13 +1,24 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(unix)]
+use std::time::Duration;
 
+#[cfg(unix)]
 use fs2::FileExt;
 use serde_json::Value;
 
@@ -53,17 +64,21 @@ pub struct PtyOutput {
     pub cancelled: bool,
 }
 
+#[cfg(unix)]
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn wake_signal_handler(_: libc::c_int) {
     CANCEL_REQUESTED.store(true, Ordering::Relaxed);
 }
 
+#[cfg(unix)]
 struct ScopedSignals {
     old_int: libc::sigaction,
     old_term: libc::sigaction,
 }
 
+#[cfg(unix)]
 impl ScopedSignals {
     fn install() -> std::io::Result<Self> {
         CANCEL_REQUESTED.store(false, Ordering::Relaxed);
@@ -86,6 +101,7 @@ impl ScopedSignals {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ScopedSignals {
     fn drop(&mut self) {
         // SAFETY: these are the exact handlers replaced by install().
@@ -156,6 +172,7 @@ impl WakeRunner for SystemWakeRunner {
     }
 }
 
+#[cfg(unix)]
 pub fn validate_target(session: &Session) -> Result<()> {
     if session.harness != "claude" {
         return Err(reject(
@@ -182,6 +199,11 @@ pub fn validate_target(session: &Session) -> Result<()> {
         return Err(reject("Claude wake requires the existing trusted project directory recorded for this session."));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn validate_target(_session: &Session) -> Result<()> {
+    Err(reject("Claude terminal wake is unavailable on Windows. Use --mode inbox."))
 }
 
 pub fn prepare(session: &Session) -> Result<PreparedWake> {
@@ -244,6 +266,7 @@ fn wake_lock(session_id: &str) -> Result<File> {
     wake_lock_at(&home, session_id)
 }
 
+#[cfg(unix)]
 fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
     let lock_dir = home.join(".everett").join("wake-locks");
     fs::create_dir_all(&lock_dir).map_err(|e| reject(format!("cannot prepare wake lock: {e}")))?;
@@ -260,6 +283,11 @@ fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
     lock.try_lock_exclusive()
         .map_err(|_| reject("a wake is already in progress for this Claude session."))?;
     Ok(lock)
+}
+
+#[cfg(windows)]
+fn wake_lock_at(_home: &Path, _session_id: &str) -> Result<File> {
+    Err(reject("Claude terminal wake is unavailable on Windows."))
 }
 
 pub fn wake(prepared: &PreparedWake, message_id: &str) -> WakeOutcome {
@@ -475,6 +503,7 @@ fn fixed_nudge(session_id: &str, message_id: &str) -> Result<String> {
     ))
 }
 
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -482,6 +511,11 @@ fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill(pid, 0) only checks process existence and sends no signal.
     let rc = unsafe { libc::kill(pid as i32, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    crate::proc::pid_alive(pid as i32)
 }
 
 fn reject(message: impl Into<String>) -> EverettError {
@@ -498,6 +532,7 @@ fn run_pty(
     run_pty_until(argv, cwd, timeout, receipt, target_pid, None)
 }
 
+#[cfg(unix)]
 fn run_pty_until(
     argv: &[String],
     cwd: &str,
@@ -682,8 +717,22 @@ fn run_pty_until(
     }
 }
 
+#[cfg(windows)]
+fn run_pty_until(
+    _argv: &[String],
+    _cwd: &str,
+    _timeout: f64,
+    _receipt: &str,
+    _target_pid: u32,
+    _proof_deadline: Option<Instant>,
+) -> std::result::Result<PtyOutput, String> {
+    Err("Claude terminal wake is unavailable on Windows.".into())
+}
+
+#[cfg(unix)]
 struct ChildGuard(Option<Child>);
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(child) = self.0.as_mut() {
@@ -693,6 +742,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(unix)]
 fn terminate_connector(child: &mut ChildGuard) {
     if let Some(process) = child.0.as_mut() {
         let _ = process.kill();
@@ -701,6 +751,7 @@ fn terminate_connector(child: &mut ChildGuard) {
     child.0.take();
 }
 
+#[cfg(unix)]
 fn drain_master(master: &mut File, output: &mut String, buffer: &mut [u8]) -> bool {
     loop {
         match master.read(buffer) {
@@ -718,7 +769,7 @@ fn drain_master(master: &mut File, output: &mut String, buffer: &mut [u8]) -> bo
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::Mutex;
