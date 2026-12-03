@@ -370,10 +370,13 @@ To pin the launched thread's execution autonomy, also configure
 `"runtime_mode": "full-access"` (or `approval-required`, `auto-accept-edits`, or
 `auto`). This is owner policy, never a caller-controlled tool argument. With MCP
 transport configured, Everett passes T3's `runtimeMode` launch field and reads
-the launched thread before confirming dispatch. If T3 does not attest the pinned
-mode, Everett returns an uncertain dispatch diagnostic instead of silently
-claiming a differently privileged or approval-blocked launch. Runtime mode
-requires the attested MCP transport; legacy CLI-only launches cannot configure it.
+the launched thread before confirming dispatch. Any `runtimeMode` echoed by the
+launch receipt is ignored; the thread readback is the attestation. If T3 does
+not attest the pinned mode, Everett returns an uncertain dispatch diagnostic
+instead of silently claiming a differently privileged or approval-blocked launch.
+Missing or malformed attestation is distinct from a valid different mode where
+the transport permits that distinction. Runtime mode requires the attested MCP
+transport; legacy CLI-only launches cannot configure it.
 
 Register a chat with `everett_identity` first. Then call:
 
@@ -433,8 +436,11 @@ update receipts, dispatch, grant destinations, wake or control runs.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
-runtime mode (both null for CLI), and `receipt_mode`; old receipts without these
-additive metadata fields remain replayable.
+runtime mode (both null for CLI), and `receipt_mode`; effective runtime mode is
+the launch-time thread readback, not a promise about later thread settings. Old
+receipts without these additive metadata fields remain replayable under an
+unchanged owner policy. Adding or changing a pin changes the policy fingerprint
+and can reject replay of an older reserved request ID.
 `effective` is launch-attested selection, not executed selection. Reconciliation
 reports `executed_model` and `started_at` from the exact T3 run. Both are required
 for `pickup_confirmed`; `terminal_confirmed` includes failed/cancelled/interrupted/

@@ -113,22 +113,23 @@ pub(super) fn launch(
     }
     if let Some(runtime_mode) = policy.runtime_mode {
         let expected = json!(runtime_mode);
-        let observed = if receipt.get("runtimeMode").is_some_and(Value::is_string) {
-            receipt["runtimeMode"].clone()
-        } else {
-            let status = session
-                .call(4, "t3_thread_read", json!({
-                    "threadId":receipt["threadId"], "limit":1, "maxCharsPerItem":1, "runLimit":1
-                }))
-                .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
-            if status["thread"]["threadId"] != receipt["threadId"]
-                || status["thread"]["projectId"] != receipt["projectId"]
-            {
-                return Err(LaunchError::Unconfirmed(DispatchDiagnostic::DestinationMismatchOrMissingRun));
-            }
-            status["thread"]["runtimeMode"].clone()
-        };
-        if observed != expected {
+        let status = session
+            .call(4, "t3_thread_read", json!({
+                "threadId":receipt["threadId"], "limit":1, "maxCharsPerItem":1, "runLimit":1
+            }))
+            .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
+        if status["thread"]["threadId"] != receipt["threadId"]
+            || status["thread"]["projectId"] != receipt["projectId"]
+        {
+            return Err(LaunchError::Unconfirmed(DispatchDiagnostic::DestinationMismatchOrMissingRun));
+        }
+        let observed = &status["thread"]["runtimeMode"];
+        if !observed.is_string() {
+            return Err(LaunchError::Unconfirmed(
+                DispatchDiagnostic::T3RuntimeModeAttestationUnavailable,
+            ));
+        }
+        if *observed != expected {
             return Err(LaunchError::Unconfirmed(DispatchDiagnostic::T3EffectiveRuntimeModeMismatch));
         }
     }

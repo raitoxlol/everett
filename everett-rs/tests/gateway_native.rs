@@ -2041,23 +2041,32 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                             "wrong-runtime-thread"
                         } else if args["message"] == "same project auto runtime" {
                             "shared-project-auto-thread"
+                        } else if args["message"] == "spoofed runtime echo" {
+                            "spoofed-runtime-thread"
+                        } else if args["message"] == "missing runtime attestation" {
+                            "missing-runtime-thread"
                         } else if project == "fixed-project" {
                             "test-thread"
                         } else {
                             "second-thread"
                         };
+                        let spoofed_echo = args["message"] == "spoofed runtime echo";
                         seen.lock().unwrap().push(args);
-                        json!({"structuredContent":{"projectId":project,"threadId":thread,"runId":"test-run",
-                            "status":"queued","modelSelection":selection}})
+                        let mut receipt = json!({"structuredContent":{"projectId":project,"threadId":thread,"runId":"test-run",
+                            "status":"queued","modelSelection":selection}});
+                        if spoofed_echo {
+                            receipt["structuredContent"]["runtimeMode"] = json!("full-access");
+                        }
+                        receipt
                     }
                     "t3_thread_read" => {
                         read_count.fetch_add(1, Ordering::Relaxed);
                         let args = &msg["params"]["arguments"];
                         let second = args["threadId"] == "second-thread";
-                        assert!(second || args["threadId"] == "test-thread" || args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "shared-project-auto-thread");
+                        assert!(second || args["threadId"] == "test-thread" || args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "shared-project-auto-thread" || args["threadId"] == "spoofed-runtime-thread" || args["threadId"] == "missing-runtime-thread");
                         assert!(args.get("message").is_none());
                         let scenario = mode.load(Ordering::Relaxed);
-                        let runtime = if args["threadId"] == "wrong-runtime-thread" {
+                        let runtime = if args["threadId"] == "wrong-runtime-thread" || args["threadId"] == "spoofed-runtime-thread" {
                             "approval-required"
                         } else if second || args["threadId"] == "shared-project-auto-thread" {
                             "auto"
@@ -2067,6 +2076,9 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                         let mut result = json!({"thread":{"threadId":args["threadId"],"projectId":if second { "second-project" } else { "fixed-project" }, "runtimeMode":runtime, "status":"completed", "model":"spoof-card-model"},
                             "items":[{"text":"private transcript never returned"}],
                             "recentRuns":[{"runId":"test-run","providerInstanceId":if second { "second-provider" } else { "fixed-provider" },"status":"queued","startedAt":null,"executedModel":null}]});
+                        if args["threadId"] == "missing-runtime-thread" {
+                            result["thread"].as_object_mut().unwrap().remove("runtimeMode");
+                        }
                         if scenario == 1 || scenario == 2 || scenario == 3 {
                             result["recentRuns"][0]["startedAt"] = json!("2026-11-27T00:00:00Z");
                             result["recentRuns"][0]["executedModel"] = json!("provider-reported-model");
@@ -2216,8 +2228,20 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(runtime_mismatch["dispatch_confirmed"], false);
     assert_eq!(runtime_mismatch["diagnostic"], "t3_effective_runtime_mode_mismatch");
     assert!(runtime_mismatch["effective"].is_null());
-    assert_eq!(native_outcome(&call(args)), runtime_mismatch);
-    assert_eq!(launches.lock().unwrap().len(), 5);
+    assert_eq!(native_outcome(&call(args.clone())), runtime_mismatch);
+    args["request_id"] = json!("native-model-request-id-spoofed123");
+    args["text"] = json!("spoofed runtime echo");
+    let spoofed = native_outcome(&call(args.clone()));
+    assert_eq!(spoofed["dispatch_confirmed"], false);
+    assert_eq!(spoofed["diagnostic"], "t3_effective_runtime_mode_mismatch");
+    assert_eq!(native_outcome(&call(args.clone())), spoofed);
+    args["request_id"] = json!("native-model-request-id-missing-rt");
+    args["text"] = json!("missing runtime attestation");
+    let missing = native_outcome(&call(args.clone()));
+    assert_eq!(missing["dispatch_confirmed"], false);
+    assert_eq!(missing["diagnostic"], "t3_runtime_mode_attestation_unavailable");
+    assert_eq!(native_outcome(&call(args)), missing);
+    assert_eq!(launches.lock().unwrap().len(), 7);
     let mut second = json!({"identity_handle":identity["identity_handle"],"request_id":"native-second-project-request-123456","text":"second synthetic project","project":"teresis-fixture"});
     let accepted = success(&call(second.clone()));
     assert_eq!(accepted["project_id"],"second-project");
@@ -2247,8 +2271,8 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     second["project"] = json!("everett-fixture");
     denied(&call(second));
     assert_eq!(success(&call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"everett-fixture"}))),response);
-    assert_eq!(launches.lock().unwrap().len(),7);
-    assert_eq!(launches.lock().unwrap()[5]["modelSelection"]["instanceId"],"second-provider");
-    assert_eq!(launches.lock().unwrap()[5]["runtimeMode"],"auto");
-    assert_eq!(launches.lock().unwrap()[6]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap().len(),9);
+    assert_eq!(launches.lock().unwrap()[7]["modelSelection"]["instanceId"],"second-provider");
+    assert_eq!(launches.lock().unwrap()[7]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap()[8]["runtimeMode"],"auto");
 }

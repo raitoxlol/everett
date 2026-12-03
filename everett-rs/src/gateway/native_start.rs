@@ -429,6 +429,7 @@ enum DispatchDiagnostic {
     T3McpLaunchUnconfirmed,
     T3EffectiveSelectionMismatch,
     T3EffectiveRuntimeModeMismatch,
+    T3RuntimeModeAttestationUnavailable,
 }
 
 // T3 thread/run IDs are opaque receipt values, never Everett inbox paths.
