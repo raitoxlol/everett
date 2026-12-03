@@ -11,11 +11,10 @@ import tempfile
 
 SESSION = "12345678-1234-4321-8765-123456789abc"
 CLIENT = r"""
-use std::{env, process, thread, time::Duration};
+use std::{env, io::Write, os::windows::io::AsRawHandle, process, thread, time::Duration};
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetStdHandle(id: u32) -> *mut std::ffi::c_void;
     fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
 }
 
@@ -31,11 +30,13 @@ fn main() {
             assert!(!args[2].contains("untrusted message body"));
             assert!(env::var_os("ANTHROPIC_API_KEY").is_none());
             assert!(env::var_os("APPDATA").is_some());
+            let mut console = std::fs::OpenOptions::new()
+                .read(true).write(true).open("CONOUT$").unwrap();
             let mut mode = 0;
-            assert_ne!(unsafe { GetConsoleMode(GetStdHandle((-11i32) as u32), &mut mode) }, 0);
+            assert_ne!(unsafe { GetConsoleMode(console.as_raw_handle(), &mut mode) }, 0);
             let path = env::var("EVERETT_WAKE_FIXTURE_CONNECTOR").unwrap();
             std::fs::write(path, process::id().to_string()).unwrap();
-            println!("Sent your prompt to the background session (12345678)");
+            writeln!(console, "Sent your prompt to the background session (12345678)").unwrap();
             loop { thread::sleep(Duration::from_secs(60)); }
         }
         Some("launch-everett") => {
