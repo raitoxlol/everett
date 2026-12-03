@@ -250,8 +250,15 @@ pub fn call_jev(text: &str, crit: &Map<String, Value>, key: &str) -> Result<Map<
 
 fn document(session: &Session) -> String {
     let project = project_match_key(session);
-    let headline = if !session.title.is_empty() { &session.title } else { &session.first_user };
-    format!("{} {} {} {}", session.card, headline, session.last_user, project)
+    let first = if session.first_user != session.title && session.first_user != session.last_user {
+        session.first_user.as_str()
+    } else {
+        ""
+    };
+    format!(
+        "{} {} {} {} {}",
+        session.card, session.title, first, session.last_user, project
+    )
 }
 
 fn bm25(

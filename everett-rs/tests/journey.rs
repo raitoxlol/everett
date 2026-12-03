@@ -57,6 +57,47 @@ fn route_local_picks_matching_session() {
     assert_eq!(r["router"], "local");
 }
 
+fn fixture_with_titled_session() -> common::Fixture {
+    let fx = fixture();
+    fx.write(
+        ".claude/projects/app/c-1.jsonl",
+        &common::jsonl(&[
+            json!({"type": "user", "sessionId": "c-1", "cwd": "/work/app",
+                "message": {"role": "user", "content": "Investigate the zirconium alert"}}),
+            json!({"type": "user", "sessionId": "c-1",
+                "message": {"role": "user", "content": "Add another test"}}),
+            json!({"type": "ai-title", "sessionId": "c-1", "aiTitle": "Telemetry maintenance"}),
+        ]),
+    );
+    fx
+}
+
+#[test]
+fn cli_routes_by_first_request_of_titled_session() {
+    let fx = fixture_with_titled_session();
+    let out = fx.run(&["route", "zirconium", "--router", "local", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let route = parse(&out);
+    assert_eq!(route["decision"], "SESSION", "{route}");
+    assert_eq!(route["session"]["id"], "c-1");
+    assert_eq!(route["session"]["title"], "Telemetry maintenance");
+}
+
+#[test]
+fn mcp_routes_by_first_request_of_titled_session() {
+    let fx = fixture_with_titled_session();
+    let results = common::mcp_calls(
+        &fx,
+        &[],
+        &[],
+        &[("everett_route", json!({"text": "zirconium", "router": "local"}))],
+    );
+    let route = common::tool_json(&results[0]);
+    assert_eq!(route["decision"], "SESSION", "{route}");
+    assert_eq!(route["session"]["id"], "c-1");
+    assert_eq!(route["session"]["title"], "Telemetry maintenance");
+}
+
 #[test]
 fn route_jev_without_key_is_code_3() {
     let fx = fixture_with_session();
