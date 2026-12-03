@@ -51,10 +51,9 @@ Actual provider pickup and a correlated reply require separate live acceptance.
 
 ## 3. Write RELEASE_NOTES.md
 
-`RELEASE_NOTES.md` at the repo root becomes the GitHub release body
-(`gh release create --notes-file`). Summarize user-facing changes; point at the
-CHANGELOG for the full list. Include this pinned install block, replacing every
-`vX.Y.Z` with the candidate tag:
+`RELEASE_NOTES.md` at the repo root becomes the GitHub release body. Summarize
+user-facing changes and point at the CHANGELOG for the full list. In this
+pinned install block, replace each `vX.Y.Z` with the candidate tag.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/vX.Y.Z/install.sh -o everett-install.sh
@@ -69,33 +68,62 @@ and defaults to the latest binary. Setting only the variable does not pin the
 installer. Expect `everett X.Y.Z`; if another version appears, inspect `command -v everett`
 before continuing. With a custom install directory, add that directory to PATH.
 
-## 4. Tag and push
+## 4. Protect, tag, and push
+
+Before pushing the first release tag, configure **Settings → Rules → Rulesets →
+New tag ruleset**. Set enforcement to **Active**, include `v*` with no
+exclusions, and enable **Restrict updates** and **Restrict deletions**. Leave
+the bypass list empty and leave **Restrict creations** off so maintainers can
+create release tags. The REST API represents the pattern as `refs/tags/v*`.
+[GitHub ruleset setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
+
+Set the repository Actions secret `RELEASE_RULESET_TOKEN` to a credential with
+write access to the ruleset. For a repository ruleset, use a fine-grained
+credential scoped to this repository with **Administration: write**. GitHub
+only exposes the bypass list to callers with ruleset write access, which the
+workflow's `GITHUB_TOKEN` lacks. An inherited ruleset can satisfy the check if
+the repository API shows it applies here and the credential can see its
+explicitly empty bypass list. If the inherited list is hidden, configure a
+repository ruleset as above. The publisher stops if it cannot verify the
+protection. The separate `GITHUB_TOKEN` writes release metadata and assets.
+[Repository ruleset API](https://docs.github.com/en/rest/repos/rules?apiVersion=2026-03-10#get-a-repository-ruleset)
+
+Keep the ruleset active and unchanged during publication. GitHub enforces
+tag updates and deletions while the policy is active. Administrators can
+change the policy, and the release API provides no atomic tag-SHA precondition.
+[GitHub release API](https://docs.github.com/en/rest/releases/releases?apiVersion=2026-03-10#update-a-release)
 
 ```bash
-git tag -a "v$(sed -n 's/^version = \"\(.*\)\"/\1/p' everett-rs/Cargo.toml | head -1)" -m "Everett vX.Y.Z"
-git push origin main --follow-tags
+tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' everett-rs/Cargo.toml | head -1)"
+git tag -a "$tag" -m "Everett $tag"
+git push origin main "refs/tags/$tag"
 ```
 
-## 5. What CI then does (`.github/workflows/rust.yml`)
+Push only the intended release tag. GitHub skips tag push events when a
+single push contains more than three tags.
+[GitHub push events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
 
-Only a `v*` tag push can publish a release. The manual Rust workflow can
-build and qualify the same archives for inspection. Rust tag pushes share a
-workflow-wide concurrency group. GitHub keeps the active run and one pending
-run. A later arrival can replace the pending run even for a different tag.
-GitHub orders runs by arrival at the group, which can differ from push order.
-Push release tags one at a time and wait for each Rust workflow to finish.
+## 5. What CI then does
+
+The [Rust release tags workflow](.github/workflows/release-tags.yml) takes its
+queue slot before scheduling qualification jobs. GitHub keeps one active run
+and up to 100 pending runs with `queue: max`. A full queue rejects further
+runs. GitHub orders admitted runs by when they begin waiting, so push one tag
+at a time if release order matters. PR and main CI still cancel superseded runs.
+Manual Rust runs can qualify archives for inspection.
 [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
-CI uploads the assets to a draft, then verifies that the exact remote tag still
-resolves to the workflow commit before making the draft public. This catches a
-tag move during the build or upload. The Git ref check and publication use
-separate requests, so leave the tag in place through publication. If an
-interrupted upload leaves a draft, remove that draft before rerunning the
-workflow.
+The publisher verifies the ruleset and exact remote tag commit before creating
+a draft and again after asset uploads. It stops if a public release already
+exists. If an upload or final check fails, it attempts to delete only the new
+draft identified in the creation response. Inspect that draft if cleanup fails,
+the run is interrupted, or the publication response is lost. Check the release
+by its logged ID before deleting a verified leftover draft or rerunning.
 
-The Rust binary and Release journey jobs retain their existing check names,
+PR and main Rust checks and all Release journey checks keep their names,
 including `test (ubuntu-latest)`, `Windows x64 release qualification`, and
-`verify (ubuntu-latest)`.
+`verify (ubuntu-latest)`. GitHub prefixes the Rust checks on a tag push with
+the reusable workflow's caller job name.
 
 - `cargo clippy --all-targets -- -D warnings` and `cargo test` on Linux + macOS.
 - Waits for the reusable Cloudflare workflow's tests, typecheck, and public

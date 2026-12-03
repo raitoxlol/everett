@@ -1,0 +1,21 @@
+name: Rust release tags
+
+on:
+  push:
+    tags: ['v*']
+
+# Acquire the publication slot before any qualification job reaches a runner.
+concurrency:
+  group: Rust binary-push-release-tags
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  rust:
+    uses: ./.github/workflows/rust.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    secrets:
+      RELEASE_RULESET_TOKEN: ${{ secrets.RELEASE_RULESET_TOKEN }}

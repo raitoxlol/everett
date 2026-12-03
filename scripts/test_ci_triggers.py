@@ -4,7 +4,6 @@
 import hashlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,8 +16,6 @@ WORKFLOWS = ROOT / ".github/workflows"
 CI_WORKFLOWS = ("ci.yml", "cloudflare.yml", "rust.yml")
 REUSABLE_RELAY = 'contains(toJSON(inputs), \'"caller_run_id":\')'
 PINNED_REF = "github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'"
-RELEASE_PUSH = "github.event_name == 'push' && github.ref_type == 'tag'"
-RUST_GROUP = f"{RELEASE_PUSH} && 'release-tags' || github.event_name != 'workflow_dispatch' && github.ref || github.run_id"
 
 
 def _scalar(text):
@@ -117,7 +114,6 @@ def render_group(
         "needs.ref-key.outputs.digest": ref_digest,
         "needs.ref-key.outputs.digest || github.run_id": ref_digest or run_id,
         f"{PINNED_REF} && github.ref || github.run_id": ref if not manual and not tag else run_id,
-        RUST_GROUP: "release-tags" if event == "push" and tag else (run_id if manual else ref),
         f"{relay_ref} && github.ref || github.run_id": ref if caller_run_id is None and not manual else run_id,
         "github.sha": sha,
     }
@@ -131,15 +127,17 @@ def job_block(workflow, job):
 
 
 class CiTriggerTests(unittest.TestCase):
-    def test_release_workflows_push_only_main_and_release_tags(self):
-        for workflow in ("ci.yml", "rust.yml"):
-            with self.subTest(workflow=workflow):
-                events = trigger_events(WORKFLOWS / workflow)
-                self.assertIn("pull_request", events)
-                self.assertIn("workflow_dispatch", events)
-                push = events.get("push", {})
-                self.assertEqual(["main"], push.get("branches"))
-                self.assertEqual(["v*"], push.get("tags"))
+    def test_rust_and_release_journey_triggers(self):
+        journey = trigger_events(WORKFLOWS / "ci.yml")
+        rust = trigger_events(WORKFLOWS / "rust.yml")
+        for events in (journey, rust):
+            self.assertIn("pull_request", events)
+            self.assertIn("workflow_dispatch", events)
+            self.assertEqual(["main"], events["push"]["branches"])
+        self.assertEqual(["v*"], journey["push"]["tags"])
+        self.assertNotIn("tags", rust["push"])
+        self.assertIn("workflow_call", rust)
+        self.assertEqual({"push": {"tags": ["v*"]}}, trigger_events(WORKFLOWS / "release-tags.yml"))
 
     def test_cloudflare_pushes_only_main(self):
         events = trigger_events(WORKFLOWS / "cloudflare.yml")
@@ -167,6 +165,7 @@ class CiTriggerTests(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 settings = concurrency_settings(workflow, workflow_level=True)
                 group = settings.get("group", "")
+                self.assertEqual("true", settings.get("cancel-in-progress"))
                 self.assertIn("github.ref || github.run_id", group)
                 self.assertNotIn("needs.", group)
                 ref_job = job_block(workflow, "ref-key")
@@ -205,7 +204,7 @@ class CiTriggerTests(unittest.TestCase):
         self.assertIn(f"if: github.event_name == 'workflow_dispatch' && !{REUSABLE_RELAY}", ref_job)
 
     def test_caller_and_reusable_relay_groups_are_distinct(self):
-        tag_push = {"workflow": "Rust binary", "event": "push", "ref": "refs/tags/v9.9.9"}
+        tag_push = {"workflow": "Rust release tags", "event": "push", "ref": "refs/tags/v9.9.9"}
         rust = concurrency_settings("rust.yml", workflow_level=True)["group"]
         for workflow_level in (False, True):
             with self.subTest(workflow_level=workflow_level):
@@ -265,23 +264,26 @@ class CiTriggerTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", release)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", release)
         self.assertIn("needs: [build, windows]", release)
+        self.assertIn("run: python3 scripts/publish-release.py", release)
         for job in ("build", "relay"):
             self.assertIn("inputs.build_artifacts == true", job_block("rust.yml", job))
 
-    def test_rust_publishers_lock_before_scheduling_any_runner(self):
-        settings = concurrency_settings("rust.yml", workflow_level=True)
-        group = settings["group"]
-        tag = ("Rust binary", "push", "refs/tags/v2.5.4")
-        first = render_group(group, *tag, run_id="100", sha="a" * 40)
-        self.assertEqual(first, render_group(group, *tag, run_id="200", sha="b" * 40))
-        self.assertNotEqual(first, render_group(group, "Rust binary", "workflow_dispatch", tag[-1]))
-        other_tag = ("Rust binary", "push", "refs/tags/v2.6.0")
-        self.assertEqual(first, render_group(group, *other_tag, run_id="300"))
-        self.assertNotIn("needs.", group)
-        self.assertEqual(
-            "${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}",
-            settings["cancel-in-progress"],
-        )
+    def test_rust_publishers_queue_before_scheduling_any_runner(self):
+        settings = concurrency_settings("release-tags.yml", workflow_level=True)
+        caller = job_block("release-tags.yml", "rust")
+        self.assertIn("uses: ./.github/workflows/rust.yml", caller)
+        self.assertNotIn("runs-on:", caller)
+        self.assertIn("contents: write", caller)
+        self.assertEqual("max", settings.get("queue"))
+        self.assertEqual("false", settings.get("cancel-in-progress", "false"))
+        self.assertTrue(settings["group"])
+        self.assertNotIn("${{", settings["group"])
+        rust_group = concurrency_settings("rust.yml", workflow_level=True)["group"]
+        tags = [f"refs/tags/v2.5.{patch}" for patch in range(3)]
+        groups = [render_group(rust_group, "Rust release tags", "push", tag, run_id=str(run))
+                  for run, tag in enumerate(tags, 1)]
+        self.assertEqual(3, len(set(groups)))
+        self.assertNotIn(settings["group"].casefold(), [group.casefold() for group in groups])
 
     def test_rust_and_release_journey_check_names_are_stable(self):
         # GitHub prefixes every called workflow check with the caller job name.
@@ -294,87 +296,6 @@ class CiTriggerTests(unittest.TestCase):
                 for job in jobs:
                     self.assertIn("runs-on:", job_block(workflow, job))
         self.assertIn("name: Windows x64 release qualification", job_block("rust.yml", "windows"))
-
-    @unittest.skipUnless(
-        all(shutil.which(program) for program in ("bash", "git", "jq")), "requires Bash, Git, and jq",
-    )
-    def test_rust_publishes_only_the_live_exact_tag_commit(self):
-        release = job_block("rust.yml", "release")
-        publish = release.split("      - name: Publish binaries to the GitHub release\n")[1]
-        script = dedent(publish.split("        run: |\n")[1])
-        ref = "refs/tags/v2.5.4-RC"
-        cases = (
-            ("lightweight", ref, False, False, False, ["create", "view", "PATCH"]),
-            ("annotated", ref, True, False, False, ["create", "view", "PATCH"]),
-            ("moved", ref, False, True, False, []),
-            ("moved annotated", ref, True, True, False, []),
-            ("during asset upload", ref, True, False, True, ["create", "view", "DELETE"]),
-            ("wrong case", ref.lower(), False, False, False, []),
-        )
-        for name, remote_ref, annotated, already_moved, move_in_draft, calls in cases:
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory)
-                repo = path / "repo"
-                remote = path / "remote.git"
-
-                def git(*args, cwd=repo):
-                    return subprocess.run(
-                        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
-                        cwd=cwd, check=True, capture_output=True, text=True,
-                    ).stdout.strip()
-
-                git("init", "-q", str(repo), cwd=path)
-                git("commit", "-qm", "workflow commit", "--allow-empty")
-                sha = git("rev-parse", "HEAD")
-                git("commit", "-qm", "new tag target", "--allow-empty")
-                newer = git("rev-parse", "HEAD")
-                tag_name = remote_ref.removeprefix("refs/tags/")
-                tag_args = ("-a", "-m", "release") if annotated else ()
-                git("tag", *tag_args, tag_name, sha)
-                git("clone", "-q", "--bare", str(repo), str(remote))
-                git("remote", "add", "origin", str(remote))
-                if already_moved:
-                    git("--git-dir", str(remote), "tag", "-f", *tag_args, tag_name, newer)
-
-                gh = path / "gh"
-                gh.write_text(dedent("""\
-                    #!/usr/bin/env bash
-                    set -eu
-                    case "$1" in
-                      release)
-                        printf '%s\\n' "$2" >> "$CALLS"
-                        if [[ "$2" == create ]]; then
-                          [[ " $* " == *" --draft "* ]]
-                          if [[ "$MOVE_IN_DRAFT" == 1 ]]; then
-                            git --git-dir="$REMOTE" update-ref "$GITHUB_REF" "$NEWER"
-                          fi
-                          printf '%s\\n' https://example.invalid/draft
-                        fi
-                        if [[ "$2" == view ]]; then
-                          printf '%s\\n' '{"databaseId":123,"isDraft":true,"url":"https://example.invalid/draft"}'
-                        fi
-                        ;;
-                      api)
-                        printf '%s\\n' "$3" >> "$CALLS"
-                        [[ "$4" == repos/example/everett/releases/123 ]]
-                        if [[ "$3" == PATCH ]]; then [[ "$5 $6" == "-F draft=false" ]]; fi
-                        ;;
-                    esac
-                    """), encoding="utf-8")
-                gh.chmod(0o755)
-                call_log = path / "calls"
-                call_log.touch()
-                result = subprocess.run(
-                    ["bash", "-eo", "pipefail", "-c", script],
-                    cwd=repo, text=True, capture_output=True,
-                    env=dict(os.environ, PATH=f"{path}{os.pathsep}{os.environ['PATH']}",
-                             GITHUB_REF=ref, GITHUB_REF_NAME=ref.removeprefix("refs/tags/"),
-                             GITHUB_SHA=sha, GITHUB_REPOSITORY="example/everett",
-                             CALLS=str(call_log), REMOTE=str(remote), NEWER=newer,
-                             MOVE_IN_DRAFT="1" if move_in_draft else "0"),
-                )
-                self.assertEqual(calls, call_log.read_text(encoding="utf-8").splitlines(), result.stderr)
-                self.assertEqual("PATCH" in calls, result.returncode == 0, result.stderr)
 
     def test_only_reusable_relay_requires_caller_run_id(self):
         text = (WORKFLOWS / "cloudflare.yml").read_text(encoding="utf-8")
