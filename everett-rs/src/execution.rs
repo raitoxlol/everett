@@ -12,6 +12,16 @@ use crate::error::{EverettError, Result};
 const PASS_ENV: &[&str] = &[
     "PATH",
     "HOME",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    #[cfg(windows)]
+    "CLAUDE_CODE_GIT_BASH_PATH",
     // Some CLIs resolve config or expand `~` from the passwd entry; keep it in step with HOME.
     "USER",
     "LOGNAME",
@@ -54,7 +64,11 @@ fn passes_to_child(name: &str) -> bool {
 }
 
 pub(crate) fn inherited_env() -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().filter(|(k, _)| passes_to_child(k)).collect();
+    let vars = std::env::vars();
+    #[cfg(windows)]
+    let vars = vars.map(|(name, value)| (name.to_ascii_uppercase(), value));
+    let mut env: HashMap<String, String> =
+        vars.filter(|(name, _)| passes_to_child(name)).collect();
     if env.remove("EVERETT_GATEWAY_OWNER_AGENT").is_some() {
         for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
             env.remove(key);

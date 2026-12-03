@@ -65,8 +65,9 @@ Run `everett login` for MCP access, then register Everett in Claude Code with
 `claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
 a local session. Windows CI verifies listing, routing, and the inbox round trip
 with a Claude Code fixture and uses the native Claude Code client to check
-that the installed MCP server connects. Claude terminal wake is unavailable
-on Windows.
+that the installed MCP server connects. Windows terminal wake uses ConPTY
+for Claude Code background sessions and requires native `claude.exe` on
+PATH. CI exercises the connector with a fixture.
 For tunnel watch, use a runtime env file whose access list grants access only
 to your Windows account and SYSTEM. If Windows forcibly terminates the
 watchdog while it starts a client, a suspended client process may remain.
