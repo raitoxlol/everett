@@ -20,6 +20,9 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use fs2::FileExt;
+
+#[cfg(windows)]
+mod windows;
 use serde_json::Value;
 
 use crate::error::{EverettError, Result};
@@ -172,7 +175,6 @@ impl WakeRunner for SystemWakeRunner {
     }
 }
 
-#[cfg(unix)]
 pub fn validate_target(session: &Session) -> Result<()> {
     if session.harness != "claude" {
         return Err(reject(
@@ -201,11 +203,6 @@ pub fn validate_target(session: &Session) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-pub fn validate_target(_session: &Session) -> Result<()> {
-    Err(reject("Claude terminal wake is unavailable on Windows. Use --mode inbox."))
-}
-
 pub fn prepare(session: &Session) -> Result<PreparedWake> {
     prepare_with(session, &SystemWakeRunner)
 }
@@ -218,7 +215,11 @@ pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<Prepar
     validate_target(session)?;
     let lock = wake_lock(&session.id)?;
     let path = std::env::var("PATH").unwrap_or_default();
+    #[cfg(unix)]
     let binary = which("claude", &path).ok_or_else(|| reject("Claude Code is not on PATH."))?;
+    #[cfg(windows)]
+    let binary = which("claude.exe", &path)
+        .ok_or_else(|| reject("Native claude.exe is not on PATH. Windows terminal wake requires the installed executable."))?;
     let cwd = fs::canonicalize(&session.cwd)
         .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
     let cwd = cwd.to_string_lossy().to_string();
@@ -259,9 +260,10 @@ pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<Prepar
 }
 
 fn wake_lock(session_id: &str) -> Result<File> {
-    let home = std::env::var_os("HOME")
-        .filter(|path| !path.is_empty())
-        .map(std::path::PathBuf::from)
+    let home = std::env::var_os("HOME").filter(|path| !path.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|path| !path.is_empty()));
+    let home = home.map(std::path::PathBuf::from)
         .ok_or_else(|| reject("Claude HOME is unavailable; cannot lock this session safely."))?;
     wake_lock_at(&home, session_id)
 }
@@ -286,8 +288,14 @@ fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
 }
 
 #[cfg(windows)]
-fn wake_lock_at(_home: &Path, _session_id: &str) -> Result<File> {
-    Err(reject("Claude terminal wake is unavailable on Windows."))
+fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
+    let dir = home.join(".everett").join("wake-locks");
+    crate::storage::private_dir(&dir)?;
+    let file = crate::storage::open_private_lock(&dir.join(format!("{session_id}.lock")))
+        .map_err(|error| reject(format!("cannot prepare wake lock: {error}")))?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| reject("a wake is already in progress for this Claude session."))?;
+    Ok(file)
 }
 
 pub fn wake(prepared: &PreparedWake, message_id: &str) -> WakeOutcome {
@@ -719,14 +727,15 @@ fn run_pty_until(
 
 #[cfg(windows)]
 fn run_pty_until(
-    _argv: &[String],
-    _cwd: &str,
-    _timeout: f64,
-    _receipt: &str,
-    _target_pid: u32,
-    _proof_deadline: Option<Instant>,
+    argv: &[String],
+    cwd: &str,
+    timeout: f64,
+    receipt: &str,
+    target_pid: u32,
+    proof_deadline: Option<Instant>,
 ) -> std::result::Result<PtyOutput, String> {
-    Err("Claude terminal wake is unavailable on Windows.".into())
+    windows::run(argv, cwd, timeout, receipt, target_pid, proof_deadline)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(unix)]
