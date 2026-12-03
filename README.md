@@ -64,8 +64,8 @@ pass the full path when registering Everett with your harness.
 Run `everett login` for MCP access, then register Everett in Claude Code with
 `claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
 a local session. Windows CI verifies listing, routing, and the inbox round trip
-with a Claude Code fixture. Claude terminal wake, tunnel watch, and nightly
-scheduling are unavailable on Windows.
+with a Claude Code fixture. Claude terminal wake and tunnel watch are
+unavailable on Windows.
 
 To install and configure local agents without browser sign-in:
 
@@ -188,7 +188,7 @@ everett onboard --yes --span-days 7         # backfill cards for the last 7 days
 everett onboard --yes --no-backfill         # skip card backfill
 everett onboard --yes --no-mcp              # skip MCP registration
 everett onboard --yes --jev-key-env MY_KEY  # save a Jev key from an env var (validated first)
-everett onboard --yes --schedule-merge      # macOS/Linux: also schedule nightly `everett trunk merge`
+everett onboard --yes --schedule-merge      # also schedule nightly `everett trunk merge`
 ```
 
 **Smarter routing (optional).** Jev ([typesafe.ai](https://typesafe.ai)) picks the right session
@@ -329,7 +329,7 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett core [show\|edit-path\|history] [--project P]` | Shows the core a new session in this folder receives, the file to edit, or past merges. |
 | `everett core search "<query>" [--project P] [--json]` | Prints up to five matching learned facts from global memory and the current or named project. Includes unexpired temporary facts. Use `--json` for fact scope and expiry. |
 | `everett trunk [view] [--dry-run]` | Writes the session list as a Markdown note into your notes vault (optional). |
-| `everett trunk schedule [--at HH:MM] [--remove] [--llm claude\|codex\|none] [--apply]` | Prints (default) or, with `--apply`, installs/removes a macOS LaunchAgent or Linux systemd user timer that runs `everett trunk merge` nightly (default 04:00, `--llm claude`). See [Nightly auto-merge](#nightly-auto-merge). |
+| `everett trunk schedule [--at HH:MM] [--remove] [--llm claude\|codex\|none] [--apply]` | Prints (default) or, with `--apply`, installs/removes a macOS LaunchAgent, Linux systemd user timer, or Windows scheduled task that runs `everett trunk merge` nightly (default 04:00, `--llm claude`). See [Nightly auto-merge](#nightly-auto-merge). |
 | `everett login [--device NAME] [--open] [--force] [--json]` | Native Rust binary only: signs this device in to an Everett account with Cloudflare native device approval (see [Accounts](#accounts)). |
 | `everett whoami [--json]` | Verifies the saved Cloudflare credential online. |
 | `everett logout [--revoke-device] [--json]` | Deletes the local Cloudflare credential; optionally confirms hosted device revocation first. |
@@ -685,6 +685,7 @@ everett trunk schedule --remove --apply      # disable and remove only Everett's
 | --- | --- | --- |
 | macOS | `~/Library/LaunchAgents/dev.everett.core-merge.plist`; `launchctl bootstrap gui/<uid> <plist>` | `~/.everett/logs/merge.log` |
 | Linux | `$XDG_CONFIG_HOME/systemd/user/dev.everett.core-merge.service` and `.timer` (default `~/.config/systemd/user/`); `systemctl --user daemon-reload`, then `systemctl --user enable --now dev.everett.core-merge.timer` | `journalctl --user -u dev.everett.core-merge.service` |
+| Windows | Task Scheduler registers a daily task for the current user and Everett profile. The task runs while that user is signed in. | `%USERPROFILE%\.everett\logs\merge.log` or the corresponding log under `EVERETT_HOME` |
 
 The job uses the current Everett executable, selected `EVERETT_HOME`, and absolute entries from `PATH`. It runs `everett trunk merge --llm <x>` and skips cleanly when the inbox is empty. `--llm none` needs no harness CLI. Linux units contain only `HOME`, `EVERETT_HOME`, and `PATH` from the installation environment; they do not copy API keys. A configured harness can still read its own account files or environment supplied by the user manager.
 
