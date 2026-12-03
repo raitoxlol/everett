@@ -38,6 +38,13 @@ fn main() {
             println!("Sent your prompt to the background session (12345678)");
             loop { thread::sleep(Duration::from_secs(60)); }
         }
+        Some("launch-everett") => {
+            let console_input = std::fs::File::open("CONIN$").unwrap();
+            let status = process::Command::new(&args[1])
+                .args(&args[2..]).stdin(process::Stdio::from(console_input))
+                .status().unwrap();
+            process::exit(status.code().unwrap_or(1));
+        }
         Some("daemon") => loop { thread::sleep(Duration::from_secs(60)); },
         _ => process::exit(2),
     }
@@ -63,13 +70,13 @@ def scenario(exe, root):
 
     with subprocess.Popen([str(claude), "daemon"]) as daemon:
         try:
-            run_wake(exe, root, bin_dir, project, daemon)
+            run_wake(exe, root, claude, project, daemon)
         finally:
             daemon.kill()
             daemon.wait(timeout=10)
 
 
-def run_wake(exe, root, bin_dir, project, daemon):
+def run_wake(exe, root, claude, project, daemon):
     connector = root / "connector.txt"
     env = {
         key: value for key, value in os.environ.items()
@@ -77,7 +84,7 @@ def run_wake(exe, root, bin_dir, project, daemon):
     }
     env.update(
         USERPROFILE=str(root), APPDATA=str(root / "AppData" / "Roaming"),
-        LOCALAPPDATA=str(root / "AppData" / "Local"), Path=str(bin_dir),
+        LOCALAPPDATA=str(root / "AppData" / "Local"), Path=str(claude.parent),
         EVERETT_HOME=str(root), EVERETT_ROUTER="local", EVERETT_NOTIFY="none",
         ANTHROPIC_API_KEY="fixture-never-forward-this",
         EVERETT_WAKE_FIXTURE_CONNECTOR=str(connector),
@@ -87,9 +94,10 @@ def run_wake(exe, root, bin_dir, project, daemon):
         }]),
     )
     run = subprocess.run(
-        [str(exe), "send", "--to", SESSION, "--mode", "inbox", "--wake", "--json",
+        [str(claude), "launch-everett", str(exe), "send", "--to", SESSION, "--mode", "inbox", "--wake", "--json",
          "untrusted message body"],
         cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=50,
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
     )
     assert run.returncode == 0, run
     result = json.loads(run.stdout)
