@@ -5,11 +5,14 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
+use everett::messaging::AuthorCard;
+use everett::session::Session;
+
 struct Dashboard(Child);
 
 #[test]
 fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
-    let remote = everett::messaging::AuthorCard {
+    let remote = AuthorCard {
         owner: "fixture-owner".into(),
         author: "alice<&>".into(),
         agent: "agent-1".into(),
@@ -19,15 +22,18 @@ fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
         updated_at: 1_000.0,
         target: "id:agent-1/codex/session-1".into(),
     };
-    let current = everett::messaging::AuthorCard {
+    let current = AuthorCard {
         agent: "fixture-agent".into(),
         target: "id:fixture-agent/codex/session-1".into(),
         ..remote.clone()
     };
-    let local = everett::session::Session::new("codex", "session-1", "", "local task", "", 0.0);
+    let local = Session::new("codex", "session-1", "", "local task", "", 0.0);
+    let other = Session::new("claude", "session-1", "", "other task", "", 0.0);
+    let sessions = [local, other];
     let page = everett::dashboard::render_with_authors(
-        &[local],
+        &sessions,
         &[remote.clone(), current],
+        &sessions,
         Some("fixture-agent"),
         "",
         72.0,
@@ -52,7 +58,7 @@ fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
             "Copy inbox command",
         ),
         (
-            "everett send &quot;Your message&quot; --to session-1",
+            "everett send &quot;Your message&quot; --to local:codex/session-1",
             "Copy ping command",
         ),
     ] {
@@ -63,6 +69,7 @@ fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
         );
     }
     let unavailable = everett::dashboard::render_with_authors(
+        &[],
         &[],
         &[],
         None,
@@ -89,6 +96,85 @@ fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
     assert_eq!(receipt["mode"], "inbox");
     assert_eq!(receipt["transport"], "cloudflare");
     assert_eq!(receipt["dry_run"], true);
+}
+
+fn current_author_card(harness: &str, session: &str) -> AuthorCard {
+    AuthorCard {
+        owner: "fixture-owner".into(),
+        author: "fixture-author".into(),
+        agent: "fixture-agent".into(),
+        session: session.into(),
+        harness: harness.into(),
+        card: String::new(),
+        updated_at: 1_000.0,
+        target: format!("id:fixture-agent/{harness}/{session}"),
+    }
+}
+
+#[test]
+fn authored_card_omits_ping_without_a_unique_local_match() {
+    let card = current_author_card("claude", "older-session");
+    let older = Session::new("claude", &card.session, "", "old task", "", 0.0);
+    let mut recent = Session::new("claude", "recent", "", "new task", "", 0.0);
+    recent.title.clone_from(&card.session);
+    let wrong_harness = Session::new("codex", &card.session, "", "other task", "", 0.0);
+    for sessions in [
+        vec![recent, wrong_harness],
+        vec![older.clone(), older.clone()],
+    ] {
+        let page = everett::dashboard::render_with_authors(
+            std::slice::from_ref(&older),
+            std::slice::from_ref(&card),
+            &sessions,
+            Some(&card.agent),
+            "",
+            72.0,
+            10.0,
+        );
+        let authored = page.split(r#"<article class="author-card">"#).nth(1).unwrap();
+        let authored = authored.split("</article>").next().unwrap();
+        assert!(authored.contains("Session: older-session"));
+        assert!(!authored.contains("data-copy="), "{authored}");
+    }
+}
+
+#[test]
+fn authored_external_card_copies_local_inbox_command() {
+    let fixture = common::fixture();
+    let card = current_author_card("openai-dot", "external-inbox");
+    let registered = fixture.run(&[
+        "external", "add", "--id", &card.session, "--harness", &card.harness,
+    ]);
+    assert!(registered.status.success(), "{registered:?}");
+    let sessions: Vec<Session> = fixture
+        .ls_json()
+        .into_iter()
+        .map(|value| serde_json::from_value(value).unwrap())
+        .collect();
+    let page = everett::dashboard::render_with_authors(
+        &sessions,
+        std::slice::from_ref(&card),
+        &sessions,
+        Some(&card.agent),
+        "",
+        72.0,
+        10.0,
+    );
+    let target = "local:openai-dot/external-inbox";
+    let command = format!("everett send &quot;Your message&quot; --to {target} --mode inbox");
+    assert!(page.contains(&format!(r#"<code>{command}</code><button type="button" data-copy="{command}">Copy inbox command</button>"#)));
+    assert!(!page.contains("Copy ping command"));
+
+    let output = fixture.run(&[
+        "send", "Your message", "--to", target, "--mode", "inbox", "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["session"]["id"], card.session);
+    assert_eq!(receipt["session"]["harness"], card.harness);
+    assert_eq!(receipt["mode"], "inbox");
+    assert_eq!(receipt["queued"], true);
+    assert!(fixture.home().join(".everett/inbox/external-inbox.jsonl").is_file());
 }
 
 impl Drop for Dashboard {

@@ -7,6 +7,8 @@ use crate::{cards, events};
 
 pub const LIVE_WINDOW: f64 = 600.0;
 pub const CAP: usize = 40;
+pub const DEFAULT_HOURS: f64 = 72.0;
+pub(crate) const LOCAL_TARGET_PREFIX: &str = "local:";
 pub const AUTO_PREFIXES: &[&str] = &["You are ", "Automation:"];
 
 pub fn is_auto(s: &Session, spawned: &HashSet<String>) -> bool {
@@ -97,9 +99,25 @@ pub fn find(target: &str, sessions: &[Session]) -> Result<Session> {
     find_target(target, sessions, false)
 }
 
-/// Resolve a local CLI target, additionally accepting a unique Hermes profile name.
+/// Resolve a local CLI target, including qualified exact IDs and unique Hermes profile names.
 pub fn find_cli_target(target: &str, sessions: &[Session]) -> Result<Session> {
-    find_target(target, sessions, true)
+    let Some(local) = target.strip_prefix(LOCAL_TARGET_PREFIX) else {
+        return find_target(target, sessions, true);
+    };
+    let (harness, id) = local
+        .split_once('/')
+        .filter(|(harness, id)| !harness.is_empty() && !id.is_empty() && !id.contains('/'))
+        .ok_or_else(|| EverettError::new(2, "Use local:HARNESS/SESSION for an exact local target."))?;
+    let mut matches = sessions.iter().filter(|s| s.harness == harness && s.id == id);
+    match (matches.next(), matches.next()) {
+        (Some(session), None) => Ok(session.clone()),
+        (Some(_), Some(_)) => Err(EverettError::new(2, format!(
+            "Local target {target:?} matches multiple sessions."
+        ))),
+        _ => Err(EverettError::new(2, format!(
+            "No session matches {target:?} in the look-back window (try --hours)."
+        ))),
+    }
 }
 
 fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -> Result<Session> {

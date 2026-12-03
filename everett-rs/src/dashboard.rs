@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::messaging::AuthorCard;
 use crate::registry;
 use crate::session::{now, project_label, Session};
 
@@ -212,12 +213,22 @@ fn dispatch(request: &Request, hours: f64, port: u16) -> (u16, &'static str, Str
             } else {
                 (Vec::new(), "Sign in and run everett relay expose SESSION to share an author/session card. Local sessions below are not authenticated peer advertisements.".into())
             };
+            // Copied commands use the default send window and its full candidate set.
+            let send_sessions = if authors
+                .iter()
+                .any(|card| current_device.as_deref() == Some(card.agent.as_str()))
+            {
+                registry::scan(registry::DEFAULT_HOURS, true, None, "")
+            } else {
+                Vec::new()
+            };
             (
                 200,
                 "text/html; charset=utf-8",
                 render_with_authors(
                     &sessions,
                     &authors,
+                    &send_sessions,
                     current_device.as_deref(),
                     &note,
                     hours,
@@ -252,13 +263,34 @@ fn allowed_host(host: Option<&str>, port: u16) -> bool {
     matches!(host, Some(value) if value == format!("127.0.0.1:{port}") || value == format!("localhost:{port}"))
 }
 
+fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions: &[Session]) -> String {
+    let (target, inbox) = if current_device == Some(card.agent.as_str()) {
+        let target = format!("{}{}/{}", registry::LOCAL_TARGET_PREFIX, card.harness, card.session);
+        let Ok(session) = registry::find_cli_target(&target, send_sessions) else {
+            return r#"<p class="command-note">This session is unavailable for local delivery.</p>"#.into();
+        };
+        (target, crate::adapters::external::is_external(&session.harness))
+    } else {
+        (card.target.clone(), true)
+    };
+    let (mode, label, note) = if inbox {
+        (" --mode inbox", "Copy inbox command", "Inbox delivery queues the message for pickup.")
+    } else {
+        ("", "Copy ping command", "Ping requires an immediate transport.")
+    };
+    let target = crate::proc::shlex_quote(&target);
+    let command = format!("everett send \"Your message\" --to {target}{mode}");
+    format!(r#"<div class="command"><code>{}</code><button type="button" data-copy="{}">{label}</button></div><p class="command-note">{note}</p>"#, html(&command), attr(&command))
+}
+
 pub fn render(sessions: &[Session], hours: f64, at: f64) -> String {
-    render_with_authors(sessions, &[], None, "", hours, at)
+    render_with_authors(sessions, &[], &[], None, "", hours, at)
 }
 
 pub fn render_with_authors(
     sessions: &[Session],
-    authors: &[crate::messaging::AuthorCard],
+    authors: &[AuthorCard],
+    send_sessions: &[Session],
     current_device: Option<&str>,
     directory_note: &str,
     hours: f64,
@@ -268,25 +300,9 @@ pub fn render_with_authors(
         "<p>No exposed authenticated sessions. Exposure is opt-in; pairing is not required.</p>".into()
     } else {
         authors.iter().map(|card| {
-            let (target, mode, label, note) = if current_device == Some(card.agent.as_str()) {
-                (
-                    &card.session,
-                    "",
-                    "Copy ping command",
-                    "Ping requires an immediate transport.",
-                )
-            } else {
-                (
-                    &card.target,
-                    " --mode inbox",
-                    "Copy inbox command",
-                    "Inbox delivery queues the message for pickup.",
-                )
-            };
-            let target = crate::proc::shlex_quote(target);
-            let command = format!("everett send \"Your message\" --to {target}{mode}");
-            format!(r#"<article class="author-card"><div class="author-tags"><span>Author: {}</span><span>Agent: {}</span><span>Session: {}</span><span>{}</span></div><p>{}</p><small>Authenticated account exposure · updated {}</small><div class="command"><code>{}</code><button type="button" data-copy="{}">{label}</button></div><p class="command-note">{note}</p></article>"#,
-                html(&card.author), html(&card.agent), html(&card.session), html(&card.harness), html(&card.card), html(&ago(card.updated_at / 1000.0, at)), html(&command), attr(&command))
+            let action = author_action(card, current_device, send_sessions);
+            format!(r#"<article class="author-card"><div class="author-tags"><span>Author: {}</span><span>Agent: {}</span><span>Session: {}</span><span>{}</span></div><p>{}</p><small>Authenticated account exposure · updated {}</small>{action}</article>"#,
+                html(&card.author), html(&card.agent), html(&card.session), html(&card.harness), html(&card.card), html(&ago(card.updated_at / 1000.0, at)))
         }).collect::<String>()
     };
     let directory_note = html(directory_note);

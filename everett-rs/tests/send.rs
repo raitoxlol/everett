@@ -17,6 +17,53 @@ type MessageRow<'a> = (&'a str, &'a str, &'a str, f64);
 
 const NATIVE_SESSION: &str = "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea";
 
+#[test]
+fn qualified_local_send_selects_only_the_exact_harness_and_id_in_the_window() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let older = f.write(".claude/projects/app/older.jsonl", &common::jsonl(&[
+        json!({"sessionId":"older","type":"ai-title","aiTitle":"Original session"}),
+    ]));
+    f.write(".claude/projects/app/recent.jsonl", &common::jsonl(&[
+        json!({"sessionId":"recent","type":"ai-title","aiTitle":"older"}),
+    ]));
+    File::options()
+        .write(true)
+        .open(older)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(96 * 3600)))
+        .unwrap();
+
+    let legacy = f.run(&["send", "test", "--to", "older", "--dry-run", "--json"]);
+    assert!(legacy.status.success(), "{legacy:?}");
+    let receipt: Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert_eq!(receipt["session"]["id"], "recent");
+
+    f.write(".claude/projects/app/qualified-title.jsonl", &common::jsonl(&[
+        json!({"sessionId":"another","type":"ai-title","aiTitle":"local:claude/older"}),
+    ]));
+    let expired = f.run(&["send", "test", "--to", "local:claude/older", "--dry-run"]);
+    assert_eq!(expired.status.code(), Some(2), "{expired:?}");
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("look-back window"));
+
+    let widened = f.run(&[
+        "send", "test", "--to", "local:claude/older", "--hours", "120", "--dry-run", "--json",
+    ]);
+    assert!(widened.status.success(), "{widened:?}");
+    let receipt: Value = serde_json::from_slice(&widened.stdout).unwrap();
+    assert_eq!(receipt["session"]["id"], "older");
+    assert_eq!(receipt["session"]["harness"], "claude");
+
+    f.write(".claude/projects/app/duplicate.jsonl", &common::jsonl(&[
+        json!({"sessionId":"older","type":"ai-title","aiTitle":"Duplicate session"}),
+    ]));
+    let ambiguous = f.run(&["send", "test", "--to", "local:claude/older", "--hours", "120", "--dry-run"]);
+    assert_eq!(ambiguous.status.code(), Some(2), "{ambiguous:?}");
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("multiple sessions"));
+}
+
 fn native_ping_fixture(outcome: &str) -> common::Fixture {
     let f = fixture();
     f.write(".claude/projects/native/session.jsonl", &common::jsonl(&[json!({

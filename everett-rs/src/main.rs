@@ -53,7 +53,7 @@ fn command() -> clap::Command {
 #[command(name = "everett", version = env!("CARGO_PKG_VERSION"), long_version = concat!(env!("CARGO_PKG_VERSION"), "\nrevision: ", env!("EVERETT_BUILD_REVISION"), "\ndirty: ", env!("EVERETT_BUILD_DIRTY")), about = "See and reach parallel coding-agent sessions.")]
 struct Cli {
     /// look-back window (default 72)
-    #[arg(long, global = true, default_value_t = 72.0)]
+    #[arg(long, global = true, default_value_t = everett::registry::DEFAULT_HOURS)]
     hours: f64,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -213,7 +213,7 @@ enum Cmd {
         timeout: f64,
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ROUTERS.to_vec()))]
         router: Option<String>,
-        /// skip routing: session ID prefix, exact T3 thread ID, card name, project folder, or unique local Hermes profile
+        /// skip routing: local:HARNESS/SESSION for an exact local match, session ID prefix, exact T3 thread ID, card name, project folder, or unique local Hermes profile
         #[arg(long, value_name = "SESSION")]
         to: Option<String>,
         /// when routing says NEW, start a new headless session
