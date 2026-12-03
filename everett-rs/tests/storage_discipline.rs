@@ -39,6 +39,12 @@ fn rust_code_mask(text: &str) -> String {
         }
     };
     let raw_start = |i: usize| -> Option<(usize, usize)> {
+        if i > 0
+            && (matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+                || (bytes[i - 1] == b'#' && i > 1 && bytes[i - 2] == b'r'))
+        {
+            return None;
+        }
         let prefix = if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'r') {
             2
         } else if bytes.get(i) == Some(&b'r') {
@@ -106,10 +112,15 @@ fn rust_code_mask(text: &str) -> String {
                     j += 1;
                 }
                 Some(j)
-            } else if bytes.get(i + 2) == Some(&b'\'') {
-                Some(i + 3)
             } else {
-                None
+                let width = match bytes.get(i + 1).copied() {
+                    Some(0x00..=0x7f) => 1,
+                    Some(0xc0..=0xdf) => 2,
+                    Some(0xe0..=0xef) => 3,
+                    Some(0xf0..=0xf7) => 4,
+                    _ => 0,
+                };
+                (width > 0 && bytes.get(i + 1 + width) == Some(&b'\'')).then_some(i + 2 + width)
             };
             if let Some(end) = char_literal {
                 erase(i, end);
@@ -156,48 +167,44 @@ fn rust_code_mask(text: &str) -> String {
 /// and relay/mod.rs keep almost all of their production code after one.
 fn production_source(text: &str) -> String {
     let masked = rust_code_mask(text);
-    let text = masked.as_str();
+    let bytes = masked.as_bytes();
+    let attr = b"#[cfg(test)]";
     let mut kept = String::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let mut line = lines[i];
-        i += 1;
-        if !line.trim_start().starts_with("#[cfg(test)]") {
-            kept.push_str(line);
-            kept.push('\n');
-            continue;
-        }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(relative) = bytes[pos..].windows(attr.len()).position(|window| window == attr) else {
+            break;
+        };
+        let start = pos + relative;
+        kept.push_str(&masked[pos..start]);
+        let mut i = start + attr.len();
         let mut depth = 0usize;
         let mut opened = false;
-        let mut terminated = false;
-        // The item may sit on the attribute's own line (`#[cfg(test)] mod tests;`),
-        // so scan its remainder before consuming the next lines.
-        let mut j = line.find("#[cfg(test)]").unwrap() + "#[cfg(test)]".len();
-        loop {
-            while j < line.len() && !terminated {
-                match line.as_bytes()[j] {
-                    b'{' => {
-                        depth += 1;
-                        opened = true;
-                    }
-                    b'}' => depth = depth.saturating_sub(1),
-                    b';' if !opened && depth == 0 => terminated = true,
-                    _ => {}
+        let mut end = bytes.len();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => {
+                    depth += 1;
+                    opened = true;
                 }
-                j += 1;
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if opened && depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                b';' if !opened && depth == 0 => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
             }
-            if terminated || (opened && depth == 0) {
-                break;
-            }
-            if i >= lines.len() {
-                break;
-            }
-            line = lines[i];
             i += 1;
-            j = 0;
         }
+        pos = end;
     }
+    kept.push_str(&masked[pos..]);
     kept
 }
 
@@ -235,6 +242,43 @@ fn baseline() -> BTreeMap<String, usize> {
 }
 
 
+
+
+#[test]
+fn multibyte_character_array_does_not_expose_following_quote() {
+    let text = concat!(
+        "#[cfg(test)]\nmod tests {\n",
+        "    fn chars() { let xs = ['é', '\"']; }\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::copy(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
+#[test]
+fn same_line_test_item_end_resumes_production_scanning() {
+    let text = concat!(
+        "/* comment */ #[cfg(test)] mod tests { fn x() {} } fn write(path: &Path) {\n",
+        "    fs::copy(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
+
+#[test]
+fn raw_identifier_before_macro_string_does_not_start_raw_string() {
+    let text = concat!(
+        "#[cfg(test)]\nmod tests {\n",
+        "    fn raw() { m!(r#r\"escaped\\\"}\"); }\n",
+        "}\n",
+        "fn write(path: &Path) {\n",
+        "    fs::rename(path, path).unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(1, CALLS.iter().map(|c| production_source(text).matches(c).count()).sum::<usize>());
+}
 
 #[test]
 fn literals_and_comments_do_not_change_item_depth() {
