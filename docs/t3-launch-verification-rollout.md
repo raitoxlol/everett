@@ -94,7 +94,8 @@ Further status calls are read-only and must use the original ID and identity.
 An optional `approved_projects` map fixes exact project/provider instance IDs
 behind aliases. The reserved `default` alias and an omitted selector preserve
 the existing fixed grant. Models, effort pairs and MCP endpoint remain shared
-within the owner policy. No actual Teresis grant is included in this patch.
+within the owner policy; a project entry may pin or inherit its runtime mode.
+No actual Teresis grant is included in this patch.
 See [gateway configuration](gateway.md) for the configuration and schema contract.
 
 The journal key remains issuer/resource/account/client/registered-identity and

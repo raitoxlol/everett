@@ -40,6 +40,8 @@ pub(super) struct Policy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_mode: Option<RuntimeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allowed_selections: Vec<AllowedSelection>,
@@ -52,6 +54,8 @@ pub(super) struct Policy {
 struct ProjectGrant {
     project_id: String,
     provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_mode: Option<RuntimeMode>,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -79,6 +83,15 @@ enum Effort {
     Ultra,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum RuntimeMode {
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
 impl Policy {
     pub(super) fn validate(&self, binding: &Binding) -> Result<(), String> {
         let token =
@@ -102,6 +115,12 @@ impl Policy {
                 "native_start effort requires a matching mcp_endpoint at a loopback T3 /mcp URL"
                     .into(),
             ),
+        }
+        if self.mcp_endpoint.is_none()
+            && (self.runtime_mode.is_some()
+                || self.approved_projects.values().any(|grant| grant.runtime_mode.is_some()))
+        {
+            return Err("native_start runtime_mode requires a matching mcp_endpoint at a loopback T3 /mcp URL".into());
         }
         if self.allowed_selections.len() > 32
             || self
@@ -144,24 +163,28 @@ impl Policy {
                 .ok_or("project is not owner-approved")?;
             selected.project_id = grant.project_id.clone();
             selected.provider = grant.provider.clone();
+            if grant.runtime_mode.is_some() {
+                selected.runtime_mode = grant.runtime_mode;
+            }
         }
         Ok(selected)
     }
 
     pub(super) fn scope_info(&self) -> Value {
-        let describe = |project: &str, provider: &str| {
+        let describe = |project: &str, provider: &str, runtime_mode: Option<RuntimeMode>| {
             json!({
                 "fixed_project":project, "configured_provider":provider,
                 "default_selection":self.default_selection(),
+                "runtime_mode":runtime_mode,
                 "receipt_mode":if self.mcp_endpoint.is_some() { "attested" } else { "legacy" }
             })
         };
         let mut projects = serde_json::Map::new();
-        projects.insert("default".into(), describe(&self.project_id, &self.provider));
+        projects.insert("default".into(), describe(&self.project_id, &self.provider, self.runtime_mode));
         for (alias, grant) in &self.approved_projects {
-            projects.insert(alias.clone(), describe(&grant.project_id, &grant.provider));
+            projects.insert(alias.clone(), describe(&grant.project_id, &grant.provider, grant.runtime_mode.or(self.runtime_mode)));
         }
-        let mut scope = describe(&self.project_id, &self.provider);
+        let mut scope = describe(&self.project_id, &self.provider, self.runtime_mode);
         scope["default_project"] = json!("default");
         scope["projects"] = json!(projects);
         scope
@@ -342,11 +365,11 @@ pub(super) async fn status(
         );
     }
     let mut selected = policy.clone();
-    if receipt["project_id"] != policy.project_id
-        || receipt
+    let default_matches = receipt["project_id"] == policy.project_id
+        && !receipt
             .get("configured_provider")
-            .is_some_and(|v| v != &policy.provider)
-    {
+            .is_some_and(|v| v != &policy.provider);
+    if !default_matches {
         let grant = policy
             .approved_projects
             .values()
@@ -358,6 +381,10 @@ pub(super) async fn status(
         selected.project_id = grant.project_id.clone();
         selected.provider = grant.provider.clone();
     }
+    selected.runtime_mode = match receipt.get("configured_runtime_mode") {
+        None | Some(Value::Null) => None,
+        Some(mode) => serde_json::from_value(mode.clone()).map_err(|_| STORE_ERROR)?,
+    };
     cached_receipt(&raw, key, &selected, &receipt["requested"])?;
     if selected.mcp_endpoint.is_none() {
         return Ok(
@@ -395,6 +422,8 @@ enum DispatchDiagnostic {
     T3ModelOrEffortUnavailable,
     T3McpLaunchUnconfirmed,
     T3EffectiveSelectionMismatch,
+    T3EffectiveRuntimeModeMismatch,
+    T3RuntimeModeAttestationUnavailable,
 }
 
 // T3 thread/run IDs are opaque receipt values, never Everett inbox paths.
@@ -476,6 +505,8 @@ fn cached_receipt(
                 | "effective"
                 | "configured_provider"
                 | "effective_provider"
+                | "configured_runtime_mode"
+                | "effective_runtime_mode"
                 | "receipt_mode"
         ) && !allowed.contains(&k.as_str())
     }) {
@@ -490,9 +521,13 @@ fn cached_receipt(
     }) {
         return Err(STORE_ERROR.into());
     }
+    let configured_runtime = json!(policy.runtime_mode);
+    let effective_runtime = if policy.mcp_endpoint.is_some() { configured_runtime.clone() } else { Value::Null };
     if value
         .get("configured_provider")
         .is_some_and(|v| v != &policy.provider)
+        || value.get("configured_runtime_mode").is_some_and(|v| *v != configured_runtime)
+        || value.get("effective_runtime_mode").is_some_and(|v| *v != effective_runtime)
         || value.get("receipt_mode").is_some_and(|v| {
             v != if policy.mcp_endpoint.is_some() {
                 "attested"
@@ -681,14 +716,19 @@ pub(super) async fn start(
     };
     let result = match receipt {
         Ok(receipt) => {
-            json!({"state":"dispatch_confirmed","dispatch_confirmed":true,"request_id":key,
+            let mut value = json!({"state":"dispatch_confirmed","dispatch_confirmed":true,"request_id":key,
             "thread_id":receipt["threadId"],"run_id":receipt["runId"],"project_id":receipt["projectId"],
             "requested":requested,
             "configured_provider":policy.provider,
             "effective_provider":policy.mcp_endpoint.as_ref().map(|_| &policy.provider),
             "receipt_mode":if policy.mcp_endpoint.is_some() { "attested" } else { "legacy" },
             "effective":policy.mcp_endpoint.as_ref().map(|_| &requested),
-            "native_session_id":null,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false})
+            "native_session_id":null,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false});
+            if let Some(runtime_mode) = policy.runtime_mode {
+                value["configured_runtime_mode"] = json!(runtime_mode);
+                value["effective_runtime_mode"] = json!(runtime_mode);
+            }
+            value
         }
         Err(t3_mcp::LaunchError::BeforeLaunch(code)) => {
             con.execute(
