@@ -168,36 +168,39 @@ pub fn correct(
     let Some(path) = db_path() else {
         return Value::Null;
     };
-    let mut store = match open_existing(&path) {
-        Ok(Some(store)) => store,
-        Ok(None) => {
-            let left = expires_at.map(|e| e - crate::session::now());
-            if left.is_some_and(|l| l <= 0.0) {
-                return json!({"db": path, "status": "expired"});
-            }
-            return record(new, scope_name, None, left.map(|l| l.ceil() as u64), source, meta);
-        }
+    let store = match open_existing(&path) {
+        Ok(store) => store,
         Err(e) => return json!({"db": path, "error": e.message}),
     };
-    let matches = match matching(&store, old, scope_name) {
+    let matches = match store.as_ref().map_or_else(
+        || Ok(Vec::new()),
+        |store| matching(store, old, scope_name),
+    ) {
         Ok(matches) => matches,
         Err(e) => return json!({"db": path, "error": e.message}),
     };
     let old_row = matches.first();
     let expiry = old_row.and_then(|m| m.expires_at).or(expires_at);
     let now = crate::session::now();
-    if let Some(e) = expiry {
-        if e <= now {
-            return json!({"db": path, "status": "expired"});
-        }
+    let remaining = expiry.map(|e| e - now);
+    if remaining.is_some_and(|seconds| seconds <= 0.0) {
+        return json!({"db": path, "status": "expired"});
     }
-    let result = match store.remember(
+    let ttl_days = remaining.map(|seconds| {
+        let seconds = if store.is_some() { seconds } else { seconds.ceil() };
+        seconds / 86400.0
+    });
+    let mut store = match store.map_or_else(|| MemoryStore::open(&path), Ok) {
+        Ok(store) => store,
+        Err(e) => return json!({"db": path, "error": e.message}),
+    };
+    let result = match store.remember_preserving_duplicate(
         new,
         &RememberOpts {
             scope: scope_name.to_string(),
             kind: "fact".to_string(),
             key: old_row.and_then(|m| m.key.clone()),
-            ttl_days: expiry.map(|e| (e - now) / 86400.0),
+            ttl_days,
             source: Some(source.to_string()),
             meta: Some(meta),
             replaces: old_row.map(|m| m.id.clone()),

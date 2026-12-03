@@ -714,7 +714,10 @@ fn memory_only_correction_reports_only_committed_retirements() {
     let opts = RememberOpts { fuzzy_dedupe: false, ..Default::default() };
     let mut store = MemoryStore::open(&db).unwrap();
     let old = store.remember(fact, &opts).unwrap();
-    store.remember(replacement, &opts).unwrap();
+    let replacement_row = store.remember(replacement, &RememberOpts {
+        importance: 0.1,
+        ..opts.clone()
+    }).unwrap();
     drop(store);
 
     let con = rusqlite::Connection::open(&db).unwrap();
@@ -730,10 +733,20 @@ fn memory_only_correction_reports_only_committed_retirements() {
         common::tool_json(&res[0])
     };
 
+    let replacement_metadata = || {
+        con.query_row(
+            "SELECT importance, access_count, updated_at FROM memories WHERE id = ?",
+            [&replacement_row.id],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?, row.get::<_, f64>(2)?)),
+        ).unwrap()
+    };
+    let before = replacement_metadata();
+
     let body = correct();
     assert_eq!(body["changed"], false, "{body}");
     assert_eq!(body["memory"]["replaced"], json!([]), "{body}");
     assert!(body["memory"]["error"].as_str().unwrap().contains("blocked retirement"), "{body}");
+    assert_eq!(replacement_metadata(), before);
 
     let extra = MemoryStore::open(&db).unwrap().remember("Atlas uses npm_for builds", &opts).unwrap();
     let body = correct();
