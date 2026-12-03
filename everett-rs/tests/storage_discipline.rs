@@ -82,6 +82,56 @@ fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
     }
 }
 
+
+fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Array(syn::ExprArray { attrs, .. })
+        | syn::Expr::Assign(syn::ExprAssign { attrs, .. })
+        | syn::Expr::Async(syn::ExprAsync { attrs, .. })
+        | syn::Expr::Await(syn::ExprAwait { attrs, .. })
+        | syn::Expr::Binary(syn::ExprBinary { attrs, .. })
+        | syn::Expr::Block(syn::ExprBlock { attrs, .. })
+        | syn::Expr::Break(syn::ExprBreak { attrs, .. })
+        | syn::Expr::Call(syn::ExprCall { attrs, .. })
+        | syn::Expr::Cast(syn::ExprCast { attrs, .. })
+        | syn::Expr::Closure(syn::ExprClosure { attrs, .. })
+        | syn::Expr::Const(syn::ExprConst { attrs, .. })
+        | syn::Expr::Continue(syn::ExprContinue { attrs, .. })
+        | syn::Expr::Field(syn::ExprField { attrs, .. })
+        | syn::Expr::ForLoop(syn::ExprForLoop { attrs, .. })
+        | syn::Expr::Group(syn::ExprGroup { attrs, .. })
+        | syn::Expr::If(syn::ExprIf { attrs, .. })
+        | syn::Expr::Index(syn::ExprIndex { attrs, .. })
+        | syn::Expr::Infer(syn::ExprInfer { attrs, .. })
+        | syn::Expr::Let(syn::ExprLet { attrs, .. })
+        | syn::Expr::Lit(syn::ExprLit { attrs, .. })
+        | syn::Expr::Loop(syn::ExprLoop { attrs, .. })
+        | syn::Expr::Macro(syn::ExprMacro { attrs, .. })
+        | syn::Expr::Match(syn::ExprMatch { attrs, .. })
+        | syn::Expr::MethodCall(syn::ExprMethodCall { attrs, .. })
+        | syn::Expr::Paren(syn::ExprParen { attrs, .. })
+        | syn::Expr::Path(syn::ExprPath { attrs, .. })
+        | syn::Expr::Range(syn::ExprRange { attrs, .. })
+        | syn::Expr::RawAddr(syn::ExprRawAddr { attrs, .. })
+        | syn::Expr::Reference(syn::ExprReference { attrs, .. })
+        | syn::Expr::Repeat(syn::ExprRepeat { attrs, .. })
+        | syn::Expr::Return(syn::ExprReturn { attrs, .. })
+        | syn::Expr::Struct(syn::ExprStruct { attrs, .. })
+        | syn::Expr::Try(syn::ExprTry { attrs, .. })
+        | syn::Expr::TryBlock(syn::ExprTryBlock { attrs, .. })
+        | syn::Expr::Tuple(syn::ExprTuple { attrs, .. })
+        | syn::Expr::Unary(syn::ExprUnary { attrs, .. })
+        | syn::Expr::Unsafe(syn::ExprUnsafe { attrs, .. })
+        | syn::Expr::While(syn::ExprWhile { attrs, .. })
+        | syn::Expr::Yield(syn::ExprYield { attrs, .. }) => attrs,
+        _ => &[],
+    }
+}
+
+fn ident_matches(text: &str, expected: &str) -> bool {
+    text.strip_prefix("r#").unwrap_or(text) == expected
+}
+
 #[derive(Default)]
 struct CallCounter {
     count: usize,
@@ -118,6 +168,18 @@ impl<'ast> Visit<'ast> for CallCounter {
         }
     }
 
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        let skip = match stmt {
+            syn::Stmt::Local(local) => cfg_test(&local.attrs),
+            syn::Stmt::Macro(mac) => cfg_test(&mac.attrs),
+            syn::Stmt::Expr(expr, _) => cfg_test(expr_attrs(expr)),
+            syn::Stmt::Item(_) => false,
+        };
+        if !skip {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = call.func.as_ref() {
             let segments: Vec<&syn::Ident> = path
@@ -129,7 +191,9 @@ impl<'ast> Visit<'ast> for CallCounter {
             if segments.len() >= 2 {
                 let name = segments[segments.len() - 1].to_string();
                 let namespace = segments[segments.len() - 2].to_string();
-                if namespace == "fs" && (name == "rename" || name == "copy") {
+                if ident_matches(&namespace, "fs")
+                    && (ident_matches(&name, "rename") || ident_matches(&name, "copy"))
+                {
                     self.count += 1;
                 }
             }
@@ -153,10 +217,10 @@ fn count_macro_token_calls(stream: &TokenStream) -> usize {
         if index + 4 >= tokens.len() {
             continue;
         }
-        let fs = matches!(token, TokenTree::Ident(ident) if ident == "fs");
+        let fs = matches!(token, TokenTree::Ident(ident) if ident_matches(&ident.to_string(), "fs"));
         let colons = matches!(&tokens[index + 1], TokenTree::Punct(p) if p.as_char() == ':')
             && matches!(&tokens[index + 2], TokenTree::Punct(p) if p.as_char() == ':');
-        let call = matches!(&tokens[index + 3], TokenTree::Ident(ident) if ident == "rename" || ident == "copy");
+        let call = matches!(&tokens[index + 3], TokenTree::Ident(ident) if ident_matches(&ident.to_string(), "rename") || ident_matches(&ident.to_string(), "copy"));
         let args = matches!(&tokens[index + 4], TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis);
         if fs && colons && call && args {
             count += 1;
@@ -215,7 +279,7 @@ fn baseline() -> BTreeMap<String, usize> {
 fn macro_metavariable_attribute_does_not_hide_generated_production() {
     let text = concat!(
         "macro_rules! generated {\n",
-        "    ($test:ident) => {\n",
+        "    ($test:item) => {\n",
         "        #[cfg(test)]\n",
         "        $test\n",
         "        fn write(path: &Path) {\n",
@@ -223,6 +287,7 @@ fn macro_metavariable_attribute_does_not_hide_generated_production() {
         "        }\n",
         "    }\n",
         "}\n",
+        "generated!(fn helper() {});\n",
     );
     assert_eq!(1, production_count(text));
 }
@@ -255,6 +320,44 @@ fn const_generic_return_type_is_fully_skipped() {
         "}\n",
     );
     assert_eq!(1, production_count(text));
+}
+
+
+#[test]
+fn raw_fs_identifier_counts_in_rust_and_macro_bodies() {
+    let rust = "fn write(path: &Path) { std::r#fs::copy(path, path).unwrap(); }\n";
+    assert_eq!(1, production_count(rust));
+    let mac = concat!(
+        "macro_rules! generated { () => { fn write(path: &Path) {\n",
+        "    std::r#fs::copy(path, path).unwrap();\n",
+        "} } }\n",
+    );
+    assert_eq!(1, production_count(mac));
+}
+
+#[test]
+fn cfg_test_statements_are_skipped() {
+    let local = concat!(
+        "fn write() {\n",
+        "    #[cfg(test)]\n",
+        "    let x = { fs::copy(\"a\", \"b\").unwrap(); };\n",
+        "}\n",
+    );
+    assert_eq!(0, production_count(local));
+    let expression = concat!(
+        "fn write() {\n",
+        "    #[cfg(test)]\n",
+        "    fs::copy(\"a\", \"b\").unwrap();\n",
+        "}\n",
+    );
+    assert_eq!(0, production_count(expression));
+    let mac = concat!(
+        "fn write() {\n",
+        "    #[cfg(test)]\n",
+        "    write_private!();\n",
+        "}\n",
+    );
+    assert_eq!(0, production_count(mac));
 }
 
 #[test]
