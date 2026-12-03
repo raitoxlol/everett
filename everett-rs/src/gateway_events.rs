@@ -344,7 +344,7 @@ impl Events {
     ) -> Result<Self, Failure> {
         db.busy_timeout(Duration::from_secs(2))
             .map_err(|_| storage())?;
-        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,owner TEXT NOT NULL,agent TEXT NOT NULL,token TEXT,url TEXT NOT NULL,secret TEXT NOT NULL,previous TEXT,rotation_until INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER NOT NULL,verified INTEGER NOT NULL,blocked TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS deliveries(subscription TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,message TEXT,event TEXT NOT NULL,body TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(subscription,message));").map_err(|_| storage())?;
+        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,owner TEXT NOT NULL,agent TEXT NOT NULL,token TEXT,url TEXT NOT NULL,secret TEXT NOT NULL,previous TEXT,rotation_until INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER NOT NULL,verified INTEGER NOT NULL,blocked TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS deliveries(subscription TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,message TEXT,event TEXT NOT NULL,body TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(subscription,message)); CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(subscription,next,message) WHERE done=0;").map_err(|_| storage())?;
         let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| storage())?;
         for (table, column, alter) in [
