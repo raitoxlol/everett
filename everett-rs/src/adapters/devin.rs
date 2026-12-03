@@ -382,6 +382,16 @@ pub fn read_transcript(path: &Path) -> Option<Session> {
     Some(s)
 }
 
+pub(crate) fn has_inbox_owner(id: &str) -> bool {
+    data_dirs().iter().any(|base| {
+        connect(&base.join("sessions.db")).and_then(|con| {
+            con.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", [id], |row| row.get(0))
+        }).unwrap_or(false)
+            || paths::glob(&base.join("transcripts"), "*.json").iter()
+                .any(|path| read_transcript(path).is_some_and(|session| session.id == id))
+    })
+}
+
 pub fn scan(since_hours: f64) -> Vec<Session> {
     let cutoff = now() - since_hours * 3600.0;
     let mut by_id: HashMap<String, Session> = HashMap::new();

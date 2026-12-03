@@ -282,3 +282,12 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
     }
     out
 }
+
+pub(crate) fn inbox_owner_count(id: &str) -> usize {
+    // Profile visibility and archived status do not restrict access to an inbox file.
+    all_databases().iter().filter(|(_, path)| {
+        connect(path).and_then(|con| {
+            con.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", [id], |row| row.get(0))
+        }).unwrap_or(false)
+    }).take(2).count()
+}

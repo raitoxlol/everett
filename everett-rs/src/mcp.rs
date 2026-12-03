@@ -992,7 +992,7 @@ pub(crate) fn tool_send(
             "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
         ));
     }
-    if let crate::send::Delivery::Ping(binding) = &delivery {
+    if let crate::send::Delivery::Ping { binding, .. } = &delivery {
         let mut out = decision;
         out.extend(crate::send::ping_with_binding(&session, &text, timeout, caller, caller_harness, binding.as_ref()).map_err(ToolFailure::Ping)?);
         out.insert("session".into(), Value::Object(brief(&session)));

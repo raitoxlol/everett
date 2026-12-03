@@ -518,6 +518,17 @@ impl PingTransport {
             Self::Headless => "resume",
         }
     }
+
+    pub(crate) fn preview_command(self, session: &Session, text: &str) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Headless => command_for(session, text).map(Some),
+            Self::Attached => {
+                crate::claude_wake::validate_target(session)?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 pub fn delivery_mode(session: &Session, mode: &str, ps_out: Option<&str>) -> Result<String> {
@@ -535,7 +546,10 @@ pub fn delivery_mode_for(
 
 pub(crate) enum Delivery {
     Inbox,
-    Ping(Option<inbox::t3_dispatch::Binding>),
+    Ping {
+        transport: PingTransport,
+        binding: Option<inbox::t3_dispatch::Binding>,
+    },
     Resume,
 }
 
@@ -543,38 +557,32 @@ impl Delivery {
     pub(crate) fn mode(&self) -> &'static str {
         match self {
             Self::Inbox => "inbox",
-            Self::Ping(_) => "ping",
+            Self::Ping { .. } => "ping",
             Self::Resume => "resume",
         }
     }
 
-    /// A qualified target can distinguish harnesses that share an inbox filename.
-    pub(crate) fn validate_inbox_target(
-        &self,
-        session: &Session,
-        candidates: &[Session],
-    ) -> Result<()> {
-        let mut matches = candidates.iter().filter(|candidate| candidate.id == session.id);
-        if matches.nth(1).is_none() {
-            return Ok(());
-        }
+    pub(crate) fn validate_inbox_target(&self, session: &Session) -> Result<()> {
         let uses_local_inbox = match self {
             Self::Inbox => !external::is_external(&session.harness)
                 || external::device_target(&session.id).is_none(),
-            Self::Ping(Some(_)) => true,
-            Self::Ping(None) => matches!(
-                ping_transport(session, None),
-                PingTransport::Attached | PingTransport::OmpExtension
+            Self::Ping { transport, .. } => matches!(
+                transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
             ),
             Self::Resume => false,
         };
         if uses_local_inbox {
-            return Err(EverettError::new(2, format!(
-                "Session ID {:?} matches multiple sessions that share a local inbox.",
-                session.id,
-            )));
+            crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn preview_command(&self, session: &Session, text: &str) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Inbox => Ok(None),
+            Self::Ping { transport, .. } => transport.preview_command(session, text),
+            Self::Resume => command_for(session, text).map(Some),
+        }
     }
 }
 
@@ -592,7 +600,8 @@ pub(crate) fn delivery_for(
         && !remote_derived
     {
         require_local_prompt(caller)?;
-        return Ok(Delivery::Ping(Some(crate::t3_wake::validate_binding(session)?)));
+        let binding = crate::t3_wake::validate_binding(session)?;
+        return Ok(Delivery::Ping { transport, binding: Some(binding) });
     }
     if mode == "ping" {
         require_local_prompt(caller)?;
@@ -600,7 +609,7 @@ pub(crate) fn delivery_for(
             || (session.harness != "claude" && transport == PingTransport::Attached) {
             return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
         }
-        return Ok(Delivery::Ping(None));
+        return Ok(Delivery::Ping { transport, binding: None });
     }
     if external::is_external(&session.harness) && mode == "resume" {
         return Err(EverettError::new(
@@ -613,7 +622,7 @@ pub(crate) fn delivery_for(
         return Ok(if remote_derived || mode == "inbox" { Delivery::Inbox } else { Delivery::Resume });
     }
     if transport == PingTransport::OmpExtension && !remote_derived {
-        return Ok(Delivery::Ping(None));
+        return Ok(Delivery::Ping { transport, binding: None });
     }
     if remote_derived || transport != PingTransport::Headless {
         return Err(EverettError::new(
@@ -731,7 +740,7 @@ pub(crate) fn ping_with_binding(
         return Ok(out);
     }
     if transport == PingTransport::Attached {
-        crate::claude_wake::validate_target(session).map_err(|error| EverettError::new(4,
+        transport.preview_command(session, text).map_err(|error| EverettError::new(4,
             format!("Ping unavailable for {}: {}. Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
@@ -892,6 +901,7 @@ pub(crate) fn send_inbox_with_options(
     }
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
+    crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
     let message = post_inbox_message(&session.id, text, &who, t3_binding)?;
     let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {

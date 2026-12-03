@@ -336,6 +336,12 @@ fn read_threads(path: &Path, prompt_scope: Option<PromptScope<'_>>) -> Projectio
     })
 }
 
+pub(crate) fn has_other_inbox_owner(harness: &str, id: &str) -> bool {
+    let projection = read_threads(&db_path(), None);
+    projection.active.keys().chain(&projection.hidden)
+        .any(|(owner, session)| owner != harness && session == id)
+}
+
 /// Active T3 metadata keyed by harness/native ID, never by provider instance ID.
 pub fn threads(path: &Path) -> ThreadMap {
     read_threads(path, None)

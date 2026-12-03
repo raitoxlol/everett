@@ -139,23 +139,75 @@ fn authored_card_omits_ping_without_a_unique_local_match() {
 }
 
 #[test]
-fn authored_external_card_omits_inbox_for_a_shared_session_id() {
-    let card = current_author_card("openai-dot", "shared-inbox-id");
-    let sessions = [
-        Session::new(&card.harness, &card.session, "", "", "", 0.0),
-        Session::new("claude", &card.session, "", "", "", 0.0),
-    ];
-    let page = everett::dashboard::render_with_authors(
-        &sessions,
-        std::slice::from_ref(&card),
-        &sessions,
-        Some(&card.agent),
-        "",
-        72.0,
-        10.0,
+fn authored_external_card_omits_inbox_for_collisions_inside_and_outside_the_send_window() {
+    use std::fs::{File, FileTimes};
+    use std::time::SystemTime;
+
+    let home = common::lib_home();
+    let fixture = common::Fixture { dir: home.dir };
+    let card = current_author_card("openai-dot", "c-1");
+    let transcript = common::plant(&fixture, "claude.jsonl", ".claude/projects/app/c-1.jsonl");
+    let registered = fixture.run(&[
+        "external", "add", "--id", &card.session, "--harness", &card.harness,
+    ]);
+    assert!(registered.status.success(), "{registered:?}");
+    for (age, count) in [(0, 2), (96, 1)] {
+        File::open(&transcript).unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(age * 3600)))
+            .unwrap();
+        let sessions = everett::registry::scan(72.0, true, None, "");
+        assert_eq!(sessions.len(), count);
+        let page = everett::dashboard::render_with_authors(
+            &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
+        );
+        assert!(page.contains("Session: c-1"));
+        assert!(!page.contains("Copy inbox command"));
+    }
+}
+
+#[test]
+fn authored_claude_card_omits_ping_when_the_recorded_project_is_gone() {
+    let home = common::lib_home();
+    let fixture = common::Fixture { dir: home.dir };
+    let card = current_author_card("claude", "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea");
+    fixture.write(".claude/projects/removed/session.jsonl", &common::jsonl(&[serde_json::json!({
+        "type": "user", "sessionId": card.session, "cwd": fixture.home().join("removed"),
+        "message": {"role": "user", "content": "Claude task"},
+    })]));
+    fixture.write(&format!(".everett/inbox/live/{}.json", card.session), &serde_json::json!({
+        "pid": std::process::id(),
+        "harness": "claude",
+        "ts": everett::session::now(),
+    }).to_string());
+    let target = format!("local:claude/{}", card.session);
+    let output = fixture.run(&["send", "Your message", "--to", &target, "--dry-run"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("existing trusted project directory"));
+
+    let sessions = everett::registry::scan(72.0, true, None, "");
+    let render = || everett::dashboard::render_with_authors(
+        &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
     );
-    assert!(page.contains("Session: shared-inbox-id"));
-    assert!(!page.contains("Copy inbox command"));
+    let page = render();
+    assert!(page.contains(&format!("Session: {}", card.session)));
+    assert!(!page.contains("Copy ping command"));
+
+    std::fs::create_dir(fixture.home().join("removed")).unwrap();
+    assert!(render().contains("Copy ping command"));
+}
+
+#[test]
+fn authored_card_omits_ping_for_headless_sessions_the_provider_cannot_resume() {
+    let _home = common::lib_home();
+    let card = current_author_card("hermes", "telegram-session");
+    let mut session = Session::new("hermes", &card.session, "", "", "", 0.0);
+    session.source = "telegram".into();
+    let sessions = [session];
+    let page = everett::dashboard::render_with_authors(
+        &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
+    );
+    assert!(page.contains("Session: telegram-session"));
+    assert!(!page.contains("Copy ping command"));
 }
 
 #[test]
@@ -193,7 +245,8 @@ fn authored_card_omits_ping_for_attached_standalone_codex() {
 
 #[test]
 fn authored_external_card_copies_local_inbox_command() {
-    let fixture = common::fixture();
+    let home = common::lib_home();
+    let fixture = common::Fixture { dir: home.dir };
     let card = current_author_card("openai-dot", "external-inbox");
     let registered = fixture.run(&[
         "external", "add", "--id", &card.session, "--harness", &card.harness,

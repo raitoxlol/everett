@@ -81,6 +81,45 @@ fn qualified_local_send_rejects_a_shared_inbox_id() {
     assert!(!f.home().join(".everett/inbox/shared.jsonl").exists());
 }
 
+#[test]
+fn qualified_local_send_rejects_an_inbox_owner_outside_the_send_window() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let transcript = f.write(".claude/projects/app/old.jsonl", &common::jsonl(&[
+        json!({"sessionId":"shared","type":"ai-title","aiTitle":"Old Claude session"}),
+    ]));
+    File::open(transcript).unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(96 * 3600)))
+        .unwrap();
+    let registered = f.run(&["external", "add", "--id", "shared", "--harness", "openai-dot"]);
+    assert!(registered.status.success(), "{registered:?}");
+    assert_eq!(f.ls_json().len(), 1, "Claude must be outside the default scan");
+
+    let args = ["send", "test", "--to", "local:openai-dot/shared", "--mode", "inbox"];
+    for output in [f.run(&[args.as_slice(), &["--dry-run"]].concat()), f.run(&args)] {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
+    }
+    assert!(!f.home().join(".everett/inbox/shared.jsonl").exists());
+}
+
+#[test]
+fn qualified_local_send_rejects_an_inbox_owner_hidden_from_the_registry() {
+    let f = fixture();
+    let hermes = f.home().join(".hermes/state.db");
+    make_db(&hermes, &[("shared", "cli", now(), "", "", None, None, 1, now())], &[]);
+    let registered = f.run(&["external", "add", "--id", "shared", "--harness", "openai-dot"]);
+    assert!(registered.status.success(), "{registered:?}");
+    assert_eq!(f.ls_json().len(), 1, "the Hermes session is hidden");
+
+    let output = f.run(&["send", "test", "--to", "local:openai-dot/shared", "--mode", "inbox"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
+    assert!(!f.home().join(".everett/inbox/shared.jsonl").exists());
+}
+
 fn native_ping_fixture(outcome: &str) -> common::Fixture {
     let f = fixture();
     f.write(".claude/projects/native/session.jsonl", &common::jsonl(&[json!({

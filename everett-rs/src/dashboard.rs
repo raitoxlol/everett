@@ -264,6 +264,7 @@ fn allowed_host(host: Option<&str>, port: u16) -> bool {
 }
 
 fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions: &[Session]) -> String {
+    let text = "Your message";
     let (target, inbox) = if current_device == Some(card.agent.as_str()) {
         let unavailable = r#"<p class="command-note">This session is unavailable for local delivery.</p>"#;
         let target = format!("{}{}/{}", registry::LOCAL_TARGET_PREFIX, card.harness, card.session);
@@ -273,7 +274,10 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         let inbox = crate::adapters::external::is_external(&session.harness);
         let mode = if inbox { "inbox" } else { "ping" };
         let eligible = crate::send::delivery_for(&session, mode, None, None)
-            .and_then(|delivery| delivery.validate_inbox_target(&session, send_sessions));
+            .and_then(|delivery| {
+                delivery.preview_command(&session, text)?;
+                delivery.validate_inbox_target(&session)
+            });
         if eligible.is_err() {
             return unavailable.into();
         }
@@ -287,7 +291,7 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         ("", "Copy ping command", "Ping requires an immediate transport.")
     };
     let target = crate::proc::shlex_quote(&target);
-    let command = format!("everett send \"Your message\" --to {target}{mode}");
+    let command = format!("everett send \"{text}\" --to {target}{mode}");
     format!(r#"<div class="command"><code>{}</code><button type="button" data-copy="{}">{label}</button></div><p class="command-note">{note}</p>"#, html(&command), attr(&command))
 }
 

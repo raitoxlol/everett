@@ -84,6 +84,34 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
     sessions
 }
 
+/// ID-only inboxes remain readable after their sessions leave the send window.
+/// T3 bindings and live records describe existing sessions, not additional owners.
+pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {
+    let conflict = || EverettError::new(2, format!(
+        "Session ID {id:?} matches multiple sessions that share a local inbox."
+    ));
+    if crate::inbox::live(id).is_some_and(|record| {
+        record.get("harness").and_then(|value| value.as_str())
+            .is_some_and(|live| !live.is_empty() && live != harness)
+    }) || t3code::has_other_inbox_owner(harness, id) {
+        return Err(conflict());
+    }
+    let registrations = external::records();
+    let mut registered = registrations.iter().filter(|session| session.id == id);
+    if registered.next().is_some_and(|session| session.harness != harness)
+        || registered.next().is_some()
+    {
+        return Err(conflict());
+    }
+    for name in crate::harness::NATIVE {
+        let allowed = usize::from(*name == harness);
+        if crate::adapters::inbox_owner_count(name, id) > allowed {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
 fn name(s: &Session) -> String {
     let text = if !s.card.is_empty() { s.card.clone() } else { s.title.clone() };
     let text = text.split("What:").last().unwrap_or("").trim().to_string();

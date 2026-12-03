@@ -560,7 +560,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         return e.code;
     }
     let mut r = Map::new();
-    let (session, qualified_candidates) = if let Some(to) = &args.to {
+    let session = if let Some(to) = &args.to {
         if args.spawn {
             eprintln!("everett: --to and --spawn are exclusive.");
             return 2;
@@ -583,8 +583,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         r.insert("confidence".into(), json!(1.0));
         r.insert("router".into(), json!("direct"));
         r.insert("session".into(), session.to_dict());
-        let qualified_candidates = to.starts_with(crate::registry::LOCAL_TARGET_PREFIX).then_some(sessions);
-        (session, qualified_candidates)
+        session
     } else {
         let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
         let caller = crate::host::caller_session_id();
@@ -632,7 +631,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             return 0;
         };
         r = result;
-        (selected, None)
+        selected
     };
     let label = session_label(&session);
     let routed_line = if args.to.is_some() {
@@ -657,9 +656,11 @@ pub fn cmd_send(args: &Args) -> i32 {
             return e.code;
         }
     }};
-    if let Err(e) = delivery.validate_inbox_target(&session, qualified_candidates.as_deref().unwrap_or_default()) {
-        eprintln!("everett: {}", e.message);
-        return e.code;
+    if args.dry_run {
+        if let Err(e) = delivery.validate_inbox_target(&session) {
+            eprintln!("everett: {}", e.message);
+            return e.code;
+        }
     }
     let mode = delivery.mode();
     if mode == "inbox" {
@@ -668,7 +669,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         }
         return send_inbox_cmd(args, &r, &session, &label, routed_line);
     }
-    if let (false, crate::send::Delivery::Ping(binding)) = (args.dry_run, &delivery) {
+    if let (false, crate::send::Delivery::Ping { binding, .. }) = (args.dry_run, &delivery) {
         return match crate::send::ping_with_binding(&session, args.text.as_deref().unwrap_or(""), args.timeout, None, None, binding.as_ref()) {
             Ok(result) => {
                 let heading = if result.get("pinged").and_then(Value::as_bool) == Some(true) {
@@ -711,28 +712,17 @@ pub fn cmd_send(args: &Args) -> i32 {
                 return error.code;
             }
         }
-        let ping_transport = if mode == "ping" {
-            crate::send::ping_transport(&session, None)
+        let transport = if let crate::send::Delivery::Ping { transport, .. } = &delivery {
+            transport.name()
         } else {
-            crate::send::PingTransport::Headless
+            "resume"
         };
-        if ping_transport == crate::send::PingTransport::Attached {
-            if let Err(error) = crate::claude_wake::validate_target(&session) {
+        let command = match delivery.preview_command(&session, text) {
+            Ok(command) => command,
+            Err(error) => {
                 eprintln!("everett: {}", error.message);
                 return error.code;
             }
-        }
-        let transport = ping_transport.name();
-        let command = if transport == "resume" {
-            match crate::send::command_for(&session, args.text.as_deref().unwrap_or("")) {
-                Ok(command) => Some(command),
-                Err(error) => {
-                    eprintln!("everett: {}", error.message);
-                    return error.code;
-                }
-            }
-        } else {
-            None
         };
         let blocked_running = transport == "resume"
             && (session.running || crate::registry::session_running(&session, None, None));
@@ -750,7 +740,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         payload.insert("transport".into(), json!(transport));
         payload.insert("command".into(), json!(command));
         payload.insert("blocked_running".into(), json!(blocked_running));
-        if let crate::send::Delivery::Ping(Some(binding)) = &delivery {
+        if let crate::send::Delivery::Ping { binding: Some(binding), .. } = &delivery {
             payload.insert("thread_id".into(), json!(binding.thread));
         }
         let preview = command.as_ref().map(|argv| crate::proc::shlex_join(argv))

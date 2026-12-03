@@ -1868,6 +1868,7 @@ fn import_inner(
                     "recipient session not found; row remains queued until TTL",
                 ));
             }
+            crate::registry::validate_inbox_owner(&harness, &session)?;
             if !publish {
                 return Ok(());
             }

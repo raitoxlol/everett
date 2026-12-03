@@ -1150,6 +1150,56 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
 }
 
 #[test]
+fn relay_import_refuses_a_shared_local_inbox_before_publication() {
+    use std::fs::{File, FileTimes};
+    use std::time::SystemTime;
+
+    if !crate::test_support::isolated("relay::tests::relay_import_refuses_a_shared_local_inbox_before_publication") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (sender, recipient) = devices();
+    configure(&recipient, vec![sender.device.clone(), recipient.device.clone()]);
+    crate::storage::private_dir(&root().join("peers")).unwrap();
+    write(&peer_path("sender").unwrap(), &Paired {
+        device: sender.device.clone(),
+        deployment: "https://relay.example".into(),
+        grant_id: None,
+    }).unwrap();
+
+    let codex = home.path().join(".codex/sessions/2026/10/12/x.jsonl");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(codex, include_str!("../../tests/fixtures/codex.jsonl")).unwrap();
+    let claude = home.path().join(".claude/projects/app/x-1.jsonl");
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    fs::write(&claude, r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Old Claude session"}"#).unwrap();
+    File::open(claude).unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(400 * 24 * 3600)))
+        .unwrap();
+    let envelope = sender.seal(&recipient.device, "shared-inbox", &Payload::Inbox {
+        session: "x-1".into(),
+        harness: "codex".into(),
+        text: "for Codex only".into(),
+        from: "remote-session".into(),
+        from_harness: "claude".into(),
+        from_card: String::new(),
+        reply_to: String::new(),
+        hops: 1,
+        external_untrusted: false,
+    }, milliseconds(), TTL, None, None).unwrap();
+
+    for publish in [false, true] {
+        let error = import_inner(&recipient, &envelope, &Attestation::default(), milliseconds(), publish)
+            .expect_err("the requested harness exists, but the inbox ID is shared");
+        assert!(error.message.contains("share a local inbox"), "{error}");
+    }
+    assert!(!inbox::path("x-1").unwrap().exists());
+}
+
+#[test]
 fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     use std::os::unix::fs::PermissionsExt;
 
