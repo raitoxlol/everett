@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 
+use crate::adapters::hermes::Installation;
 use crate::error::{EverettError, Result};
 use crate::{inbox, peer, send, session};
 use crypto::{Device, Envelope, Keys, Parent};
@@ -153,6 +154,8 @@ struct Outgoing {
     digest: String,
     session: String,
     harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_installation: Option<Installation>,
     posted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<Paired>,
@@ -1012,6 +1015,8 @@ pub fn send_address_as(
         .take(160)
         .collect();
     let caller = inbox::Recipient::sender(&who);
+    let sender_installation = caller.installation(true)?;
+    let caller = caller.pinned(sender_installation.as_ref());
     caller.require_sender()?;
     let context = inbox::relay_context_for(caller)?;
     if context.as_ref().is_some_and(|m| {
@@ -1019,14 +1024,7 @@ pub fn send_address_as(
     }) {
         return Err(bad("remote lineage belongs to another org/account"));
     }
-    let hops = context
-        .as_ref()
-        .and_then(|m| m["hops"].as_i64())
-        .unwrap_or(0)
-        .max(send::current_hops())
-        .max(inbox::session_hops_for(caller))
-        .max(0)
-        + 1;
+    let hops = send::remote_hops(caller, context.as_ref())?;
     if hops != 1 {
         return Err(EverettError::new(
             7,
@@ -1069,7 +1067,7 @@ pub fn send_address_as(
             hops: 1,
             external_untrusted: cross_owner || external_context,
         };
-        let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None)?;
+        let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None, sender_installation)?;
         if outgoing.envelope.expires_at <= milliseconds() {
             return Err(bad(
                 "request expired; use a new idempotency key only if you intend a new send",
@@ -1313,9 +1311,10 @@ fn prepare(
     payload: &Payload,
     keys: &Keys,
     parent: Option<Parent>,
+    sender_installation: Option<Installation>,
 ) -> Result<(PathBuf, Outgoing)> {
     let pin = paired(name, &keys.device.owner)?;
-    prepare_for(name, pin, false, key, payload, keys, parent)
+    prepare_for(name, pin, false, key, payload, keys, parent, sender_installation)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1327,13 +1326,22 @@ fn prepare_for(
     payload: &Payload,
     keys: &Keys,
     parent: Option<Parent>,
+    sender_installation: Option<Installation>,
 ) -> Result<(PathBuf, Outgoing)> {
     valid(key)?;
     payload.validate()?;
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(json!([label, payload, parent, pin.device.owner, pin.grant_id]).to_string())
-    );
+    let (session, harness) = match payload {
+        Payload::Inbox { from, from_harness, .. } => (from.clone(), from_harness.clone()),
+        _ => (String::new(), String::new()),
+    };
+    if harness == "hermes" && sender_installation.is_none() {
+        return Err(bad("Cannot verify the sender's Hermes installation."));
+    }
+    let mut operation = json!([label, payload, parent, pin.device.owner, pin.grant_id]);
+    if let Some(installation) = &sender_installation {
+        operation.as_array_mut().unwrap().push(json!(installation));
+    }
+    let digest = format!("{:x}", Sha256::digest(operation.to_string()));
     let path = outgoing_path(
         &json!([keys.device.owner, keys.device.device_id]).to_string(),
         key,
@@ -1342,12 +1350,6 @@ fn prepare_for(
     if let Some(existing) = reuse_outgoing(&path, &digest, keys, &pin)? {
         return Ok((path, existing));
     }
-    let (session, harness) = match payload {
-        Payload::Inbox {
-            from, from_harness, ..
-        } => (from.clone(), from_harness.clone()),
-        _ => (String::new(), String::new()),
-    };
     let outgoing = Outgoing {
         peer: label.into(),
         envelope: keys.seal(
@@ -1362,6 +1364,7 @@ fn prepare_for(
         digest,
         session,
         harness,
+        sender_installation,
         posted: false,
         direct: direct.then_some(pin),
         posted_at: None,
@@ -1441,6 +1444,27 @@ pub fn send(target: &str, text: &str, key: Option<&str>, caller: Option<&str>) -
     send_as(target, text, key, caller, None)
 }
 
+pub(crate) fn local_send_context(
+    caller: inbox::Recipient<'_>,
+    owner: &str,
+    device: &str,
+) -> Result<(Option<Parent>, i64, bool)> {
+    caller.require_sender()?;
+    let context = inbox::relay_context_for(caller)?;
+    if context.as_ref().is_some_and(|m| m["relay_owner"] != owner || m["relay_recipient_device"] != device) {
+        return Err(bad("remote lineage belongs to another org/account"));
+    }
+    let parent = context.as_ref().map(|m| Parent {
+        owner: m["relay_sender_owner"].as_str().unwrap_or("").into(),
+        message_id: m["relay_message_id"].as_str().unwrap_or("").into(),
+    });
+    let hops = send::remote_hops(caller, context.as_ref())?;
+    if parent.is_none() && hops != 1 {
+        return Err(bad("remote-derived send needs signed parent context; use explicit reply"));
+    }
+    Ok((parent, hops, context.as_ref().is_some_and(inbox::external)))
+}
+
 pub fn send_as(
     target: &str,
     text: &str,
@@ -1454,34 +1478,9 @@ pub fn send_as(
     let who = send::sender_info_as(caller, caller_harness);
     let from = who["sender"].as_str().unwrap_or(inbox::HUMAN);
     let caller = inbox::Recipient::sender(&who);
-    caller.require_sender()?;
-    let context = inbox::relay_context_for(caller)?;
-    if context.as_ref().is_some_and(|m| {
-        m["relay_owner"] != owner || m["relay_recipient_device"] != keys.device.device_id
-    }) {
-        return Err(bad("remote lineage belongs to another org/account"));
-    }
-    let parent = context.as_ref().map(|m| Parent {
-        owner: m["relay_sender_owner"].as_str().unwrap_or("").into(),
-        message_id: m["relay_message_id"].as_str().unwrap_or("").into(),
-    });
-    let hops = context
-        .as_ref()
-        .and_then(|m| m["hops"].as_i64())
-        .unwrap_or(0)
-        .max(send::current_hops())
-        .max(inbox::session_hops_for(caller))
-        .max(0)
-        + 1;
-    let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
-    if hops > cap {
-        return Err(EverettError::new(7, format!("cross-device hop limit reached (maximum {})", cap)));
-    }
-    if parent.is_none() && hops != 1 {
-        return Err(bad(
-            "remote-derived send needs signed parent context; use explicit reply",
-        ));
-    }
+    let sender_installation = caller.installation(true)?;
+    let caller = caller.pinned(sender_installation.as_ref());
+    let (parent, hops, external_context) = local_send_context(caller, &owner, &keys.device.device_id)?;
     let generated = uuid::Uuid::new_v4().to_string();
     let key = key.unwrap_or(&generated);
     let payload = Payload::Inbox {
@@ -1499,10 +1498,10 @@ pub fn send_as(
         reply_to: String::new(),
         hops,
         // An external client (a Dot or bot behind a gateway) is untrusted wherever it lands.
-        external_untrusted: context.as_ref().is_some_and(inbox::external)
+        external_untrusted: external_context
             || crate::adapters::external::is_external(who["from_harness"].as_str().unwrap_or("")),
     };
-    let (path, outgoing) = prepare(name, key, &payload, &keys, parent)?;
+    let (path, outgoing) = prepare(name, key, &payload, &keys, parent, sender_installation)?;
     if outgoing.envelope.expires_at <= milliseconds() {
         return Err(bad(
             "request expired; use a new idempotency key only if you intend a new send",
@@ -1610,9 +1609,10 @@ pub fn retain_reply(
         "reply-{:x}",
         Sha256::digest(json!([parent.owner, mid]).to_string())
     );
+    let sender_installation = inbox::Recipient::sender(who).installation(true)?;
     let (path, outgoing) = match direct_pin {
-        Some(pin) => prepare_for(&name, pin, true, &reply_key, &payload, &keys, Some(parent))?,
-        None => prepare(&name, &reply_key, &payload, &keys, Some(parent))?,
+        Some(pin) => prepare_for(&name, pin, true, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
+        None => prepare(&name, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
     };
     let mid = mid.to_string();
     runtime(async move {
@@ -1787,6 +1787,17 @@ fn import_inner(
     now: i64,
     publish: bool,
 ) -> Result<()> {
+    import_with_installation(keys, envelope, attestation, now, publish, &mut None)
+}
+
+fn import_with_installation(
+    keys: &Keys,
+    envelope: &Envelope,
+    attestation: &Attestation,
+    now: i64,
+    publish: bool,
+    installation: &mut Option<Installation>,
+) -> Result<()> {
     let attested = envelope.owner != keys.device.owner
         && envelope.grant_id.is_some()
         && attestation.sender_device.is_some();
@@ -1837,7 +1848,7 @@ fn import_inner(
                     !reply_to.is_empty(),
                 )?;
             }
-            if !reply_to.is_empty() {
+            let reply_installation = if !reply_to.is_empty() {
                 let (_, out) = find_outgoing(&keys.device.owner, &reply_to)?;
                 if out.envelope.from_device != keys.device.device_id
                     || out.envelope.to_device != envelope.from_device
@@ -1857,6 +1868,7 @@ fn import_inner(
                 {
                     return Err(bad("reply does not match the original request"));
                 }
+                out.sender_installation
             } else if attested {
                 let bound = attestation.inbox.as_ref().is_some_and(|inbox| {
                     inbox.harness == harness && inbox.session == session
@@ -1866,6 +1878,7 @@ fn import_inner(
                         "cross-org message does not match the server-attested inbox",
                     ));
                 }
+                None
             } else if !crate::registry::scan(24.0 * 365.0, true, None, &harness)
                 .iter()
                 .any(|s| s.id == session && s.harness == harness)
@@ -1874,43 +1887,49 @@ fn import_inner(
                 return Err(EverettError::new(INBOX_UNAVAILABLE,
                     "recipient session not found; row remains queued until TTL",
                 ));
-            }
+            } else {
+                None
+            };
             let unavailable = |message| EverettError::new(INBOX_UNAVAILABLE, message);
             let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
             let local_id = local_message_id(envelope);
-            let existing = if !reply_to.is_empty() {
+            let existing = if !reply_to.is_empty() || harness == "hermes" {
                 inbox::retained_in(&session, &local_id).map_err(|error| unavailable(error.message))?
             } else if publish {
                 inbox::find(&local_id)
             } else {
                 None
             };
-            if let Some(existing) = &existing {
-                if existing["relay_digest"] != digest {
-                    return Err(bad("duplicate message id has different ciphertext"));
-                }
-            }
+            let recipient = inbox::Recipient::new(&session, &harness);
             let legacy_reply = !reply_to.is_empty() && harness.is_empty() && session != inbox::HUMAN;
-            let harness = if let Some(row) = existing.as_ref().filter(|_| !reply_to.is_empty()) {
-                // The signed correlation and retained ciphertext digest identify an
-                // already-published reply even after its recipient stops being discoverable.
+            let retained_harness;
+            let recipient = if let Some(row) = &existing {
                 let stored = row.get("to_harness").and_then(Value::as_str).unwrap_or("");
-                if row["to"] != session || !inbox::is_reply_to(row, &reply_to)
+                if row["to"] != session || row["relay_digest"] != digest
+                    || (!reply_to.is_empty() && !inbox::is_reply_to(row, &reply_to))
                     || (legacy_reply && !crate::harness::ALL.contains(&stored))
                     || (!legacy_reply && stored != harness)
+                    || installation.as_ref().or(reply_installation.as_ref())
+                        .is_some_and(|bound| row["to_hermes_profile"] != bound.as_str())
                 {
-                    return Err(bad("retained reply does not match the original recipient"));
+                    return Err(bad("retained row does not match the original recipient"));
                 }
-                stored.to_owned()
-            } else if legacy_reply {
-                crate::registry::inbox_owner(&session, None)
+                retained_harness = stored.to_owned();
+                inbox::Recipient::new(&session, &retained_harness)
+            } else if !reply_to.is_empty() {
+                recipient.reply_destination(reply_installation.as_ref())
                     .map_err(|error| unavailable(error.message))?
-                    .ok_or_else(|| unavailable("reply recipient session not found; row remains queued until TTL".into()))?
             } else {
                 crate::registry::validate_inbox_owner(&harness, &session)
                     .map_err(|error| unavailable(error.message))?;
-                harness
+                let verified = recipient.installation(false).map_err(|error| unavailable(error.message))?;
+                if installation.as_ref().is_some_and(|expected| Some(expected) != verified.as_ref()) {
+                    return Err(unavailable("Recipient's Hermes installation changed after staging.".into()));
+                }
+                *installation = verified;
+                recipient.pinned(installation.as_ref())
             };
+            let harness = recipient.harness;
             if !publish {
                 return Ok(());
             }
@@ -1925,7 +1944,7 @@ fn import_inner(
                 }
                 let extra = serde_json::from_value(extra_value).map_err(bad)?;
                 inbox::post_to(
-                    inbox::Recipient::new(&session, &harness),
+                    recipient,
                     &text,
                     &format!("{}/{from_harness}/{from}", envelope.from_device),
                     if reply_to.is_empty() {
@@ -1957,7 +1976,7 @@ fn import_inner(
                     envelope,
                     ImportedReceiverContext {
                         session_id: &session,
-                        harness: &harness,
+                        harness,
                         sender_session: &from,
                         sender_harness: &from_harness,
                         local_id: &local_id,
@@ -1974,7 +1993,7 @@ fn import_inner(
                         recipient_device: keys.device.device_id.clone(),
                         sender_device: envelope.from_device.clone(),
                         session: session.clone(),
-                        harness: harness.clone(),
+                        harness: harness.to_owned(),
                         sender_session: from.clone(),
                         sender_harness: from_harness.clone(),
                         message_id: local_id.clone(),
@@ -2770,6 +2789,8 @@ struct PendingRow {
 struct Staged {
     envelope: Envelope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation: Option<Installation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox: Option<InboxBinding>,
     #[serde(default, rename = "senderDevice", skip_serializing_if = "Option::is_none")]
     sender_device: Option<Device>,
@@ -2779,6 +2800,7 @@ impl Staged {
     fn new(envelope: &Envelope, attestation: &Attestation) -> Self {
         Self {
             envelope: envelope.clone(),
+            installation: None,
             inbox: attestation.inbox.clone(),
             sender_device: attestation.sender_device.clone(),
         }
@@ -2788,8 +2810,17 @@ impl Staged {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StagedFile {
-    Row(Staged),
-    Bare(Envelope),
+    Row(Box<Staged>),
+    Bare(Box<Envelope>),
+}
+
+impl StagedFile {
+    fn installation(&self) -> Option<Installation> {
+        match self {
+            Self::Row(row) => row.installation.clone(),
+            Self::Bare(_) => None,
+        }
+    }
 }
 
 fn read_staged(path: &Path) -> Result<(StagedFile, Envelope, Attestation)> {
@@ -2802,7 +2833,7 @@ fn read_staged(path: &Path) -> Result<(StagedFile, Envelope, Attestation)> {
                 sender_device: row.sender_device.clone(),
             },
         ),
-        StagedFile::Bare(envelope) => (envelope.clone(), Attestation::default()),
+        StagedFile::Bare(envelope) => (envelope.as_ref().clone(), Attestation::default()),
     };
     Ok((staged, envelope, attestation))
 }
@@ -2836,12 +2867,21 @@ async fn publish_staged(
     // observation rejects an expired QUEUED attempt but permits already delivered data.
     // We still authenticate every bound field before asking that authorization barrier.
     let validation_at = milliseconds().min(envelope.expires_at.saturating_sub(1));
-    if let Err(error) = import_inner(keys, envelope, attestation, validation_at, false) {
+    let previous = staged.installation();
+    let mut verified = previous.clone();
+    if let Err(error) = import_with_installation(keys, envelope, attestation, validation_at, false, &mut verified) {
         // A stale sender pin or invalid destination is specific to this row,
         // not evidence that our own agent has been revoked.
         eprintln!("everett relay: staged row not published: {}", error.message);
         if matches!(error.code, INBOX_UNAVAILABLE | 6) { return Ok(()); }
         remove_stage(path, staged)?;
+        return Ok(());
+    }
+    if verified != previous {
+        // A bare historical ingress record may already have been accepted for
+        // a different installation. New ingress stores the verification before
+        // entering this function, so only a legacy stage reaches this branch.
+        eprintln!("everett relay: staged Hermes row has no verified original installation");
         return Ok(());
     }
     let authorization = signed_observation(
@@ -2920,12 +2960,13 @@ fn finish_staged(
     }
     // Authorization above is signed observed delivery, so TTL is no longer an
     // undelivered-row constraint. This also recovers a crash after server acceptance.
-    import_inner(
+    import_with_installation(
         keys,
         envelope,
         attestation,
         milliseconds().min(envelope.expires_at.saturating_sub(1)),
         true,
+        &mut staged.installation(),
     )?;
     remove_stage(path, staged)?;
     Ok(())
@@ -2979,7 +3020,8 @@ async fn receive(
                 inbox: row.inbox,
                 sender_device: row.sender_device,
             };
-            if let Err(error) = import_inner(keys, &envelope, &attestation, page.server_now, false) {
+            let mut installation = None;
+            if let Err(error) = import_with_installation(keys, &envelope, &attestation, page.server_now, false, &mut installation) {
                 // Leave unavailable inboxes and transient network failures on
                 // the backend and schedule another scan even without a new hint.
                 if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) && !denied(&error) {
@@ -2997,8 +3039,13 @@ async fn receive(
                 continue;
             }
             let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+            if path.exists() {
+                continue;
+            }
             busy = true;
-            let staged = StagedFile::Row(Staged::new(&envelope, &attestation));
+            let mut stage = Staged::new(&envelope, &attestation);
+            stage.installation = installation;
+            let staged = StagedFile::Row(Box::new(stage));
             write(&path, &staged)?;
             publish_staged(client, keys, &path, &staged, &envelope, &attestation).await?;
         }

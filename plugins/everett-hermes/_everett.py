@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import stat
 import subprocess
@@ -635,7 +636,17 @@ def hermes_profile_env() -> dict[str, str]:
     return {"EVERETT_HERMES_PROFILE": name} if name else {}
 
 
-def build_child_env(session_id: str | None = None) -> dict[str, str]:
+_CURRENT_HERMES_HOME = object()
+
+
+def resolved_hermes_home() -> Path | None:
+    home = _active_hermes_home()
+    return home.expanduser().absolute() if home is not None else None
+
+
+def build_child_env(
+    session_id: str | None = None, *, profile_home: Path | None | object = _CURRENT_HERMES_HOME
+) -> dict[str, str]:
     """Build the child env from an allowlist, never from all of os.environ.
 
     Provider keys stay with the CLI that owns them; only the declared
@@ -649,7 +660,13 @@ def build_child_env(session_id: str | None = None) -> dict[str, str]:
     if key:
         env[_TYPESAFE_SECRET] = key
     env["EVERETT_HARNESS_NAME"] = "hermes"
-    env.update(hermes_profile_env())
+    if profile_home is _CURRENT_HERMES_HOME:
+        profile_home = resolved_hermes_home()
+    env.pop("HERMES_HOME", None)
+    env.pop("EVERETT_HERMES_PROFILE", None)
+    if isinstance(profile_home, Path):
+        env["HERMES_HOME"] = str(profile_home)
+        env["EVERETT_HERMES_PROFILE"] = _profile_name_from_home(profile_home)
     if valid_session_id(session_id):
         env["EVERETT_SESSION_ID"] = str(session_id)
     return env
@@ -675,7 +692,10 @@ def _is_retryable_call(name: str, arguments: Mapping[str, Any]) -> bool:
 class EverettMcpClient:
     """Single-session persistent stdio JSON-RPC client for `everett mcp --harness hermes`."""
 
-    def __init__(self, binary: str, *, session_id: str | None = None, cwd: str | None = None):
+    def __init__(
+        self, binary: str, *, session_id: str | None = None, cwd: str | None = None,
+        profile_home: Path | None | object = _CURRENT_HERMES_HOME,
+    ):
         self.binary = binary
         self.session_id = session_id if valid_session_id(session_id) else None
         self.cwd = _valid_cwd(cwd)
@@ -697,7 +717,7 @@ class EverettMcpClient:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            env={**build_child_env(self.session_id), "EVERETT_HERMES_QUEUE_ONLY_INBOX": "1"},
+            env={**build_child_env(self.session_id, profile_home=profile_home), "EVERETT_HERMES_QUEUE_ONLY_INBOX": "1"},
             cwd=self.cwd,
         )
         self._reader = threading.Thread(target=self._read_loop, name="everett-mcp-reader", daemon=True)
@@ -877,7 +897,7 @@ def normalize_tool_result(name: str, result: Mapping[str, Any]) -> str:
 
 
 class McpPool:
-    """Bounded LRU pool of per-(session_id, cwd) Everett MCP clients.
+    """Bounded LRU pool of per-profile, per-session Everett MCP clients.
 
     Active in-flight clients are never evicted; capacity reservations keep concurrent
     initializations within `max_clients` and spill over to ephemeral one-shot clients
@@ -889,7 +909,7 @@ class McpPool:
         self._max_clients = max(1, min(int(max_clients), 64))
         self._idle_ttl = max(30.0, float(idle_ttl))
         self._lock = threading.Lock()
-        self._clients: OrderedDict[tuple[str, str, str], EverettMcpClient] = OrderedDict()
+        self._clients: OrderedDict[tuple[str, str, str, Path | None], EverettMcpClient] = OrderedDict()
         self._pending_creates = 0
         self._closed = False
         self._generation = 0
@@ -977,12 +997,13 @@ class McpPool:
         session_id: str,
         cwd: str | None,
         *,
+        profile_home: Path | None,
         expected_pool_gen: int,
         expected_sid_gen: int,
     ) -> tuple[EverettMcpClient, bool]:
         """Acquire a client with `in_flight` incremented. Second value is True if ephemeral."""
         clean_cwd = _valid_cwd(cwd) or ""
-        key = (binary, session_id, clean_cwd)
+        key = (binary, session_id, clean_cwd, profile_home)
         to_close: list[EverettMcpClient] = []
         reserved = False
 
@@ -1023,7 +1044,9 @@ class McpPool:
             return client, False
 
         try:
-            created = EverettMcpClient(binary, session_id=session_id, cwd=clean_cwd or None)
+            created = EverettMcpClient(
+                binary, session_id=session_id, cwd=clean_cwd or None, profile_home=profile_home
+            )
             try:
                 created.initialize()
             except Exception:
@@ -1157,6 +1180,7 @@ class McpPool:
 
             attempts = 2 if _is_retryable_call(name, arguments) else 1
             last_error = ""
+            profile_home = resolved_hermes_home()
             for attempt in range(attempts):
                 client: EverettMcpClient | None = None
                 ephemeral = False
@@ -1166,6 +1190,7 @@ class McpPool:
                         binary,
                         session_id,
                         cwd,
+                        profile_home=profile_home,
                         expected_pool_gen=call_pool_gen,
                         expected_sid_gen=call_sid_gen,
                     )
@@ -1323,6 +1348,7 @@ def run_cli(
     session_id: str | None = None,
     cwd: str | None = None,
     timeout: float = CLI_TIMEOUT_SECONDS,
+    profile_home: Path | None | object = _CURRENT_HERMES_HOME,
 ) -> subprocess.CompletedProcess[str] | None:
     if not binary:
         return None
@@ -1334,10 +1360,25 @@ def run_cli(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=build_child_env(session_id),
+            env=build_child_env(session_id, profile_home=profile_home),
             cwd=_valid_cwd(cwd),
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def recipient_installation(binary: str | None, session_id: str, profile_home: Path) -> str | None:
+    result = run_cli(
+        binary, ["inbox", "--recipient-installation"], session_id=session_id,
+        profile_home=profile_home, timeout=3.0,
+    )
+    if result is None or result.returncode:
+        return None
+    try:
+        data = json.loads(result.stdout)
+        token = data.get("installation") if isinstance(data, dict) else None
+        return token if isinstance(token, str) and re.fullmatch(r"v1-[0-9a-f]{64}", token) else None
+    except (ValueError, TypeError):
         return None
 
 

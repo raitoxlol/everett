@@ -102,7 +102,7 @@ fn check_inbox_read_error(blocked_file: &str, expected_error: &str) {
     let fx = fixture();
     let queue = ".everett/inbox/worker.jsonl";
     let valid_rows = jsonl(&[json!({
-        "id": "request", "kind": "message", "from": "caller", "to": "worker",
+        "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": "claude",
         "text": "Check the build", "ts": everett::session::now()
     })]);
     let rows = format!("{{malformed\n{valid_rows}");
@@ -112,7 +112,7 @@ fn check_inbox_read_error(blocked_file: &str, expected_error: &str) {
     if blocked_file == "worker.done" {
         fx.write(queue, &rows);
     }
-    let worker = [("EVERETT_SESSION_ID", "worker")];
+    let worker = [("EVERETT_SESSION_ID", "worker"), ("EVERETT_HARNESS_NAME", "claude")];
     let cli = |args: &[&str]| fx.run_stdin(args, "", &worker);
     let mcp = |args| mcp_calls(&fx, &[], &worker, &[("everett_inbox", args)]).remove(0);
 
@@ -171,9 +171,10 @@ fn overlapping_claims_partition_the_inbox_between_readers() {
 
     for count in [1, 3, 8] {
         let fx = fixture();
+        fx.write(".claude/projects/p/worker.jsonl", r#"{"sessionId":"worker","type":"ai-title","aiTitle":"Worker"}"#);
         let ids: Vec<_> = (0..count).map(|i| format!("request-{i}")).collect();
         let rows: Vec<_> = ids.iter().map(|id| json!({
-            "id": id, "kind": "message", "from": "caller", "to": "worker",
+            "id": id, "kind": "message", "from": "caller", "to": "worker", "to_harness": "claude",
             "text": "Check the build", "ts": everett::session::now()
         })).collect();
         fx.write(".everett/inbox/worker.jsonl", &jsonl(&rows));
@@ -208,9 +209,10 @@ fn overlapping_claims_partition_the_inbox_between_readers() {
 #[test]
 fn duplicate_inbox_rows_use_the_first_pending_copy_everywhere() {
     let fx = fixture();
+    fx.write(".claude/projects/p/worker.jsonl", r#"{"sessionId":"worker","type":"ai-title","aiTitle":"Worker"}"#);
     let ts = everett::session::now();
     let row = |id, text, reply_to| json!({
-        "id": id, "kind": "reply", "from": "caller", "to": "worker",
+        "id": id, "kind": "reply", "from": "caller", "to": "worker", "to_harness": "claude",
         "text": text, "ts": ts, "reply_to": reply_to
     });
     let mut expired = row("duplicate", "expired", "other-parent");
@@ -224,7 +226,7 @@ fn duplicate_inbox_rows_use_the_first_pending_copy_everywhere() {
     ]));
     let cli = |args: &[&str]| serde_json::from_slice::<Value>(&fx.run(args).stdout).unwrap();
     let mcp = |args| tool_json(&mcp_calls(
-        &fx, &[], &[("EVERETT_SESSION_ID", "worker")], &[("everett_inbox", args)]
+        &fx, &[], &[("EVERETT_SESSION_ID", "worker"), ("EVERETT_HARNESS_NAME", "claude")], &[("everett_inbox", args)]
     ).remove(0));
     let first = cli(&["inbox", "--session", "worker", "--peek", "--json"]);
     assert_eq!(first["messages"].as_array().unwrap().len(), 2);

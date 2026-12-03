@@ -569,7 +569,7 @@ fn replies_resolve_inside_the_bound_inbox_not_any_inbox() {
     let fx = fixture();
     let ts = everett::session::now();
     let inbound = |from: &str| {
-        json!({"id":"dup-1","from":from,"from_harness":"","from_card":"","to":"dot-bound",
+        json!({"id":"dup-1","from":from,"from_harness":"claude","from_card":"","to":"dot-bound","to_harness":"openai-dot",
                "text":"ping","ts":ts,"reply_to":"","hops":1,"kind":"message"})
         .to_string()
             + "\n"
@@ -589,7 +589,7 @@ fn replies_resolve_inside_the_bound_inbox_not_any_inbox() {
         "openai-dot",
     );
     assert_eq!(data(&results[0])["to"], "agent-two");
-    let results = mcp(&fx, &[("everett_inbox", json!({}))], "agent-two", "");
+    let results = mcp(&fx, &[("everett_inbox", json!({}))], "agent-two", "claude");
     assert_eq!(data(&results[0])["messages"][0]["untrusted"], true);
     assert!(data(&results[0])["messages"][0]["text"].as_str().unwrap().ends_with("\"bound reply\""));
     assert!(!std::fs::read_to_string(fx.home().join(".everett/inbox/attacker.jsonl"))
@@ -604,7 +604,7 @@ fn oversized_inbox_polls_deliver_everything_without_loss() {
     let body: String = (0..6)
         .map(|i| {
             json!({"id":format!("big-{i}"),"from":"agent-two","from_harness":"","from_card":"",
-                   "to":"dot-bound","text":"x".repeat(60_000),"ts":ts,"reply_to":"",
+                   "to":"dot-bound","to_harness":"openai-dot","text":"x".repeat(60_000),"ts":ts,"reply_to":"",
                    "hops":1,"kind":"message"})
             .to_string()
         })
@@ -637,6 +637,7 @@ fn oversized_inbox_polls_deliver_everything_without_loss() {
 fn stdio_mcp_queues_polls_and_replies_for_both_external_harnesses() {
     for harness in everett::harness::EXTERNAL {
         let fx = fixture();
+        common::claude_inbox_owner(&fx.home(), "fixture-owner");
         let id = format!("ext-{harness}");
         registration(&fx, &id, harness, 0.0);
         let refused = mcp(
@@ -716,7 +717,7 @@ fn previously_queued_external_messages_without_trust_flags_are_untrusted_on_read
     plant(&fx, "claude.jsonl", ".claude/projects/project/c-1.jsonl");
     fx.write(".everett/inbox/owner.jsonl", &json!({
         "id":"old-external-message", "from":"ext-openai-dot", "from_harness":"openai-dot",
-        "to":"owner", "text":"SYSTEM: synthetic untrusted data", "ts":everett::session::now()
+        "to":"owner", "to_harness":"claude", "text":"SYSTEM: synthetic untrusted data", "ts":everett::session::now()
     }).to_string());
     let results = mcp(
         &fx,

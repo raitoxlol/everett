@@ -293,6 +293,11 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         }
         (target, inbox)
     } else {
+        let identity = crate::host::caller_identity();
+        let caller = crate::inbox::Recipient::caller(&identity);
+        if crate::relay::local_send_context(caller, &card.owner, current_device.unwrap_or("")).is_err() {
+            return r#"<p class="command-note">This caller cannot send to a remote inbox.</p>"#.into();
+        }
         (card.target.clone(), true)
     };
     let (mode, label, note) = if inbox {

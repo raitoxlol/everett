@@ -161,11 +161,12 @@ fn remote_derived_caller_cannot_ping_live_extension() {
 #[test]
 fn wake_candidates_exclude_external_remote_consumed_expired_and_nudged_ids() {
     let f = lib_home();
+    inbox::touch_live(SID, "omp", "");
     let post = |sender: &str, extra| inbox::post(SID, "never in nudge", sender, "message", "", 1, "codex", "", extra).unwrap();
     let local = post("local", None);
     for extra in [json!({"external":true}), json!({"untrusted":true}), json!({"trust":"external-untrusted"}),
         json!({"from_harness":"grok-bot"}), json!({"relay_message_id":"remote"}), json!({"relay_lineage":{}}),
-        json!({"ts":now() - inbox::TTL - 1.0}), json!({"to":"another-session"})] {
+        json!({"ts":now() - inbox::TTL - 1.0})] {
         post("local", Some(extra.as_object().unwrap().clone()));
     }
     let done = post("local", None);
@@ -213,7 +214,7 @@ fn wake_pending_retries_after_acknowledgments_are_readable() {
 #[test]
 fn nudged_messages_skip_passive_hook_but_explicit_read_records_receipt() {
     let f = cli_fixture();
-    let message = json!({"id":"m123abc","to":SID,"from":"sender","text":"private sender text","ts":now(),"hops":1});
+    let message = json!({"id":"m123abc","to":SID,"to_harness":"omp","from":"sender","text":"private sender text","ts":now(),"hops":1});
     f.write(&format!(".everett/inbox/{SID}.jsonl"), &jsonl(&[message]));
     f.write(&format!(".everett/inbox/{SID}.omp-nudged"), "m123abc\n");
     let out = f.run(&["hook", "omp_inbox", SID]);
@@ -249,7 +250,7 @@ fn heartbeat_refreshes_expired_binding_without_activity_consumption_or_rebinding
     old["hops_ts"] = json!(now() - 120.0);
     f.write(&path, &old.to_string());
     f.write(&format!(".everett/inbox/{SID}.jsonl"), &jsonl(&[
-        json!({"id":"m123","to":SID,"text":"unread","ts":now(),"hops":1})]));
+        json!({"id":"m123","to":SID,"to_harness":"omp","text":"unread","ts":now(),"hops":1})]));
     let result = f.run_stdin(&["hook", "omp_wake_heartbeat", SID], "", &[("EVERETT_AUTH_PROVIDER", "custom-provider")]);
     assert!(result.status.success());
     let heartbeat: Value = serde_json::from_slice(&result.stdout).expect("heartbeat must return verified command settings");
@@ -286,7 +287,7 @@ fn heartbeat_resolves_relative_profile_and_shared_command_works_from_another_cwd
     f.write(&format!("{profile}/.everett/inbox/live/{SID}.json"), &lease().to_string());
     f.write(&format!("{profile}/.everett/config.toml"), "[auth]\nprovider = \"custom 'provider'\"\n");
     f.write(&format!("{profile}/.everett/inbox/{SID}.jsonl"), &jsonl(&[
-        json!({"id":"m123","to":SID,"from":"sender","text":"shared command pickup","ts":now(),"hops":1})]));
+        json!({"id":"m123","to":SID,"to_harness":"omp","from":"sender","text":"shared command pickup","ts":now(),"hops":1})]));
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_everett"))
         .args(["hook", "omp_wake_heartbeat", SID])
         .current_dir(f.home()).env("HOME", f.home()).env("EVERETT_HOME", profile)

@@ -290,16 +290,73 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
     out
 }
 
+// The token names the database installation. Hashing keeps machine-local file
+// identifiers and paths out of messages and preference files.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String")]
+pub(crate) struct Installation(String);
+
+impl TryFrom<String> for Installation {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value).ok_or("invalid Hermes installation")
+    }
+}
+
+impl Installation {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let digest = value.strip_prefix("v1-")?;
+        (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+            .then(|| Self(value.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn for_database(path: &Path) -> io::Result<Self> {
+        let file = crate::storage::open_regular_read(path)?;
+        let metadata = file.metadata()?;
+        let birth = metadata.created()?.duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        #[cfg(unix)]
+        let (volume, file_id) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let (volume, file_id) = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            (u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+        };
+        if file_id == 0 {
+            return Err(io::Error::other("database filesystem has no stable file identity"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"everett-hermes-installation-v1");
+        hash.update(volume.to_be_bytes());
+        hash.update(file_id.to_be_bytes());
+        hash.update(birth.as_secs().to_be_bytes());
+        hash.update(birth.subsec_nanos().to_be_bytes());
+        Ok(Self(format!("v1-{:x}", hash.finalize())))
+    }
+}
+
 pub(crate) struct InboxProfile {
     database: PathBuf,
     name: String,
+    pub(crate) installation: Installation,
 }
 
 impl InboxProfile {
-    pub(crate) fn binding(&self) -> String {
-        format!("{:x}", Sha256::digest(self.database.as_os_str().as_encoded_bytes()))
-    }
-
     pub(crate) fn permits_pickup(&self) -> bool {
         let configured = profile_home(&home());
         let Ok(resolved) = configured.canonicalize() else { return false; };
@@ -354,6 +411,7 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(ownership_unavailable(&path, error)),
         };
+        let installation = Installation::for_database(&database);
         let count = connect(&database).and_then(|con| {
             con.busy_timeout(std::time::Duration::ZERO)?;
             con.query_row(
@@ -364,7 +422,15 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
         }).map_err(|error| ownership_unavailable(&database, error))?.unwrap_or(0);
         match count {
             0 => {}
-            1 if owner.is_none() => owner = Some(InboxProfile { database, name }),
+            1 if owner.is_none() => {
+                let installation = installation.map_err(|error| ownership_unavailable(&database, error))?;
+                if Installation::for_database(&database)
+                    .map_err(|error| ownership_unavailable(&database, error))? != installation
+                {
+                    return Err(ownership_unavailable(&database, "database changed during verification"));
+                }
+                owner = Some(InboxProfile { database, name, installation });
+            }
             _ => return Err(crate::inbox::owner_conflict(id)),
         }
     }

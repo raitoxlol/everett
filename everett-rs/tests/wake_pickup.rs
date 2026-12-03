@@ -19,8 +19,10 @@ fn unbound_cli(fx: &Fixture) -> Command {
 }
 
 fn queued(fx: &Fixture, to: &str, id: &str, from: &str) {
+    common::claude_inbox_owner(&fx.home(), to);
+    common::claude_inbox_owner(&fx.home(), from);
     fx.write(&format!(".everett/inbox/{to}.jsonl"), &format!("{}\n", json!({
-        "id":id,"to":to,"from":from,"text":"request","kind":"message",
+        "id":id,"to":to,"to_harness":"claude","from":from,"from_harness":"claude","text":"request","kind":"message",
         "ts":everett::session::now(),"hops":1,"reply_to":""
     })));
 }
@@ -172,10 +174,11 @@ fn regression_cli_other_session_cannot_reply_or_acknowledge() {
 #[test]
 fn failed_reply_enqueue_keeps_original_pending() {
     let home = lib_home();
-    let original = inbox::post("recipient", "request", "sender", "message", "", 1, "", "", None).unwrap();
+    common::claude_inbox_owner(&home.path(), "recipient");
+    let original = inbox::post("recipient", "request", "sender", "message", "", 1, "claude", "", None).unwrap();
     let mid = original["id"].as_str().unwrap();
     fs::create_dir(home.path().join(".everett/inbox/sender.jsonl")).unwrap();
-    assert!(send::reply_as(mid, "answer", Some("recipient"), Some("codex")).is_err());
+    assert!(send::reply_as(mid, "answer", Some("recipient"), Some("claude")).is_err());
     assert_eq!(inbox::pending("recipient", None)[0]["id"], mid);
     assert!(send::reply_as(mid, "", Some("recipient"), None).is_err());
     assert_eq!(inbox::pending("recipient", None)[0]["id"], mid);

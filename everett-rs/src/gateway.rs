@@ -1769,11 +1769,14 @@ mod tests {
         let folder = home.path().join(".everett/inbox");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("dot-one.jsonl");
-        let own = json!({"id":"one","to":"dot-one","from":"agent-two"}).to_string() + "\n";
-        std::fs::write(&path, &own).unwrap();
+        let legacy = json!({"id":"one","to":"dot-one","from":"agent-two"}).to_string() + "\n";
+        std::fs::write(&path, &legacy).unwrap();
         assert!(b.reply_message("one").is_err());
         crate::adapters::external::Store::new(home.path())
             .register(&b.agent_id, &b.harness, "", "", None, false).unwrap();
+        assert!(b.reply_message("one").is_err());
+        let own = json!({"id":"one","to":"dot-one","to_harness":b.harness,"from":"agent-two"}).to_string() + "\n";
+        std::fs::write(&path, &own).unwrap();
         assert_eq!(b.reply_message("one").unwrap()["from"], "agent-two");
         for invalid in [
             own.clone() + &own,

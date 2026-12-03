@@ -873,8 +873,9 @@ fn cli_send_inbox_rejects_symlinked_queue() {
 #[test]
 fn cli_remote_derived_delivery_is_inbox_only_and_durable_hops_do_not_expire() {
     let fx = fixture();
+    fx.write(".claude/projects/app/caller.jsonl", r#"{"sessionId":"caller","type":"ai-title","aiTitle":"Caller"}"#);
     common::plant(&fx, "claude.jsonl", ".claude/projects/-work-app/c-1.jsonl");
-    fx.write(".everett/inbox/relay-context/caller.json", &json!({"relay_message_id":"parent","relay_sender_owner":"synthetic-owner","hops":2,"external":true}).to_string());
+    fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"relay_message_id":"parent","relay_sender_owner":"synthetic-owner","hops":2,"external":true}).to_string());
     fx.write(
         ".everett/inbox/live/caller.json",
         &json!({"hops_ts":0,"hops":3}).to_string(),
@@ -914,7 +915,7 @@ fn cli_remote_derived_delivery_is_inbox_only_and_durable_hops_do_not_expire() {
     assert_eq!(message["hops"], 3);
     assert_eq!(message["external"], true);
     fx.write(
-        ".everett/inbox/relay-context/caller.json",
+        ".everett/inbox/relay-context/claude/caller.json",
         &json!({"relay_message_id":"parent","hops":3,"external":true}).to_string(),
     );
     let out = fx.run_stdin(
@@ -938,7 +939,12 @@ fn cli_remote_derived_delivery_is_inbox_only_and_durable_hops_do_not_expire() {
 
 #[test]
 fn local_reply_from_remote_derived_session_preserves_external_context_and_local_hops() {
-    let _home = lib_home();
+    let home = lib_home();
+    let projects = home.path().join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    for id in ["caller", "recipient"] {
+        std::fs::write(projects.join(format!("{id}.jsonl")), json!({"sessionId":id,"type":"ai-title","aiTitle":id}).to_string()).unwrap();
+    }
     let remote_extra = serde_json::from_value(json!({"relay_message_id":"remote-parent","relay_sender_owner":"synthetic-owner","external":true,"untrusted":true})).unwrap();
     let remote = everett::inbox::post(
         "caller",
@@ -990,14 +996,17 @@ fn local_reply_from_remote_derived_session_preserves_external_context_and_local_
 
 #[test]
 fn hop_limit_is_off_by_default_and_context_is_attached() {
-    let _h = lib_home();
+    let home = lib_home();
+    let projects = home.path().join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join("a.jsonl"), r#"{"sessionId":"a","type":"ai-title","aiTitle":"Recipient"}"#).unwrap();
     use everett::{inbox, send::reply};
     std::env::remove_var("EVERETT_HOP_LIMIT");
     assert_eq!(inbox::hop_limit(), None);
     std::env::set_var("EVERETT_HOPS", "9");
     assert_eq!(hop_env().unwrap()["EVERETT_HOPS"], "10");
     std::env::remove_var("EVERETT_HOPS");
-    let deep = inbox::post("a", "x", "b", "message", "", 9, "", "", None).unwrap();
+    let deep = inbox::post("a", "x", "b", "message", "", 9, "codex", "", None).unwrap();
     assert!(reply(deep["id"].as_str().unwrap(), "fine", None).is_ok());
     let (text, _) = inbox::render(&inbox::read("a"), None);
     assert!(text.contains(inbox::DELIVERY_CONTEXT), "{text}");
@@ -1038,7 +1047,8 @@ fn legacy_pickup_waits_for_a_unique_owner() {
     let reply = f.run_stdin(&["reply", "mlegacy", "no"], "", &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", "claude")]);
     assert_eq!(reply.status.code(), Some(2), "{reply:?}");
     std::fs::remove_file(codex).unwrap();
-    assert_eq!(read("claude")[0]["id"], "mlegacy");
+    assert_eq!(read("claude"), json!([]));
+    assert!(!std::fs::read_to_string(f.home().join(".everett/inbox/x-1.done")).unwrap().contains("mlegacy"));
 }
 
 #[test]
@@ -1150,12 +1160,18 @@ fn legacy_lineage_and_hops_migrate_only_to_the_unique_owner() {
         f.write(".claude/projects/app/destination.jsonl", &common::jsonl(&[
             json!({"sessionId":"destination","type":"ai-title","aiTitle":"Destination"}),
         ]));
+        if lineage {
+            f.write(".everett/inbox/x-1.jsonl", &common::jsonl(&[json!({
+                "id":"mproof","to":"x-1","to_harness":"claude","text":"bound proof",
+                "ts":now(),"relay_message_id":"legacy-parent"
+            })]));
+        }
         let legacy = if lineage {
             f.write(".everett/inbox/relay-context/x-1.json", &json!({
                 "hops":2, "relay_message_id":"legacy-parent"
             }).to_string())
         } else {
-            f.write(".everett/inbox/live/x-1.json", &json!({"hops":2,"hops_ts":now()}).to_string())
+            f.write(".everett/inbox/live/x-1.json", &json!({"hops":2,"hops_ts":now(),"hops_harness":"claude"}).to_string())
         };
         let send = |harness, text, mode| {
             f.run_stdin(&["send", text, "--to", "destination", "--mode", mode, "--json"], "",
@@ -1206,6 +1222,10 @@ fn an_interrupted_lineage_migration_blocks_forwarding_until_repaired() {
     f.write(".claude/projects/app/x-1.jsonl", r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Sender"}"#);
     f.write(".claude/projects/app/destination.jsonl", r#"{"sessionId":"destination","type":"ai-title","aiTitle":"Destination"}"#);
     f.write(".everett/inbox/relay-context/x-1.json", r#"{"hops":1,"relay_message_id":"legacy-parent"}"#);
+    f.write(".everett/inbox/x-1.jsonl", &common::jsonl(&[json!({
+        "id":"mproof","to":"x-1","to_harness":"claude","text":"verified historical row",
+        "ts":now(),"relay_message_id":"legacy-parent"
+    })]));
     let obstruction = f.write(".everett/inbox/relay-context/claude", "blocks the harness directory");
     let send = || f.run_stdin(&["send", "follow-up", "--to", "destination", "--mode", "inbox"], "",
         &[("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", "claude")]);
@@ -1219,4 +1239,139 @@ fn an_interrupted_lineage_migration_blocks_forwarding_until_repaired() {
     let row: Value = serde_json::from_str(&std::fs::read_to_string(
         f.home().join(".everett/inbox/destination.jsonl")).unwrap()).unwrap();
     assert_eq!(row["relay_lineage"]["relay_message_id"], "legacy-parent");
+}
+
+fn hermes_installation(f: &common::Fixture, name: &str, id: &str) -> std::path::PathBuf {
+    let home = f.home().join(name);
+    std::fs::create_dir_all(&home).unwrap();
+    let t = now();
+    make_db(&home.join("state.db"), &[(id, "cli", t, "/work", "Hermes fixture", None, None, 0, t)], &[]);
+    home
+}
+
+fn installation_cli(f: &common::Fixture, home: &Path, id: &str, args: &[&str]) -> std::process::Output {
+    f.run_stdin(args, "", &[("HERMES_HOME", home.to_str().unwrap()), ("EVERETT_HERMES_PROFILE", "default"),
+        ("EVERETT_SESSION_ID", id), ("EVERETT_HARNESS_NAME", "hermes")])
+}
+
+fn picked_up(f: &common::Fixture, home: &Path, id: &str) -> Value {
+    let output = installation_cli(f, home, id, &["inbox", "--peek", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["messages"].clone()
+}
+
+#[test]
+fn local_reply_uses_requesting_hermes_installation() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let b = hermes_installation(&f, "hermes-b", "same");
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let request = installation_cli(&f, &a, "same", &["send", "request", "--to", "target", "--mode", "inbox", "--json"]);
+    assert!(request.status.success(), "{request:?}");
+    let result: Value = serde_json::from_slice(&request.stdout).unwrap();
+    let reply = f.run_stdin(&["reply", result["message_id"].as_str().unwrap(), "answer"], "",
+        &[("HERMES_HOME", b.to_str().unwrap()), ("EVERETT_SESSION_ID", "target"), ("EVERETT_HARNESS_NAME", "claude")]);
+    assert!(reply.status.success(), "{reply:?}");
+    assert_eq!(picked_up(&f, &b, "same"), json!([]));
+    assert_eq!(picked_up(&f, &a, "same")[0]["text"], "answer");
+}
+
+#[test]
+fn legacy_lineage_without_discovery_blocks_forwarding() {
+    let f = fixture();
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let legacy = f.write(".everett/inbox/relay-context/gone.json", r#"{"hops":2,"relay_message_id":"signed-parent"}"#);
+    for harness in ["codex", "claude"] {
+        let result = f.run_stdin(&["send","outbound","--to","target","--mode","inbox"], "", &[
+            ("EVERETT_SESSION_ID", "gone"), ("EVERETT_HARNESS_NAME", harness)]);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(legacy.exists());
+    }
+}
+
+#[test]
+fn hermes_lineage_and_hop_memory_are_installation_scoped() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let b = hermes_installation(&f, "hermes-b", "same");
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let result = f.run_stdin(&["send","seed","--to","same","--mode","inbox"], "",
+        &[("HERMES_HOME", a.to_str().unwrap())]);
+    assert!(result.status.success(), "{result:?}");
+    let inbox = f.home().join(".everett/inbox/same.jsonl");
+    let mut row: Value = serde_json::from_str(&std::fs::read_to_string(&inbox).unwrap()).unwrap();
+    row["relay_message_id"] = json!("signed-parent");
+    row["relay_device"] = json!("device");
+    row["hops"] = json!(3);
+    std::fs::write(inbox, common::jsonl(&[row])).unwrap();
+    assert!(installation_cli(&f, &a, "same", &["inbox", "--json"]).status.success());
+    let args = ["send", "unrelated", "--to", "target", "--mode", "inbox"];
+    let b_result = installation_cli(&f, &b, "same", &args);
+    assert!(b_result.status.success(), "{b_result:?}");
+    assert_eq!(installation_cli(&f, &a, "same", &args).status.code(), Some(7));
+    let queued: Value = serde_json::from_str(&std::fs::read_to_string(f.home().join(".everett/inbox/target.jsonl")).unwrap()).unwrap();
+    assert_eq!(queued["hops"], 1);
+    assert!(queued["relay_lineage"].is_null());
+}
+
+#[test]
+fn bare_legacy_rows_require_explicit_owner_rebind() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let collision = f.write(".claude/projects/app/same.jsonl", r#"{"sessionId":"same","type":"ai-title","aiTitle":"Collision"}"#);
+    f.write(".everett/inbox/same.jsonl", &common::jsonl(&[json!({
+        "id":"mlegacy","to":"same","from":"human","text":"legacy content","ts":now(),"kind":"message"
+    })]));
+    let claude = f.run_stdin(&["inbox", "--peek", "--json"], "",
+        &[("EVERETT_SESSION_ID", "same"), ("EVERETT_HARNESS_NAME", "claude")]);
+    assert_eq!(serde_json::from_slice::<Value>(&claude.stdout).unwrap()["messages"], json!([]));
+    assert_eq!(picked_up(&f, &a, "same"), json!([]));
+    let command = || {
+        let mut command = common::fixture_command(&f.home());
+        command.args(["inbox", "--session", "same", "--rebind", "mlegacy"]);
+        command.env("HERMES_HOME", &a);
+        command
+    };
+    assert!(!command().output().unwrap().status.success());
+    std::fs::remove_file(collision).unwrap();
+    let mut tty = expectrl::Session::spawn(command()).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect("REBOUND  mlegacy to hermes/same").unwrap();
+    tty.expect(expectrl::Eof).unwrap();
+    assert_eq!(picked_up(&f, &a, "same")[0]["text"], "legacy content");
+}
+
+#[test]
+fn hermes_profile_rename_keeps_binding_and_replacement_loses_it() {
+    let f = fixture();
+    let original = hermes_installation(&f, "hermes-original", "same");
+    let result = f.run_stdin(&["send","sealed","--to","same","--mode","inbox"], "",
+        &[("HERMES_HOME", original.to_str().unwrap())]);
+    assert!(result.status.success(), "{result:?}");
+    let moved = f.home().join("hermes-moved");
+    std::fs::rename(&original, &moved).unwrap();
+    let replacement = hermes_installation(&f, "hermes-original", "same");
+    assert_eq!(picked_up(&f, &replacement, "same"), json!([]));
+    assert_eq!(picked_up(&f, &moved, "same")[0]["text"], "sealed");
+}
+
+#[test]
+fn hermes_event_subscription_stays_with_installation() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let b = hermes_installation(&f, "hermes-b", "same");
+    let subscribed = installation_cli(&f, &a, "same", &["subscribe", "*"]);
+    assert!(subscribed.status.success(), "{subscribed:?}");
+    let event = |home: &Path, text| f.run_stdin(&["event", "done", text], "",
+        &[("HERMES_HOME", home.to_str().unwrap())]);
+    let first = event(&b, "not for B");
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(picked_up(&f, &b, "same"), json!([]));
+    let second = event(&a, "for A");
+    assert!(second.status.success(), "{second:?}");
+    let received = picked_up(&f, &a, "same");
+    let received = received.as_array().unwrap();
+    assert_eq!(received.len(), 2);
+    assert!(received[0]["text"].as_str().unwrap().contains("not for B"));
+    assert!(received[1]["text"].as_str().unwrap().contains("for A"));
 }

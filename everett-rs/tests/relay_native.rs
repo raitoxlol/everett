@@ -375,6 +375,9 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
         assert_eq!(context["relay_message_id"], request.message_id);
         assert_eq!(inbox::external(&context), external);
         if external {
+            let transcript = inbox::inbox_dir().join("../../.claude/projects/fixture/local-child.jsonl");
+            fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            fs::write(&transcript, r#"{"sessionId":"local-child","type":"ai-title","aiTitle":"Child"}"#).unwrap();
             let local = inbox::post(
                 "local-child",
                 "forwarded untrusted body",
@@ -546,7 +549,10 @@ fn provenance_worker_process() {
 fn provenance_threads_and_processes_preserve_external_taint_and_maximum_hops() {
     use std::process::Command;
     use std::sync::{Arc, Barrier};
-    let _home = common::lib_home();
+    let home = common::lib_home();
+    let transcript = home.path().join(".claude/projects/fixture/concurrent.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, r#"{"sessionId":"concurrent","type":"ai-title","aiTitle":"Concurrent"}"#).unwrap();
     let ids: Vec<_> = [(true, 1), (false, 2), (false, 3)].into_iter().map(|(external, hops)| {
         let extra = serde_json::from_value(json!({"external":external,"untrusted":external,"relay_message_id":format!("remote-{hops}"),"relay_sender_owner":"synthetic-owner"})).unwrap();
         inbox::post("concurrent", "synthetic", "remote", "message", "", hops, "codex", "", Some(extra)).unwrap()["id"].as_str().unwrap().to_string()
@@ -593,8 +599,8 @@ fn provenance_threads_and_processes_preserve_external_taint_and_maximum_hops() {
     // persisting lineage. An independently locked context cannot deadlock.
     assert!(inbox::take("concurrent").contains("synthetic"));
     std::env::set_var("EVERETT_SESSION_ID", "concurrent");
-    let live = inbox::live_path("concurrent");
-    fs::write(live, json!({"ts":0,"hops":3}).to_string()).unwrap();
+    let memory = inbox::inbox_dir().join("hops/claude/concurrent.json");
+    fs::write(memory, json!({"hops_ts":0,"hops":3}).to_string()).unwrap();
     assert_eq!(inbox::session_hops("concurrent"), 0);
     assert_eq!(everett::send::caller_hops().unwrap(), 3);
     assert!(everett::send::hop_env().is_err());

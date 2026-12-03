@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use wait_timeout::ChildExt;
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{claude_wake, inbox, registry, send};
 use crate::error::{EverettError, Result};
@@ -130,15 +130,18 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
     send::require_local_prompt(Some(caller))?;
     send::refuse_self(target, Some(caller))?;
     let who = send::sender_info(Some(caller));
-    let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
-    let hops = send::caller_hops_for_recipient(inbox::Recipient::sender(&who))?;
+    let sender = inbox::Recipient::sender(&who);
+    let installation = sender.installation(true)?;
+    let sender = sender.pinned(installation.as_ref());
+    let hops = send::caller_hops_for_recipient(sender)?;
     if inbox::hop_limit().is_some_and(|l| hops >= l) {
         return Err(EverettError::new(7, "Hop limit reached; nothing was queued."));
     }
     crate::registry::validate_inbox_owner(&target.harness, &target.id)?;
     let recipient = inbox::Recipient::new(&target.id, &target.harness);
-    let message = inbox::post_with_deadline(recipient, body, sender, "message", "", hops + 1,
-        who["from_harness"].as_str().unwrap_or(""), who["from_card"].as_str().unwrap_or(""), None, Some(deadline))?;
+    let metadata = installation.as_ref().map(|binding| Map::from_iter([("from_hermes_profile".into(), json!(binding))]));
+    let message = inbox::post_with_deadline(recipient, body, sender.id, "message", "", hops + 1,
+        sender.harness, who["from_card"].as_str().unwrap_or(""), metadata, Some(deadline))?;
     let mid = message["id"].as_str().unwrap();
     let dispatch = (|| {
         let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
@@ -174,7 +177,7 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
                 (json!({"state":"resume_started", "client_pid":child.id(), "command":argv}), Some(ResumeDispatch(child)))
             }
         };
-        Ok(Dispatch { receipt: json!({"mode":"ping", "message_id":mid, "reply_inbox":sender, "wake":wake}), resume })
+        Ok(Dispatch { receipt: json!({"mode":"ping", "message_id":mid, "reply_inbox":sender.id, "wake":wake}), resume })
     })();
     dispatch.map_err(|error| EverettError::new(error.code, format!(
         "{}. Inbox message {mid} remains recorded and may have been read. Do not blindly retry.", error.message)))

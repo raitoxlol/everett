@@ -160,6 +160,7 @@ fn t3_remote_derived_caller_cannot_ping_or_auto_wake() {
     let home = lib_home();
     plant_thread(&home.path());
     std::env::set_var("EVERETT_T3_BIN", fake_t3(&home.path(), 0));
+    common::claude_inbox_owner(&home.path(), "caller");
     let remote = inbox::post(
         "caller",
         "remote request",
@@ -938,6 +939,7 @@ fn assert_fallback_commands(relative_profile: bool) {
     let recipient_home = fx.home().join("recipient-default-home");
     fs::create_dir_all(&recipient_home).unwrap();
     plant_thread(&profile);
+    common::claude_inbox_owner(&profile, "caller");
     let binary = fx.home().join("Everett executable's binary");
     common::copy_executable(&binary);
     let mut cmd = Command::new(&binary);
@@ -949,6 +951,7 @@ fn assert_fallback_commands(relative_profile: bool) {
         .env("EVERETT_T3_BIN", fake_t3(&fx.home(), 0))
         .env("PATH", common::HERMETIC_PATH)
         .env("EVERETT_SESSION_ID", "caller")
+        .env("EVERETT_HARNESS_NAME", "claude")
         .env("EVERETT_NOTIFY", "none")
         .current_dir(fx.home());
     let out = common::output_retrying_etxtbsy(&mut cmd);

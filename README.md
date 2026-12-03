@@ -330,6 +330,7 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett reply <message-id> "<text>"` | Answers an Everett message; the reply goes to the sender's inbox. |
 | `everett proof wake --to <session> [--timeout S] [--json] [--dry-run]` | Checks one local ping path with a random nonce canary and a correlated inbox reply. Default timeout is 120 seconds. Dry-run resolves the target and transport without sending. See [wake proofs](docs/message-delivery.md#wake-proofs). |
 | `everett inbox [--session S] [--peek] [--message ID] [--reply-to ID] [--json]` | Read and mark matching inbox messages. Use `--message` for an inbox item's own ID or `--reply-to` for replies to the original request ID. |
+| `everett inbox --session S --rebind ID` | Bind one pending legacy row to its independently discovered session. Use a direct local terminal and confirm the intended recipient before rebinding. |
 | `everett event done\|blocked\|needs-input\|info "<msg>" [--project P]` | Records what this session is doing (see [Events](#events)). |
 | `everett events [--since 24h] [--session S] [--json] [--check]` | Recent events across sessions. `--check` also runs the blocked-too-long escalation. |
 | `everett subscribe <session\|project> [--as S] [--remove]` | Delivers another session's (or a project's) events to your inbox. |

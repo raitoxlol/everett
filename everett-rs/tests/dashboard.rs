@@ -518,3 +518,16 @@ fn dashboard_rejects_invalid_parameters() {
         assert_eq!(output.status.code(), Some(2));
     }
 }
+
+#[test]
+fn remote_card_omits_inbox_command_when_caller_has_no_hops_left() {
+    let _home = common::lib_home();
+    let card = current_author_card("codex", "remote-session");
+    std::env::set_var("EVERETT_HOPS", "3");
+    std::env::set_var("EVERETT_HOP_LIMIT", "on");
+    let page = everett::dashboard::render_with_authors(&[], &[card], &[], Some("other-device"), "", 72.0, 10.0);
+    std::env::remove_var("EVERETT_HOPS");
+    std::env::remove_var("EVERETT_HOP_LIMIT");
+    assert!(page.contains("Session: remote-session"));
+    assert!(!page.contains("Copy inbox command"));
+}

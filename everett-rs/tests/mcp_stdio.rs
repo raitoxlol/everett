@@ -115,6 +115,10 @@ fn native_hermes_inbox_queues_without_consulting_local_webhook_policy() {
     use std::os::unix::fs::PermissionsExt;
 
     let fx = fixture();
+    let hermes = fx.home().join(".hermes");
+    std::fs::create_dir_all(&hermes).unwrap();
+    let db = rusqlite::Connection::open(hermes.join("state.db")).unwrap();
+    db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('hermes-source');").unwrap();
     let now = everett::session::now();
     fx.write(
         ".everett/external/local-agent.json",
@@ -507,7 +511,7 @@ fn codex_call_metadata_binds_identity_without_process_environment() {
     fx.write(
         ".everett/inbox/c-1.jsonl",
         &json!({
-            "id":"codex-message", "from":"owner", "to":"c-1",
+            "id":"codex-message", "from":"owner", "to":"c-1", "to_harness":"codex",
             "text":"bound by call metadata", "ts":everett::session::now()
         })
         .to_string(),
@@ -1272,7 +1276,8 @@ fn registered_command_actually_serves() {
 #[test]
 fn remote_lineage_guard_binds_host_caller_and_preserves_durable_hops_over_stdio() {
     let fx = home_with_claude_session();
-    fx.write(".everett/inbox/relay-context/remote.json", &json!({"relay_message_id":"parent","relay_sender_owner":"synthetic-owner","hops":2,"external":true,"untrusted":true}).to_string());
+    common::claude_inbox_owner(&fx.home(), "remote");
+    fx.write(".everett/inbox/relay-context/claude/remote.json", &json!({"relay_message_id":"parent","relay_sender_owner":"synthetic-owner","hops":2,"external":true,"untrusted":true}).to_string());
     fx.write(
         ".everett/inbox/live/remote.json",
         &json!({"hops_ts":0,"hops":3}).to_string(),
@@ -1351,7 +1356,7 @@ fn remote_lineage_guard_binds_host_caller_and_preserves_durable_hops_over_stdio(
         "spoofed caller must not create a clean local forward"
     );
     fx.write(
-        ".everett/inbox/relay-context/remote.json",
+        ".everett/inbox/relay-context/claude/remote.json",
         &json!({"relay_message_id":"parent","hops":3,"external":true}).to_string(),
     );
     let result = server.call(
@@ -1403,7 +1408,7 @@ fn unbound_mcp_cannot_read_consume_or_overwrite_another_sessions_state() {
     let fx = home_with_claude_session();
     fx.write(
         ".everett/inbox/victim.jsonl",
-        &json!({"id":"private-marker","from":"owner","to":"victim","text":"synthetic private marker","ts":everett::session::now()}).to_string(),
+        &json!({"id":"private-marker","from":"owner","to":"victim","to_harness":"claude","text":"synthetic private marker","ts":everett::session::now()}).to_string(),
     );
     let mut server = Server::start(&fx, &[]);
     for (name, arguments) in [

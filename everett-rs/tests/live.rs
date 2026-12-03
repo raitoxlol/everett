@@ -12,7 +12,15 @@ fn session(home: &std::path::Path, id: &str) -> Session {
 }
 
 fn post(to: &str, text: &str, sender: &str) -> serde_json::Map<String, Value> {
-    inbox::post(to, text, sender, "message", "", 0, "", "", None).unwrap()
+    let home = everett::session::home();
+    match to {
+        "human" => {}
+        "x1" => { inbox::touch_live(to, "codex", ""); }
+        "g1" => { inbox::touch_live(to, "grok", ""); }
+        _ => common::claude_inbox_owner(&home, to),
+    };
+    let harness = if sender.is_empty() || sender == "human" { "" } else { "claude" };
+    inbox::post(to, text, sender, "message", "", 0, harness, "", None).unwrap()
 }
 
 fn ids(messages: &[serde_json::Map<String, Value>]) -> Vec<String> {
@@ -22,6 +30,7 @@ fn ids(messages: &[serde_json::Map<String, Value>]) -> Vec<String> {
 #[test]
 fn post_pending_take() {
     let _h = lib_home();
+    common::claude_inbox_owner(&everett::session::home(), "s1");
     let m = inbox::post("s1", "hello there", "s0", "message", "", 0, "codex", "Atlas: retries", None).unwrap();
     let id = m["id"].as_str().unwrap().to_string();
     assert!(id.starts_with('m'));
@@ -105,6 +114,7 @@ fn wait_receives_a_reply_that_the_inbox_already_consumed() {
     let _h = lib_home();
     let request = post("peer", "question", "me");
     let request_id = request["id"].as_str().unwrap();
+    common::claude_inbox_owner(&everett::session::home(), "me");
     let reply = inbox::post("me", "answer", "peer", "reply", request_id, 0, "", "", None).unwrap();
     let reply_id = reply["id"].as_str().unwrap();
     inbox::mark_done("me", &[reply_id]);
@@ -213,7 +223,7 @@ fn inbox_hooks_run_fast_and_silent_as_native_commands() {
     }
     let inbox_file = fx.home().join(".everett/inbox/fast-1.jsonl");
     std::fs::create_dir_all(inbox_file.parent().unwrap()).unwrap();
-    std::fs::write(&inbox_file, json!({"id": "m1", "to": "fast-1", "text": "ping", "ts": now(), "hops": 1, "kind": "message"}).to_string() + "\n").unwrap();
+    std::fs::write(&inbox_file, json!({"id": "m1", "to": "fast-1", "to_harness": "claude", "text": "ping", "ts": now(), "hops": 1, "kind": "message"}).to_string() + "\n").unwrap();
     let out = fx.run_stdin(&["hook", "claude_inbox"], &payload, &[("PATH", "/nonexistent")]);
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(parsed["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("ping"));
@@ -241,6 +251,7 @@ fn delivery_mode_requires_explicit_queue_for_live_sessions() {
 #[test]
 fn inbox_round_trip_with_reply() {
     let h = lib_home();
+    common::claude_inbox_owner(&h.path(), "sender-1");
     let result = send_inbox(&session(&h.path(), "target-1"), "please review", 0.0, Some("sender-1"), 1.0, None).unwrap();
     assert_eq!(result["reply_inbox"], "sender-1");
     let msg = inbox::pending("target-1", None).remove(0);
@@ -258,13 +269,14 @@ fn inbox_round_trip_with_reply() {
 #[test]
 fn hop_limit_on_reply_chain() {
     let h = lib_home();
-    let m = inbox::post("a", "x", "b", "message", "", 3, "", "", None).unwrap();
+    common::claude_inbox_owner(&h.path(), "a");
+    let m = inbox::post("a", "x", "b", "message", "", 3, "claude", "", None).unwrap();
     reply(m["id"].as_str().unwrap(), "answer", None).unwrap();
     assert_eq!(inbox::pending("b", None).remove(0)["hops"], 3);
     let deep = json!({"reply_depth": 4}).as_object().cloned();
-    let r = inbox::post("a", "x", "b", "reply", "m0", 2, "", "", deep).unwrap();
+    let r = inbox::post("a", "x", "b", "reply", "m0", 2, "claude", "", deep).unwrap();
     assert_eq!(reply(r["id"].as_str().unwrap(), "again", None).unwrap_err().code, 7);
-    let over = inbox::post("a", "x", "b", "message", "", 4, "", "", None).unwrap();
+    let over = inbox::post("a", "x", "b", "message", "", 4, "claude", "", None).unwrap();
     assert_eq!(reply(over["id"].as_str().unwrap(), "again", None).unwrap_err().code, 7);
     std::env::set_var("EVERETT_HOPS", "3");
     let looped = send_inbox(&session(&h.path(), "target-1"), "loop", 0.0, None, 1.0, None);

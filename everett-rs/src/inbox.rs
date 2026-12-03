@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::adapters::hermes::{self, Installation};
 use crate::error::{EverettError, Result};
 use crate::paths;
 use crate::proc::{parent_args, pid_alive};
@@ -184,16 +185,43 @@ fn append(target: &Path, line: &str) -> Result<()> {
 pub(crate) struct Recipient<'a> {
     pub id: &'a str,
     pub harness: &'a str,
-    gateway_home: Option<&'a Path>,
+    installation: Option<&'a Installation>,
 }
 
 impl<'a> Recipient<'a> {
     pub(crate) fn new(id: &'a str, harness: &'a str) -> Self {
-        Self { id, harness, gateway_home: None }
+        Self { id, harness, installation: None }
     }
 
-    pub(crate) fn gateway(id: &'a str, harness: &'a str, home: &'a Path) -> Self {
-        Self { id, harness, gateway_home: Some(home) }
+    pub(crate) fn gateway(id: &'a str, harness: &'a str, _home: &'a Path) -> Self {
+        Self::new(id, harness)
+    }
+
+    pub(crate) fn pinned(self, installation: Option<&'a Installation>) -> Self {
+        Self { installation, ..self }
+    }
+
+    pub(crate) fn installation(self, pickup: bool) -> Result<Option<Installation>> {
+        if self.harness != "hermes" {
+            return Ok(None);
+        }
+        if let Some(known) = self.installation {
+            return Ok(Some(known.clone()));
+        }
+        hermes::inbox_profile(self.id)?
+            .filter(|profile| !pickup || profile.permits_pickup())
+            .map(|profile| Some(profile.installation))
+            .ok_or_else(|| EverettError::new(4, format!("Cannot verify the Hermes installation for inbox {:?}.", self.id)))
+    }
+
+    pub(crate) fn reply_destination(self, installation: Option<&'a Installation>) -> Result<Self> {
+        if self.harness == "hermes" && installation.is_none() {
+            return Err(EverettError::new(4, "The original sender's Hermes installation is unverified."));
+        }
+        if self.harness.is_empty() && self.id != HUMAN {
+            return Err(EverettError::new(4, "The original sender's inbox is unverified."));
+        }
+        Ok(self.pinned(installation))
     }
 
     pub(crate) fn caller(identity: &'a Map<String, Value>) -> Self {
@@ -235,12 +263,11 @@ impl<'a> Recipient<'a> {
         if self.harness.is_empty() {
             self.owner()?;
         }
-        Ok(())
+        self.installation(true).map(|_| ())
     }
 
     pub(crate) fn matching(self) -> impl Fn(&Map<String, Value>) -> bool + 'a {
         let owner = OnceCell::new();
-        let legacy_allowed = OnceCell::new();
         let bound_unambiguous = OnceCell::new();
         let hermes_binding = OnceCell::new();
         move |item| {
@@ -249,26 +276,14 @@ impl<'a> Recipient<'a> {
             }
             let owner = || owner.get_or_init(|| self.owner());
             match item.get("to_harness") {
-                None => *legacy_allowed.get_or_init(|| {
-                    // The gateway binding alone cannot identify who owns an ID-only row.
-                    let verified = self.gateway_home.is_none_or(|home| {
-                        crate::adapters::external::Store::new(home).get(self.id).ok().flatten()
-                            .is_some_and(|record| record.harness == self.harness)
-                    });
-                    // Old Hermes rows lack a profile identity and cannot be
-                    // assigned safely when standalone homes share the inbox.
-                    verified && self.harness != "hermes"
-                        && owner().as_ref().is_ok_and(|owner| owner.as_deref() != Some("hermes"))
-                }),
+                None => self.id == HUMAN && self.harness.is_empty(),
                 Some(harness) if harness.as_str() == Some("hermes") => {
                     let is_hermes = self.harness == "hermes" || (self.harness.is_empty()
                         && owner().as_ref().ok().and_then(|owner| owner.as_deref()) == Some("hermes"));
                     is_hermes && item.get("to_hermes_profile").and_then(Value::as_str).is_some_and(|expected| {
                         hermes_binding.get_or_init(|| {
-                            crate::adapters::hermes::inbox_profile(self.id).ok().flatten()
-                                .filter(|profile| profile.permits_pickup())
-                                .map(|profile| profile.binding())
-                        }).as_deref() == Some(expected)
+                            Recipient::new(self.id, "hermes").pinned(self.installation).installation(true).ok().flatten()
+                        }).as_ref().is_some_and(|binding| binding.as_str() == expected)
                     })
                 }
                 Some(harness) if !self.harness.is_empty() => {
@@ -354,19 +369,13 @@ pub(crate) fn post_with_deadline(
             message.insert(k, v);
         }
     }
-    message.remove("to_hermes_profile");
-    if to.harness == "hermes" {
-        let profile = crate::adapters::hermes::inbox_profile(to.id)?
-            .ok_or_else(|| EverettError::new(2, format!("Cannot identify the Hermes profile for inbox {:?}.", to.id)))?;
-        message.insert("to_hermes_profile".into(), json!(profile.binding()));
-    }
-    if to.harness.is_empty() {
-        message.entry("to").or_insert_with(|| json!(to.id));
-        message.remove("to_harness");
+    let owner = if to.harness.is_empty() && to.id != HUMAN {
+        to.owner()?.unwrap_or_default()
     } else {
-        message.insert("to".into(), json!(to.id));
-        message.insert("to_harness".into(), json!(to.harness));
-    }
+        to.harness.to_owned()
+    };
+    let bound = Recipient::new(to.id, &owner).pinned(to.installation);
+    bind_row(&mut message, bound, bound.installation(false)?.as_ref());
     if crate::adapters::external::is_external(from_harness) {
         label_external(&mut message);
     }
@@ -379,6 +388,60 @@ pub(crate) fn post_with_deadline(
         append(&target, &line)?;
     }
     Ok(message)
+}
+
+fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installation: Option<&Installation>) {
+    message.insert("to".into(), json!(recipient.id));
+    message.remove("to_hermes_profile");
+    message.remove("to_harness");
+    if !recipient.harness.is_empty() {
+        message.insert("to_harness".into(), json!(recipient.harness));
+    }
+    if let Some(installation) = installation {
+        message.insert("to_hermes_profile".into(), json!(installation));
+    }
+}
+
+pub(crate) fn rebind(recipient: Recipient<'_>, message_id: &str) -> Result<()> {
+    let unavailable = || EverettError::new(2, "The specified pending legacy row cannot be rebound to this recipient.");
+    if !valid_id(message_id) || recipient.id == HUMAN || recipient.harness.is_empty()
+        || crate::registry::discovered_inbox_owner(recipient.id)?.as_deref() != Some(recipient.harness)
+        || recipient.owner()?.as_deref() != Some(recipient.harness)
+    {
+        return Err(unavailable());
+    }
+    let installation = recipient.installation(true)?;
+    let target = path(recipient.id)?;
+    let _guard = lock_file(&target)?;
+    if done_ids(recipient.id).contains(message_id) {
+        return Err(unavailable());
+    }
+    let mut raw = String::new();
+    crate::storage::open_regular_read(&target).and_then(|mut file| file.read_to_string(&mut raw))
+        .map_err(|_| unavailable())?;
+    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    let mut found = false;
+    for line in &mut lines {
+        let Ok(mut row) = serde_json::from_str::<Map<String, Value>>(line) else { continue };
+        if row.get("id").and_then(Value::as_str) != Some(message_id) {
+            continue;
+        }
+        if found || row.get("to").and_then(Value::as_str) != Some(recipient.id)
+            || row.get("ts").and_then(Value::as_f64).is_none_or(|ts| now() - ts >= TTL)
+            || row.get("to_harness").is_some_and(|value| value.as_str() != Some(recipient.harness))
+            || row.get("to_hermes_profile").and_then(Value::as_str).is_some_and(|value| Installation::parse(value).is_some())
+            || (row.contains_key("to_harness") && recipient.harness != "hermes")
+        {
+            return Err(unavailable());
+        }
+        bind_row(&mut row, recipient, installation.as_ref());
+        *line = serde_json::to_string(&row).unwrap();
+        found = true;
+    }
+    if !found {
+        return Err(unavailable());
+    }
+    crate::storage::save(&target, (lines.join("\n") + "\n").as_bytes())
 }
 
 /// Read raw records for storage reconciliation. Delivery uses a Recipient.
@@ -640,7 +703,17 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
 }
 
 pub(crate) fn retained_in(session_id: &str, message_id: &str) -> Result<Option<Map<String, Value>>> {
-    Ok(read_inbox(session_id, false)?.into_iter().find(|row| row["id"] == message_id))
+    let unreadable = |error| EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"));
+    let mut file = match crate::storage::open_regular_read(&path(session_id)?) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unreadable(error)),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(unreadable)?;
+    Ok(text.lines().filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(message_id)
+            && row.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty())))
 }
 
 /// Look a message up by id in one session's inbox only; the message must be
@@ -675,9 +748,16 @@ fn sent_target<'a>(request: &'a Map<String, Value>, sender: Recipient<'_>) -> Op
     }
     let from_harness = request.get("from_harness").and_then(Value::as_str).filter(|harness| !harness.is_empty());
     let owner = match from_harness {
+        Some("hermes") if sender.harness.is_empty() || sender.harness == "hermes" => {
+            let sender = Recipient::new(sender.id, "hermes").pinned(sender.installation);
+            let expected = request.get("from_hermes_profile").and_then(Value::as_str);
+            expected.is_some_and(|expected| sender.installation(true).ok().flatten()
+                .is_some_and(|installation| installation.as_str() == expected))
+        }
         Some(harness) if !sender.harness.is_empty() => harness == sender.harness,
         Some(harness) => sender.owner().ok().flatten().as_deref() == Some(harness),
-        None => sender.owner().is_ok(),
+        None => sender.harness != "hermes"
+            && sender.owner().is_ok_and(|owner| owner.as_deref() != Some("hermes")),
     };
     owner.then(|| request.get("to").and_then(Value::as_str).filter(|id| valid_id(id))).flatten()
 }
@@ -1048,6 +1128,8 @@ fn label_external(message: &mut Map<String, Value>) {
 }
 
 pub fn consumption_message(mut message: Map<String, Value>) -> Map<String, Value> {
+    message.remove("from_hermes_profile");
+    message.remove("to_hermes_profile");
     if external(&message) {
         message.insert("text".into(), json!(consumption_text(&message)));
         label_external(&mut message);
@@ -1056,19 +1138,28 @@ pub fn consumption_message(mut message: Map<String, Value>) -> Map<String, Value
 }
 
 fn recipient_state_path(folder: &str, recipient: Recipient<'_>) -> PathBuf {
-    inbox_dir().join(folder).join(recipient.harness).join(format!("{}.json", recipient.id))
+    let mut base = inbox_dir().join(folder).join(recipient.harness);
+    if let Some(installation) = recipient.installation {
+        base.push(installation.as_str());
+    }
+    base.join(format!("{}.json", recipient.id))
 }
 
-fn state_owner(recipient: Recipient<'_>) -> Option<String> {
+fn state_owner(recipient: Recipient<'_>) -> Result<(String, Option<Installation>)> {
     if !valid_id(recipient.id) {
-        return None;
+        return Err(EverettError::new(2, "invalid inbox recipient"));
     }
     let harness = if recipient.harness.is_empty() {
-        recipient.owner().ok()?.unwrap_or_default()
+        recipient.owner()?.unwrap_or_default()
     } else {
         recipient.harness.to_owned()
     };
-    (harness.is_empty() || valid_id(&harness)).then_some(harness)
+    if !harness.is_empty() && !valid_id(&harness) {
+        return Err(EverettError::new(2, "invalid inbox harness"));
+    }
+    let resolved = Recipient::new(recipient.id, &harness).pinned(recipient.installation);
+    let installation = resolved.installation(true)?;
+    Ok((harness, installation))
 }
 
 fn read_state(path: &Path) -> Option<Map<String, Value>> {
@@ -1094,95 +1185,116 @@ pub fn relay_context(session_id: &str) -> Result<Option<Map<String, Value>>> {
 }
 
 pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Result<Option<Map<String, Value>>> {
-    let unresolved = || EverettError::new(2, format!("cannot resolve relay lineage for inbox {:?}", recipient.id));
-    let harness = state_owner(recipient).ok_or_else(unresolved)?;
-    let bound = Recipient::new(recipient.id, &harness);
+    let (harness, installation) = state_owner(recipient)
+        .map_err(|error| EverettError::new(error.code, format!("cannot resolve relay lineage: {}", error.message)))?;
+    let bound = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
     let target = recipient_state_path("relay-context", bound);
     let legacy = recipient_state_path("relay-context", Recipient::new(recipient.id, ""));
-    if target == legacy {
-        return context_locked(bound, &target, &legacy);
+    if read_lineage(&legacy)?.is_none() && read_lineage(&hermes_legacy_lineage(recipient.id))?.is_none() {
+        if harness.is_empty() && recipient.id != HUMAN && has_scoped_lineage(&legacy)? {
+            return Err(EverettError::new(2, format!("cannot resolve relay lineage for inbox {:?}", recipient.id)));
+        }
+        return read_lineage(&target);
     }
-    match fs::symlink_metadata(&legacy) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return read_lineage(&target),
-        Err(error) => return Err(EverettError::new(2, format!("cannot find legacy relay lineage: {error}"))),
-    }
-    let _guard = crate::storage::lock(&legacy.with_extension("lock")).map_err(|_| unresolved())?;
+    let _guard = crate::storage::lock(&legacy.with_extension("lock"))?;
     context_locked(bound, &target, &legacy)
 }
 
-fn has_scoped_lineage(legacy: &Path) -> Result<bool> {
-    fn unreadable(error: std::io::Error) -> EverettError {
-        EverettError::new(2, format!("cannot inspect scoped relay lineage: {error}"))
-    }
+fn hermes_legacy_lineage(id: &str) -> PathBuf {
+    recipient_state_path("relay-context", Recipient::new(id, "hermes"))
+}
 
-    let entries = match fs::read_dir(legacy.parent().unwrap()) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(unreadable(error)),
-    };
-    let filename = legacy.file_name().unwrap();
-    for entry in entries {
-        let entry = entry.map_err(unreadable)?;
-        let kind = entry.file_type().map_err(unreadable)?;
-        if kind.is_dir() || kind.is_symlink() {
-            match fs::symlink_metadata(entry.path().join(filename)) {
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(unreadable(error)),
+fn has_scoped_lineage(legacy: &Path) -> Result<bool> {
+    fn directories(path: &Path) -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(EverettError::new(2, format!("cannot inspect relay lineage: {error}"))),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| EverettError::new(2, format!("cannot inspect relay lineage: {error}")))?;
+            if entry.path().is_dir() {
+                paths.push(entry.path());
             }
+        }
+        Ok(paths)
+    }
+    let base = legacy.parent().unwrap();
+    let filename = legacy.file_name().unwrap();
+    let mut scopes = directories(base)?;
+    scopes.extend(directories(&base.join("hermes"))?);
+    for scope in scopes {
+        if read_lineage(&scope.join(filename))?.is_some() {
+            return Ok(true);
         }
     }
     Ok(false)
 }
 
 fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Result<Option<Map<String, Value>>> {
-    let current = read_lineage(target)?;
-    if target == legacy {
-        if current.as_ref().is_some_and(|context| context.contains_key("migration_harness")) {
-            return Err(EverettError::new(2, "cannot resolve the owner of partially migrated relay lineage"));
-        }
-        if has_scoped_lineage(legacy)? {
-            return Err(EverettError::new(2, format!("cannot resolve relay lineage for inbox {:?}", recipient.id)));
-        }
-        return Ok(current);
+    let unresolved = || EverettError::new(2, format!("cannot verify the legacy relay lineage owner for inbox {:?}", recipient.id));
+    if recipient.id == HUMAN && target == legacy {
+        return read_lineage(target);
     }
-    let Some(mut previous) = read_lineage(legacy)? else { return Ok(current) };
-    if let Some(claimed) = previous.remove("migration_harness") {
-        let harness = claimed.as_str().filter(|harness| valid_id(harness))
-            .ok_or_else(|| EverettError::new(2, "invalid owner of partially migrated relay lineage"))?;
-        if harness != recipient.harness {
-            return Ok(current);
+    let mut current = if target == legacy { None } else { read_lineage(target)? };
+    for source in [legacy, hermes_legacy_lineage(recipient.id).as_path()] {
+        let Some(mut previous) = read_lineage(source)? else { continue };
+        let binding = json!([recipient.harness, recipient.installation]);
+        if target == source || recipient.harness.is_empty()
+            || (source != legacy && recipient.installation.is_none())
+        {
+            return Err(unresolved());
         }
-    } else {
-        recipient.owner().map_err(|error| EverettError::new(2,
-            format!("cannot resolve relay lineage: {}", error.message)))?;
-        // Persist the claim before copying so an interrupted migration can only
-        // be resumed by this recipient.
-        previous.insert("migration_harness".into(), json!(recipient.harness));
-        crate::storage::save(legacy, &serde_json::to_vec(&previous).unwrap())?;
-        sync_lineage_dir(legacy.parent().unwrap())?;
-        previous.remove("migration_harness");
+        if let Some(claim) = previous.remove("migration_recipient") {
+            if claim != binding {
+                return Err(unresolved());
+            }
+        } else {
+            // Establish who actually received this parent. A claimed harness or a
+            // newly discovered session with the same ID is insufficient evidence.
+            let historical_owner = crate::registry::discovered_inbox_owner(recipient.id)
+                .map_err(|_| unresolved())?;
+            if historical_owner.as_deref() != Some(recipient.harness) {
+                return Err(unresolved());
+            }
+            let parent = previous.get("relay_message_id").and_then(Value::as_str).ok_or_else(unresolved)?;
+            let addressed = recipient.matching();
+            let rows = read_inbox(recipient.id, false)?;
+            let mut related = rows.iter().filter(|row| {
+                let provenance = row.get("relay_lineage").and_then(Value::as_object).unwrap_or(row);
+                provenance.get("relay_message_id").and_then(Value::as_str) == Some(parent)
+            });
+            if !related.next().is_some_and(&addressed) || !related.all(addressed) {
+                return Err(unresolved());
+            }
+            previous.remove("migration_harness");
+            previous.insert("migration_recipient".into(), binding);
+            crate::storage::save(source, &serde_json::to_vec(&previous).unwrap())?;
+            sync_lineage_dir(source.parent().unwrap())?;
+            previous.remove("migration_recipient");
+        }
+        let merged = if let Some(current) = current {
+            let tainted = external(&previous) || external(&current);
+            let mut merged = if context_hops(&previous) > context_hops(&current) { previous } else { current };
+            if tainted {
+                merged.insert("external".into(), json!(true));
+                merged.insert("untrusted".into(), json!(true));
+            }
+            merged
+        } else {
+            previous
+        };
+        let parent = target.parent().unwrap();
+        crate::storage::private_dir(parent)?;
+        crate::storage::save(target, &serde_json::to_vec(&merged).unwrap())?;
+        sync_lineage_dir(parent)?;
+        fs::remove_file(source)
+            .map_err(|error| EverettError::new(2, format!("cannot retire legacy relay lineage: {error}")))?;
+        sync_lineage_dir(source.parent().unwrap())?;
+        current = Some(merged);
     }
-
-    let parent = target.parent().unwrap();
-    crate::storage::private_dir(parent)?;
-    let merged = if let Some(current) = current {
-        let tainted = external(&previous) || external(&current);
-        let mut merged = if context_hops(&previous) > context_hops(&current) { previous } else { current };
-        if tainted {
-            merged.insert("external".into(), json!(true));
-            merged.insert("untrusted".into(), json!(true));
-        }
-        merged
-    } else {
-        previous
-    };
-    crate::storage::save(target, &serde_json::to_vec(&merged).unwrap())?;
-    sync_lineage_dir(parent)?;
-    fs::remove_file(legacy)
-        .map_err(|error| EverettError::new(2, format!("cannot retire legacy relay lineage: {error}")))?;
-    Ok(Some(merged))
+    Ok(current)
 }
 
 fn sync_lineage_dir(dir: &Path) -> Result<()> {
@@ -1224,9 +1336,8 @@ fn persist_relay_context_for(recipient: Recipient<'_>, ids: &[&str]) -> Result<(
     else {
         return Ok(());
     };
-    let harness = state_owner(recipient)
-        .ok_or_else(|| EverettError::new(2, "cannot identify the inbox owner for relay lineage"))?;
-    let bound = Recipient::new(recipient.id, &harness);
+    let (harness, installation) = state_owner(recipient)?;
+    let bound = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
     let target = recipient_state_path("relay-context", bound);
     let parent = target.parent().unwrap();
     crate::storage::private_dir(parent)?;
@@ -1515,16 +1626,16 @@ pub fn session_hops(session_id: &str) -> i64 {
 }
 
 pub(crate) fn session_hops_for(recipient: Recipient<'_>) -> i64 {
-    let Some(harness) = state_owner(recipient) else { return 0 };
+    let Ok((harness, installation)) = state_owner(recipient) else { return 0 };
     let live = live_path(recipient.id);
     if harness.is_empty() {
         return read_state(&live).filter(|data| !data.contains_key("hops_harness"))
             .as_ref().and_then(fresh_hops).unwrap_or(0);
     }
-    let recipient = Recipient::new(recipient.id, &harness);
+    let recipient = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
     let target = recipient_state_path("hops", recipient);
     let bound_hops = || read_state(&target).as_ref().and_then(fresh_hops).unwrap_or(0);
-    if read_state(&live).as_ref().and_then(fresh_hops).is_none() {
+    if installation.is_some() || read_state(&live).as_ref().and_then(fresh_hops).is_none() {
         return bound_hops();
     }
     let Ok(_guard) = lock_live(recipient.id) else { return bound_hops() };
@@ -1537,9 +1648,11 @@ pub(crate) fn session_hops_for(recipient: Recipient<'_>) -> i64 {
 fn migrate_hops_locked(recipient: Recipient<'_>, live: &Path, target: &Path) -> Option<Map<String, Value>> {
     let mut data = read_state(live)?;
     let legacy_hops = fresh_hops(&data)?;
-    let owner = data.get("hops_harness").or_else(|| data.get("harness"))
-        .and_then(Value::as_str).filter(|harness| !harness.is_empty());
-    if owner.is_some_and(|harness| harness != recipient.harness) || recipient.owner().is_err() {
+    let owner = data.get("hops_harness").and_then(Value::as_str);
+    if recipient.installation.is_some()
+        || owner != Some(recipient.harness)
+        || !crate::registry::discovered_inbox_owner(recipient.id).is_ok_and(|owner| owner.as_deref() == Some(recipient.harness))
+    {
         return None;
     }
     data.insert("hops_harness".into(), json!(recipient.harness));
@@ -1569,13 +1682,13 @@ pub(crate) fn record_hops_for(recipient: Recipient<'_>, hops: i64) {
     if hops <= 0 {
         return;
     }
-    let Some(harness) = state_owner(recipient) else { return };
+    let Ok((harness, installation)) = state_owner(recipient) else { return };
     let Ok(_guard) = lock_live(recipient.id) else { return };
     let live = live_path(recipient.id);
     let (target, mut current) = if harness.is_empty() {
         (live.clone(), read_state(&live).unwrap_or_default())
     } else {
-        let recipient = Recipient::new(recipient.id, &harness);
+        let recipient = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
         let target = recipient_state_path("hops", recipient);
         let current = migrate_hops_locked(recipient, &live, &target)
             .or_else(|| read_state(&target)).unwrap_or_default();
@@ -1955,19 +2068,23 @@ mod reply_filter_tests {
     }
 
     #[test]
-    fn legacy_external_pickup_requires_a_registered_owner() {
-        if !crate::test_support::isolated("inbox::reply_filter_tests::legacy_external_pickup_requires_a_registered_owner") {
+    fn legacy_external_pickup_requires_explicit_rebind_by_a_registered_owner() {
+        if !crate::test_support::isolated("inbox::reply_filter_tests::legacy_external_pickup_requires_explicit_rebind_by_a_registered_owner") {
             return;
         }
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("EVERETT_HOME", home.path());
         let dot = Recipient::gateway("legacy-fixture", "openai-dot", home.path());
         let grok = Recipient::gateway(dot.id, "grok-bot", home.path());
-        post(dot.id, "fixture", "sender", "message", "", 1, "claude", "", None).unwrap();
+        let row = post(dot.id, "fixture", "sender", "message", "", 1, "claude", "", None).unwrap();
+        let id = row["id"].as_str().unwrap();
         assert_eq!([dot, grok].map(|recipient| pending_for(recipient, None).len()), [0, 0]);
 
         crate::adapters::external::Store::new(home.path())
             .register(dot.id, dot.harness, "", "", None, false).unwrap();
+        assert_eq!([dot, grok].map(|recipient| pending_for(recipient, None).len()), [0, 0]);
+        assert!(rebind(grok, id).is_err());
+        rebind(dot, id).unwrap();
         assert_eq!([dot, grok].map(|recipient| pending_for(recipient, None).len()), [1, 0]);
     }
 

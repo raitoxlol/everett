@@ -67,7 +67,7 @@ fn live_session_hop_guard_holds_without_env() {
     fx.write(
         ".everett/inbox/b-live.jsonl",
         &(json!({
-            "id": "m1", "to": "b-live", "from": "a-live", "text": "forward",
+            "id": "m1", "to": "b-live", "to_harness": "claude", "from": "a-live", "text": "forward",
             "ts": now_ts(), "hops": 3, "kind": "message", "reply_to": ""
         })
         .to_string()
@@ -84,7 +84,7 @@ fn live_session_hop_guard_holds_without_env() {
     let out = fx.run_stdin(
         &["send", "onward", "--to", "c-1", "--mode", "inbox", "--json"],
         "",
-        &[("EVERETT_SESSION_ID", "b-live")],
+        &[("EVERETT_SESSION_ID", "b-live"), ("EVERETT_HARNESS_NAME", "claude")],
     );
     assert_eq!(
         out.status.code(),
@@ -101,7 +101,7 @@ fn live_session_hop_guard_holds_without_env() {
     let out = fx.run_stdin(
         &["send", "onward", "--to", "c-1", "--mode", "inbox", "--json"],
         "",
-        &[("EVERETT_SESSION_ID", "b-live")],
+        &[("EVERETT_SESSION_ID", "b-live"), ("EVERETT_HARNESS_NAME", "claude")],
     );
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
@@ -135,14 +135,14 @@ fn oversized_first_inbox_message_delivers_truncated() {
     fx.write(
         ".everett/inbox/solo.jsonl",
         &(json!({
-            "id": "m1", "to": "solo", "from": "a", "text": big,
+            "id": "m1", "to": "solo", "to_harness": "claude", "from": "a", "text": big,
             "ts": now_ts(), "hops": 1, "kind": "message", "reply_to": ""
         })
         .to_string()
             + "\n"),
     );
     common::native_mcp_account(&fx.home());
-    let out = fx.run_stdin(&["mcp"], &mcp_call_inbox("solo"), &[("EVERETT_SESSION_ID", "solo")]);
+    let out = fx.run_stdin(&["mcp"], &mcp_call_inbox("solo"), &[("EVERETT_SESSION_ID", "solo"), ("EVERETT_HARNESS_NAME", "claude")]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let replies = mcp_replies(&out.stdout);
     let call = replies.iter().find(|r| r["id"] == json!(2)).expect("tools/call reply");
@@ -302,7 +302,7 @@ fn cards_hours_subcommand_flag_is_used() {
 // ---- audit batch 2 ------------------------------------------------------------
 
 fn post_msg(fx: &common::Fixture, sid: &str, id: &str, text: &str, ts: f64) {
-    let line = json!({"id": id, "from": "human", "to": sid, "text": text, "ts": ts,
+    let line = json!({"id": id, "from": "human", "to": sid, "to_harness": "claude", "text": text, "ts": ts,
                       "reply_to": "", "hops": 1, "kind": "message"})
         .to_string()
         + "\n";

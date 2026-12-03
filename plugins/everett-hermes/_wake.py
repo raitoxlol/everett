@@ -9,7 +9,7 @@ import os
 import threading
 from typing import Any
 
-from ._inbox import InboxTracker, everett_home, format_inbox_notice, valid_session_id
+from ._inbox import ProfileInboxTrackers, everett_home, format_inbox_notice, valid_session_id
 
 
 # Set by Hermes in the out-of-process plugin host it starts for ``plugins.isolation: host``
@@ -35,6 +35,8 @@ class _TrackedSession:
     session_key: str | None
     platform: str
     home: Path | None
+    profile_home: Path | None
+    installation: str | None
 
 
 class InboxWakeWatcher:
@@ -45,11 +47,11 @@ class InboxWakeWatcher:
         ctx: Any,
         *,
         poll_seconds: float = 5.0,
-        max_nudged_per_session: int = 10_000,
+        profile_trackers: ProfileInboxTrackers,
     ):
         self._ctx = ctx
         self._poll_seconds = max(1.0, min(float(poll_seconds), 60.0))
-        self._tracker = InboxTracker(max_seen_per_session=max_nudged_per_session)
+        self._profile_trackers = profile_trackers
         self._lock = threading.Lock()
         self._session_locks: dict[str, list[Any]] = {}
         self._sessions: dict[str, _TrackedSession] = {}
@@ -91,19 +93,25 @@ class InboxWakeWatcher:
             item = self._sessions.get(session_id)
             return item.session_key if item else None
 
-    def track(self, session_id: str, *, session_key: str | None = None, platform: str = "") -> None:
+    def track(
+        self, session_id: str, *, session_key: str | None = None, platform: str = "",
+        profile_home: Path | None = None,
+    ) -> None:
         if not valid_session_id(session_id):
             return
         with self._lock:
-            existing = self._sessions.get(session_id)
-            key = session_key if session_key else (existing.session_key if existing else None)
-            surf = platform.strip().lower() if platform else (existing.platform if existing else "")
-            self._sessions[session_id] = _TrackedSession(
-                session_id=session_id,
-                session_key=key,
-                platform=surf,
-                home=everett_home(),
-            )
+            previous = self._sessions.get(session_id)
+        existing = previous if previous is not None and previous.profile_home == profile_home else None
+        installation = existing.installation if existing else None
+        if installation is None:
+            installation = self._profile_trackers.installation(session_id, profile_home)
+        key = session_key if session_key else (existing.session_key if existing else None)
+        surf = platform.strip().lower() if platform else (existing.platform if existing else "")
+        item = _TrackedSession(session_id, key, surf, everett_home(), profile_home, installation)
+        with self._lock:
+            if self._sessions.get(session_id) is not previous:
+                return
+            self._sessions[session_id] = item
             if self._thread is None and not self._stop.is_set():
                 self._thread = threading.Thread(
                     target=self._run,
@@ -117,7 +125,7 @@ class InboxWakeWatcher:
         with self._session_lock(session_id):
             with self._lock:
                 self._sessions.pop(session_id, None)
-            self._tracker.clear_session(session_id)
+            self._profile_trackers.clear_session(session_id)
 
     def poll_once(self) -> int:
         """Scan every tracked session once and return the number of nudges accepted."""
@@ -139,7 +147,14 @@ class InboxWakeWatcher:
                 if not item.session_key and item.platform != "cli":
                     continue
                 # Live wake nudges local Everett requests only; remote/relay/peer traffic stays passive.
-                fresh_ids = self._tracker.unseen_ids(
+                if item.installation is None:
+                    continue
+                tracker = self._profile_trackers.for_session(
+                    item.session_id, item.profile_home, item.home, expected_installation=item.installation,
+                )
+                if tracker is None:
+                    continue
+                fresh_ids = tracker.unseen_ids(
                     item.session_id,
                     home=item.home,
                     local_only=True,
@@ -149,6 +164,9 @@ class InboxWakeWatcher:
                 notice = format_inbox_notice(item.session_id, fresh_ids)
                 if not notice:
                     continue
+                with self._lock:
+                    if self._sessions.get(session_id) is not item:
+                        continue
                 try:
                     accepted = bool(
                         self._ctx.inject_message(
@@ -159,10 +177,10 @@ class InboxWakeWatcher:
                     )
                 except Exception:
                     # Uncertain delivery after raising: claim to avoid double-nudging.
-                    self._tracker.mark_claimed(item.session_id, fresh_ids)
+                    tracker.mark_claimed(item.session_id, fresh_ids)
                     continue
                 if accepted:
-                    self._tracker.mark_claimed(item.session_id, fresh_ids)
+                    tracker.mark_claimed(item.session_id, fresh_ids)
                     nudged += 1
         return nudged
 

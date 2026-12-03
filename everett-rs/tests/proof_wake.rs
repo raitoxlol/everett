@@ -25,6 +25,7 @@ fn command(home: &Path) -> Command {
         .env("EVERETT_HOME", home)
         .env("EVERETT_NOTIFY", "none")
         .env("EVERETT_SESSION_ID", SENDER)
+        .env("EVERETT_HARNESS_NAME", "claude")
         .env("EVERETT_T3_BIN", home.join("fake-t3"))
         .env("PATH", format!("{}:{}", home.join("bin").display(), common::HERMETIC_PATH))
         .current_dir(home);
@@ -164,7 +165,7 @@ fn answer(f: &Fixture, picked_up: bool, reply: Answer) -> JoinHandle<Value> {
                 use std::io::Write;
                 let mut file = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
                 writeln!(file, "{}", json!({"id":"mspoof", "from":if matches!(reply, Answer::SpoofedSender) {"other-session"} else {target.as_str()},
-                    "to":SENDER, "reply_to":if matches!(reply, Answer::WrongCorrelation) {"other-message"} else {mid},
+                    "to":SENDER, "to_harness":"claude", "reply_to":if matches!(reply, Answer::WrongCorrelation) {"other-message"} else {mid},
                     "text":expected, "ts":everett::session::now()})).unwrap();
             }
             Answer::None => {}
@@ -179,7 +180,7 @@ fn answer(f: &Fixture, picked_up: bool, reply: Answer) -> JoinHandle<Value> {
 fn success_reports_stages_and_preserves_unrelated_sender_inbox() {
     let f = t3_fixture(0);
     f.write(&format!(".everett/inbox/{SENDER}.jsonl"), &format!("{}\n", json!({
-        "id":"munrelated", "from":"another", "to":SENDER, "text":"Leave this pending", "ts":everett::session::now()
+        "id":"munrelated", "from":"another", "to":SENDER, "to_harness":"claude", "text":"Leave this pending", "ts":everett::session::now()
     })));
     let responder = answer(&f, true, Answer::Exact);
     let (out, report) = proof(&f, "6", &[]);
@@ -310,7 +311,7 @@ fn dry_run_reports_transport_and_sends_nothing() {
 #[test]
 fn remote_derived_caller_is_refused_even_for_dry_run() {
     let f = t3_fixture(0);
-    f.write(&format!(".everett/inbox/relay-context/{SENDER}.json"), "{\"relay_message_id\":\"remote\"}");
+    f.write(&format!(".everett/inbox/relay-context/claude/{SENDER}.json"), "{\"relay_message_id\":\"remote\"}");
     for extra in [vec![], vec!["--dry-run"]] {
         let (out, report) = proof(&f, "1", &extra);
         assert_eq!(out.status.code(), Some(2), "{report}");
@@ -506,8 +507,9 @@ fn assert_claude_unavailable(foreground: bool) {
 fn fixture_identity_helper() {
     if std::env::var_os("EVERETT_FIXTURE_IDENTITY_HELPER").is_none() { return; }
     let f = fixture();
+    common::claude_inbox_owner(&f.home(), "x-1");
     f.write(".everett/inbox/x-1.jsonl", &common::jsonl(&[json!({
-        "id":"mfixture", "to":"x-1", "from":"origin", "text":"fixture reply", "ts":everett::session::now()
+        "id":"mfixture", "to":"x-1", "to_harness":"claude", "from":"origin", "from_harness":"claude", "text":"fixture reply", "ts":everett::session::now()
     })]));
     let out = f.run(&["reply", "mfixture", "unbound"]);
     assert!(out.status.success(), "run leaked parent identity: {out:?}");

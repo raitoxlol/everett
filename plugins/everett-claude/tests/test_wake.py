@@ -210,7 +210,7 @@ class WakeTests(unittest.TestCase):
         self.assertNotIn("mLegacy", reply["reason"])
         self.assertFalse((self.inbox / (SID + ".done")).exists())
         (live / (SID + ".json")).unlink()
-        self.assertIn("mLegacy", json.loads(self.stop())["reason"])
+        self.assertNotIn("mLegacy", json.loads(self.stop())["reason"])
 
     def test_private_file_gate_rejects_public_missing_and_symlinked_inbox(self):
         self.message_file.chmod(0o644)

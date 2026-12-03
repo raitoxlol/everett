@@ -6,8 +6,9 @@ use std::fs;
 
 fn assert_hook_retries_failed_acknowledgment(args: &[&str], stdin: &str) {
     let fx = fixture();
+    let harness = if args[1] == "omp_inbox" { "omp" } else { "claude" };
     fx.write(".everett/inbox/worker.jsonl", &jsonl(&[json!({
-        "id": "request", "kind": "message", "from": "caller", "to": "worker",
+        "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": harness,
         "text": "Check the build", "ts": everett::session::now()
     })]));
     let done = fx.home().join(".everett/inbox/worker.done");
@@ -176,7 +177,7 @@ fn claude_hook_compaction_keeps_inbox_files_private() {
         let inbox = ".everett/inbox/worker.jsonl";
         let done = ".everett/inbox/worker.done";
         fx.write(inbox, &jsonl(&[json!({
-            "id": "request", "kind": "message", "from": "caller", "to": "worker",
+            "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": "claude",
             "text": "Check the build", "ts": everett::session::now()
         })]));
         fx.write(done, "retired\n");

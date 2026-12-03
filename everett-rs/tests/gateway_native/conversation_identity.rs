@@ -91,6 +91,8 @@ pub(super) fn address_book() {
         .cli(&["external", "add", "--id", "secret-inbox", "--harness", "grok-bot"])
         .status
         .success());
+    crate::common::claude_inbox_owner(&c.home, "hermes-max-inbox");
+    crate::common::claude_inbox_owner(&c.home, "max-two");
     let binding = json!({
         "conversation_identity": true,
         "allow_shared_core": false,
@@ -136,8 +138,14 @@ pub(super) fn address_book() {
     denied(&call(port, TOKEN, Some(&handle), "everett_directory", json!({"name": ""})));
     denied(&call(port, TOKEN, Some(&handle), "everett_send", json!({"to": "Builder", "text": "names are not addresses"})));
 
-    let sent = success(&call(port, TOKEN, Some(&handle), "everett_send",
-        json!({"to": "builder-inbox", "text": "Address book handoff"})));
+    let send = || call(port, TOKEN, Some(&handle), "everett_send",
+        json!({"to":"builder-inbox","text":"Address book handoff"}));
+    denied(&send());
+    assert!(!c.home.join(".everett/inbox/builder-inbox.jsonl").exists());
+    let transcript = c.home.join(".claude/projects/app/builder-inbox.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, r#"{"sessionId":"builder-inbox","type":"ai-title","aiTitle":"Builder"}"#).unwrap();
+    let sent = success(&send());
     assert_eq!(sent["queued"], true);
     assert_eq!(sent["wake"], false);
     let inbox = std::fs::read_to_string(c.home.join(".everett/inbox/builder-inbox.jsonl")).unwrap();
@@ -145,11 +153,6 @@ pub(super) fn address_book() {
     assert!(inbox.contains("Address book handoff"), "{inbox}");
     assert!(inbox.contains(identity["session_id"].as_str().unwrap()), "{inbox}");
 
-    // The allowlisted ID had no owner at queue time. Its first owner can pick it up
-    // even though the sender used a different harness.
-    let transcript = c.home.join(".claude/projects/app/builder-inbox.jsonl");
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    std::fs::write(&transcript, r#"{"sessionId":"builder-inbox","type":"ai-title","aiTitle":"Builder"}"#).unwrap();
     let picked_up = c.command(&["inbox", "--json"])
         .env("EVERETT_SESSION_ID", "builder-inbox").env("EVERETT_HARNESS_NAME", "claude")
         .output().unwrap();
@@ -204,7 +207,7 @@ pub(super) fn directory() {
     assert_eq!(listed["native-teresis"]["kind"], "session");
     for id in ["queue-only-local", "missing-dest"] {
         assert_eq!(listed[id]["kind"], "inbox", "{id}");
-        assert_eq!(listed[id]["actions"], json!(["send"]));
+        assert_eq!(listed[id]["actions"], json!([]));
     }
 
     denied(&call(
@@ -233,6 +236,7 @@ pub(super) fn directory() {
     let inbox =
         std::fs::read_to_string(c.home.join(".everett/inbox/native-teresis.jsonl")).unwrap();
     assert!(inbox.contains("Continue the Teresis refactor"), "{inbox}");
+    crate::common::claude_inbox_owner(&c.home, "queue-only-local");
     let bare = success(&call(
         port,
         TOKEN,
@@ -394,7 +398,7 @@ pub(super) fn bearer() {
         (a_id, "only-a", a_handle, "Card A"),
         (b_id, "only-b", b_handle, "Card B"),
     ] {
-        let row = json!({"id":message,"to":id,"from":"agent-two","text":message,
+        let row = json!({"id":message,"to":id,"to_harness":"devin-bot","from":"agent-two","from_harness":"claude","text":message,
             "ts":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()});
         std::fs::write(inboxes.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
         let identity = call(restarted, TOKEN, Some(handle), "everett_whoami", json!({}));
@@ -560,6 +564,7 @@ pub(super) fn bearer() {
         "Invalid synthetic policy",
     )
     .unwrap();
+    crate::common::claude_inbox_owner(&c.home, "queue-only-local");
     let send = call(
         port,
         TOKEN,
@@ -582,7 +587,7 @@ pub(super) fn bearer() {
         TOKEN,
         Some(a_handle),
         "everett_send",
-        json!({"to":"queue-only-local","text":"Queue without a destination registry scan"}),
+        json!({"to":"queue-only-local","text":"Queue to a verified inbox"}),
     ));
     assert_eq!(queued["queued"], true);
     assert_eq!(queued["to"], "queue-only-local");

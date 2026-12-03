@@ -14,7 +14,7 @@ fn cli_and_stdio_can_read_a_reply_without_consuming_other_messages() {
             "message": {"role": "user", "content": "Review the upload retries"}
         })]),
     );
-    let sender = [("EVERETT_SESSION_ID", "sender")];
+    let sender = [("EVERETT_SESSION_ID", "sender"), ("EVERETT_HARNESS_NAME", "claude")];
     let worker = [("CLAUDE_SESSION_ID", "worker")];
     let mut ids = Vec::new();
     for subject in ["uploads", "retries", "timeouts"] {

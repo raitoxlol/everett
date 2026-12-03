@@ -77,6 +77,8 @@ struct Receipt {
     sender: String,
     #[serde(default)]
     sender_harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_installation: Option<crate::adapters::hermes::Installation>,
     harness: String,
     session: String,
 }
@@ -995,24 +997,21 @@ pub fn send_as(
     }
     let who = send::sender_info_as(caller, caller_harness);
     let sender = inbox::Recipient::sender(&who);
+    let sender_installation = sender.installation(true)?;
+    let sender = sender.pinned(sender_installation.as_ref());
     sender.require_sender()?;
-    if inbox::relay_context_for(sender)?
-        .as_ref()
-        .is_some_and(inbox::external)
-    {
+    let context = inbox::relay_context_for(sender)?;
+    if context.as_ref().is_some_and(inbox::external) {
         return Err(bad("external/untrusted forwarding requires relay or local inbox; the independent SSH wire cannot preserve this provenance"));
     }
-    let hops = send::caller_hops_for_recipient(sender)?;
-    let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
-    if hops >= cap {
-        return Err(EverettError::new(
-            7,
-            format!("cross-device hop limit reached (maximum {})", cap),
-        ));
-    }
-    let hops = hops.max(0) + 1;
+    let hops = send::remote_hops(sender, context.as_ref())?;
     let generated = uuid::Uuid::new_v4().to_string();
     let key = key.unwrap_or(&generated);
+    // The SSH server deduplicates only by its wire key and sender fields.
+    // Keep reuse of one explicit key inside the same verified installation.
+    let installation_key = sender_installation.as_ref().map(|installation| {
+        format!("hermes-{:x}", Sha256::digest(json!([key, installation]).to_string()))
+    });
     let result = rpc(
         name,
         &Request::Send {
@@ -1024,7 +1023,7 @@ pub fn send_as(
                 harness: who["from_harness"].as_str().unwrap_or("").into(),
                 card: who["from_card"].as_str().unwrap_or("").into(),
             },
-            idempotency_key: key.into(),
+            idempotency_key: installation_key.as_deref().unwrap_or(key).into(),
             hops,
         },
     )?;
@@ -1034,6 +1033,7 @@ pub fn send_as(
     let receipt = Receipt {
         sender: sender.id.into(),
         sender_harness: who["from_harness"].as_str().unwrap_or("").into(),
+        sender_installation,
         harness: harness.into(),
         session: session.into(),
     };
@@ -1058,6 +1058,17 @@ pub fn status(name: &str, message_id: &str) -> Result<Value> {
     let receipt: Receipt =
         serde_json::from_slice(&fs::read(receipt_path(name, message_id)?).map_err(io_error)?)
             .map_err(|e| bad(format!("invalid outgoing receipt: {e}")))?;
+    if receipt.sender_harness == "hermes" {
+        let identity = crate::host::caller_identity();
+        let caller = inbox::Recipient::caller(&identity);
+        let terminal = caller.id == inbox::HUMAN && caller.harness.is_empty();
+        if !terminal && (caller.id != receipt.sender || caller.harness != "hermes"
+            || receipt.sender_installation.is_none()
+            || caller.installation(true)? != receipt.sender_installation)
+        {
+            return Err(bad("The peer request belongs to another Hermes installation."));
+        }
+    }
     let mut result = rpc(
         name,
         &Request::Status {
@@ -1090,7 +1101,8 @@ pub fn status(name: &str, message_id: &str) -> Result<Value> {
             extra.insert("peer_reply_id".into(), json!(id));
             extra.insert("peer".into(), json!(name));
             inbox::post_to(
-                inbox::Recipient::new(&receipt.sender, &receipt.sender_harness),
+                inbox::Recipient::new(&receipt.sender, &receipt.sender_harness)
+                    .reply_destination(receipt.sender_installation.as_ref())?,
                 reply
                     .get("text")
                     .and_then(Value::as_str)

@@ -87,6 +87,14 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
 /// Resolve an inbox across every owner source, including sessions outside the
 /// send window. Live and T3 records corroborate ownership by harness and ID.
 pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<String>> {
+    resolve_inbox_owner(id, claimed, true)
+}
+
+pub(crate) fn discovered_inbox_owner(id: &str) -> Result<Option<String>> {
+    resolve_inbox_owner(id, None, false)
+}
+
+fn resolve_inbox_owner(id: &str, claimed: Option<&str>, include_live: bool) -> Result<Option<String>> {
     use crate::inbox::{self, same_name};
 
     let conflict = || inbox::owner_conflict(id);
@@ -101,11 +109,13 @@ pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<Stri
         Ok(())
     };
 
-    for path in crate::paths::glob(&inbox::inbox_dir().join("live"), "*.json") {
-        if let Some(session) = path.file_stem().and_then(|stem| stem.to_str()).filter(|session| same_name(session, id)) {
-            if let Some(record) = inbox::live(session) {
-                if let Some(harness) = record.get("harness").and_then(serde_json::Value::as_str).filter(|harness| !harness.is_empty()) {
-                    add(harness, session)?;
+    if include_live {
+        for path in crate::paths::glob(&inbox::inbox_dir().join("live"), "*.json") {
+            if let Some(session) = path.file_stem().and_then(|stem| stem.to_str()).filter(|session| same_name(session, id)) {
+                if let Some(record) = inbox::live(session) {
+                    if let Some(harness) = record.get("harness").and_then(serde_json::Value::as_str).filter(|harness| !harness.is_empty()) {
+                        add(harness, session)?;
+                    }
                 }
             }
         }

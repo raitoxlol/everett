@@ -372,7 +372,7 @@ fn subscription_notifications_keep_the_subscriber_harness_after_an_id_collision(
 }
 
 #[test]
-fn legacy_subscriptions_pin_the_verified_owner_and_require_rebind_without_one() {
+fn legacy_id_only_subscriptions_require_explicit_subscribe() {
     let fx = fixture();
     let original = fx.write(".claude/projects/app/x-1.jsonl", r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Subscriber"}"#);
     fx.write(".everett/subscriptions.json", r#"{"x-1":["*"],"unknown":["*"]}"#);
@@ -382,7 +382,7 @@ fn legacy_subscriptions_pin_the_verified_owner_and_require_rebind_without_one() 
     };
     event("first");
     let inbox = |id| std::fs::read_to_string(fx.home().join(format!(".everett/inbox/{id}.jsonl"))).unwrap_or_default();
-    assert!(inbox("x-1").contains(r#""to_harness":"claude""#));
+    assert!(inbox("x-1").is_empty());
     assert!(inbox("unknown").is_empty());
 
     std::fs::remove_file(original).unwrap();

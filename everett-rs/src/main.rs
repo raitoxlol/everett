@@ -311,6 +311,11 @@ enum Cmd {
         json: bool,
         #[arg(long, hide = true, requires_all = ["peek", "json"], conflicts_with_all = ["message", "reply_to"])]
         snapshot: Option<std::path::PathBuf>,
+        /// rebind one pending legacy message to the independently verified --session
+        #[arg(long, requires = "session", conflicts_with_all = ["peek", "message", "reply_to", "snapshot", "recipient_installation"])]
+        rebind: Option<String>,
+        #[arg(long, hide = true, conflicts_with_all = ["peek", "message", "reply_to", "snapshot"])]
+        recipient_installation: bool,
     },
     /// view: write the session list to your vault; merge: distill learnings into the core; schedule: nightly auto-merge via launchd
     Trunk {
@@ -1190,13 +1195,15 @@ fn main() {
             reply_to,
             json,
             snapshot,
+            rebind,
+            recipient_installation,
         } => {
             a.session = session;
             a.peek = peek;
             a.message = message;
             a.reply_to = reply_to;
             a.json = json;
-            cli::cmd_inbox(&a, snapshot.as_deref())
+            cli::cmd_inbox(&a, snapshot.as_deref(), rebind.as_deref(), recipient_installation)
         }
         Cmd::Trunk {
             action,

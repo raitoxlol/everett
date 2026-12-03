@@ -205,7 +205,8 @@ fn hop_limit_blocks_starts_and_sends() {
 fn remote_derived_caller_is_refused_for_every_action() {
     let fx = fixture();
     let t3 = fake_t3(&fx, 0);
-    fx.write(".everett/inbox/relay-context/caller.json", &json!({"hops": 1}).to_string());
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
     for action in ["threads", "read", "stop", "start", "send", "wake"] {
         let r = call(&fx, &t3, json!({"action": action, "thread": THREAD, "project":"/work/p", "text":"must not dispatch"}));
         assert_eq!(r["isError"], true, "{action}: {r}");
@@ -376,7 +377,8 @@ fn cli_control_threads_lists_the_selected_project_only_for_local_callers() {
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), json!([{"threadId": THREAD}]));
     assert_eq!(argv(&fx), ["thread", "list", "--json", "--project", "/work/p"]);
     fs::remove_file(fx.home().join("t3-argv")).unwrap();
-    fx.write(".everett/inbox/relay-context/caller.json", r#"{"hops":1}"#);
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", r#"{"hops":1}"#);
     assert!(!list().status.success());
     assert!(!fx.home().join("t3-argv").exists());
 }
@@ -394,7 +396,8 @@ fn cli_control_read_requests_recent_thread_messages_only_for_local_callers() {
     assert_eq!(value["via"], "t3");
     assert_eq!(argv(&fx), ["thread", "show", "--json", "--messages", "3", THREAD]);
     fs::remove_file(fx.home().join("t3-argv")).unwrap();
-    fx.write(".everett/inbox/relay-context/caller.json", r#"{"hops":1}"#);
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", r#"{"hops":1}"#);
     assert!(!read().status.success());
     assert!(!fx.home().join("t3-argv").exists());
 }
@@ -415,7 +418,8 @@ fn cli_control_read_resolves_a_local_session_prefix() {
     assert_eq!(result["messages"], json!([{"role":"user","text":"latest"}]));
     assert!(!fx.run(&["control","read",THREAD,"--session",CLAUDE]).status.success());
     assert!(!fx.run(&["control","read"]).status.success());
-    fx.write(".everett/inbox/relay-context/caller.json", r#"{"hops":1}"#);
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", r#"{"hops":1}"#);
     let denied = fx.run_stdin(&["control","read","--session","unknown"], "", &[("EVERETT_SESSION_ID","caller")]);
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("Remote-derived"));

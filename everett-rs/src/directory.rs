@@ -176,10 +176,13 @@ fn resolve_one(id: &str, sessions: &[Session], conversation: bool) -> Value {
         if conversation {
             e.insert("kind".into(), json!("inbox"));
             e.insert("state".into(), json!("inactive"));
-            e.insert("actions".into(), json!(["send"]));
-            e.insert("note".into(), json!(
-                "a bare local inbox address; no known session binds it, so nothing picks messages up until one does"
-            ));
+            if let Ok(Some(harness)) = crate::registry::inbox_owner(id, None) {
+                e.insert("harness".into(), json!(harness));
+                e.insert("actions".into(), json!(["send"]));
+            } else {
+                e.insert("actions".into(), json!([]));
+                e.insert("note".into(), json!("sending requires a verified local inbox owner"));
+            }
         } else {
             e.insert("kind".into(), json!("unknown"));
             e.insert("state".into(), json!("unknown"));

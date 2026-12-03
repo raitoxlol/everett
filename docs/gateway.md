@@ -148,10 +148,10 @@ they have access to the owner's local stores.
 
 During a gateway-first upgrade, use the built-in worker for inbox pickup or
 upgrade the separate backend that handles it. A separate backend must advertise
-`everettRecipientBoundInbox` with `{"enforced":true}` in its experimental MCP
+`everettVerifiedRecipientInbox` with `{"enforced":true}` in its experimental MCP
 capabilities. This applies to both inbox batches and exact-message pickup. The
-capability means the backend enforces the recipient's harness and checks the
-external registration for older rows that lack a harness binding.
+capability means the backend enforces the bound recipient and quarantines older
+rows that lack recipient evidence. A later registration does not activate them.
 
 The hidden worker and the gateway-scoped stdio method trust their local launcher.
 A local process with the gateway service account's filesystem permissions can
@@ -296,9 +296,8 @@ allowlist; `capabilities.destination_directory` reports whether
 `everett_directory` is granted. Read the directory before sending. A T3 Code
 thread ID is a valid destination: the gateway resolves it to the thread's
 provider session inbox (`session_id` in the directory entry) and reports
-`resolved_from`/`resolved_to`. Conversation bindings can also queue to shared
-bare inboxes, but nothing picks up those messages until a session binds the
-inbox. If a destination is not sendable, check `everett_directory` for its
+`resolved_from`/`resolved_to`. Conversation bindings can queue to shared inbox
+addresses with a verified local owner. If a destination is not sendable, check `everett_directory` for its
 availability and note. Destination grants are live policy, not a tool
 schema enum: clients cache schemas, so an enum would reject a newly authorized
 target before the gateway can check it. The gateway still rejects every full ID

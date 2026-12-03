@@ -37,11 +37,13 @@ class InboxRegressions(unittest.TestCase):
         self.inbox.parent.mkdir(mode=0o700)
         self.inbox.mkdir(mode=0o700)
         self.env = {**BASE_ENV, "EVERETT_HOME": str(self.home),
-                    "EVERETT_SESSION_ID": SID, "EVERETT_CLAUDE_CHANNEL": "1"}
+                    "EVERETT_SESSION_ID": SID, "EVERETT_HARNESS_NAME": "claude",
+                    "EVERETT_CLAUDE_CHANNEL": "1"}
         self.write(SID, [self.message(LOCAL_ID)])
 
     def message(self, mid, to=SID, sender="fix-sender"):
-        return {"id": mid, "to": to, "from": sender, "text": "inert fixture",
+        return {"id": mid, "to": to, "to_harness": "claude", "from": sender,
+                "from_harness": "claude", "text": "inert fixture",
                 "ts": time.time(), "hops": 1, "kind": "message"}
 
     def write(self, sid, messages):

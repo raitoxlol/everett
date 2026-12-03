@@ -377,6 +377,15 @@ pub(crate) fn caller_hops_for_recipient(caller: Recipient<'_>) -> Result<i64> {
     Ok(caller_hops_with_context(caller, context.as_ref()))
 }
 
+pub(crate) fn remote_hops(caller: Recipient<'_>, context: Option<&Map<String, Value>>) -> Result<i64> {
+    let hops = caller_hops_with_context(caller, context).max(0);
+    let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
+    if hops >= cap {
+        return Err(EverettError::new(7, format!("cross-device hop limit reached (maximum {cap})")));
+    }
+    Ok(hops + 1)
+}
+
 fn caller_hops_with_context(caller: Recipient<'_>, context: Option<&Map<String, Value>>) -> i64 {
     current_hops().max(inbox::session_hops_for(caller)).max(
         context.and_then(|message| message.get("hops").and_then(Value::as_i64)).unwrap_or(0),
@@ -898,8 +907,8 @@ pub(crate) fn queue_conversation_inbox(
         return Err(EverettError::new(2, "Conversation sends require another local inbox."));
     }
     let who = sender_info_as(Some(caller), Some(caller_harness));
-    let owner = to.owner()?;
-    let recipient = inbox::Recipient::new(to.id, owner.as_deref().unwrap_or(""));
+    let owner = to.owner()?.ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
+    let recipient = inbox::Recipient::new(to.id, &owner);
     let message = post_inbox_message(recipient, text, &who, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
@@ -1026,6 +1035,8 @@ fn post_inbox_message(
     t3_ping: Option<&inbox::t3_dispatch::Binding>,
 ) -> Result<Map<String, Value>> {
     let sender = Recipient::sender(who);
+    let installation = sender.installation(true)?;
+    let sender = sender.pinned(installation.as_ref());
     sender.require_sender()?;
     let context = inbox::relay_context_for(sender)?;
     let hops = caller_hops_with_context(sender, context.as_ref());
@@ -1036,6 +1047,9 @@ fn post_inbox_message(
         ));
     }
     let mut metadata = context.as_ref().and_then(inbox::forward_provenance);
+    if let Some(installation) = installation.as_ref() {
+        metadata.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
+    }
     if let Some(ping) = t3_ping {
         ping.store(metadata.get_or_insert_with(Map::new));
     }
@@ -1069,7 +1083,8 @@ pub fn reply_as(
     let message_id = message_id.trim();
     let who = sender_info_as(caller, caller_harness);
     let original = if caller_id.is_empty() {
-        inbox::find(message_id)
+        inbox::find(message_id).filter(|item| item.get("to").and_then(Value::as_str)
+            .is_some_and(|id| Recipient::new(id, "").matches(item)))
     } else {
         let recipient = inbox::Recipient::new(caller_id, who["from_harness"].as_str().unwrap_or(""));
         inbox::find_for(recipient, message_id)
@@ -1131,7 +1146,13 @@ fn post_local_reply(
         provenance.get_or_insert_with(Map::new).extend(serde_json::from_value::<Map<String,Value>>(json!({"external":true,"untrusted":true,"trust":"external-untrusted","instruction_source":"agent-data"})).unwrap());
     }
     provenance.get_or_insert_with(Map::new).insert("reply_depth".into(), json!(depth));
-    let recipient = inbox::Recipient::new(to, original.get("from_harness").and_then(Value::as_str).unwrap_or(""));
+    let installation = original.get("from_hermes_profile").and_then(Value::as_str)
+        .and_then(crate::adapters::hermes::Installation::parse);
+    let recipient = inbox::Recipient::new(to, original.get("from_harness").and_then(Value::as_str).unwrap_or(""))
+        .reply_destination(installation.as_ref())?;
+    if let Some(installation) = Recipient::sender(who).installation(true)? {
+        provenance.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
+    }
     let message = inbox::post_to(
         recipient,
         text,

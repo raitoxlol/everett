@@ -6,7 +6,7 @@ import json
 from typing import Callable
 
 from ._everett import card_status, read_card_summary, run_cli
-from ._inbox import InboxTracker, valid_session_id
+from ._inbox import valid_session_id
 
 
 HELP_TEXT = (
@@ -30,7 +30,7 @@ def make_everett_command(
     binary_resolver: Callable[[], str | None],
     cwd_resolver: Callable[[], str],
     live_wake_enabled: Callable[[], bool],
-    inbox_tracker: InboxTracker,
+    peek_inbox_ids: Callable[[str], list[str]],
     on_session_key: Callable[[str, str | None], None] | None = None,
     live_wake_note: Callable[[], str] = _no_note,
 ) -> Callable[..., str]:
@@ -50,7 +50,7 @@ def make_everett_command(
         if sub == "card":
             return _show_card(session_id)
         if sub == "inbox":
-            return _peek_inbox(session_id, inbox_tracker, live_wake_note())
+            return _peek_inbox(session_id, peek_inbox_ids, live_wake_note())
 
         binary = binary_resolver()
         if not binary:
@@ -61,7 +61,7 @@ def make_everett_command(
 
         cwd = cwd_resolver()
         if sub == "status":
-            return _status(binary, session_id, platform, live_wake_enabled(), inbox_tracker, live_wake_note())
+            return _status(binary, session_id, platform, live_wake_enabled(), peek_inbox_ids, live_wake_note())
         if sub == "ls":
             hours = 72
             if len(tokens) > 1:
@@ -84,7 +84,7 @@ def _status(
     session_id: str | None,
     platform: str | None,
     live_wake: bool,
-    inbox_tracker: InboxTracker,
+    peek_inbox_ids: Callable[[str], list[str]],
     live_wake_note: str = "",
 ) -> str:
     ver_res = run_cli(binary, ["--version"], timeout=3.0)
@@ -106,7 +106,7 @@ def _status(
             pass
 
     bound = session_id if valid_session_id(session_id) else "unbound"
-    unread = len(inbox_tracker.peek_ids(session_id)) if valid_session_id(session_id) else 0
+    unread = len(peek_inbox_ids(session_id)) if valid_session_id(session_id) else 0
     card = card_status(session_id) if valid_session_id(session_id) else "none"
     surface = platform or "unknown"
     if live_wake_note:
@@ -148,11 +148,11 @@ def _list_sessions(binary: str, hours: int, cwd: str) -> str:
     return "\n".join(lines)
 
 
-def _peek_inbox(session_id: str | None, inbox_tracker: InboxTracker, live_wake_note: str = "") -> str:
+def _peek_inbox(session_id: str | None, peek_inbox_ids: Callable[[str], list[str]], live_wake_note: str = "") -> str:
     if not valid_session_id(session_id):
         return "No Hermes session ID is bound to this command context."
     assert session_id is not None
-    ids = inbox_tracker.peek_ids(session_id)
+    ids = peek_inbox_ids(session_id)
     if not ids:
         return f"No unread Everett inbox messages for session {session_id}."
     shown = ", ".join(ids[:10])

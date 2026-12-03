@@ -414,3 +414,11 @@ pub fn output_retrying_etxtbsy(command: &mut Command) -> Output {
 pub fn t3_send_receipt(thread: &str) -> serde_json::Value {
     serde_json::json!({"threadId":thread,"messageId":"message-1","runId":"run-1","status":"running","delivery":"started"})
 }
+
+
+pub fn claude_inbox_owner(home: &Path, id: &str) {
+    let project = home.join(".claude/projects/inbox-fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let row = serde_json::json!({"sessionId":id,"type":"ai-title","aiTitle":id});
+    std::fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+}

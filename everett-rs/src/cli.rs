@@ -1083,7 +1083,12 @@ pub fn cmd_status(message_id: &str, json: bool) -> i32 {
     }
 }
 
-pub fn cmd_inbox(args: &Args, snapshot: Option<&std::path::Path>) -> i32 {
+pub fn cmd_inbox(
+    args: &Args,
+    snapshot: Option<&std::path::Path>,
+    rebind: Option<&str>,
+    recipient_installation: bool,
+) -> i32 {
     let identity = crate::host::caller_identity();
     let caller = identity.get("session_id").and_then(Value::as_str).unwrap_or("");
     let sid = args.session.as_deref().unwrap_or(if caller.is_empty() { crate::inbox::HUMAN } else { caller });
@@ -1105,6 +1110,36 @@ pub fn cmd_inbox(args: &Args, snapshot: Option<&std::path::Path>) -> i32 {
         String::new()
     };
     let recipient = crate::inbox::Recipient::new(sid, &harness);
+    if let Some(message_id) = rebind {
+        use std::io::IsTerminal;
+        if !caller.is_empty() || !std::io::stdin().is_terminal() {
+            eprintln!("everett: inbox rebind requires a direct local terminal.");
+            return 2;
+        }
+        return match crate::inbox::rebind(recipient, message_id) {
+            Ok(()) => {
+                if args.json {
+                    println!("{}", json!({"session": sid, "message_id": message_id, "rebound": true}));
+                } else {
+                    println!("REBOUND  {message_id} to {harness}/{sid}");
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("everett: {error}");
+                error.code
+            }
+        };
+    }
+    if recipient_installation {
+        return match recipient.installation(true) {
+            Ok(Some(installation)) => {
+                println!("{}", json!({"installation": installation}));
+                0
+            }
+            _ => 4,
+        };
+    }
     if let Some(snapshot) = snapshot {
         return match crate::inbox::snapshot_ids(recipient, snapshot) {
             Ok(messages) => {
@@ -1269,6 +1304,10 @@ pub fn cmd_subscribe(args: &Args) -> i32 {
     let identity = crate::host::caller_identity();
     let caller = crate::inbox::Recipient::caller(&identity);
     let subscriber = args.as_.as_deref().unwrap_or_else(|| identity.get("session_id").and_then(Value::as_str).unwrap_or(""));
+    if caller.id != crate::inbox::HUMAN && subscriber != caller.id {
+        eprintln!("everett: --as conflicts with the host-detected caller session.");
+        return 2;
+    }
     let harness = if subscriber == caller.id { caller.harness } else { "" };
     let recipient = crate::inbox::Recipient::new(subscriber, harness);
     let target = crate::events::resolve_target(args.target.as_deref().unwrap_or(""));

@@ -258,14 +258,17 @@ class HermesPluginImprovementSpecs(unittest.TestCase):
             root = Path(tmp)
             fake_bin = _write_fake_everett(root)
             ctx = _FakeCtx(settings={"binary": str(fake_bin), "auto_cards": False}, cwd=str(root))
-            watcher = WAKE_MOD.InboxWakeWatcher(ctx, poll_seconds=60.0)
+            watcher = WAKE_MOD.InboxWakeWatcher(
+                ctx, poll_seconds=60.0,
+                profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: "v1-" + "1" * 64),
+            )
             self.addCleanup(watcher.stop)
             pool = EVERETT_MOD.McpPool(lambda: str(fake_bin), max_clients=4)
             self.addCleanup(pool.close_all)
 
             for i in range(600):
                 sid = f"hermes-churn-{i}"
-                watcher.track(sid, session_key=f"tg:{i}", platform="telegram")
+                watcher.track(sid, session_key=f"tg:{i}", platform="telegram", profile_home=root / "hermes")
                 watcher.untrack(sid)
                 pool.close_session(sid)
 

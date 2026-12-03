@@ -21,10 +21,12 @@ from ._everett import (
     discover_tools,
     find_binary,
     release_live_session,
+    recipient_installation,
+    resolved_hermes_home,
     session_start_prompt_context,
     write_fallback_auto_card,
 )
-from ._inbox import InboxTracker, format_inbox_notice, valid_session_id
+from ._inbox import ProfileInboxTrackers, format_inbox_notice, valid_session_id
 from ._wake import LIVE_WAKE_REASON, LIVE_WAKE_UNAVAILABLE, InboxWakeWatcher, host_isolated
 
 
@@ -120,7 +122,18 @@ def register(ctx: Any) -> None:
 
     max_clients = _setting(ctx, "max_cached_clients", 16)
     pool = McpPool(resolve_binary, max_clients=max_clients)
-    inbox_tracker = InboxTracker()
+    def verify_installation(session_id: str, profile_home: Path) -> str | None:
+        return recipient_installation(resolve_binary(), session_id, profile_home)
+
+    inbox_tracker = ProfileInboxTrackers(verify_installation)
+
+    def claim_inbox_ids(session_id: str) -> list[str]:
+        tracker = inbox_tracker.for_session(session_id, resolved_hermes_home())
+        return tracker.claim_new_ids(session_id) if tracker else []
+
+    def peek_inbox_ids(session_id: str) -> list[str]:
+        tracker = inbox_tracker.for_session(session_id, resolved_hermes_home())
+        return tracker.peek_ids(session_id) if tracker else []
     session_meta_lock = threading.Lock()
     session_meta: dict[str, dict[str, str]] = {}
     last_live_bind: dict[str, float] = {}
@@ -129,7 +142,7 @@ def register(ctx: Any) -> None:
     session_gen_pins: dict[str, int] = {}
     deleted_sessions: OrderedDict[str, None] = OrderedDict()
     # Short-lived verified route handoff for gateway `/new` (Hermes finalizes old_sid before reset).
-    recent_routes: OrderedDict[str, tuple[float, str, str, str]] = OrderedDict()
+    recent_routes: OrderedDict[str, tuple[float, str, str, str, str]] = OrderedDict()
     live_bind_locks: dict[str, list[Any]] = {}
 
     @contextmanager
@@ -214,6 +227,7 @@ def register(ctx: Any) -> None:
             wake_watcher = InboxWakeWatcher(
                 ctx,
                 poll_seconds=_setting(ctx, "wake_poll_seconds", 5.0),
+                profile_trackers=ProfileInboxTrackers(verify_installation, max_seen_per_session=10_000),
             )
 
     def _live_wake_note() -> str:
@@ -228,11 +242,16 @@ def register(ctx: Any) -> None:
         expected_gen: int | None = None,
     ) -> bool:
         resolved_key = _session_route_key(ctx, session_id, session_key or "")
+        profile_home = resolved_hermes_home()
+        profile_key = str(profile_home) if profile_home is not None else ""
         with _live_bind_lock(session_id):
             with session_meta_lock:
                 if expected_gen is not None and _current_session_gen_locked(session_id) != expected_gen:
                     return False
                 meta = session_meta.setdefault(session_id, {})
+                if meta.get("hermes_home") != profile_key:
+                    meta.clear()
+                    meta["hermes_home"] = profile_key
                 if cwd:
                     meta["cwd"] = cwd
                 if platform:
@@ -242,7 +261,9 @@ def register(ctx: Any) -> None:
                 effective_key = meta.get("session_key") or None
                 effective_platform = meta.get("platform") or ""
             if wake_watcher is not None:
-                wake_watcher.track(session_id, session_key=effective_key, platform=effective_platform)
+                wake_watcher.track(
+                    session_id, session_key=effective_key, platform=effective_platform, profile_home=profile_home
+                )
             return True
 
     def _ensure_live_bound(
@@ -407,6 +428,7 @@ def register(ctx: Any) -> None:
                         meta["session_key"],
                         meta.get("cwd", ""),
                         meta.get("platform", ""),
+                        meta.get("hermes_home", ""),
                     )
                     recent_routes.move_to_end(session_id)
                     while len(recent_routes) > 64:
@@ -465,9 +487,15 @@ def register(ctx: Any) -> None:
         carried_cwd = ""
         carried_platform = str(platform or "")
         if valid_session_id(old_sid):
+            profile_home = resolved_hermes_home()
+            profile_key = str(profile_home) if profile_home is not None else ""
             with session_meta_lock:
                 old_meta = dict(session_meta.get(old_sid, {}))
                 stashed = recent_routes.pop(old_sid, None)
+            if old_meta.get("hermes_home") != profile_key:
+                old_meta = {}
+            if stashed is not None and stashed[4] != profile_key:
+                stashed = None
             if not carried_key:
                 if old_meta.get("session_key"):
                     carried_key = old_meta["session_key"]
@@ -514,7 +542,7 @@ def register(ctx: Any) -> None:
         for sid in targets:
             _teardown_session(sid, write_card=False, retain_route=False, mark_deleted=True)
 
-    # 4. Safe inbox pickup hooks (constant-template ID-only nudges; zero subprocesses).
+    # 4. Authorize inbox notices before reading IDs from the bounded local scan.
     def _pre_llm_call(session_id: str = "", platform: str = "", session_key: str = "", **_kw: Any) -> Any:
         if _in_everett_send() or not valid_session_id(session_id):
             return None
@@ -529,7 +557,7 @@ def register(ctx: Any) -> None:
             with _live_bind_lock(session_id):
                 if _session_generation(session_id) != gen:
                     return None
-                fresh = inbox_tracker.claim_new_ids(session_id)
+                fresh = claim_inbox_ids(session_id)
             if not fresh:
                 return None
             notice = format_inbox_notice(session_id, fresh)
@@ -558,7 +586,7 @@ def register(ctx: Any) -> None:
         except json.JSONDecodeError:
             is_plain_text = True
 
-        fresh = inbox_tracker.claim_new_ids(session_id)
+        fresh = claim_inbox_ids(session_id)
         if not fresh:
             return None
         notice = format_inbox_notice(session_id, fresh)
@@ -575,7 +603,7 @@ def register(ctx: Any) -> None:
     def _pre_verify(session_id: str = "", **_kw: Any) -> Any:
         if _in_everett_send() or not valid_session_id(session_id) or not _setting(ctx, "inbox_hooks", True):
             return None
-        fresh = inbox_tracker.claim_new_ids(session_id)
+        fresh = claim_inbox_ids(session_id)
         if not fresh:
             return None
         notice = format_inbox_notice(session_id, fresh)
@@ -614,7 +642,7 @@ def register(ctx: Any) -> None:
                 cwd_resolver=lambda: _session_cwd(ctx),
                 live_wake_enabled=lambda: wake_watcher is not None,
                 live_wake_note=_live_wake_note,
-                inbox_tracker=inbox_tracker,
+                peek_inbox_ids=peek_inbox_ids,
                 on_session_key=lambda sid, key: _remember_session(sid, session_key=key),
             ),
             description="Inspect Everett status, local sessions, inbox, card, sent requests, and shared core.",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import ExitStack
 import json
 import os
@@ -10,7 +11,7 @@ import re
 import stat
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
@@ -191,6 +192,7 @@ def _read_unread_entries(
     home: Path,
     *,
     local_only: bool,
+    installation: str | None = None,
 ) -> tuple[list[tuple[str, float | None]], bool, frozenset[str]]:
     """Stream validated `.done` and `.jsonl` directly; return `(entries, capped, done_ids)`."""
     with ExitStack() as stack:
@@ -227,6 +229,10 @@ def _read_unread_entries(
                 continue
             if record.get("to") != session_id or record.get("to_harness", "hermes") != "hermes":
                 continue
+            if installation is not None and (
+                record.get("to_harness") != "hermes" or record.get("to_hermes_profile") != installation
+            ):
+                continue
             msg_id = record.get("id")
             if not valid_message_id(msg_id, local_only=local_only):
                 continue
@@ -257,7 +263,7 @@ def _live_entries(entries: Sequence[tuple[str, float | None]], now: float) -> li
 class InboxTracker:
     """Caches stat fingerprints (including modes) and enforces TTL on every lookup."""
 
-    def __init__(self, *, max_seen_per_session: int = 2048):
+    def __init__(self, *, max_seen_per_session: int = 2048, installation: str | None = None):
         self._lock = threading.Lock()
         self._stamps: dict[tuple[str, bool], tuple[Any, ...]] = {}
         self._cached_entries: dict[tuple[str, bool], tuple[list[tuple[str, float | None]], bool, frozenset[str]]] = {}
@@ -265,6 +271,7 @@ class InboxTracker:
         self._surfaced: dict[str, dict[str, float | None]] = {}
         self._claim_seq: dict[str, int] = {}
         self._max_seen = max_seen_per_session
+        self._installation = installation
 
     def _peek_with_cap(
         self,
@@ -302,7 +309,8 @@ class InboxTracker:
                 if not (capped and len(live) < len(cached_list)):
                     return live, capped, stamp, True, done_ids
         try:
-            entries, capped, done_ids = _read_unread_entries(session_id, base, local_only=local_only)
+            kwargs = {} if self._installation is None else {"installation": self._installation}
+            entries, capped, done_ids = _read_unread_entries(session_id, base, local_only=local_only, **kwargs)
         except (OSError, ValueError):
             with self._lock:
                 self._stamps.pop(key, None)
@@ -465,6 +473,48 @@ class InboxTracker:
             for flag in (False, True):
                 self._stamps.pop((session_id, flag), None)
                 self._cached_entries.pop((session_id, flag), None)
+
+
+class ProfileInboxTrackers:
+    """Verify the session in Everett and keep cached state per database installation."""
+
+    def __init__(self, verify: Callable[[str, Path], str | None], *, max_seen_per_session: int = 2048):
+        self._verify = verify
+        self._max_seen = max_seen_per_session
+        self._lock = threading.Lock()
+        self._trackers: OrderedDict[tuple[Path, str], InboxTracker] = OrderedDict()
+
+    def installation(self, session_id: str, profile_home: Path | None) -> str | None:
+        if profile_home is None or not valid_session_id(session_id):
+            return None
+        return self._verify(session_id, profile_home)
+
+    def for_session(
+        self, session_id: str, profile_home: Path | None, home: Path | None = None,
+        *, expected_installation: str | None = None,
+    ) -> InboxTracker | None:
+        base = home or everett_home()
+        if profile_home is None or base is None or inbox_fingerprint(session_id, base) is None:
+            return None
+        installation = self.installation(session_id, profile_home)
+        if installation is None or (expected_installation is not None and installation != expected_installation):
+            return None
+        key = (base, installation)
+        with self._lock:
+            tracker = self._trackers.get(key)
+            if tracker is None:
+                tracker = InboxTracker(max_seen_per_session=self._max_seen, installation=installation)
+                self._trackers[key] = tracker
+                if len(self._trackers) > 32:
+                    self._trackers.popitem(last=False)
+            self._trackers.move_to_end(key)
+            return tracker
+
+    def clear_session(self, session_id: str) -> None:
+        with self._lock:
+            for tracker in self._trackers.values():
+                tracker.clear_session(session_id)
+
 
 
 def format_inbox_notice(session_id: str, message_ids: Sequence[str]) -> str:

@@ -40,7 +40,7 @@ const INSTRUCTIONS: &str =
      it returns the one skill that fits, or none.";
 
 pub(crate) const EXACT_DESTINATION_IDS: &str = "everettExactDestinationIds";
-pub(crate) const RECIPIENT_BOUND_INBOX: &str = "everettRecipientBoundInbox";
+pub(crate) const RECIPIENT_BOUND_INBOX: &str = "everettVerifiedRecipientInbox";
 pub(crate) const EXACT_INBOX_PICKUP: &str = "everettExactInboxPickup";
 const HERMES_QUEUE_ONLY_INBOX: &str = "everettHermesQueueOnlyInbox";
 
