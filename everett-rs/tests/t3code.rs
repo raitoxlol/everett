@@ -1,11 +1,14 @@
 mod common;
 
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use chrono::{Duration, Utc};
 use common::{fixture, jsonl, Fixture};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{ffi, Connection, OpenFlags};
 use serde_json::{json, Value};
 
 fn run(fx: &Fixture, args: &[&str], input: &str, caller: &str) -> Output {
@@ -60,7 +63,11 @@ fn tool(fx: &Fixture, name: &str, args: Value, caller: &str) -> Value {
 }
 
 fn v2(fx: &Fixture) -> Connection {
-    let path = fx.home().join(".t3/userdata/statev2.sqlite");
+    v2_at(&fx.home())
+}
+
+fn v2_at(home: &Path) -> Connection {
+    let path = home.join(".t3/userdata/statev2.sqlite");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let con = Connection::open(path).unwrap();
     con.execute_batch(include_str!("fixtures/t3_v2.sql"))
@@ -69,6 +76,205 @@ fn v2(fx: &Fixture) -> Connection {
     con.execute("INSERT INTO projection_projects VALUES ('p','Project','/work/project',NULL,'[]',?1,?1,NULL)",
                 [&now]).unwrap();
     con
+}
+
+fn legacy_prompt_store(home: &Path) -> Connection {
+    let path = home.join(".t3/userdata/state.sqlite");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let con = Connection::open(path).unwrap();
+    con.execute_batch(
+        "CREATE TABLE projection_threads (thread_id TEXT, project_id TEXT, title TEXT,
+            created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT);
+         CREATE TABLE provider_session_runtime (thread_id TEXT, provider_name TEXT, resume_cursor_json TEXT);
+         CREATE TABLE projection_thread_messages (message_id TEXT, thread_id TEXT,
+            role TEXT, created_at TEXT, text TEXT);",
+    ).unwrap();
+    con
+}
+
+fn add_prompt_thread(con: &Connection, current: bool, id: &str, driver: &str, updated: &str) {
+    let native = format!("native-{id}");
+    if current {
+        add(con, id, Some(&native), driver);
+        con.execute(
+            "UPDATE orchestration_v2_projection_threads SET updated_at=?1 WHERE thread_id=?2",
+            [updated, id],
+        ).unwrap();
+    } else {
+        let key = if driver == "codex" { "threadId" } else { "resume" };
+        con.execute(
+            "INSERT INTO projection_threads VALUES (?1,'p','T3 task',?2,?2,NULL,NULL)",
+            [id, updated],
+        ).unwrap();
+        con.execute(
+            "INSERT INTO provider_session_runtime VALUES (?1,?2,?3)",
+            [id, driver, &json!({key: native}).to_string()],
+        ).unwrap();
+        for (index, prompt) in ["first real request", "latest real request"].into_iter().enumerate() {
+            con.execute(
+                "INSERT INTO projection_thread_messages VALUES (?1,?2,'user',?3,?4)",
+                [&format!("{id}-{index}"), id, updated, prompt],
+            ).unwrap();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PromptWork {
+    statements: usize,
+    vm_steps: usize,
+}
+
+thread_local! {
+    static PROMPT_WORK: Cell<Option<(&'static str, PromptWork)>> = const { Cell::new(None) };
+}
+
+unsafe extern "C" fn profile_prompt(
+    _: c_uint,
+    _: *mut c_void,
+    statement: *mut c_void,
+    _: *mut c_void,
+) -> c_int {
+    let _ = PROMPT_WORK.try_with(|sample| {
+        let Some((table, mut work)) = sample.get() else {
+            return;
+        };
+        let statement = statement.cast::<ffi::sqlite3_stmt>();
+        // SQLITE_TRACE_PROFILE supplies a live prepared statement for this callback.
+        let sql = unsafe { ffi::sqlite3_sql(statement) };
+        if sql.is_null() {
+            return;
+        }
+        let sql = unsafe { CStr::from_ptr(sql) }.to_string_lossy();
+        // The index check can emit its own internal PRAGMA statements.
+        if sql.contains(table) && !sql.starts_with("PRAGMA ") {
+            // Reset the counter because indexed endpoint lookups reuse the same statement.
+            let steps = unsafe {
+                ffi::sqlite3_stmt_status(statement, ffi::SQLITE_STMTSTATUS_VM_STEP, 1)
+            };
+            work.statements += 1;
+            work.vm_steps += steps as usize;
+            sample.set(Some((table, work)));
+        }
+    });
+    0
+}
+
+unsafe extern "C" fn install_prompt_profile(
+    db: *mut ffi::sqlite3,
+    _: *mut *mut c_char,
+    _: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    if PROMPT_WORK.try_with(|sample| sample.get().is_some()).unwrap_or(false) {
+        // The auto-extension receives a live connection, and the callback keeps no pointers.
+        return unsafe {
+            ffi::sqlite3_trace_v2(db, ffi::SQLITE_TRACE_PROFILE as c_uint, Some(profile_prompt), std::ptr::null_mut())
+        };
+    }
+    ffi::SQLITE_OK
+}
+
+fn profile_listing(message_table: &'static str) -> PromptWork {
+    struct UnregisterProfile;
+    impl Drop for UnregisterProfile {
+        fn drop(&mut self) {
+            // Unregister only this test's callback, even if listing panics.
+            unsafe { ffi::sqlite3_cancel_auto_extension(Some(install_prompt_profile)) };
+            PROMPT_WORK.set(None);
+        }
+    }
+    // Register for the connection opened inside listing. Only this test thread collects work.
+    assert_eq!(
+        unsafe { ffi::sqlite3_auto_extension(Some(install_prompt_profile)) },
+        ffi::SQLITE_OK,
+    );
+    let _cleanup = UnregisterProfile;
+    PROMPT_WORK.set(Some((message_table, PromptWork::default())));
+    let rows = everett::registry::scan(24.0, false, Some(everett::registry::CAP), "codex");
+    assert_eq!(rows.len(), 3);
+    PROMPT_WORK.get().unwrap().1
+}
+
+#[test]
+fn list_limits_t3_prompt_work_to_eligible_threads() {
+    let mut failures = Vec::new();
+    for current in [false, true] {
+        let env = common::lib_home();
+        let home = env.path();
+        let (con, threads, messages) = if current {
+            (v2_at(&home), "orchestration_v2_projection_threads", "orchestration_v2_projection_messages")
+        } else {
+            (legacy_prompt_store(&home), "projection_threads", "projection_thread_messages")
+        };
+        let now = Utc::now();
+        let fresh = (now - Duration::hours(1)).to_rfc3339();
+        let older = (now - Duration::hours(2)).to_rfc3339();
+        let stale = (now - Duration::hours(25)).to_rfc3339();
+        add_prompt_thread(&con, current, "recent", "codex", &fresh);
+        add_prompt_thread(&con, current, "recent-2", "codex", &older);
+        let store = home.join(".codex/sessions/2026/12/04");
+        std::fs::create_dir_all(&store).unwrap();
+        for id in ["old-link", "archived", "deleted"] {
+            add_prompt_thread(&con, current, id, "codex", &stale);
+            std::fs::write(store.join(format!("rollout-{id}.jsonl")), jsonl(&[
+                json!({"type":"session_meta","payload":{"id":format!("native-{id}"),"cwd":"/work/native","timestamp":now.to_rfc3339()}}),
+            ])).unwrap();
+        }
+        con.execute_batch(&format!(
+            "UPDATE {threads} SET archived_at=updated_at WHERE thread_id='archived';
+             UPDATE {threads} SET deleted_at=updated_at WHERE thread_id='deleted';"
+        )).unwrap();
+
+        let listing = || -> Vec<Value> {
+            let out = common::fixture_command(&home)
+                .args(["ls", "--json", "--hours", "24", "--harness", "codex"])
+                .output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let expected = listing();
+        assert_eq!(expected.len(), 3);
+        for id in ["recent", "recent-2", "old-link"] {
+            let native = format!("native-{id}");
+            let row = expected.iter().find(|row| row["id"] == native).unwrap();
+            assert_eq!(row["t3_thread_id"], id);
+            assert_eq!(row["title"], "T3 task");
+            let (first, last) = if id == "old-link" {
+                ("", "")
+            } else {
+                ("first real request", "latest real request")
+            };
+            assert_eq!(row["first_user"], first);
+            assert_eq!(row["last_user"], last);
+        }
+
+        let small_unindexed = profile_listing(messages);
+        const EXCLUDED_THREADS_PER_KIND: usize = 64;
+        for i in 0..EXCLUDED_THREADS_PER_KIND {
+            add_prompt_thread(&con, current, &format!("stale-{i}"), "codex", &stale);
+            add_prompt_thread(&con, current, &format!("claude-{i}"), "claudeAgent", &fresh);
+        }
+        assert_eq!(listing(), expected);
+        let unindexed = profile_listing(messages);
+
+        con.execute_batch(&format!(
+            "CREATE INDEX message_ends ON {messages}(thread_id, created_at, message_id)"
+        )).unwrap();
+        assert_eq!(listing(), expected);
+        let indexed = profile_listing(messages);
+
+        // The unindexed path still scans the table. Skipping a row should cost a few
+        // predicate instructions, far less than sorting and ranking it in both windows.
+        let excluded_messages = EXCLUDED_THREADS_PER_KIND * 2 * 2;
+        eprintln!("v2={current}, unindexed before/after clutter={small_unindexed:?}/{unindexed:?}, indexed={indexed:?}");
+        if unindexed.statements != 1 || unindexed.vm_steps > small_unindexed.vm_steps + 32 * excluded_messages {
+            failures.push(format!("v2={current}: unindexed prompt ranking grew with excluded messages"));
+        }
+        if indexed.statements != 2 {
+            failures.push(format!("v2={current}: expected 2 indexed prompt statements, got {}", indexed.statements));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn add(con: &Connection, thread: &str, native: Option<&str>, driver: &str) {

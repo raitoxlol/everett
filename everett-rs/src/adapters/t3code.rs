@@ -88,13 +88,18 @@ struct Projection {
     hidden: HashSet<(String, String)>,
 }
 
+struct PromptScope<'a> {
+    cutoff: f64,
+    harness: &'a str,
+}
+
 fn columns(con: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
     let mut stmt = con.prepare(&format!("PRAGMA table_info({})", table))?;
     let rows = stmt.query_map([], |r| r.get(1))?;
     rows.collect()
 }
 
-fn read_prompts(con: &Connection, v2: bool, projection: &mut Projection) -> rusqlite::Result<()> {
+fn read_prompts(con: &Connection, v2: bool, threads: Vec<&mut Thread>) -> rusqlite::Result<()> {
     let (table, field) = if v2 {
         ("orchestration_v2_projection_messages", "payload_json")
     } else {
@@ -123,7 +128,7 @@ fn read_prompts(con: &Connection, v2: bool, projection: &mut Projection) -> rusq
              ORDER BY created_at {order}, message_id {order} LIMIT 1"
         );
         let mut stmt = con.prepare(&format!("SELECT ({}), ({})", end("ASC"), end("DESC")))?;
-        for thread in projection.active.values_mut() {
+        for thread in threads {
             if let Ok((first, last)) = stmt.query_row([&thread.id], |row| {
                 Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
             }) {
@@ -134,17 +139,19 @@ fn read_prompts(con: &Connection, v2: bool, projection: &mut Projection) -> rusq
         return Ok(());
     }
 
-    // Without a thread index, one partitioned scan replaces two full scans per thread.
+    // Rank only matching threads in one scan. The JSON array uses one SQL parameter.
+    let ids: Vec<_> = threads.iter().map(|thread| thread.id.as_str()).collect();
+    let ids = serde_json::to_string(&ids).expect("thread IDs serialize as JSON strings");
     let mut stmt = con.prepare(&format!(
         "WITH ranked AS (
              SELECT thread_id, {field} AS content,
                     row_number() OVER (PARTITION BY thread_id ORDER BY created_at, message_id) AS position,
                     count(*) OVER (PARTITION BY thread_id) AS total
-             FROM {table} WHERE role='user'
+             FROM {table} WHERE role='user' AND thread_id IN (SELECT value FROM json_each(?1))
          )
          SELECT thread_id, position, total, content FROM ranked WHERE position=1 OR position=total"
     ))?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([ids])?;
     let mut prompts = HashMap::<String, (String, String)>::new();
     while let Some(row) = rows.next()? {
         let (Ok(id), Ok(position), Ok(total)) = (row.get(0), row.get::<_, i64>(1), row.get::<_, i64>(2)) else {
@@ -159,7 +166,7 @@ fn read_prompts(con: &Connection, v2: bool, projection: &mut Projection) -> rusq
             ends.1 = text;
         }
     }
-    for thread in projection.active.values_mut() {
+    for thread in threads {
         if let Some((first, last)) = prompts.get(&thread.id) {
             thread.session.first_user.clone_from(first);
             thread.session.last_user.clone_from(last);
@@ -177,7 +184,7 @@ fn provider_links(select: &str, hidden: &str) -> String {
     )
 }
 
-fn read(con: &Connection, path: &Path, include_prompts: bool) -> rusqlite::Result<Projection> {
+fn read(con: &Connection, path: &Path, prompt_scope: Option<PromptScope<'_>>) -> rusqlite::Result<Projection> {
     let v2 = !columns(con, "orchestration_v2_projection_threads")?.is_empty();
     let table = if v2 {
         "orchestration_v2_projection_threads"
@@ -304,20 +311,26 @@ fn read(con: &Connection, path: &Path, include_prompts: bool) -> rusqlite::Resul
                 session,
             });
     }
-    if include_prompts && !out.active.is_empty() {
-        let _ = read_prompts(con, v2, &mut out);
+    if let Some(scope) = prompt_scope {
+        let eligible: Vec<_> = out.active.values_mut().filter(|thread| {
+            thread.session.last_active >= scope.cutoff
+                && (scope.harness.is_empty() || thread.session.harness == scope.harness)
+        }).collect();
+        if !eligible.is_empty() {
+            let _ = read_prompts(con, v2, eligible);
+        }
     }
     Ok(out)
 }
 
-fn read_threads(path: &Path, include_prompts: bool) -> Projection {
+fn read_threads(path: &Path, prompt_scope: Option<PromptScope<'_>>) -> Projection {
     if !path.is_file() {
         return Projection::default();
     }
     let result = (|| {
         let con = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         con.busy_timeout(Duration::from_secs(1))?;
-        read(&con, path, include_prompts)
+        read(&con, path, prompt_scope)
     })();
     result.unwrap_or_else(|e| {
         warn(&format!("skip {}: {}", path.display(), e));
@@ -327,7 +340,7 @@ fn read_threads(path: &Path, include_prompts: bool) -> Projection {
 
 /// Active T3 metadata keyed by harness/native ID, never by provider instance ID.
 pub fn threads(path: &Path) -> ThreadMap {
-    read_threads(path, false)
+    read_threads(path, None)
         .active
         .into_iter()
         .map(|(key, thread)| (key, (thread.id, thread.session.title)))
@@ -370,7 +383,7 @@ pub(crate) fn thread_id_in(session: &Session, db_path: &Path) -> Option<String> 
 
 pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
     let cutoff = now() - since_hours * 3600.0;
-    let projection = read_threads(&db_path(), true);
+    let projection = read_threads(&db_path(), Some(PromptScope { cutoff, harness }));
     sessions.retain(|s| {
         let key = (s.harness.clone(), s.id.clone());
         !projection.hidden.contains(&key) || projection.active.contains_key(&key)
