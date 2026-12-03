@@ -31,21 +31,21 @@ fn rust_code_mask(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut masked = bytes.to_vec();
     let mut erase = |start: usize, end: usize| {
-        for byte in &mut masked[start..end.min(masked.len())] {
+        let limit = end.min(masked.len());
+        for byte in &mut masked[start..limit] {
             if *byte != b'\n' {
                 *byte = b' ';
             }
         }
     };
     let raw_start = |i: usize| -> Option<(usize, usize)> {
-        let mut prefix = 0usize;
-        if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'r') {
-            prefix = 2;
+        let prefix = if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'r') {
+            2
         } else if bytes.get(i) == Some(&b'r') {
-            prefix = 1;
+            1
         } else {
             return None;
-        }
+        };
         let mut j = i + prefix;
         let mut hashes = 0usize;
         while bytes.get(j) == Some(&b'#') {
