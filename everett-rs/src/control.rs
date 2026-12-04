@@ -56,6 +56,7 @@ pub struct Intent {
     pub(crate) title: String,
     pub(crate) selection: Selection,
     pub(crate) selection_present: bool,
+    pub(crate) markdown: bool,
     pub(crate) worktree: String,
     pub(crate) branch: String,
     pub(crate) wait: bool,
@@ -70,22 +71,32 @@ impl Intent {
             action,
             session: String::new(), thread: String::new(), text: String::new(),
             harness: String::new(), project: String::new(), cwd: String::new(), title: String::new(),
-            selection: Selection::default(), selection_present: false, worktree: String::new(), branch: String::new(),
+            selection: Selection::default(), selection_present: false, markdown: false, worktree: String::new(), branch: String::new(),
             wait: false, timeout: None, messages: 10, since_hours: 168.0,
         }
     }
+
+    pub(crate) fn action(&self) -> Action { self.action }
 
     /// Resolve the host caller and target. The lineage check is deliberately
     /// first: remote-derived text must not reach a launcher probe, validation
     /// oracle, inbox, hop record or spawn path.
     pub fn resolve(self, identity: &Map<String, Value>) -> Result<Resolved<'_>> {
+        self.resolve_inner(identity, None)
+    }
+
+    fn resolve_with_session(self, identity: &Map<String, Value>, session: Option<Session>) -> Result<Resolved<'_>> {
+        self.resolve_inner(identity, session)
+    }
+
+    fn resolve_inner(self, identity: &Map<String, Value>, supplied: Option<Session>) -> Result<Resolved<'_>> {
         let caller = crate::inbox::Recipient::caller(identity);
         crate::send::require_local_prompt_for(caller)?;
         validate_static(&self)?;
-        let session = if self.session.is_empty() {
-            None
-        } else {
-            Some(resolve_session(&self.session, self.since_hours)?)
+        let session = match supplied {
+            Some(session) => Some(session),
+            None if self.session.is_empty() => None,
+            None => Some(resolve_session(&self.session, self.since_hours)?),
         };
         let thread = thread_for(&self.thread, session.as_ref()).unwrap_or_default();
         let harness = resolved_harness(&self, session.as_ref(), &thread);
@@ -119,6 +130,13 @@ struct Inner<'a> {
 /// ```compile_fail
 /// let _ = everett::control::Authorized(todo!());
 /// ```
+///
+/// Executors are likewise unreachable outside the operation-matching dispatcher:
+///
+/// ```compile_fail
+/// let auth: everett::control::Authorized<'_> = todo!();
+/// let _ = everett::control::wake(&auth);
+/// ```
 pub struct Authorized<'a>(Inner<'a>);
 
 impl<'a> Authorized<'a> {
@@ -129,7 +147,6 @@ impl<'a> Authorized<'a> {
     pub(crate) fn caller(&self) -> crate::inbox::Recipient<'a> { self.0.resolved.caller }
     pub(crate) fn timeout(&self) -> Option<f64> { self.0.resolved.intent.timeout }
     pub(crate) fn wait(&self) -> bool { self.0.resolved.intent.wait }
-    pub(crate) fn since_hours(&self) -> f64 { self.0.resolved.intent.since_hours }
     pub(crate) fn text(&self) -> &str { &self.0.resolved.intent.text }
 }
 
@@ -173,10 +190,10 @@ fn validate_static(intent: &Intent) -> Result<()> {
     }
     match intent.action {
         Action::Start => {
-            validate_timeout(intent, Op::Create)?;
             if intent.text.trim().is_empty() {
                 return Err(invalid(error_harness(intent), Op::Create, "text must not be empty"));
             }
+            validate_timeout(intent, Op::Create)?;
             if crate::capability::t3_start_destination(&intent.harness, &intent.project) {
                 if intent.project.is_empty() && intent.cwd.is_empty() {
                     return Err(invalid("t3", Op::Create, "T3 start needs project or cwd"));
@@ -195,8 +212,8 @@ fn validate_static(intent: &Intent) -> Result<()> {
         }
         Action::Send => {
             validate_timeout(intent, Op::Steer)?;
-            if intent.text.trim().is_empty() {
-                return Err(invalid(error_harness(intent), Op::Steer, "text must not be empty"));
+            if intent.session.is_empty() && intent.thread.is_empty() {
+                return Err(EverettError::new(2, "send needs session or thread"));
             }
         }
         Action::Wake => validate_timeout(intent, Op::Wake)?,
@@ -252,6 +269,10 @@ fn validate_operation(resolved: &Resolved<'_>) -> Result<()> {
             if harness != "t3" && resolved.session.is_none() {
                 return Err(invalid(harness, Op::Steer, "send needs session or thread"));
             }
+            if intent.text.trim().is_empty() {
+                let message = if harness == "t3" { "text must not be empty." } else { "\"text\" must not be empty" };
+                return Err(EverettError::new(2, message));
+            }
             let (op, support) = if harness == "t3" {
                 (Op::Steer, spec.map(|spec| spec.ops.steer))
             } else {
@@ -270,13 +291,21 @@ fn validate_operation(resolved: &Resolved<'_>) -> Result<()> {
         }
         Action::Read => {
             if resolved.thread.is_empty() && resolved.session.is_none() {
-                return Err(invalid(harness, Op::Read, "read needs session or thread"));
+                return Err(EverettError::new(2, "read needs session or thread."));
             }
             let support = spec.map(|spec| spec.ops.read).unwrap_or(Support::Impossible("Everett has no verified control capability for this harness"));
             support_allowed(harness, Op::Read, support)
         }
         Action::Threads | Action::Capabilities => Ok(()),
         Action::Stop => unreachable!("stop is rejected before resolution"),
+    }
+}
+
+fn require_action(auth: &Authorized<'_>, action: Action) -> Result<()> {
+    if auth.action() == action {
+        Ok(())
+    } else {
+        Err(EverettError::new(2, "authorized control operation does not match this executor"))
     }
 }
 
@@ -342,32 +371,27 @@ fn step(state: RunState, event: Event) -> RunState {
     state.advance(event).expect("receipt evidence is emitted in lifecycle order")
 }
 
-fn t3_run_state(receipt: &Value) -> RunState {
-    let mut state = step(RunState::Queued, Event::DispatchConfirmed);
-    let status = receipt.get("status").and_then(Value::as_str);
-    if let Some(status) = status {
-        state = step(state, Event::Accepted);
-        state = match status {
-            "preparing" | "queued" | "starting" => state,
-            "running" => step(state, Event::Started),
-            "waiting" => step(step(state, Event::Started), Event::ApprovalRequested),
-            "completed" => {
-                let state = step(step(state, Event::Started), Event::Completed);
-                if receipt.get("reply").and_then(Value::as_str).is_some_and(|reply| !reply.is_empty()) {
-                    step(state, Event::Replied)
-                } else {
-                    state
-                }
-            }
-            "failed" | "rolled_back" => step(state, Event::Failed),
-            "cancelled" | "interrupted" => step(state, Event::Cancelled),
-            _ => state,
-        };
-    }
-    state
+fn accepted_state() -> RunState {
+    step(step(RunState::Queued, Event::DispatchConfirmed), Event::Accepted)
 }
 
-pub fn threads(auth: &Authorized<'_>) -> Result<Value> {
+fn t3_run_state(receipt: &Value, waited: bool) -> RunState {
+    let delivered = step(RunState::Queued, Event::DispatchConfirmed);
+    let accepted = accepted_state();
+    let Some(status) = receipt.get("status").and_then(Value::as_str) else {
+        return delivered;
+    };
+    // A wait receipt's `waiting` is thread-level: T3 also exits this way when an
+    // earlier run needs input, so it is not evidence about the run just sent.
+    if waited && status == "waiting" {
+        return accepted;
+    }
+    let reply = receipt.get("reply").and_then(Value::as_str).is_some_and(|reply| !reply.is_empty());
+    RunState::t3_status(status, reply).unwrap_or(accepted)
+}
+
+fn threads(auth: &Authorized<'_>) -> Result<Value> {
+    require_action(auth, Action::Threads)?;
     let project = &auth.0.resolved.intent.project;
     let mut args = vec!["thread", "list", "--json"];
     if !project.is_empty() {
@@ -376,13 +400,22 @@ pub fn threads(auth: &Authorized<'_>) -> Result<Value> {
     t3_json(&args, QUICK, None)
 }
 
-pub fn capabilities(auth: &Authorized<'_>) -> Result<Value> {
-    let harness = &auth.0.resolved.intent.harness;
+fn capabilities(auth: &Authorized<'_>) -> Result<Value> {
+    require_action(auth, Action::Capabilities)?;
+    let intent = &auth.0.resolved.intent;
+    if intent.markdown {
+        if !intent.harness.is_empty() {
+            return Err(EverettError::new(2, "--markdown renders the complete matrix and cannot be combined with --harness"));
+        }
+        return Ok(Value::String(crate::capability::markdown()));
+    }
+    let harness = &intent.harness;
     crate::capability::capabilities_json(if harness.is_empty() { None } else { Some(harness) })
         .map_err(|error| error.everett())
 }
 
-pub fn start(auth: &Authorized<'_>) -> Result<Value> {
+fn start(auth: &Authorized<'_>) -> Result<Value> {
+    require_action(auth, Action::Start)?;
     let intent = &auth.0.resolved.intent;
     let caller = auth.caller();
     let env = crate::send::hop_env_for_recipient(caller)?;
@@ -399,7 +432,7 @@ pub fn start(auth: &Authorized<'_>) -> Result<Value> {
         }
         args.extend([project, intent.text.as_str()]);
         let result = t3_json(&args, clamp_timeout(intent.timeout, intent.wait)?, Some((t3_cli::Dispatch::Start, intent.wait)))?;
-        let state = t3_run_state(&result);
+        let state = t3_run_state(&result, intent.wait);
         return Ok(json!({"via": "t3", "started": true, "waited": intent.wait, "state": state, "result": result}));
     }
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
@@ -414,6 +447,39 @@ pub fn start(auth: &Authorized<'_>) -> Result<Value> {
 fn next_hops(caller: crate::inbox::Recipient<'_>) -> Result<i64> {
     let env = crate::send::hop_env_for_recipient(caller)?;
     Ok(env.get("EVERETT_HOPS").and_then(|h| h.to_str()?.parse().ok()).unwrap_or(1))
+}
+
+fn ping_failure(failure: crate::send::PingFailure) -> EverettError {
+    if let Some(receipt) = failure.recovery_receipt() {
+        EverettError::new(failure.error.code, Value::Object(receipt).to_string())
+    } else {
+        failure.error
+    }
+}
+
+fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
+    let session = auth.session().ok_or_else(|| EverettError::new(2, "send needs session or thread"))?;
+    let caller = auth.caller();
+    let caller_id = (caller.id != crate::inbox::HUMAN).then_some(caller.id);
+    let caller_harness = (!caller.harness.is_empty()).then_some(caller.harness);
+    let timeout = clamp_timeout(auth.timeout(), auth.wait())?;
+    let mut out = crate::send::ping_with_binding(session, auth.text(), timeout, caller_id, caller_harness, None)
+        .map_err(ping_failure)?;
+    let reply = out.get("reply").and_then(Value::as_str).unwrap_or("");
+    let state = if out.get("delivered").and_then(Value::as_bool) == Some(true) {
+        RunState::synchronous(!reply.trim().is_empty())
+    } else if out.get("message_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        || out.get("pinged").and_then(Value::as_bool) == Some(true) {
+        accepted_state()
+    } else {
+        RunState::Queued
+    };
+    out.insert("state".into(), json!(state));
+    out.insert("session".into(), Value::Object(crate::mcp::session_brief(session)));
+    out.insert("decision".into(), json!("SESSION"));
+    out.insert("router".into(), json!("direct"));
+    out.insert("confidence".into(), json!(1.0));
+    Ok(Value::Object(out))
 }
 
 fn send_t3_authorized(auth: &Authorized<'_>, text: &str) -> Result<Value> {
@@ -441,21 +507,19 @@ fn send_t3_authorized(auth: &Authorized<'_>, text: &str) -> Result<Value> {
     }
     args.extend([thread, text]);
     let result = t3_json(&args, timeout, Some((t3_cli::Dispatch::Send(thread), intent.wait)))?;
-    let state = t3_run_state(&result);
+    let state = t3_run_state(&result, intent.wait);
     Ok(json!({"via": "t3", "thread": thread, "sent": true, "waited": intent.wait, "state": state, "result": result}))
 }
 
-/// Send text into a validated T3 thread target. Non-T3 control sends are
-/// deliberately executed through `everett_send`, which owns ping/resume delivery.
-pub fn send(auth: &Authorized<'_>) -> Result<Value> {
-    if !auth.is_t3() {
-        return Err(EverettError::new(2, "non-T3 control sends must use the everett_send delivery path"));
-    }
+/// Send text into a validated T3 thread target.
+fn send(auth: &Authorized<'_>) -> Result<Value> {
+    require_action(auth, Action::Send)?;
     let text = auth.0.resolved.intent.text.clone();
     send_t3_authorized(auth, &text)
 }
 
-pub fn wake(auth: &Authorized<'_>) -> Result<Value> {
+fn wake(auth: &Authorized<'_>) -> Result<Value> {
+    require_action(auth, Action::Wake)?;
     let text = &auth.0.resolved.intent.text;
     let default_text;
     let text = if text.trim().is_empty() {
@@ -488,11 +552,15 @@ pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, 
     intent.text = text.to_string();
     intent.wait = wait;
     intent.timeout = timeout;
-    let authorized = intent.resolve(&identity)?.authorize()?;
-    send(&authorized)
+    let authorized = intent.resolve_with_session(&identity, session.cloned())?.authorize()?;
+    if !authorized.is_t3() {
+        return Err(EverettError::new(4, "No T3 thread resolves to this target."));
+    }
+    execute(&authorized)
 }
 
-pub fn read(auth: &Authorized<'_>) -> Result<Value> {
+fn read(auth: &Authorized<'_>) -> Result<Value> {
+    require_action(auth, Action::Read)?;
     let messages = auth.0.resolved.intent.messages.clamp(1, MAX_MESSAGES);
     if !auth.thread().is_empty() {
         let thread = auth.thread();
@@ -512,6 +580,22 @@ pub fn read(auth: &Authorized<'_>) -> Result<Value> {
         "state": session.state,
         "messages": tail,
     }))
+}
+
+/// Execute exactly the operation this authorization was issued for. The
+/// individual executors are private, so a handle for one operation cannot be
+/// carried into another operation's entry point.
+pub fn execute(auth: &Authorized<'_>) -> Result<Value> {
+    match auth.action() {
+        Action::Threads => threads(auth),
+        Action::Capabilities => capabilities(auth),
+        Action::Start => start(auth),
+        Action::Send if auth.is_t3() => send(auth),
+        Action::Send => send_ping(auth),
+        Action::Wake => wake(auth),
+        Action::Read => read(auth),
+        Action::Stop => unreachable!("stop is rejected before control execution"),
+    }
 }
 
 pub fn as_map(v: Value) -> Map<String, Value> {
@@ -539,5 +623,24 @@ mod tests {
     #[test]
     fn action_schema_names_stay_in_wire_order() {
         assert_eq!(Action::names(), vec!["threads", "capabilities", "start", "send", "wake", "read", "stop"]);
+    }
+
+    #[test]
+    fn read_authorized_handle_cannot_reach_wake() {
+        let mut identity = Map::new();
+        identity.insert("session_id".into(), json!("caller"));
+        identity.insert("harness".into(), json!("claude"));
+        let mut intent = Intent::new(Action::Read);
+        intent.thread = "thread-1".into();
+        let authorized = intent.resolve(&identity).unwrap().authorize().unwrap();
+        let error = wake(&authorized).unwrap_err();
+        assert!(error.message.contains("does not match"), "{error}");
+    }
+
+    #[test]
+    fn send_t3_wrapper_rejects_a_non_t3_target_before_execution() {
+        let session = Session::new("codex", "target", ".", "", "", 0.0);
+        let error = send_t3("", Some(&session), "x", false, None, Some("caller")).unwrap_err();
+        assert!(error.message.contains("No T3 thread resolves"), "{error}");
     }
 }

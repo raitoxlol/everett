@@ -13,6 +13,9 @@ pub(crate) fn isolated(name: &str) -> bool {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("EVERETT_TEST_ISOLATED", name);
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmpdir);
+    }
     #[cfg(windows)]
     for name in ["SystemRoot", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {

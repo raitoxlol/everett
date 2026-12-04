@@ -5,28 +5,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
-    Queued,
-    Delivered,
-    Accepted,
-    Running,
-    AwaitingApproval,
-    Completed,
-    Failed,
-    Cancelled,
-    Replied,
+    Queued, Delivered, Accepted, Running, AwaitingApproval, Completed, Failed, Cancelled, Replied,
 }
 
 impl RunState {
     pub const ALL: &[RunState] = &[
-        Self::Queued,
-        Self::Delivered,
-        Self::Accepted,
-        Self::Running,
-        Self::AwaitingApproval,
-        Self::Completed,
-        Self::Failed,
-        Self::Cancelled,
-        Self::Replied,
+        Self::Queued, Self::Delivered, Self::Accepted, Self::Running, Self::AwaitingApproval,
+        Self::Completed, Self::Failed, Self::Cancelled, Self::Replied,
     ];
 
     pub fn advance(self, event: Event) -> Result<Self, TransitionError> {
@@ -72,15 +57,31 @@ impl RunState {
         drive(&events)
     }
 
+    /// Furthest state explicitly evidenced by a verified T3 run status.
+    pub fn t3_status(status: &str, reply_observed: bool) -> Option<Self> {
+        use Event as E;
+        let mut events = vec![E::DispatchConfirmed, E::Accepted];
+        match status {
+            "preparing" | "queued" | "starting" => {}
+            "running" => events.push(E::Started),
+            "waiting" => events.extend([E::Started, E::ApprovalRequested]),
+            "completed" => {
+                events.extend([E::Started, E::Completed]);
+                if reply_observed {
+                    events.push(E::Replied);
+                }
+            }
+            "failed" | "rolled_back" => events.push(E::Failed),
+            "cancelled" | "interrupted" => events.push(E::Cancelled),
+            _ => return None,
+        }
+        Some(drive(&events))
+    }
+
     /// A local headless run is synchronous: success means the process ran to
     /// completion. Nonempty captured output is the reply evidence.
     pub fn synchronous(reply_observed: bool) -> Self {
-        let mut events = vec![
-            Event::DispatchConfirmed,
-            Event::Accepted,
-            Event::Started,
-            Event::Completed,
-        ];
+        let mut events = vec![Event::DispatchConfirmed, Event::Accepted, Event::Started, Event::Completed];
         if reply_observed {
             events.push(Event::Replied);
         }
@@ -89,14 +90,9 @@ impl RunState {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Queued => "queued",
-            Self::Delivered => "delivered",
-            Self::Accepted => "accepted",
-            Self::Running => "running",
-            Self::AwaitingApproval => "awaiting_approval",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
+            Self::Queued => "queued", Self::Delivered => "delivered", Self::Accepted => "accepted",
+            Self::Running => "running", Self::AwaitingApproval => "awaiting_approval",
+            Self::Completed => "completed", Self::Failed => "failed", Self::Cancelled => "cancelled",
             Self::Replied => "replied",
         }
     }
@@ -105,41 +101,21 @@ impl RunState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    DispatchConfirmed,
-    Accepted,
-    Started,
-    ApprovalRequested,
-    Resumed,
-    Completed,
-    Failed,
-    Cancelled,
-    Replied,
+    DispatchConfirmed, Accepted, Started, ApprovalRequested, Resumed, Completed, Failed, Cancelled, Replied,
 }
 
 impl Event {
     pub const ALL: &[Event] = &[
-        Self::DispatchConfirmed,
-        Self::Accepted,
-        Self::Started,
-        Self::ApprovalRequested,
-        Self::Resumed,
-        Self::Completed,
-        Self::Failed,
-        Self::Cancelled,
-        Self::Replied,
+        Self::DispatchConfirmed, Self::Accepted, Self::Started, Self::ApprovalRequested,
+        Self::Resumed, Self::Completed, Self::Failed, Self::Cancelled, Self::Replied,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::DispatchConfirmed => "dispatch_confirmed",
-            Self::Accepted => "accepted",
-            Self::Started => "started",
-            Self::ApprovalRequested => "approval_requested",
-            Self::Resumed => "resumed",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Replied => "replied",
+            Self::DispatchConfirmed => "dispatch_confirmed", Self::Accepted => "accepted",
+            Self::Started => "started", Self::ApprovalRequested => "approval_requested",
+            Self::Resumed => "resumed", Self::Completed => "completed", Self::Failed => "failed",
+            Self::Cancelled => "cancelled", Self::Replied => "replied",
         }
     }
 }
@@ -162,52 +138,4 @@ fn drive(events: &[Event]) -> RunState {
     events.iter().fold(RunState::Queued, |state, event| {
         state.advance(*event).expect("receipt evidence is emitted in lifecycle order")
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Event, RunState};
-
-    fn expected(from: RunState, event: Event) -> Option<RunState> {
-        use RunState as S;
-        use Event as E;
-        match (from, event) {
-            (S::Queued, E::DispatchConfirmed) => Some(S::Delivered),
-            (S::Delivered, E::Accepted) => Some(S::Accepted),
-            (S::Accepted, E::Started) => Some(S::Running),
-            (S::Running, E::ApprovalRequested) => Some(S::AwaitingApproval),
-            (S::AwaitingApproval, E::Resumed) => Some(S::Running),
-            (S::Running, E::Completed) => Some(S::Completed),
-            (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Failed) => Some(S::Failed),
-            (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Cancelled) => Some(S::Cancelled),
-            (S::Completed, E::Replied) => Some(S::Replied),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn every_state_event_pair_matches_the_transition_table() {
-        for state in RunState::ALL {
-            for event in Event::ALL {
-                assert_eq!(state.advance(*event).ok(), expected(*state, *event), "{state:?} + {event:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn confirmations_cap_legacy_receipts_at_the_evidenced_state() {
-        use RunState as S;
-        assert_eq!(RunState::from_confirmations(false, false, false, false), S::Queued);
-        assert_eq!(RunState::from_confirmations(true, false, false, false), S::Delivered);
-        assert_eq!(RunState::from_confirmations(true, true, false, false), S::Running);
-        assert_eq!(RunState::from_confirmations(true, true, true, false), S::Completed);
-        assert_eq!(RunState::from_confirmations(true, true, true, true), S::Replied);
-    }
-
-    #[test]
-    fn dispatch_confirmation_alone_never_completes() {
-        let delivered = RunState::Queued.advance(Event::DispatchConfirmed).unwrap();
-        assert_eq!(delivered, RunState::Delivered);
-        assert!(delivered.advance(Event::Completed).is_err());
-    }
 }

@@ -60,3 +60,103 @@ fn non_start_selection_is_create_only_before_effort_validation() {
     assert_eq!(error["code"], "invalid_request", "{error}");
     assert!(error["message"].as_str().unwrap().contains("create-only"), "{error}");
 }
+
+
+fn codex_session(fx: &common::Fixture, id: &str) {
+    fx.write(".codex/sessions/2026/11/14/target.jsonl", &common::jsonl(&[
+        json!({"type":"session_meta","payload":{"id":id,"cwd":fx.home(),"timestamp":chrono::Utc::now().to_rfc3339()}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ready"}]}}),
+    ]));
+    fs::File::open(fx.home().join(".codex/sessions/2026/11/14/target.jsonl")).unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
+}
+
+#[test]
+fn t3_waiting_for_other_run_does_not_mark_queued_run_awaiting_approval() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 2);
+    let receipt = json!({"threadId":THREAD,"runId":"run-1","status":"waiting","reply":null,"error":null});
+    fs::write(&t3, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\nexit 2\n")).unwrap();
+    fs::set_permissions(&t3, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"finish","wait":true})));
+    assert_eq!(result["result"]["waiting_for_answer"], true, "{result}");
+    assert_ne!(result["state"], "awaiting_approval", "{result}");
+    assert_eq!(result["state"], "accepted", "{result}");
+}
+
+#[test]
+fn blank_start_text_precedes_timeout_validation() {
+    let fx = fixture();
+    let cwd = fx.home().to_string_lossy().to_string();
+    let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"claude","cwd":cwd,"text":" ","timeout":0}))]).remove(0);
+    let error = error_json(&result);
+    assert_eq!(error["code"], "invalid_request", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("text must not be empty"), "{error}");
+}
+
+#[test]
+fn empty_provider_is_unsupported_selection_not_params() {
+    let fx = fixture();
+    let cwd = fx.home().to_string_lossy().to_string();
+    let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"claude","cwd":cwd,"text":"x","provider":""}))]).remove(0);
+    let error = error_json(&result);
+    assert_eq!(error["code"], "unsupported_selection", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("Everett cannot verify this selection before launch; claude may substitute or clamp it."), "{error}");
+}
+
+#[test]
+fn missing_send_target_is_params_before_log() {
+    let fx = fixture();
+    let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","text":"hi"}))]).remove(0);
+    assert_eq!(result["error"]["code"], -32602, "{result}");
+    assert!(result["error"]["message"].as_str().unwrap().contains("send needs session or thread"), "{result}");
+    let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "missing target logged: {log}");
+}
+
+
+#[test]
+fn t3_waited_delivery_field_does_not_mark_queued_run_awaiting_approval() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 2);
+    let receipt = json!({"threadId":THREAD,"runId":"run-1","status":"waiting","delivery":"steered","reply":null,"error":null});
+    fs::write(&t3, format!("#!/bin/sh\nprintf '%s\n' '{receipt}'\nexit 2\n")).unwrap();
+    fs::set_permissions(&t3, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"finish","wait":true})));
+    assert_eq!(result["result"]["waiting_for_answer"], true, "{result}");
+    assert_eq!(result["state"], "accepted", "{result}");
+}
+
+#[test]
+fn unbound_stdio_control_send_is_refused_before_state_writes() {
+    let fx = fixture();
+    let id = "codex-state-target";
+    codex_session(&fx, id);
+    let result = mcp_calls(&fx, &[], &[],
+        &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Cannot authenticate the calling session for delivery"), "{result}");
+    let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "{log}");
+    assert!(!fx.home().join(".everett/inbox").exists(), "inbox was written");
+}
+
+#[test]
+fn non_t3_control_send_reports_evidenced_state() {
+    let fx = fixture();
+    let id = "codex-state-target";
+    codex_session(&fx, id);
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, "#!/bin/sh\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["state"], "replied", "{receipt}");
+}

@@ -1,0 +1,1583 @@
+{
+  "base": "9470270",
+  "rows": [
+    {
+      "name": "control/threads/create-only-model",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "threads",
+        "model": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/capabilities/create-only-provider",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "capabilities",
+        "provider": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/wake/create-only-model",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "wake",
+        "model": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/read/create-only-effort",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "read",
+        "effort": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/stop/create-only-model",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "stop",
+        "model": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/create-only-not-applicable",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "model": "bogus-model"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/blank-text-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": " ",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"text must not be empty\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "text must not be empty",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/blank-text-unknown-model",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": " ",
+        "model": "bogus-model"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"text must not be empty\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "text must not be empty",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/zero-timeout-unknown-provider",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "timeout": 0,
+        "provider": "bogus-provider"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/empty-provider",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "provider": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/empty-model",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "model": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/empty-effort",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "effort": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"unknown effort \\\"\\\"\",\n  \"accepted\": [\n    \"minimal\",\n    \"low\",\n    \"medium\",\n    \"high\",\n    \"xhigh\",\n    \"max\",\n    \"ultra\"\n  ]\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "unknown effort \"\"",
+            "accepted": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/unknown-effort",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "effort": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"unknown effort \\\"bogus\\\"\",\n  \"accepted\": [\n    \"minimal\",\n    \"low\",\n    \"medium\",\n    \"high\",\n    \"xhigh\",\n    \"max\",\n    \"ultra\"\n  ]\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "unknown effort \"bogus\"",
+            "accepted": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/bad-harness-blank-text",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "bogus",
+        "cwd": ".",
+        "text": " "
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of t3, claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "control/start/bad-harness-unknown-effort",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "bogus",
+        "cwd": ".",
+        "text": "x",
+        "effort": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of t3, claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "control/start/bad-harness-missing-cwd",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "bogus",
+        "cwd": "missing-cwd",
+        "text": "x"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of t3, claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "control/start/bad-harness-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "bogus",
+        "cwd": ".",
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of t3, claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "control/start/t3-missing-destination",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "t3",
+        "text": "x"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"t3\",\n  \"op\": \"create\",\n  \"message\": \"T3 start needs project or cwd\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "t3",
+            "op": "create",
+            "message": "T3 start needs project or cwd",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/t3-missing-destination-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "t3",
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"t3\",\n  \"op\": \"create\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "t3",
+            "op": "create",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/t3-blank-text-missing-destination",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "harness": "t3",
+        "text": " "
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"t3\",\n  \"op\": \"create\",\n  \"message\": \"text must not be empty\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "t3",
+            "op": "create",
+            "message": "text must not be empty",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/start/empty-harness-missing-cwd",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "start",
+        "cwd": "missing-cwd",
+        "text": "x"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"start needs harness or a T3 project\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "start needs harness or a T3 project",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/missing-target",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "text": "x"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "send needs session or thread"
+        }
+      }
+    },
+    {
+      "name": "control/send/blank-target",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "session": " ",
+        "text": "x"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "--to needs a session id prefix or name."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/send/blank-text",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "session": "target",
+        "text": " "
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"text\" must not be empty"
+        }
+      }
+    },
+    {
+      "name": "control/send/blank-text-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "session": "target",
+        "text": " ",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/missing-target-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/missing-target-model",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "model": "bogus-model"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/missing-target-empty-provider",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "provider": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/missing-target-unknown-effort",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "effort": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/blank-target-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "session": " ",
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/valid-target-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "send",
+        "session": "target",
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/send/unbound-nont3-valid-target",
+      "tool": "everett_control",
+      "bound": false,
+      "arguments": {
+        "action": "send",
+        "session": "target",
+        "text": "x",
+        "timeout": 5
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Cannot authenticate the calling session for delivery; use a host-bound MCP session."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/send/unbound-missing-target-zero-timeout",
+      "tool": "everett_control",
+      "bound": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/wake/targetless",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "wake"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_operation\",\n  \"harness\": \"unknown\",\n  \"op\": \"wake\",\n  \"message\": \"everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_operation",
+            "harness": "unknown",
+            "op": "wake",
+            "message": "everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/wake/targetless-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "wake",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"wake\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "wake",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/wake/unbound-targetless",
+      "tool": "everett_control",
+      "bound": false,
+      "arguments": {
+        "action": "wake"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_operation\",\n  \"harness\": \"unknown\",\n  \"op\": \"wake\",\n  \"message\": \"everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_operation",
+            "harness": "unknown",
+            "op": "wake",
+            "message": "everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/read/targetless",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "read"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "read needs session or thread."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/read/targetless-zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "read",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "read needs session or thread."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/read/blank-target",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "read",
+        "session": " "
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "--to needs a session id prefix or name."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/read/unbound-targetless",
+      "tool": "everett_control",
+      "bound": false,
+      "arguments": {
+        "action": "read"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "read needs session or thread."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/stop/alone",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "stop"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_operation\",\n  \"harness\": \"unknown\",\n  \"op\": \"cancel\",\n  \"message\": \"stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_operation",
+            "harness": "unknown",
+            "op": "cancel",
+            "message": "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/stop/zero-timeout",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "stop",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_operation\",\n  \"harness\": \"unknown\",\n  \"op\": \"cancel\",\n  \"message\": \"stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_operation",
+            "harness": "unknown",
+            "op": "cancel",
+            "message": "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/capabilities/bad-harness",
+      "tool": "everett_control",
+      "bound": true,
+      "arguments": {
+        "action": "capabilities",
+        "harness": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of t3, claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "control/threads/unbound-model",
+      "tool": "everett_control",
+      "bound": false,
+      "arguments": {
+        "action": "threads",
+        "model": "bogus-model"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "control/capabilities/unbound-provider",
+      "tool": "everett_control",
+      "bound": false,
+      "arguments": {
+        "action": "capabilities",
+        "provider": "bogus-provider"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "send/missing-text",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "to": "target"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"text\" is required"
+        }
+      }
+    },
+    {
+      "name": "send/blank-text",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": " ",
+        "to": "target"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"text\" must not be empty"
+        }
+      }
+    },
+    {
+      "name": "send/blank-text-zero-timeout",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": " ",
+        "to": "target",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"timeout\" must be at least 1"
+        }
+      }
+    },
+    {
+      "name": "send/zero-timeout-targetless",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"timeout\" must be at least 1"
+        }
+      }
+    },
+    {
+      "name": "send/zero-timeout-with-target",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"timeout\" must be at least 1"
+        }
+      }
+    },
+    {
+      "name": "send/blank-target-zero-timeout",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": " ",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"timeout\" must be at least 1"
+        }
+      }
+    },
+    {
+      "name": "send/unknown-provider",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "provider": "bogus-provider"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "unexpected argument; use the tool inputSchema"
+        }
+      }
+    },
+    {
+      "name": "send/empty-provider",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "provider": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "unexpected argument; use the tool inputSchema"
+        }
+      }
+    },
+    {
+      "name": "send/unknown-model",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "model": "bogus-model"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "unexpected argument; use the tool inputSchema"
+        }
+      }
+    },
+    {
+      "name": "send/empty-model",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "model": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "unexpected argument; use the tool inputSchema"
+        }
+      }
+    },
+    {
+      "name": "send/unknown-effort",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "effort": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "unexpected argument; use the tool inputSchema"
+        }
+      }
+    },
+    {
+      "name": "send/empty-effort",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "effort": ""
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "unexpected argument; use the tool inputSchema"
+        }
+      }
+    },
+    {
+      "name": "send/bad-harness-spawn-zero-timeout",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "spawn": true,
+        "harness": "bogus",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "send/spawn-unbound",
+      "tool": "everett_send",
+      "bound": false,
+      "arguments": {
+        "text": "x",
+        "spawn": true,
+        "harness": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "send/resume-unbound",
+      "tool": "everett_send",
+      "bound": false,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "mode": "resume"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Caller identity is not host-detected; spawn and resume are unavailable."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "send/ping-unbound-valid-target",
+      "tool": "everett_send",
+      "bound": false,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "timeout": 5
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Cannot authenticate the calling session for delivery; use a host-bound MCP session."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "send/spawn-blank-cwd-zero-timeout",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "spawn": true,
+        "harness": "bogus",
+        "dir": " ",
+        "timeout": 0
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "send/invalid-mode",
+      "tool": "everett_send",
+      "bound": true,
+      "arguments": {
+        "text": "x",
+        "to": "target",
+        "mode": "bogus"
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"mode\" must be one of ping, auto, resume, inbox"
+        }
+      }
+    }
+  ]
+}

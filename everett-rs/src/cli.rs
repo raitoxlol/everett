@@ -1542,12 +1542,7 @@ pub fn cmd_recall(query: &str, project: Option<&str>, scope: Option<&str>, limit
 fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
     let identity = crate::host::caller_identity();
     let authorized = intent.resolve(&identity)?.authorize()?;
-    match authorized.action() {
-        crate::control::Action::Threads => crate::control::threads(&authorized),
-        crate::control::Action::Read => crate::control::read(&authorized),
-        crate::control::Action::Capabilities => crate::control::capabilities(&authorized),
-        action => unreachable!("CLI does not construct control action {}", action.as_str()),
-    }
+    crate::control::execute(&authorized)
 }
 
 pub fn cmd_control_threads(project: &str) -> i32 {
@@ -1566,22 +1561,21 @@ pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, ho
 }
 
 pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
-    if let Err(error) = crate::send::require_local_prompt(None) {
-        return print_control_result(Err(error));
-    }
+    let mut intent = crate::control::Intent::new(crate::control::Action::Capabilities);
+    intent.harness = harness.to_string();
+    intent.markdown = markdown;
+    let result = run_control(intent);
     if markdown {
-        if harness.is_empty() {
-            print!("{}", crate::capability::markdown());
-            0
-        } else {
-            eprintln!("everett: --markdown renders the complete matrix and cannot be combined with --harness");
-            2
-        }
-    } else {
-        let mut intent = crate::control::Intent::new(crate::control::Action::Capabilities);
-        intent.harness = harness.to_string();
-        print_control_result(run_control(intent))
+        return match result {
+            Ok(Value::String(text)) => {
+                print!("{text}");
+                0
+            }
+            Ok(_) => unreachable!("capabilities markdown returns text"),
+            Err(error) => print_control_result(Err(error)),
+        };
     }
+    print_control_result(result)
 }
 
 fn print_control_result(result: crate::error::Result<Value>) -> i32 {

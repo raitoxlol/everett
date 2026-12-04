@@ -377,7 +377,7 @@ fn log(event: &str, fields: Map<String, Value>) {
 }
 
 
-fn brief(s: &Session) -> Map<String, Value> {
+pub(crate) fn session_brief(s: &Session) -> Map<String, Value> {
     let mut b = Map::new();
     b.insert("id".into(), json!(s.id));
     b.insert("harness".into(), json!(s.harness));
@@ -571,7 +571,7 @@ fn tool_ls(
     let list: Vec<Value> = sessions
         .iter()
         .map(|s| {
-            let mut b = brief(s);
+            let mut b = session_brief(s);
             if let Some(thread) = &s.t3_thread_id {
                 b.insert("t3_thread_id".into(), json!(thread));
             }
@@ -629,22 +629,10 @@ fn tool_route(
     if let Some(sess) = r.get("session").and_then(|v| v.as_object()) {
         out.insert(
             "session".into(),
-            Value::Object(brief(&Session::from_dict(sess))),
+            Value::Object(session_brief(&Session::from_dict(sess))),
         );
     }
     Ok(out)
-}
-
-fn optional_string(
-    args: &Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<String>, ToolFailure> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
-        Some(Value::String(_)) => Err(ToolFailure::Params(format!("\"{key}\" must not be empty"))),
-        _ => Err(ToolFailure::Params(format!("\"{key}\" must be a string"))),
-    }
 }
 
 fn control_error(
@@ -657,13 +645,21 @@ fn control_error(
     ToolFailure::Tool(crate::capability::ControlError::new(code, harness, op, message, accepted).everett())
 }
 
+fn selection_string(args: &Map<String, Value>, key: &str) -> std::result::Result<Option<String>, ToolFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        _ => Err(ToolFailure::Params(format!("\"{key}\" must be a string"))),
+    }
+}
+
 fn parse_selection(
     args: &Map<String, Value>,
     harness: &str,
 ) -> std::result::Result<crate::capability::Selection, ToolFailure> {
-    let provider = optional_string(args, "provider")?;
-    let model = optional_string(args, "model")?;
-    let effort = match optional_string(args, "effort")? {
+    let provider = selection_string(args, "provider")?;
+    let model = selection_string(args, "model")?;
+    let effort = match selection_string(args, "effort")? {
         Some(raw) => Some(crate::capability::Effort::parse(&raw).ok_or_else(|| {
             control_error(
                 crate::capability::ControlCode::InvalidRequest,
@@ -728,37 +724,34 @@ fn control_pipeline<'a>(
     args: &Map<String, Value>,
     identity: &'a Map<String, Value>,
 ) -> std::result::Result<crate::control::Authorized<'a>, ToolFailure> {
-    control_intent(args)?
+    let intent = control_intent(args)?;
+    let action = intent.action();
+    let legacy_params = |error: EverettError| {
+        if action == crate::control::Action::Send
+            && (error.message == "send needs session or thread" || error.message == "\"text\" must not be empty")
+        {
+            ToolFailure::Params(error.message)
+        } else {
+            ToolFailure::Tool(error)
+        }
+    };
+    let authorized = intent
         .resolve(identity)
         .and_then(|resolved| resolved.authorize())
-        .map_err(ToolFailure::Tool)
+        .map_err(legacy_params)?;
+    if action == crate::control::Action::Send && !authorized.is_t3() && authorized.caller().id == crate::inbox::HUMAN {
+        return Err(ToolFailure::Tool(EverettError::new(
+            2,
+            "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
+        )));
+    }
+    Ok(authorized)
 }
 
-fn tool_control(
-    auth: &crate::control::Authorized<'_>,
-    identity: &Map<String, Value>,
-) -> std::result::Result<Map<String, Value>, ToolFailure> {
-    use crate::control::{Action, as_map, capabilities, read, send, start, threads, wake};
-    let value = match auth.action() {
-        Action::Threads => threads(auth),
-        Action::Capabilities => capabilities(auth),
-        Action::Start => start(auth),
-        Action::Send if auth.is_t3() => send(auth),
-        Action::Send => {
-            let session = auth.session().ok_or_else(|| ToolFailure::Params("send needs session or thread".into()))?;
-            let timeout = crate::control::clamp_timeout(auth.timeout(), auth.wait()).map_err(ToolFailure::Tool)?;
-            let mut forward = Map::new();
-            forward.insert("text".into(), json!(auth.text()));
-            forward.insert("timeout".into(), json!(timeout));
-            forward.insert("to".into(), json!(session.id));
-            forward.insert("hours".into(), json!(auth.since_hours()));
-            return tool_send(&forward, identity, false, false);
-        }
-        Action::Wake => wake(auth),
-        Action::Read => read(auth),
-        Action::Stop => unreachable!("stop is rejected before control execution"),
-    };
-    value.map(as_map).map_err(ToolFailure::Tool)
+fn tool_control(auth: &crate::control::Authorized<'_>) -> std::result::Result<Map<String, Value>, ToolFailure> {
+    crate::control::execute(auth)
+        .map(crate::control::as_map)
+        .map_err(ToolFailure::Tool)
 }
 
 pub(crate) fn tool_send(
@@ -1066,7 +1059,7 @@ pub(crate) fn tool_send(
     if let crate::send::Delivery::Ping { binding, .. } = &delivery {
         let mut out = decision;
         out.extend(crate::send::ping_with_binding(&session, &text, timeout, caller, caller_harness, binding.as_ref()).map_err(ToolFailure::Ping)?);
-        out.insert("session".into(), Value::Object(brief(&session)));
+        out.insert("session".into(), Value::Object(session_brief(&session)));
         return Ok(out);
     }
     if matches!(delivery, crate::send::Delivery::Inbox) {
@@ -1105,7 +1098,7 @@ pub(crate) fn tool_send(
             )
         };
         let mut out = decision.clone();
-        out.insert("session".into(), Value::Object(brief(&session)));
+        out.insert("session".into(), Value::Object(session_brief(&session)));
         for (k, v) in &result {
             out.insert(k.clone(), v.clone());
         }
@@ -1123,7 +1116,7 @@ pub(crate) fn tool_send(
     .map_err(ToolFailure::Tool)?;
     let mut out = decision;
     out.insert("delivered".into(), json!(true));
-    out.insert("session".into(), Value::Object(brief(&session)));
+    out.insert("session".into(), Value::Object(session_brief(&session)));
     out.insert("reply".into(), json!(result.reply));
     Ok(out)
 }
@@ -1777,7 +1770,7 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
         .into_iter()
         .take(limit)
         .map(|(score, s, matched)| {
-            let mut b = brief(s);
+            let mut b = session_brief(s);
             b.insert("score".into(), json!(score));
             b.insert("matched".into(), json!(matched));
             Value::Object(b)
@@ -2235,7 +2228,7 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
     };
     log("call", log_fields);
     let outcome = if name == "everett_control" {
-        tool_control(authorized.as_ref().expect("control pipeline authorized"), &identity)
+        tool_control(authorized.as_ref().expect("control pipeline authorized"))
     } else {
         call_handler(name, &args, &identity, hermes_queue_only_inbox(launch))
     };
