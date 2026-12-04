@@ -139,7 +139,7 @@ pub fn start(req: &StartRequest, caller: Option<&str>) -> Result<Value> {
 /// The hop count a delivery from `caller` carries; errors at the hop limit.
 fn next_hops(caller: Option<&str>) -> Result<i64> {
     let env = crate::send::hop_env_for(caller)?;
-    Ok(env.get("EVERETT_HOPS").and_then(|h| h.parse().ok()).unwrap_or(1))
+    Ok(env.get("EVERETT_HOPS").and_then(|h| h.to_str()?.parse().ok()).unwrap_or(1))
 }
 
 /// Send text into a T3 thread as its next turn. Non-T3 sessions go through

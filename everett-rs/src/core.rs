@@ -17,12 +17,12 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::paths::{expanduser, realpath};
-use crate::proc::{run_capture, RunOutput};
+use crate::proc::{run_capture_os, RunOutput};
 
 /// Injectable runner for the merge LLM subprocess (tests substitute a fake).
-type LlmRunner<'a> = dyn Fn(&[String], Option<&str>, &HashMap<String, String>, f64) -> std::result::Result<RunOutput, String> + 'a;
+type LlmRunner<'a> = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String> + 'a;
 use crate::host::caller_session_id;
-use crate::execution::{child_env, HeadlessCommand};
+use crate::execution::{child_env, ChildEnv, HeadlessCommand};
 use crate::session::{home, now};
 use crate::timefmt::strftime_local;
 
@@ -901,7 +901,7 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Merge the inbox into the core.
 pub fn merge(llm: &str, dry_run: bool) -> Result<Map<String, Value>> {
-    merge_with(llm, dry_run, &|cmd, cwd, env, t| run_capture(cmd, cwd, env, t))
+    merge_with(llm, dry_run, &run_capture_os)
 }
 
 pub fn merge_with(

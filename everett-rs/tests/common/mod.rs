@@ -337,6 +337,7 @@ const CALLER_IDENTITY_UNSET: &[&str] = &[
 ];
 
 const SANDBOX_UNSET: &[&str] = &[
+    "CODEX_HOME",
     "DEVIN_HOME",
     "PI_CODING_AGENT_DIR",
     "HERMES_HOME",

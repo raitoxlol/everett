@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -8,6 +8,30 @@ use serde_json::{Map, Value};
 
 use crate::paths;
 use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, request_ends, Session};
+
+pub(crate) fn absolute_home(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+pub(crate) fn home_override() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .map(absolute_home)
+}
+
+pub(crate) fn data_home() -> PathBuf {
+    home_override().unwrap_or_else(|| absolute_home(home().join(".codex")))
+}
+
+pub(crate) fn resolve_profile(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::windows_profile::resolve(path)
+    }
+    #[cfg(not(windows))]
+    path.canonicalize()
+}
 
 fn payload(d: &Map<String, Value>) -> Option<&Map<String, Value>> {
     if d.get("type").and_then(|v| v.as_str()) != Some("response_item") {
@@ -57,8 +81,12 @@ pub fn assistant_text(d: &Map<String, Value>, raw: bool) -> String {
 
 /// Codex Desktop thread names from session_index.jsonl (later lines win).
 pub fn thread_names() -> HashMap<String, String> {
+    thread_names_in(&data_home())
+}
+
+fn thread_names_in(root: &Path) -> HashMap<String, String> {
     let mut names = HashMap::new();
-    let Ok(text) = fs::read_to_string(home().join(".codex").join("session_index.jsonl")) else {
+    let Ok(text) = fs::read_to_string(root.join("session_index.jsonl")) else {
         return names;
     };
     for line in text.lines() {
@@ -109,6 +137,7 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
         meta.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
         file_mtime(path),
     );
+    s.native_transcript_path = Some(path.to_path_buf());
     s.set_requests(first, last);
     s.auto = auto;
     s.set_title(names.get(&sid).map(String::as_str).unwrap_or_default());
@@ -124,11 +153,19 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
 }
 
 pub fn scan(since_hours: f64) -> Vec<Session> {
-    let root = home().join(".codex").join("sessions");
-    let names = thread_names();
+    let home = data_home();
+    #[cfg(windows)]
+    let root = crate::windows_profile::discovery_path(&home);
+    #[cfg(not(windows))]
+    let root = resolve_profile(&home);
+    let Ok(root) = root else {
+        return Vec::new();
+    };
+    let names = thread_names_in(&root);
     let mut out = Vec::new();
-    for p in recent_files(paths::glob(&root, "*/*/*/*.jsonl"), since_hours) {
-        if let Some(s) = parse(&p, &names) {
+    for p in recent_files(paths::glob(&root.join("sessions"), "*/*/*/*.jsonl"), since_hours) {
+        if let Some(mut s) = parse(&p, &names) {
+            s.codex_home = Some(root.clone());
             out.push(s);
         }
     }

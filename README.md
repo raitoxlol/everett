@@ -212,6 +212,20 @@ Everett reads the session stores the harnesses already write: `~/.claude/project
 Hermes' `state.db` files, the Devin CLI's `sessions.db` (plus `transcripts/*.json`),
 Muse Code's `~/.local/share/muse/session-index.db` (honors `XDG_DATA_HOME`),
 and T3 Code's `~/.t3/userdata/statev2.sqlite` (legacy `state.sqlite` fallback). Every database is opened read-only.
+Set `CODEX_HOME` to select which Codex directory Everett reads and where it registers hooks and MCP.
+The MCP registration records the resolved Codex directory so it keeps using that profile if a directory symlink is retargeted.
+Run `everett install-mcp --codex --repair --apply` to update an existing registration.
+If `config.toml` itself is a symlink, run `everett install-mcp --codex` to print the settings and apply them to the target file manually.
+
+On Windows, automatic updates to existing Codex settings and regular Grok MCP configs require
+local Transactional NTFS (TxF) support. For a network share (including an SMB-backed `CODEX_HOME`)
+or a volume without TxF, run `everett install-hooks --codex` or `everett install-mcp --codex`
+for Codex, or `everett install-mcp --grok` for Grok. Back up the settings file yourself, then
+merge the printed entries into it. Everett detects these volumes before staging an update or
+its backup.
+
+If an install rolls back a file that was already published, Everett reports the recovery path
+for the retained file. Check it for edits made during the install before removing it.
 
 Cloud agents use explicit local registrations and the native restricted MCP gateway, not fabricated
 provider transcripts or API-model substitutes. See [OpenAI dots setup](docs/openai-dots.md),

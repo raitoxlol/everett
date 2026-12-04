@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::error::{EverettError, Result};
@@ -63,12 +64,14 @@ fn passes_to_child(name: &str) -> bool {
     PASS_ENV.contains(&name) || name.starts_with("EVERETT_")
 }
 
-pub(crate) fn inherited_env() -> HashMap<String, String> {
-    let vars = std::env::vars();
+pub type ChildEnv = HashMap<String, OsString>;
+
+fn inherited_os_env() -> ChildEnv {
+    let vars = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
     #[cfg(windows)]
     let vars = vars.map(|(name, value)| (name.to_ascii_uppercase(), value));
-    let mut env: HashMap<String, String> =
-        vars.filter(|(name, _)| passes_to_child(name)).collect();
+    let mut env: ChildEnv = vars.filter(|(name, _)| passes_to_child(name)).collect();
     if env.remove("EVERETT_GATEWAY_OWNER_AGENT").is_some() {
         for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
             env.remove(key);
@@ -77,12 +80,22 @@ pub(crate) fn inherited_env() -> HashMap<String, String> {
     env
 }
 
+pub(crate) fn inherited_env() -> HashMap<String, String> {
+    inherited_os_env()
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value.into_string().ok()?)))
+        .collect()
+}
+
 /// Environment for a headless harness run: card hooks stay quiet, hop count carries over.
-pub fn child_env(extra: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut env = inherited_env();
+pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
+    let mut env = inherited_os_env();
     env.insert("EVERETT_SEND".into(), "1".into());
     for (k, v) in extra {
-        env.insert(k.clone(), v.clone());
+        env.insert(k.clone(), v.into());
+    }
+    if let Some(path) = env.get_mut("CODEX_HOME").filter(|path| !path.is_empty()) {
+        *path = crate::adapters::codex::absolute_home(PathBuf::from(path.as_os_str())).into_os_string();
     }
     env
 }
@@ -185,7 +198,7 @@ mod tests {
             "for k in OPENAI_API_KEY ANTHROPIC_API_KEY TYPESAFE_API_KEY AWS_SECRET_ACCESS_KEY UNRELATED_PARENT_VAR; do \
              eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done; echo \"PATH=$PATH\"; echo \"EVERETT_SEND=$EVERETT_SEND\""
                 .into()];
-        let output = crate::proc::run_capture(&command, None, &env, 10.0).unwrap();
+        let output = crate::proc::run_capture_os(&command, None, &env, 10.0).unwrap();
         assert_eq!(output.code, 0, "{}", output.stderr);
         let mut checked = 0;
         for line in output.stdout.lines() {

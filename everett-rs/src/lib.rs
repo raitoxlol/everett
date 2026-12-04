@@ -56,6 +56,9 @@ pub mod trunk_schedule;
 pub mod tui;
 pub mod tunnel;
 
+#[cfg(windows)]
+mod windows_profile;
+
 #[cfg(test)]
 mod test_support;
 

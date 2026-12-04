@@ -52,6 +52,29 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - name: Build Windows x64 release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
+      - name: Check Windows Codex profile installation and resume
+        run: cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --test windows_codex_profile
+      - name: Check Windows settings on a native SMB share
+        shell: pwsh
+        run: |
+          $share = 'everett-settings-' + [guid]::NewGuid().ToString('N')
+          $path = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP $share)
+          $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $ancestor = New-Item -ItemType Directory (Join-Path $path.FullName 'ancestor')
+          New-Item -ItemType Directory (Join-Path $ancestor.FullName 'profiles')
+          try {
+            # Deny reads on this directory only. Profiles below it remain writable.
+            icacls $ancestor.FullName /deny "${account}:(RD,REA,RA)"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restrict the SMB ancestor' }
+            New-SmbShare -Name $share -Path $path.FullName -FullAccess $account -ErrorAction Stop
+            $env:EVERETT_TEST_SMB_SHARE = "\\localhost\$share\ancestor\profiles"
+            Get-Item -LiteralPath $env:EVERETT_TEST_SMB_SHARE -ErrorAction Stop
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --test windows_codex_profile smb_settings_updates_report_manual_install_without_staging -- --exact --nocapture
+            if ($LASTEXITCODE -ne 0) { throw 'Windows SMB settings check failed' }
+          } finally {
+            Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue
+            icacls $ancestor.FullName /remove:d $account
+          }
       - name: Package the executable
         run: python scripts/package-windows.py everett-rs/target/x86_64-pc-windows-msvc/release/everett.exe dist
       - uses: actions/setup-node@v4

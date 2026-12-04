@@ -3,16 +3,16 @@ mod common;
 use common::{fixture, lib_home};
 use everett::teresis::store::{MemoryStore, RememberOpts};
 use everett::core;
+use everett::execution::ChildEnv;
 use everett::proc::RunOutput;
 use everett::registry;
 use everett::session::{now, Session};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::path::Path;
 
-type Runner<'a> = dyn Fn(&[String], Option<&str>, &HashMap<String, String>, f64) -> Result<RunOutput, String> + Sync + 'a;
+type Runner<'a> = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> Result<RunOutput, String> + Sync + 'a;
 
 fn ok(stdout: &str) -> Result<RunOutput, String> {
     Ok(RunOutput { code: 0, stdout: stdout.into(), stderr: String::new(), timed_out: false })
@@ -185,8 +185,8 @@ fn interrupted_codex_is_not_retried_and_reports_uncertain_delivery() {
     let bin = h.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     fake_bin(&bin, "codex", "echo attempt >> \"$PWD/attempts\"; echo 'Error: Interrupted system call (os error 4)' >&2; exit 1");
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+    let mut env = everett::execution::child_env(&Default::default());
+    env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()).into());
     let s = Session::new("codex", "interruption-peer", &h.path().to_string_lossy(), "/missing", "", 0.0);
     let err = everett::send::send(&s, "Check delivery", 20.0, 0.0, Some(&env)).err().unwrap().to_string();
     assert!(err.contains("Delivery is unconfirmed") && err.contains("check the target session before retrying"), "{err}");

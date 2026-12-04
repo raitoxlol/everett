@@ -1,11 +1,11 @@
-use crate::adapters::devin as devin_adapter;
+use crate::adapters::{codex, devin as devin_adapter};
 use crate::session::home;
 
 pub(crate) fn stores() -> &'static [(&'static str, &'static str)] {
     // t3code's database annotates sessions of the other harnesses; devin's root moves with DEVIN_HOME.
     &[
         ("claude", ".claude/projects"),
-        ("codex", ".codex/sessions"),
+        ("codex", "sessions"),
         ("omp", ".omp/agent/sessions"),
         ("pi", ".pi/agent/sessions"),
         ("hermes", ".hermes"),
@@ -17,7 +17,9 @@ pub(crate) fn stores() -> &'static [(&'static str, &'static str)] {
 }
 
 pub(crate) fn store_path(harness: &str, relative: &str) -> std::path::PathBuf {
-    if harness == "pi" {
+    if harness == "codex" {
+        codex::data_home().join(relative)
+    } else if harness == "pi" {
         crate::adapters::pi::agent_dir().join("sessions")
     } else if harness == "hermes" {
         crate::adapters::hermes::profile_home(&home())
