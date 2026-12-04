@@ -647,6 +647,7 @@ impl Delivery {
         };
         if uses_local_inbox {
             crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
+            Recipient::new(&session.id, &session.harness).installation(false)?;
         }
         Ok(())
     }

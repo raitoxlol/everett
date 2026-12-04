@@ -1332,6 +1332,16 @@ fn outgoing_path(owner: &str, key: &str) -> PathBuf {
     ))
 }
 
+pub(crate) fn validate_unaddressed_recipient(harness: &str) -> Result<()> {
+    if harness == "hermes" {
+        return Err(EverettError::new(
+            INBOX_UNAVAILABLE,
+            "Send new remote Hermes inbox requests to a registered inbox address.",
+        ));
+    }
+    Ok(())
+}
+
 fn prepare(
     name: &str,
     key: &str,
@@ -1357,13 +1367,13 @@ fn prepare_for(
 ) -> Result<(PathBuf, Outgoing)> {
     valid(key)?;
     payload.validate()?;
-    if matches!(payload, Payload::Inbox { harness, reply_to, recipient_generation: None, .. }
-        if harness == "hermes" && reply_to.is_empty())
-    {
-        return Err(EverettError::new(INBOX_UNAVAILABLE, "Send new remote Hermes inbox requests to a registered inbox address."));
-    }
     let (session, harness) = match payload {
-        Payload::Inbox { from, from_harness, .. } => (from.clone(), from_harness.clone()),
+        Payload::Inbox { from, from_harness, harness, reply_to, recipient_generation, .. } => {
+            if reply_to.is_empty() && recipient_generation.is_none() {
+                validate_unaddressed_recipient(harness)?;
+            }
+            (from.clone(), from_harness.clone())
+        }
         _ => (String::new(), String::new()),
     };
     if harness == "hermes" && sender_installation.is_none() {
@@ -1505,6 +1515,7 @@ pub fn send_as(
     caller_harness: Option<&str>,
 ) -> Result<Value> {
     let (name, harness, destination) = peer::target(target)?;
+    validate_unaddressed_recipient(harness)?;
     let owner = relay_account()?.owner;
     let keys = verified_keys(&owner)?;
     let who = send::sender_info_as(caller, caller_harness);

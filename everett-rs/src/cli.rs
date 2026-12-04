@@ -477,8 +477,12 @@ fn cmd_remote_send(args: &Args, to: &str) -> i32 {
             }));
             return 0;
         }
-        return match crate::peer::target(to).and_then(|(peer, _, _)| {
-            crate::peer::uses_cloudflare(peer).map(|relay| (peer, relay))
+        return match crate::peer::target(to).and_then(|(peer, harness, _)| {
+            let relay = crate::peer::uses_cloudflare(peer)?;
+            if relay {
+                crate::relay::validate_unaddressed_recipient(harness)?;
+            }
+            Ok((peer, relay))
         }) {
             Ok((peer, relay)) => {
                 println!("{}", json!({

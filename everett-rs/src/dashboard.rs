@@ -293,6 +293,11 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         }
         (target, inbox)
     } else {
+        if !crate::relay::inbox_address(&card.target)
+            && crate::relay::validate_unaddressed_recipient(&card.harness).is_err()
+        {
+            return r#"<p class="command-note">Use the recipient's registered Hermes inbox address to send.</p>"#.into();
+        }
         let identity = crate::host::caller_identity();
         let caller = crate::inbox::Recipient::caller(&identity);
         if crate::relay::local_send_context(caller, &card.owner, current_device.unwrap_or("")).is_err() {

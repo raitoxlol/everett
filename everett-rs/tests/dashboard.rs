@@ -531,3 +531,22 @@ fn remote_card_omits_inbox_command_when_caller_has_no_hops_left() {
     assert!(page.contains("Session: remote-session"));
     assert!(!page.contains("Copy inbox command"));
 }
+
+#[test]
+fn remote_hermes_author_card_requires_registered_address() {
+    let card = current_author_card("hermes", "remote-session");
+    let fixture = common::fixture();
+    common::native_mcp_account(&fixture.home());
+
+    let output = fixture.run(&[
+        "send", "Your message", "--to", &card.target, "--mode", "inbox", "--dry-run",
+    ]);
+    let _home = common::lib_home();
+    let page = everett::dashboard::render_with_authors(
+        &[], &[card], &[], Some("other-device"), "", 72.0, 10.0,
+    );
+    assert!(page.contains("Session: remote-session"));
+    assert!(!page.contains("Copy inbox command"), "A bare remote Hermes target cannot queue an inbox message");
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("registered inbox address"));
+}
