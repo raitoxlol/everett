@@ -609,19 +609,19 @@ Everett has two routers with the same output:
 - **local** (default without a key) matches request terms against each session's card, title, first and last request, and project name. A clear lead gives `SESSION`. If the highest-scoring session falls below 20% query coverage but another qualifies, the router gives `ASK` and suggests the strongest qualifying session. With a searchable request and no qualifying session, it gives `NEW`.
 - **jev** (default when a key is set) uses the [Jev](https://typesafe.ai) System One model to make a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
 
-The local router weights each distinct query term by how rarely it appears across
-sessions. Each source is identified by its full set of distinct terms, with
-Unicode canonical and case variants treated as copies. A complete term can match
-wherever it appears within a field's display limit. Non-query terms in the full
-source still count as context when a copy's display limit hides them.
+The local router groups submitted spellings of a canonical term for scoring,
+rarity, and coverage. A spelling matches a complete lowercase token within a
+field's original display limit. The router normalizes and case folds each full
+source before tokenizing it for identity. Sources with the same distinct
+canonical terms share one source, even when their fields show different excerpts.
 
 A source is focused when it has at least as many distinct visible query matches
-as non-query terms. A term gets its normal weight when it matches a focused
-source or a source with at least two distinct visible query matches. It gets 75%
-of its normal weight when every matching source contains one visible query match
-and at least two non-query terms. Two focused sources corroborate a term when
-each has a non-query term the other lacks. This raises the term to 150% of its
-normal weight, once per session.
+as canonical non-query terms in its full text. A term gets its normal weight when
+it matches a focused source or a source with at least two distinct visible query
+matches. It gets 75% when all matching sources have one visible match and at least
+two non-query terms. Two focused sources corroborate a shared match when each
+shows a complete canonical non-query term absent from the other's full text.
+Corroboration raises the term to 150% of its normal weight, once per session.
 
 A title that matches the distinct terms in the start of its opening request
 shares the opening's source. Whole-word excerpts can repeat or reorder terms.
@@ -631,7 +631,7 @@ coordinator detection.
 For a fixed query and source relationship, adding matching terms preserves
 existing support.
 
-Coverage counts each queried term once. The router totals integer weights at
+Coverage counts each canonical query term once. The router totals integer weights at
 each document frequency before applying rarity, so equal support at every
 frequency yields an exact tie. Recency orders ties. Confidence comes from
 coverage and the score gap, so a tie gives `ASK`.

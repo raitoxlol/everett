@@ -30,7 +30,38 @@ impl BoundaryWords {
     }
 }
 
-pub(crate) fn words_at_boundary(text: &str, display_end: usize) -> BoundaryWords {
+pub(crate) struct RoutingWords {
+    pub(crate) exact: BoundaryWords,
+    canonical: Option<BoundaryWords>,
+}
+
+impl RoutingWords {
+    pub(crate) fn new(text: &str, display_end: usize) -> Self {
+        let exact = words_at_boundary(text, display_end);
+        let canonical = (!text.is_ascii()).then(|| {
+            let full = canonical_text(text);
+            let visible_end = if display_end == text.len() {
+                full.len()
+            } else {
+                // Normalization can compose across the cutoff. Count only
+                // whole words in the prefix shared with the normalized display.
+                let visible = canonical_text(&text[..display_end]);
+                full.bytes()
+                    .zip(visible.bytes())
+                    .take_while(|(full, visible)| full == visible)
+                    .count()
+            };
+            lex_at_boundary(&full, visible_end)
+        });
+        Self { exact, canonical }
+    }
+
+    pub(crate) fn canonical(&self) -> &BoundaryWords {
+        self.canonical.as_ref().unwrap_or(&self.exact)
+    }
+}
+
+fn words_at_boundary(text: &str, display_end: usize) -> BoundaryWords {
     let normalized = text.to_lowercase();
     // Map the display boundary through expansions such as İ to i + combining dot.
     // Greek final sigma changes spelling with context but occupies the same width.
@@ -39,9 +70,13 @@ pub(crate) fn words_at_boundary(text: &str, display_end: usize) -> BoundaryWords
     } else {
         text[..display_end].to_lowercase().len()
     };
+    lex_at_boundary(&normalized, normalized_end)
+}
+
+fn lex_at_boundary(text: &str, visible_end: usize) -> BoundaryWords {
     let mut visible_count = 0;
-    let all = token_re().find_iter(&normalized).map(|word| {
-        visible_count += usize::from(word.end() <= normalized_end);
+    let all = token_re().find_iter(text).map(|word| {
+        visible_count += usize::from(word.end() <= visible_end);
         word.as_str().to_string()
     }).collect();
     BoundaryWords { all, visible_count }
@@ -51,20 +86,21 @@ pub(crate) fn is_search_term(term: &str) -> bool {
     !STOP_WORDS.contains(&term) && (term.chars().count() > 1 || !term.is_ascii())
 }
 
-// Canonical caseless identity for a word already lowercased by the lexer.
-// Lexical matching uses the original word and its display boundary.
+fn canonical_text(text: &str) -> String {
+    text.chars().nfd().default_case_fold().nfc().collect()
+}
+
+// Group submitted spellings after exact tokenization.
 pub(crate) fn canonical_word(word: &str) -> Cow<'_, str> {
     if word.is_ascii() {
         Cow::Borrowed(word)
     } else {
-        Cow::Owned(word.chars().nfd().default_case_fold().nfc().collect())
+        Cow::Owned(canonical_text(word))
     }
 }
 
-pub(crate) fn canonical_terms(words: &[String]) -> impl Iterator<Item = Cow<'_, str>> {
-    words.iter()
-        .map(|word| canonical_word(word))
-        .filter(|word| is_search_term(word))
+pub(crate) fn search_words(words: &[String]) -> impl Iterator<Item = &str> {
+    words.iter().map(String::as_str).filter(|word| is_search_term(word))
 }
 
 pub(crate) fn tokens(text: &str) -> Vec<String> {

@@ -399,6 +399,41 @@ fn focused_corroboration_is_capped_and_normalized_copies_preserve_scores() {
 }
 
 #[test]
+fn a_visible_context_term_shared_in_full_does_not_corroborate() {
+    use everett::adapters::claude;
+
+    let query = "zirconium hafnium";
+    let padding = " the".repeat(50);
+    let opening = format!("{query} alpha{padding} beta");
+    let latest = format!("{query} beta{padding} gamma");
+    let mut log = tempfile::NamedTempFile::new().unwrap();
+    for content in [&opening, &latest] {
+        let row = json!({"type": "user", "sessionId": "c-1", "cwd": "/work/app",
+            "message": {"role": "user", "content": content}});
+        writeln!(log, "{row}").unwrap();
+    }
+    let candidate = claude::parse(log.path()).unwrap();
+    let control = session("claude", "c-2", "/work/app", 0.0, query, "", "", "");
+    let ranked = rank(query, &[candidate, control], None);
+    assert_eq!((ranked[0].0, ranked[0].2), (ranked[1].0, ranked[1].2), "{ranked:?}");
+}
+
+#[test]
+fn exact_query_aliases_in_different_sessions_share_rarity_and_coverage() {
+    let sessions = [
+        session("claude", "composed", "", 0.0, "zirconium café", "", "", ""),
+        session("claude", "decomposed", "", 0.0, "zirconium cafe\u{301}", "", "", ""),
+        session("claude", "background", "", 0.0, "maintenance", "", "", ""),
+    ];
+    let query = "zirconium café cafe\u{301} hafnium";
+    let ranked = rank(query, &sessions, None);
+    let rarity = (1.0_f64 + 1.5 / 2.5).ln();
+    for &(score, _, coverage) in &ranked[..2] {
+        assert_eq!((score, coverage), (2.0 * rarity, 2.0 / 3.0), "{ranked:?}");
+    }
+}
+
+#[test]
 fn opening_excerpts_preserve_source_evidence_under_normalization() {
     let mut sessions = opening_match_pair(
         "", "Audit zirconium", "Compare zirconium screenshot dashboards reports",

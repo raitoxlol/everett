@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::search_terms::{words_at_boundary, BoundaryWords};
+use crate::search_terms::RoutingWords;
 
 pub const CHUNK: usize = 64 * 1024;
 pub const USER_WRAPPERS: &[&str] = &["<pasted_content"];
@@ -51,8 +51,8 @@ impl<'a> RoutingText<'a> {
         &self.text[..self.display_end]
     }
 
-    pub(crate) fn words(&self) -> BoundaryWords {
-        words_at_boundary(self.text, self.display_end)
+    pub(crate) fn words(&self) -> RoutingWords {
+        RoutingWords::new(self.text, self.display_end)
     }
 }
 

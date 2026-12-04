@@ -77,14 +77,18 @@ fn write_claude_session_in(
     fx.write(&format!(".claude/projects/app/{id}.jsonl"), &common::jsonl(&rows));
 }
 
-fn assert_cli_mcp_route(
-    fx: &common::Fixture, query: &str, decision: &str, confidence: f64, recipient: Option<&str>,
-) {
+fn cli_mcp_route(fx: &common::Fixture, query: &str) -> [Value; 2] {
     let cli = parse(&fx.run(&["route", query, "--router", "local", "--json"]));
     let mcp = common::mcp_calls(
         fx, &[], &[], &[("everett_route", json!({"text": query, "router": "local"}))],
     );
-    let mcp = common::tool_json(&mcp[0]);
+    [cli, common::tool_json(&mcp[0])]
+}
+
+fn assert_cli_mcp_route(
+    fx: &common::Fixture, query: &str, decision: &str, confidence: f64, recipient: Option<&str>,
+) {
+    let [cli, mcp] = cli_mcp_route(fx, query);
     let outcome = |route: &Value| (
         route["decision"].clone(), route["confidence"].clone(), route["session"]["id"].clone(),
     );
@@ -404,6 +408,95 @@ fn route_deduplicates_unicode_casefolded_requests() {
 #[test]
 fn route_deduplicates_unicode_canonical_requests() {
     assert_unicode_request_copy_is_ambiguous("zirconium café", "zirconium cafe\u{301}", "cafe\u{301}");
+}
+
+fn assert_ambiguous_route_and_send(fx: &common::Fixture, query: &str) {
+    let [cli, mcp] = cli_mcp_route(fx, query);
+    #[cfg(unix)]
+    let (sent, argv) = {
+        let path = claude_argv_stub(fx);
+        for id in ["c-1", "c-2"] {
+            set_claude_activity(fx, id, 3600);
+        }
+        let args = ["send", query, "--router", "local", "--spawn", "--json"];
+        let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{out:?}");
+        let argv = std::fs::read_to_string(fx.home().join("claude-argv")).ok();
+        (parse(&out), argv)
+    };
+    #[cfg(unix)]
+    let send = format!("\nSend {sent}\nClaude argv: {argv:?}");
+    #[cfg(not(unix))]
+    let send = "";
+
+    for route in [&cli, &mcp] {
+        assert_eq!(
+            (&route["decision"], &route["confidence"]),
+            (&json!("ASK"), &json!(0.55)),
+            "CLI {cli}\nMCP {mcp}{send}",
+        );
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(sent["decision"], "ASK", "{send}");
+        assert_eq!(sent["confidence"], 0.55, "{send}");
+        assert_eq!(sent["delivered"], false, "{send}");
+        assert_ne!(sent["spawn"], true, "{send}");
+        assert!(argv.is_none(), "{send}");
+    }
+}
+
+#[test]
+fn round_18_route_deduplicates_unicode_copies_across_token_boundaries() {
+    let fx = fixture();
+    let opening = "zirconium ≠alpha";
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[opening, opening], None);
+    }
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    let copy = "zirconium =\u{338}alpha";
+    write_claude_session(&fx, "c-1", &[opening, copy], None);
+    assert_ambiguous_route_and_send(&fx, "zirconium");
+    assert_cli_mcp_route(&fx, "\u{338}alpha", "SESSION", 0.99, Some("c-1"));
+    assert_cli_mcp_route(&fx, "alpha", "ASK", 0.55, None);
+}
+
+#[test]
+fn round_18_route_requires_visible_context_from_both_corroborating_sources() {
+    let fx = fixture();
+    let prefix = format!("zirconium {}", "the ".repeat(50));
+    let alpha = format!("{prefix}alpha");
+    let beta = format!("{prefix}beta");
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[&alpha, &alpha], None);
+    }
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    write_claude_session(&fx, "c-1", &[&alpha, &beta], None);
+    let listed = parse(&fx.run(&["ls", "--json"]));
+    for session in listed.as_array().unwrap() {
+        assert_eq!(session["first_user"], session["last_user"]);
+        assert_eq!(session["first_user"], json!(&prefix[..200]));
+    }
+    assert_ambiguous_route_and_send(&fx, "zirconium");
+
+    write_claude_session(&fx, "c-1", &[&alpha, "zirconium beta"], None);
+    assert_ambiguous_route_and_send(&fx, "zirconium");
+
+    write_claude_session(&fx, "c-1", &["zirconium alpha", "zirconium beta"], None);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+}
+
+#[test]
+fn round_18_route_counts_canonical_query_aliases_once() {
+    let fx = fixture();
+    write_claude_session(&fx, "c-1", &["zirconium café cafe\u{301}"], None);
+    write_claude_session(&fx, "c-2", &["zirconium café"], None);
+    assert_cli_mcp_route(&fx, "zirconium café", "ASK", 0.55, None);
+
+    assert_ambiguous_route_and_send(&fx, "zirconium café cafe\u{301}");
+    assert_cli_mcp_route(&fx, "cafe\u{301}", "SESSION", 0.99, Some("c-1"));
 }
 
 #[test]
