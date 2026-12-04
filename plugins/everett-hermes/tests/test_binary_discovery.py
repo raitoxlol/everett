@@ -141,6 +141,7 @@ class BinaryDiscoveryTests(unittest.TestCase):
     def test_configured_missing_message_names_the_setting(self):
         message = EVERETT.missing_binary_message("/nope/everett")
         self.assertIn("/nope/everett", message)
+        self.assertIn("fix or clear", message)
 
     def test_pool_call_reports_missing_binary(self):
         pool = EVERETT.McpPool(lambda: None, max_clients=1)
@@ -152,6 +153,21 @@ class BinaryDiscoveryTests(unittest.TestCase):
         self.assertIn("Everett executable was not found", result["error"])
         for location in self.locations:
             self.assertIn(location, result["error"])
+
+    def test_pool_call_reports_unreachable_runtime_plainly(self):
+        binary = self.home / "broken" / "everett"
+        binary.parent.mkdir()
+        binary.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        binary.chmod(0o755)
+        pool = EVERETT.McpPool(lambda: str(binary), max_clients=1)
+        try:
+            result = json.loads(pool.call_tool("everett_ls", {}, session_id="test-session"))
+        finally:
+            pool.close_all()
+        self.assertTrue(result.get("isError"))
+        self.assertIn("Everett unavailable", result["error"])
+        self.assertIn("everett login", result["error"])
+        self.assertIn("restart Hermes", result["error"])
 
     def test_pool_call_reports_old_version(self):
         binary = self._fake_binary(self.home / ".local" / "bin" / "everett", version="2.3.9")

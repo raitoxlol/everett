@@ -72,7 +72,7 @@ class PackageTests(unittest.TestCase):
         self.assertIn("everett_core", declared_tools)
         self.assertEqual(len(declared_tools), len(set(declared_tools)))
 
-        for module in ("__init__.py", "_everett.py", "_inbox.py", "_wake.py", "_commands.py"):
+        for module in ("__init__.py", "_everett.py", "_inbox.py", "_wake.py", "_commands.py", "everett_tools.json"):
             self.assertTrue((ROOT / module).is_file(), f"missing {module}")
 
     def test_fallback_catalog_matches_declared_tools(self):
@@ -83,6 +83,8 @@ class PackageTests(unittest.TestCase):
         self.assertIn("everett_directory", declared)
         self.assertEqual(sorted(declared), sorted(t["name"] for t in _everett.FALLBACK_TOOLS))
         self.assertEqual(set(declared), set(_everett.DECLARED_TOOLS))
+        snapshot = json.loads((ROOT / "everett_tools.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(_everett.FALLBACK_TOOLS), snapshot)
 
     def test_discovery_drops_tools_the_manifest_does_not_declare(self):
         from unittest import mock

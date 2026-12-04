@@ -11,6 +11,10 @@
 
 - Unauthorized native-start project, model, or effort selections are rejected before journaling or dispatch with the permitted project aliases and model/effort pairs in the denial.
 
+### Fixed
+
+- Generate the Hermes plugin fallback tool catalog from the canonical Rust MCP `tools/list` snapshot so offline schemas no longer drift; unreachable runtimes now return an install/login/restart error.
+
 ## 2.6.0 (2026-12-04)
 
 This release focuses on reliability. Everett recovers pending messages after a crash, avoids duplicate deliveries during retries, and does a better job of finding the right agent session. Windows x64 support is available in beta.

@@ -49,11 +49,11 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 - **Everett installed but not found under a service manager.** launchd/systemd often start
   Hermes with a minimal `PATH`. The plugin checks `~/.local/bin/everett`, `~/.cargo/bin/everett`,
   `/opt/homebrew/bin/everett`, and `/usr/local/bin/everett` after `PATH`, so a Homebrew, cargo,
-  or `install.sh` install is found without editing the service environment. If a tool still says
-  Everett was not found, its message lists every checked location; set
-  `plugins.entries.everett-hermes.settings.binary` to the absolute path, or reinstall with
+  or `install.sh` install is found without editing the service environment. If Everett is
+  unavailable when a tool runs, follow the tool error: it lists every checked location;
+  set `plugins.entries.everett-hermes.settings.binary` to the absolute path, or reinstall with
   `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh`, then run
-  `everett login`.
+  `everett login` and restart Hermes.
 - **Everett older than 2.5.0.** The plugin loads, but tool calls return a message naming the
   found path, its version, and the minimum instead of failing obscurely. Upgrade with
   `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh` or

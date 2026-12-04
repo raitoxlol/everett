@@ -117,359 +117,17 @@ _READ_ONLY_TOOLS = frozenset({
     "everett_peers",
 })
 
-# Fallback catalog used only if Everett is missing or unreachable during register(ctx).
-FALLBACK_TOOLS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "everett_ls",
-        "description": "List recent coding-agent sessions across harnesses.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "hours": {"type": "number", "minimum": 0},
-                "all": {"type": "boolean"},
-                "harness": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_route",
-        "description": "Preview which existing session a request would route to without sending.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "router": {"type": "string", "enum": ["local", "jev"]},
-                "hours": {"type": "number", "minimum": 0},
-            },
-            "required": ["text"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_send",
-        "description": "Route and ping a session by default. Use explicit inbox delivery to queue, or reply_to to answer a message.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "to": {"type": "string"},
-                "reply_to": {"type": "string"},
-                "mode": {"type": "string", "enum": ["ping", "auto", "resume", "inbox"]},
-                "hours": {"type": "number", "minimum": 0},
-                "spawn": {"type": "boolean"},
-                "dir": {"type": "string"},
-                "harness": {"type": "string"},
-                "timeout": {"type": "number", "minimum": 1},
-                "wait": {"type": "number", "minimum": 0},
-                "idempotency_key": {"type": "string"},
-            },
-            "required": ["text"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_directory",
-        "description": "Label exact destination IDs with readable context: kind, project, title, host, availability and permitted actions.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "ids": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 64,
-                    "items": {"type": "string", "maxLength": 128},
-                    "description": "Exact session, T3 thread or registered inbox IDs to label.",
-                },
-            },
-            "required": ["ids"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_inbox",
-        "description": "Read waiting Everett messages for this session.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "peek": {"type": "boolean"},
-                "message_id": {"type": "string"},
-                "reply_to": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_sent",
-        "description": "List recent local requests sent by this session.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"to": {"type": "string"}},
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_status",
-        "description": "Check pickup status and recover a retained reply for a sent request.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"message_id": {"type": "string"}},
-            "required": ["message_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_retry",
-        "description": "Retry nudging a still-queued local ping you sent.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"message_id": {"type": "string"}},
-            "required": ["message_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_event",
-        "description": "Report session status (done, blocked, needs-input, info).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string", "enum": ["done", "blocked", "needs-input", "info"]},
-                "message": {"type": "string", "maxLength": 300},
-                "project": {"type": "string"},
-            },
-            "required": ["kind", "message"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_subscribe",
-        "description": "Subscribe to events from a session or project.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target": {"type": "string"},
-                "unsubscribe": {"type": "boolean"},
-            },
-            "required": ["target"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_learn",
-        "description": "Store one durable fact in Everett shared core memory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "fact": {"type": "string", "maxLength": 500},
-                "project": {"type": "string"},
-                "scope": {"type": "string", "enum": ["global", "project"]},
-                "ttl_seconds": {"type": "integer"},
-            },
-            "required": ["fact"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_recall",
-        "description": "Search durable memory (every learned fact, beyond the compact core) in the shared Teresis memory.db.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "maxLength": 500},
-                "project": {"type": "string"},
-                "scope": {"type": "string", "enum": ["global", "project"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                "explain": {"type": "boolean"},
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_core",
-        "description": "Read, search, forget, or correct Everett shared core memory.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": {"type": "string"},
-                "action": {"type": "string", "enum": ["read", "search", "forget", "correct"]},
-                "query": {"type": "string", "maxLength": 500},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-                "fact": {"type": "string"},
-                "replacement": {"type": "string", "maxLength": 500},
-                "scope": {"type": "string", "enum": ["global", "project"]},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_card",
-        "description": "Write this session's Everett routing card (what, state, next).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "what": {"type": "string"},
-                "state": {"type": "string"},
-                "next": {"type": "string"},
-            },
-            "required": ["what", "state", "next"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_skill",
-        "description": "List, match, or load SKILL.md playbooks across harnesses.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "match", "get"]},
-                "task": {"type": "string"},
-                "query": {"type": "string"},
-                "name": {"type": "string"},
-                "source": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_whoami",
-        "description": "Show the account and Hermes session identity Everett detects for this caller.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_control",
-        "description": "Owner-local control over agent sessions and T3 threads.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["threads", "start", "send", "wake", "read", "stop"]},
-                "session": {"type": "string"},
-                "thread": {"type": "string"},
-                "text": {"type": "string"},
-                "harness": {"type": "string"},
-                "project": {"type": "string"},
-                "cwd": {"type": "string"},
-                "title": {"type": "string"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "worktree": {"type": "string"},
-                "branch": {"type": "string"},
-                "wait": {"type": "boolean"},
-                "messages": {"type": "integer"},
-                "timeout": {"type": "number"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_agent_relay",
-        "description": "Manage Everett cross-device relay contacts.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string"},
-                "id": {"type": "string"},
-                "name": {"type": "string"},
-                "fingerprint": {"type": "string"},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_agent_send",
-        "description": "Send a message to a paired remote Everett agent over the relay.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "agent": {"type": "string"},
-                "session": {"type": "string"},
-                "harness": {"type": "string"},
-                "text": {"type": "string"},
-                "idempotency_key": {"type": "string"},
-            },
-            "required": ["agent", "session", "harness", "text", "idempotency_key"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_agent_status",
-        "description": "Check relay delivery status for a sent remote message.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"message_id": {"type": "string"}},
-            "required": ["message_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_search",
-        "description": "Search recent agent sessions by title, requests, and cards.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "hours": {"type": "number"},
-                "harness": {"type": "string"},
-                "all": {"type": "boolean"},
-                "limit": {"type": "integer"},
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_peers",
-        "description": "List paired remote devices or one SSH peer's sessions.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "sessions"]},
-                "peer": {"type": "string"},
-                "hours": {"type": "number"},
-                "all": {"type": "boolean"},
-                "harness": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_broadcast",
-        "description": "Send one request to up to 16 explicit session targets.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "targets": {"type": "array", "items": {"type": "string"}},
-                "mode": {"type": "string"},
-                "timeout": {"type": "number"},
-                "wait": {"type": "number"},
-                "hours": {"type": "number"},
-            },
-            "required": ["text", "targets"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "everett_tasks",
-        "description": "Shared per-project task board: list, add, claim, done, remove.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "add", "claim", "done", "remove"]},
-                "id": {"type": "string"},
-                "title": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-    },
-)
+# Generated fallback catalog used only if Everett is missing or unreachable during register(ctx).
+# Regenerate with: cd everett-rs && EVERETT_UPDATE_SNAPSHOTS=1 cargo test --test hermes_tool_snapshot
+def _load_fallback_tools() -> tuple[dict[str, Any], ...]:
+    snapshot = Path(__file__).with_name("everett_tools.json")
+    data = json.loads(snapshot.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ValueError(f"invalid Everett tool snapshot: {snapshot}")
+    return tuple(data)
+
+
+FALLBACK_TOOLS: tuple[dict[str, Any], ...] = _load_fallback_tools()
 
 
 class EverettBridgeError(RuntimeError):
@@ -515,6 +173,13 @@ def checked_binary_locations(configured: str = "") -> list[str]:
 
 
 def missing_binary_message(configured: str = "") -> str:
+    raw = (configured or "").strip()
+    if raw:
+        return (
+            f"Everett executable was not found. The configured binary setting ({raw}) does not point to "
+            "an executable file; fix or clear the configured binary setting to use PATH or the default "
+            f"install locations. Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin), then run `everett login`."
+        )
     checked = ", ".join(checked_binary_locations(configured))
     return (
         f"Everett executable was not found. Checked: {checked}. "
@@ -934,8 +599,16 @@ class McpPool:
     when every pooled slot is currently busy.
     """
 
-    def __init__(self, binary_resolver, *, max_clients: int = 16, idle_ttl: float = CLIENT_IDLE_TTL_SECONDS):
+    def __init__(
+        self,
+        binary_resolver,
+        *,
+        max_clients: int = 16,
+        idle_ttl: float = CLIENT_IDLE_TTL_SECONDS,
+        missing_message=None,
+    ):
         self._binary_resolver = binary_resolver
+        self._missing_message = missing_message or (lambda: MISSING_BINARY_MESSAGE)
         self._max_clients = max(1, min(int(max_clients), 64))
         self._idle_ttl = max(30.0, float(idle_ttl))
         self._lock = threading.Lock()
@@ -1199,7 +872,7 @@ class McpPool:
         try:
             binary = self._binary_resolver()
             if not binary:
-                return json.dumps({"error": MISSING_BINARY_MESSAGE, "isError": True})
+                return json.dumps({"error": self._missing_message(), "isError": True})
 
             version_problem = binary_version_error(binary)
             if version_problem:
@@ -1263,7 +936,11 @@ class McpPool:
                 if not _is_retryable_call(name, arguments)
                 else ""
             )
-            return json.dumps({"error": f"{last_error}{hint}".strip(), "isError": True})
+            detail = f"{last_error}{hint}".strip()
+            return json.dumps({
+                "error": f"Everett unavailable: install Everett, run `everett login`, then restart Hermes before retrying. Details: {detail}",
+                "isError": True,
+            })
         finally:
             if own_pin:
                 with self._lock:
