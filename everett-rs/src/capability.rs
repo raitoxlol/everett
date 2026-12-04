@@ -437,6 +437,55 @@ const MUSE: HarnessSpec = HarnessSpec {
     verified: "Muse Code 1.4.25: --help, exec --help, resume --help",
 };
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeTransportKind {
+    T3Binding,
+    OmpWatcher,
+    ClaudeNative,
+    None,
+}
+
+/// The only harness-specific immediate wake transport a harness can ever use.
+/// Whether it is available for a particular session is dynamic and remains a dispatch decision.
+pub fn wake_transport_kind(harness: &str) -> WakeTransportKind {
+    match harness {
+        "t3" => WakeTransportKind::T3Binding,
+        "omp" => WakeTransportKind::OmpWatcher,
+        "claude" => WakeTransportKind::ClaudeNative,
+        _ => WakeTransportKind::None,
+    }
+}
+
+/// `everett_control action=wake` is only a T3 thread nudge. Session-specific
+/// wake-like behavior through `everett_send` is reported separately in the matrix.
+pub fn control_wake_support(harness: &str) -> Support {
+    if harness == "t3" {
+        Support::Supported
+    } else {
+        CONTROL_WAKE_ONLY_T3
+    }
+}
+
+/// Best-case static support for the wake/nudge portion of `everett_send mode=ping`.
+/// Live dispatch still depends on the exact session, binding, attachment, and watcher state.
+pub fn send_ping_wake_support(harness: &str) -> Support {
+    match wake_transport_kind(harness) {
+        WakeTransportKind::T3Binding => Support::Partial(
+            "everett_send mode=ping can nudge a verified local T3 binding; consumption is unconfirmed",
+        ),
+        WakeTransportKind::ClaudeNative => Support::Partial(
+            "native PTY wake is available only for an exact verified attached Claude background session; consumption is unconfirmed",
+        ),
+        WakeTransportKind::OmpWatcher => Support::Partial(
+            "a live Everett OMP watcher extension can accept a nudge; consumption is unconfirmed",
+        ),
+        WakeTransportKind::None => Support::Unsupported(
+            "everett_send has no harness-specific immediate wake surface; mode=inbox queues and send can resume",
+        ),
+    }
+}
+
 const SPECS: &[HarnessSpec] = &[CLAUDE, CODEX, OMP, PI, HERMES, GROK, DEVIN, MUSE];
 
 pub fn spec(harness: &str) -> Option<&'static HarnessSpec> {
@@ -822,16 +871,30 @@ fn effort_json(spec: &HarnessSpec) -> Value {
 fn row(spec: &HarnessSpec) -> Value {
     let mut ops = Map::new();
     for op in Op::ALL {
-        let mut cell = spec.ops.get(*op).json();
+        let support = if *op == Op::Wake {
+            control_wake_support(spec.harness)
+        } else {
+            spec.ops.get(*op)
+        };
+        let mut cell = support.json();
         if let Some(object) = cell.as_object_mut() {
             object.insert("surface".into(), json!(match op {
                 Op::Create => "everett_control action=start",
                 Op::Resume | Op::Steer => "everett_control action=send / everett_send",
                 Op::Cancel => "capability report only; no stop action exists",
-                Op::Wake => "everett_control action=wake (T3 only); harness-specific wake behavior in everett_send is separate",
+                Op::Wake => "everett_control action=wake",
                 Op::Inbox => "everett_send mode=inbox",
                 Op::Read => "everett_control action=read",
             }));
+            if *op == Op::Wake {
+                object.insert(
+                    "entry_points".into(),
+                    json!({
+                        "everett_control action=wake": control_wake_support(spec.harness).json(),
+                        "everett_send mode=ping": send_ping_wake_support(spec.harness).json(),
+                    }),
+                );
+            }
         }
         ops.insert(op.as_str().into(), cell);
     }
@@ -916,12 +979,13 @@ pub fn markdown() -> String {
             md_escape(&cell(spec.ops.resume)),
             md_escape(&cell(spec.ops.steer)),
             md_escape(&cell(spec.ops.cancel)),
-            md_escape(&cell(spec.ops.wake)),
+            md_escape(&cell(control_wake_support(spec.harness))),
             md_escape(&cell(spec.ops.inbox)),
             md_escape(&cell(spec.ops.read)),
             spec.hooked,
         ));
     }
+    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n");
     out.push_str("\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
     for spec in specs() {
         let effort = match spec.effort {

@@ -754,7 +754,10 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
                 && !hermes::INTERACTIVE.contains(&session.source.as_str())))
     {
         PingTransport::InboxOnly
-    } else if crate::omp_wake::available(session) {
+    } else if crate::capability::wake_transport_kind(&session.harness)
+        == crate::capability::WakeTransportKind::OmpWatcher
+        && crate::omp_wake::available(session)
+    {
         PingTransport::OmpExtension
     } else if attached(session, ps_out) {
         if session.harness == "hermes" {
@@ -892,7 +895,9 @@ pub(crate) fn delivery_for(
     if mode == "ping" {
         require_local_prompt_for(caller)?;
         if matches!(transport, PingTransport::InboxOnly | PingTransport::T3)
-            || (session.harness != "claude" && transport == PingTransport::Attached)
+            || (crate::capability::wake_transport_kind(&session.harness)
+                != crate::capability::WakeTransportKind::ClaudeNative
+                && transport == PingTransport::Attached)
         {
             return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
         }

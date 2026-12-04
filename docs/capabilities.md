@@ -18,6 +18,8 @@ Selection applies only when starting a new session. Everett does not infer effec
 | devin | supported | supported | impossible<br>no verified harness surface injects into a running headless turn | impossible<br>no verified non-interactive cancel surface exists for sessions Everett does not own | unsupported<br>everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume | partial<br>queues only; Devin hooks bind identity but do not automatically consume inbox messages | partial<br>ATIF JSON transcripts read; SQLite-backed sessions are not readable yet | false |
 | muse | supported | impossible<br>muse exec --session-id only assigns a session id; muse resume is interactive and accepts no prompt | impossible<br>no verified harness surface injects into a running headless turn | impossible<br>no verified non-interactive cancel surface exists for sessions Everett does not own | unsupported<br>everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume | supported | unsupported<br>Everett's Muse transcript adapter is not implemented | true |
 
+Wake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.
+
 ## Selection
 
 | Harness | Provider | Model | Effort | Verified CLI |

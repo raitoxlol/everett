@@ -135,6 +135,19 @@ pub(crate) fn parse_json_output(stdout: &str) -> Option<Value> {
     None
 }
 
+fn env_override_binary(path: &str) -> Option<Option<String>> {
+    let bin = std::env::var("EVERETT_T3_BIN").ok()?;
+    if bin.is_empty() {
+        return Some(None);
+    }
+    let resolved = if bin.contains(std::path::MAIN_SEPARATOR) {
+        (Path::new(&bin).is_file() && is_executable(&bin)).then_some(bin)
+    } else {
+        which(&bin, path)
+    };
+    Some(resolved)
+}
+
 fn managed_binary(t3_home: &Path) -> Option<String> {
     let runtime = t3_home.join("runtime");
     let state: Value =
@@ -157,50 +170,116 @@ fn managed_binary(t3_home: &Path) -> Option<String> {
     (binary.is_file() && is_executable(path)).then(|| path.to_owned())
 }
 
-/// Availability of the effective T3 command surface, reported separately from
-/// Everett's adapter capability. Protocols 3 and 4 use the same documented
-/// thread start/send/show JSON receipts validated by validate_dispatch.
-pub(crate) fn launcher_status_in(t3_home: &Path) -> Value {
-    let runtime = t3_home.join("runtime");
-    let state = std::fs::read(runtime.join("service-state.json"))
+struct EffectiveLauncher {
+    kind: &'static str,
+    path: Option<String>,
+    version: Option<String>,
+    protocol: Option<u64>,
+    unusable_reason: Option<&'static str>,
+    receipt_compatibility: Option<&'static str>,
+}
+
+fn managed_state_in(t3_home: &Path) -> Option<Value> {
+    std::fs::read(t3_home.join("runtime").join("service-state.json"))
         .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
-    if let Some(state) = state {
-        let protocol = state.get("protocol").and_then(Value::as_u64);
-        let version = state.get("activeVersion").and_then(Value::as_str);
-        if managed_binary(t3_home).is_some() {
-            return serde_json::json!({
-                "found": true,
-                "kind": "managed",
-                "version": version,
-                "protocol": protocol,
-                "unusable_reason": Value::Null,
-            });
-        }
-        return serde_json::json!({
-            "found": false,
-            "kind": "managed",
-            "version": version,
-            "protocol": protocol,
-            "unusable_reason": "managed runtime is incomplete or speaks an unsupported service-launcher protocol",
-        });
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+}
+
+fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
+    if let Some(resolved) = env_override_binary(path) {
+        return EffectiveLauncher {
+            kind: "env_override",
+            path: resolved.clone(),
+            version: None,
+            protocol: None,
+            unusable_reason: resolved.is_none().then_some(
+                "EVERETT_T3_BIN is empty or does not resolve to an executable",
+            ),
+            receipt_compatibility: resolved.is_some().then_some("unverified"),
+        };
     }
-    if let Some(binary) = binary_in(t3_home) {
-        return serde_json::json!({
-            "found": true,
-            "kind": "unmanaged",
-            "path": binary,
-            "version": Value::Null,
-            "protocol": Value::Null,
-            "unusable_reason": "not a managed runtime; protocol and receipt compatibility are unverified",
-        });
+    if let Some(binary) = managed_binary(t3_home) {
+        let state = managed_state_in(t3_home);
+        return EffectiveLauncher {
+            kind: "managed",
+            path: Some(binary),
+            version: state
+                .as_ref()
+                .and_then(|state| state.get("activeVersion"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            protocol: state
+                .as_ref()
+                .and_then(|state| state.get("protocol"))
+                .and_then(Value::as_u64),
+            unusable_reason: None,
+            receipt_compatibility: Some("validated"),
+        };
     }
+    if let Some(binary) = which("t3", path) {
+        return EffectiveLauncher {
+            kind: "unmanaged",
+            path: Some(binary),
+            version: None,
+            protocol: None,
+            unusable_reason: None,
+            receipt_compatibility: Some("unverified"),
+        };
+    }
+    let installed = t3_home.join("bin").join("t3");
+    let legacy = installed.to_string_lossy().to_string();
+    if installed.is_file() && is_executable(&legacy) {
+        return EffectiveLauncher {
+            kind: "legacy",
+            path: Some(legacy),
+            version: None,
+            protocol: None,
+            unusable_reason: None,
+            receipt_compatibility: Some("unverified"),
+        };
+    }
+    if let Some(state) = managed_state_in(t3_home) {
+        return EffectiveLauncher {
+            kind: "managed",
+            path: None,
+            version: state
+                .get("activeVersion")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            protocol: state.get("protocol").and_then(Value::as_u64),
+            unusable_reason: Some(
+                "managed runtime is incomplete or speaks an unsupported service-launcher protocol",
+            ),
+            receipt_compatibility: None,
+        };
+    }
+    EffectiveLauncher {
+        kind: "missing",
+        path: None,
+        version: None,
+        protocol: None,
+        unusable_reason: Some("no executable t3 launcher found"),
+        receipt_compatibility: None,
+    }
+}
+
+/// Availability of the effective T3 command surface, reported separately from
+/// Everett's adapter capability. Protocols 3 and 4 are service-launcher state
+/// versions, not a changed thread receipt schema: the installed 0.1.12 nightly
+/// binary's embedded ThreadLaunchResult is still threadId/projectId/runId and
+/// OrchestratorMcpThreadSendResult is still threadId/messageId/runId/status/delivery,
+/// matching validate_dispatch.
+pub(crate) fn launcher_status_in(t3_home: &Path) -> Value {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let launcher = effective_launcher_in(t3_home, &path);
     serde_json::json!({
-        "found": false,
-        "kind": "missing",
-        "version": Value::Null,
-        "protocol": Value::Null,
-        "unusable_reason": "no executable t3 launcher found",
+        "found": launcher.path.is_some(),
+        "kind": launcher.kind,
+        "path": launcher.path,
+        "version": launcher.version,
+        "protocol": launcher.protocol,
+        "unusable_reason": launcher.unusable_reason,
+        "receipt_compatibility": launcher.receipt_compatibility,
     })
 }
 
@@ -211,22 +290,7 @@ pub(crate) fn binary() -> Option<String> {
 
 pub(crate) fn binary_in(t3_home: &Path) -> Option<String> {
     let path = std::env::var("PATH").unwrap_or_default();
-    if let Ok(bin) = std::env::var("EVERETT_T3_BIN") {
-        return if bin.is_empty() {
-            None
-        } else if bin.contains(std::path::MAIN_SEPARATOR) {
-            (Path::new(&bin).is_file() && is_executable(&bin)).then_some(bin)
-        } else {
-            which(&bin, &path)
-        };
-    }
-    managed_binary(t3_home)
-        .or_else(|| which("t3", &path))
-        .or_else(|| {
-            let installed = t3_home.join("bin").join("t3");
-            let bin = installed.to_string_lossy().to_string();
-            (installed.is_file() && is_executable(&bin)).then_some(bin)
-        })
+    effective_launcher_in(t3_home, &path).path
 }
 
 #[cfg(test)]

@@ -469,6 +469,55 @@ fn invalid_control_start_does_not_write_mcp_log() {
     );
 }
 
+#[test]
+fn capabilities_report_effective_t3_launcher_separately_from_adapter_support() {
+    let fx = fixture();
+    let version = "0.1.12-nightly.20261124.5191";
+    let installed = fx.home().join(".t3/runtime/versions").join(version);
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(
+        fx.home().join(".t3/runtime/service-state.json"),
+        json!({"protocol":4,"activeVersion":version}).to_string(),
+    )
+    .unwrap();
+    fs::write(installed.join(".install-complete"), format!("{version}\n")).unwrap();
+    let managed = installed.join("t3");
+    fs::write(&managed, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&managed, fs::Permissions::from_mode(0o755)).unwrap();
+    let override_bin = fake_t3(&fx);
+    let result = call_t3(&fx, &override_bin, json!({"action":"capabilities","harness":"t3"}));
+    assert_eq!(result["isError"], false, "{result}");
+    let row = tool_json(&result)["harnesses"][0].clone();
+    assert_eq!(row["ops"]["create"]["state"], "supported", "{row}");
+    assert_eq!(row["launcher"]["kind"], "env_override", "{row}");
+    assert_eq!(row["launcher"]["path"], override_bin, "{row}");
+    assert_eq!(row["launcher"]["found"], true, "{row}");
+}
+
+#[test]
+fn wake_cells_are_scoped_to_control_and_send_entry_points() {
+    let fx = fixture();
+    let result = call(
+        &fx,
+        &fx.home().join("bin"),
+        json!({"action":"capabilities"}),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    let rows = tool_json(&result)["harnesses"].as_array().unwrap().clone();
+    let row = |harness: &str| rows.iter().find(|row| row["harness"] == harness).unwrap().clone();
+    let claude_wake = &row("claude")["ops"]["wake"];
+    assert_eq!(claude_wake["state"], "unsupported", "{claude_wake}");
+    assert!(claude_wake["surface"].as_str().unwrap_or("").contains("everett_control action=wake"), "{claude_wake}");
+    let send = &claude_wake["entry_points"]["everett_send mode=ping"];
+    assert_eq!(send["state"], "partial", "{claude_wake}");
+    assert!(send["reason"].as_str().unwrap_or("").contains("native"), "{claude_wake}");
+    let omp_send = &row("omp")["ops"]["wake"]["entry_points"]["everett_send mode=ping"];
+    assert_eq!(omp_send["state"], "partial", "{omp_send}");
+    assert!(omp_send["reason"].as_str().unwrap_or("").contains("watcher"), "{omp_send}");
+    assert_eq!(row("t3")["ops"]["wake"]["entry_points"]["everett_control action=wake"]["state"], "supported");
+}
+
+
 fn fake_t3(fx: &common::Fixture) -> String {
     let path = fx.home().join("fake-t3");
     let thread = "thread-123";
