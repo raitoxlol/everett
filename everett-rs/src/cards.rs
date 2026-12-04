@@ -11,13 +11,15 @@ pub const STALE_AFTER: f64 = 24.0 * 3600.0;
 pub const AUTO_MARKER: &str = "<!-- everett:auto -->";
 const DISPLAY_LIMIT: usize = 300;
 const ASSISTANT_NEXT_MARKER: &str = "<!--everett:next=assistant-->";
+const COMPLETE_NEXT_MARKER: &str = "<!--everett:next=assistant-complete-->";
+const CLIPPED_NEXT_MARKER: &str = "<!--everett:next=assistant-clipped-->";
 const TEMPLATE_NEXT_MARKER: &str = "<!--everett:next=template-->";
 const LEGACY_HERMES_NEXT: &str = "Resume session if more work is needed.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NextSource {
     Legacy,
-    Assistant,
+    Assistant { clipped: Option<bool> },
     Template,
 }
 
@@ -40,7 +42,9 @@ fn auto_next_source(body: &str) -> (&str, NextSource) {
     let body = body.trim_end();
     if body.lines().last().is_some_and(|line| line.starts_with("Next: ")) {
         for (marker, source) in [
-            (ASSISTANT_NEXT_MARKER, NextSource::Assistant),
+            (ASSISTANT_NEXT_MARKER, NextSource::Assistant { clipped: None }),
+            (COMPLETE_NEXT_MARKER, NextSource::Assistant { clipped: Some(false) }),
+            (CLIPPED_NEXT_MARKER, NextSource::Assistant { clipped: Some(true) }),
             (TEMPLATE_NEXT_MARKER, NextSource::Template),
         ] {
             if let Some(body) = body.strip_suffix(marker) {
@@ -128,25 +132,30 @@ pub fn is_auto_card(session_id: &str) -> bool {
 }
 
 fn indexed_card(body: &str, source: CardSource, harness: &str) -> IndexedText {
-    let card = IndexedText::new(body, DISPLAY_LIMIT);
-    let CardSource::Auto(next_source) = source else { return card };
+    let CardSource::Auto(next_source) = source else {
+        return IndexedText::new(body, DISPLAY_LIMIT);
+    };
     // What and State repeat evidence from the request, title or project.
+    const NEXT_ROW: &str = "\nNext: ";
     let next_field = match next_source {
-        NextSource::Assistant => body.rsplit_once("\nNext: "),
+        NextSource::Assistant { .. } => body.rsplit_once(NEXT_ROW),
         NextSource::Template => None,
-        NextSource::Legacy => body.split_once("\nNext: "),
+        NextSource::Legacy => body.split_once(NEXT_ROW),
     };
     let excerpt = next_field.and_then(|(before, next)| {
         let next = next.lines().next()?;
         if next_source == NextSource::Legacy && harness == "hermes" && next == LEGACY_HERMES_NEXT {
             return None;
         }
-        let used = clean(before, DISPLAY_LIMIT).chars().count() + " Next: ".len();
-        let incomplete = next.ends_with(auto::WORD_LIMIT_SUFFIX);
-        Some((IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used)), incomplete))
+        let start = before.len() + NEXT_ROW.len();
+        let clipped = match next_source {
+            NextSource::Assistant { clipped: Some(clipped) } => clipped,
+            _ => next.ends_with(auto::WORD_LIMIT_SUFFIX),
+        };
+        Some((start..start + next.len(), clipped))
     });
-    let (excerpt, incomplete) = excerpt.unwrap_or_default();
-    card.with_routing_excerpt(excerpt, incomplete)
+    let (span, incomplete) = excerpt.map_or((None, false), |(span, clipped)| (Some(span), clipped));
+    IndexedText::new_with_excerpt(body, DISPLAY_LIMIT, span, incomplete)
 }
 
 /// Prefer the session's own card over extracted text, unless the card went stale.

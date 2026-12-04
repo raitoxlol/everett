@@ -42,7 +42,7 @@ fn markdown_noise_and_explicit_next_step() {
         assistant("## Result\nThe login flow is fixed.\nThe next step is to run **focused tests** before \
                    [review](https://example.test/review).\n| tool | noise |\n| --- | --- |\n| ignored | value |"),
     ], "/work/atlas", "claude");
-    assert!(c.ends_with("<!--everett:next=assistant-->\n"), "{c}");
+    assert!(c.ends_with("<!--everett:next=assistant-complete-->\n"), "{c}");
     assert!(c.contains("What: Atlas: Please fix login failures and retain audit detail."), "{c}");
     assert!(c.contains("State: Add Japanese error handling.") && c.contains("Next: run focused tests before review."), "{c}");
     assert!(!c.contains("https://") && !c.contains("irrelevant table text") && !c.contains("ignore this fenced block"));
@@ -89,8 +89,9 @@ fn card_hard_cap_and_word_safe_ellipsis() {
     let words = |p: &str| (0..80).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(" ");
     let c = card(&[user(&words("request")), user(&words("state")), assistant(&format!("Next: {}", words("action")))], "/work/atlas", "claude");
     assert!(c.split_whitespace().count() <= 50, "{c}");
+    assert!(c.ends_with("<!--everett:next=assistant-clipped-->\n"), "{c}");
     for line in c.lines().skip(1).take(3) {
-        let text = line.strip_suffix("<!--everett:next=assistant-->").unwrap_or(line);
+        let text = line.strip_suffix("<!--everett:next=assistant-clipped-->").unwrap_or(line);
         assert!(text.ends_with('…'), "{line}");
     }
     assert!(!["reques…", "stat…", "act…"].iter().any(|p| c.contains(p)), "{c}");

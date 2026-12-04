@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::adapters::{claude, codex, grok};
 use crate::session::{clean, home, read_edges, scan_full, Session};
 
-use super::{ASSISTANT_NEXT_MARKER, AUTO_MARKER};
+use super::{AUTO_MARKER, CLIPPED_NEXT_MARKER, COMPLETE_NEXT_MARKER};
 
 pub(super) const WORD_LIMIT_SUFFIX: &str = " …";
 
@@ -27,14 +27,18 @@ fn tool_noise() -> &'static Regex {
 }
 
 pub(crate) fn word_limit(text: &str, limit: usize) -> String {
+    limit_words(text, limit).0
+}
+
+fn limit_words(text: &str, limit: usize) -> (String, bool) {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() <= limit {
-        return words.join(" ");
+        return (words.join(" "), false);
     }
     if limit == 0 {
-        return "…".to_string();
+        return ("…".to_owned(), true);
     }
-    format!("{}{WORD_LIMIT_SUFFIX}", words[..limit - 1].join(" "))
+    (format!("{}{WORD_LIMIT_SUFFIX}", words[..limit - 1].join(" ")), true)
 }
 
 fn sentence(text: &str) -> String {
@@ -479,7 +483,9 @@ pub fn auto_card(transcript: &Path, harness: &str, cwd: &str, session_id: &str) 
         format!("State: {}", word_limit(&state, 14)),
     ];
     if !next.is_empty() {
-        lines.push(format!("Next: {}{ASSISTANT_NEXT_MARKER}", word_limit(&next, 16)));
+        let (next, clipped) = limit_words(&next, 16);
+        let marker = if clipped { CLIPPED_NEXT_MARKER } else { COMPLETE_NEXT_MARKER };
+        lines.push(format!("Next: {next}{marker}"));
     }
     lines.join("\n") + "\n"
 }

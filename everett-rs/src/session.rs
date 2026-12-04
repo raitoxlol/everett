@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,8 +61,12 @@ impl<'a> RoutingText<'a> {
 
 impl IndexedText {
     pub(crate) fn new(text: &str, limit: usize) -> Self {
-        let text = clean_text(text);
-        if let Some((display_end, _)) = text.char_indices().nth(limit) {
+        Self::from_clean_text(clean_text(text, None).0, limit)
+    }
+
+    fn from_clean_text(text: String, limit: usize) -> Self {
+        let display_end = display_end(&text, limit);
+        if display_end < text.len() {
             let display = text[..display_end].to_owned();
             Self {
                 display,
@@ -81,13 +86,15 @@ impl IndexedText {
         Self { display, ..Self::default() }
     }
 
-    pub(crate) fn with_routing_excerpt(mut self, excerpt: Self, incomplete: bool) -> Self {
-        self.source = Some(excerpt.source.unwrap_or_else(|| Arc::new(TextExcerpt {
-            display_end: excerpt.display.len(),
-            text: excerpt.display,
-        })));
-        self.incomplete = incomplete;
-        self
+    pub(crate) fn new_with_excerpt(
+        text: &str, limit: usize, excerpt: Option<Range<usize>>, incomplete: bool,
+    ) -> Self {
+        let (text, excerpt) = clean_text(text, excerpt);
+        let display = text[..display_end(&text, limit)].to_owned();
+        let span = excerpt.unwrap_or(0..0);
+        let display_end = display.len().saturating_sub(span.start).min(span.len());
+        let source = Some(Arc::new(TextExcerpt { text: text[span].to_owned(), display_end }));
+        Self { display, source, incomplete }
     }
 
     fn assign(self, display: &mut String, indexed: &mut Option<Self>) {
@@ -357,30 +364,82 @@ pub fn scan_full(path: &Path, limit_lines: usize) -> Vec<Map<String, Value>> {
 /// Blank out the `candidates` matches that read as markup, leaving comparisons such as
 /// `a<b+1 && c>d` alone: a tag name ends at whitespace, `/` or the closing bracket.
 pub(crate) fn strip_tags<'a>(candidates: &Regex, text: &'a str) -> std::borrow::Cow<'a, str> {
+    strip_tags_tracking(candidates, text, |_| {})
+}
+
+fn strip_tags_tracking<'a>(
+    candidates: &Regex, text: &'a str, mut on_strip: impl FnMut(Range<usize>),
+) -> std::borrow::Cow<'a, str> {
     candidates.replace_all(text, |found: &regex::Captures| {
+        let matched = found.get(0).unwrap();
         let inner = &found[0][1..found[0].len() - 1];
-        if inner.starts_with(['!', '?']) {
-            return " ".to_string();
-        }
+        let directive = inner.starts_with(['!', '?']);
         let inner = inner.strip_prefix('/').unwrap_or(inner);
         let rest = inner.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "_:.-".contains(c));
         let tag = inner.starts_with(|c: char| c.is_ascii_alphabetic())
             && (rest.is_empty() || rest == "/" || rest.starts_with(char::is_whitespace));
-        if tag { " ".to_string() } else { found[0].to_string() }
+        if directive || tag {
+            on_strip(matched.range());
+            " ".to_owned()
+        } else {
+            matched.as_str().to_owned()
+        }
     })
 }
 
-fn clean_text(text: &str) -> String {
+// The optional excerpt is bounded by whitespace or the ends of the input.
+fn clean_text(text: &str, excerpt: Option<Range<usize>>) -> (String, Option<Range<usize>>) {
     static TAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = TAG.get_or_init(|| Regex::new(r"<[A-Za-z/!?][^>]{0,79}>").unwrap());
-    strip_tags(re, text).split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut stripped_span = excerpt.clone();
+    let stripped = strip_tags_tracking(re, text, |tag| {
+        let (Some(input), Some(output)) = (&excerpt, &mut stripped_span) else { return };
+        let removed = tag.len() - 1;
+        if tag.end <= input.start {
+            output.start -= removed;
+            output.end -= removed;
+        } else if tag.start < input.end {
+            if tag.start >= input.start && tag.end <= input.end {
+                output.end -= removed;
+            } else {
+                // Markup crossing the source boundary can hide part of its identity.
+                stripped_span = None;
+            }
+        }
+    });
+    let mut text = String::new();
+    let mut append = |chunk: &str| {
+        let mut start = text.len();
+        for (index, word) in chunk.split_whitespace().enumerate() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            if index == 0 {
+                start = text.len();
+            }
+            text.push_str(word);
+        }
+        start..text.len()
+    };
+    let excerpt = if let Some(span) = stripped_span {
+        append(&stripped[..span.start]);
+        let excerpt = append(&stripped[span.clone()]);
+        append(&stripped[span.end..]);
+        Some(excerpt)
+    } else {
+        append(&stripped);
+        None
+    };
+    (text, excerpt)
+}
+
+fn display_end(text: &str, limit: usize) -> usize {
+    text.char_indices().nth(limit).map_or(text.len(), |(end, _)| end)
 }
 
 pub fn clean(text: &str, limit: usize) -> String {
-    let mut display = clean_text(text);
-    if let Some((end, _)) = display.char_indices().nth(limit) {
-        display.truncate(end);
-    }
+    let mut display = clean_text(text, None).0;
+    display.truncate(display_end(&display, limit));
     display
 }
 
@@ -414,6 +473,22 @@ pub fn recent_files(paths: Vec<PathBuf>, since_hours: f64) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_excerpt_uses_the_same_cleanup_and_unicode_cutoff_as_the_display() {
+        let before = "What: <a> é</a>\nState: ready\nNext: ";
+        let next = "α <b data-x='after'>zirconium</b> <code>beta</code>";
+        let after = "\nOther: omega <a>";
+        let body = format!("{before}{next}{after}");
+        let start = before.len();
+        for (limit, visible) in [(10, ""), (32, "α zir"), (100, "α zirconium beta")] {
+            let indexed = IndexedText::new_with_excerpt(&body, limit, Some(start..start + next.len()), false);
+            assert_eq!(indexed.display, clean(&body, limit));
+            let source = indexed.preserved_source(&indexed.display).unwrap();
+            assert_eq!(source.text, "α zirconium beta");
+            assert_eq!(source.visible(), visible);
+        }
+    }
 
     #[test]
     fn project_label_names_the_project_not_the_path() {

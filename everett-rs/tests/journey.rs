@@ -552,7 +552,8 @@ fn round_20_route_keeps_word_clipped_next_from_corroborating() {
     assert!(body.contains(&format!("Next: zirconium gamma {}…", "the ".repeat(13))), "{body}");
     assert_ambiguous_route_and_send(&fx, "zirconium");
 
-    let legacy = body.replace("<!--everett:next=assistant-->", "");
+    assert!(body.ends_with("<!--everett:next=assistant-clipped-->\n"), "{body}");
+    let legacy = body.replace("<!--everett:next=assistant-clipped-->", "");
     fx.write(".everett/cards/c-1.md", &legacy);
     assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
     assert_cli_mcp_route(&fx, "gamma", "SESSION", 0.99, Some("c-1"));
@@ -583,6 +584,60 @@ fn round_20_route_uses_hidden_context_at_the_card_display_cutoff() {
 
     fx.write(".everett/cards/c-1.md", &format!("{card}<!--everett:next=assistant-->\n"));
     assert_cli_mcp_route(&fx, "zirconium hafnium", "SESSION", 0.70, Some("c-1"));
+}
+
+fn regenerate_next(fx: &common::Fixture, state: &str, next: &str) -> String {
+    write_claude_session(fx, "c-1", &["zirconium beta", state], None);
+    write_claude_session(fx, "c-2", &["zirconium beta"], None);
+    let transcript = fx.home().join(".claude/projects/app/c-1.jsonl");
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(transcript).unwrap(),
+        "{}",
+        json!({"type":"assistant", "message":{"content":[{"type":"text", "text":format!("Next: {next}")}]}})
+    ).unwrap();
+    let card = fx.write(".everett/cards/c-1.md", "<!-- everett:auto -->\nWhat: Stale\n");
+    let regenerated = fx.run(&["cards", "--regenerate-auto"]);
+    assert!(regenerated.status.success(), "{regenerated:?}");
+    std::fs::read_to_string(card).unwrap()
+}
+
+#[test]
+fn auto_card_routing_excludes_next_consumed_by_cross_row_markup() {
+    let fx = fixture();
+    let body = regenerate_next(&fx, "Literal <a attribute", "zirconium gamma >");
+    let marker = "<!--everett:next=assistant-complete-->";
+    assert!(body.contains(&format!("State: Literal <a attribute\nNext: zirconium gamma >{marker}")), "{body}");
+    for metadata in [marker, "<!--everett:next=assistant-->", ""] {
+        fx.write(".everett/cards/c-1.md", &body.replace(marker, metadata));
+        let listing = fx.ls_json();
+        let session = listing.iter().find(|session| session["id"] == "c-1").unwrap();
+        assert_eq!(session["card"], "What: zirconium beta State: Literal");
+        assert_ambiguous_route_and_send(&fx, "zirconium");
+        assert_cli_mcp_route(&fx, "gamma", "NEW", 0.72, None);
+    }
+
+    let partial = body.replace("zirconium gamma >", "> zirconium gamma");
+    fx.write(".everett/cards/c-1.md", &partial);
+    let listing = fx.ls_json();
+    let session = listing.iter().find(|session| session["id"] == "c-1").unwrap();
+    assert_eq!(session["card"], "What: zirconium beta State: Literal zirconium gamma");
+    assert_ambiguous_route_and_send(&fx, "zirconium");
+}
+
+#[test]
+fn generated_next_distinguishes_literal_ellipsis_from_word_clipping() {
+    let fx = fixture();
+    let body = regenerate_next(&fx, "zirconium beta", "zirconium gamma …");
+    let marker = "<!--everett:next=assistant-complete-->";
+    assert!(body.ends_with(&format!("Next: zirconium gamma …{marker}\n")), "{body}");
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+
+    for legacy in ["<!--everett:next=assistant-->", ""] {
+        fx.write(".everett/cards/c-1.md", &body.replace(marker, legacy));
+        assert_ambiguous_route_and_send(&fx, "zirconium");
+        assert_cli_mcp_route(&fx, "gamma", "SESSION", 0.99, Some("c-1"));
+    }
 }
 
 #[test]
@@ -726,7 +781,7 @@ fn auto_card_routes_on_its_assistant_excerpt_without_generated_labels() {
     let regenerated = fx.run(&["cards", "--regenerate-auto"]);
     assert!(regenerated.status.success(), "{regenerated:?}");
     let body = std::fs::read_to_string(card).unwrap();
-    assert!(body.ends_with("Next: Validate zirconium<!--everett:next=assistant-->\n"), "{body}");
+    assert!(body.ends_with("Next: Validate zirconium<!--everett:next=assistant-complete-->\n"), "{body}");
     assert_cli_mcp_route(&fx, "what state next", "NEW", 0.72, None);
     assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.99, Some("c-1"));
 }

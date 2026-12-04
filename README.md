@@ -631,14 +631,16 @@ A title that matches the distinct terms in the start of its opening request
 shares the opening's source. Whole-word excerpts can repeat or reorder terms.
 Automatic cards use the underlying request, title, or project evidence for
 What and State. The local router uses the assistant excerpt in Next for
-matching and coordinator detection. Generated cards mark whether Next came
-from the assistant or a template. Older automatic cards retain their transcript
-excerpts, and the legacy Hermes fallback phrase stays display-only. A
-word-limited Next row ending in the generator's ellipsis supplies exact
-matches. Focus and corroboration require a complete source identity. The
-character display limit retains that full identity for comparison while
-hiding terms beyond the limit. For a fixed query and source relationship,
-adding matching terms preserves existing support.
+matching and coordinator detection. It uses the part of that excerpt that
+survives whole-card cleanup and the character display limit. Markup that
+crosses the excerpt boundary makes the excerpt ineligible as evidence.
+Generated cards record whether Next came from the assistant or a template
+and whether the assistant text hit the word limit. Older automatic cards
+infer word clipping from the generator's ellipsis. The legacy Hermes fallback
+phrase stays display-only. A word-limited Next supplies visible exact matches.
+Focus and corroboration require a complete source identity. A character
+cutoff retains the full cleaned excerpt for comparison. For a fixed query and
+source relationship, adding matching terms preserves existing support.
 
 Jev uses the displayed card, title, and requests for coordinator filtering and
 role tags.

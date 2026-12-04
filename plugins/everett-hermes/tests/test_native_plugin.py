@@ -628,6 +628,22 @@ class NativePluginUnitTests(unittest.TestCase):
                 self.assertFalse(EVERETT_MOD.write_fallback_auto_card(sid_agent, cwd=str(root), platform="cli"))
                 self.assertEqual(agent_card.read_text(encoding="utf-8"), agent_text)
 
+    def test_summary_hides_generated_next_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            card = root / ".everett" / "cards" / "generated.md"
+            card.parent.mkdir(parents=True)
+            for marker in ("assistant", "assistant-complete", "assistant-clipped", "template"):
+                with self.subTest(marker=marker):
+                    card.write_text(
+                        f"<!-- everett:auto -->\nWhat: Work\nNext: Continue …<!--everett:next={marker}-->\n",
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(
+                        EVERETT_MOD.read_card_summary("generated", home=root),
+                        ("auto", "What: Work\nNext: Continue …"),
+                    )
+
     def test_live_wake_excludes_peer_and_relay_records_and_survives_turn_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
