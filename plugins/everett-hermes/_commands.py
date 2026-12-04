@@ -31,6 +31,7 @@ def make_everett_command(
     cwd_resolver: Callable[[], str],
     live_wake_enabled: Callable[[], bool],
     peek_inbox_ids: Callable[[str], list[str]],
+    sent_requests: Callable[[str], str],
     on_session_key: Callable[[str, str | None], None] | None = None,
     live_wake_note: Callable[[], str] = _no_note,
 ) -> Callable[..., str]:
@@ -51,6 +52,8 @@ def make_everett_command(
             return _show_card(session_id)
         if sub == "inbox":
             return _peek_inbox(session_id, peek_inbox_ids, live_wake_note())
+        if sub == "sent":
+            return _show_sent(session_id, sent_requests)
 
         binary = binary_resolver()
         if not binary:
@@ -70,8 +73,6 @@ def make_everett_command(
                 except ValueError:
                     return "Usage: /everett ls [hours] (integer from 1 to 168)"
             return _list_sessions(binary, hours, cwd)
-        if sub == "sent":
-            return _show_sent(binary, session_id, cwd)
         if sub == "core":
             return _show_core(binary, cwd)
         return f"Unknown subcommand `{sub}`.\n\n{HELP_TEXT}"
@@ -176,18 +177,17 @@ def _show_card(session_id: str | None) -> str:
     return f"Everett card ({status}) for {session_id}:\n{body}"
 
 
-def _show_sent(binary: str, session_id: str | None, cwd: str) -> str:
+def _show_sent(session_id: str | None, sent_requests: Callable[[str], str]) -> str:
     if not valid_session_id(session_id):
         return "No Hermes session ID is bound to this command context."
     assert session_id is not None
-    res = run_cli(binary, ["sent", "--json"], session_id=session_id, cwd=cwd, timeout=8.0)
-    if res is None or res.returncode != 0:
-        return "Could not read sent Everett requests for this session."
     try:
-        data = json.loads(res.stdout)
+        data = json.loads(sent_requests(session_id))
     except json.JSONDecodeError:
         return "Everett returned malformed sent-request output."
-    requests = data.get("requests") if isinstance(data, dict) else (data if isinstance(data, list) else None)
+    if not isinstance(data, dict) or data.get("isError"):
+        return "Could not read sent Everett requests for this session."
+    requests = data.get("requests")
     if not isinstance(requests, list) or not requests:
         return f"No recent local Everett requests sent by {session_id}."
     lines = [f"Recent Everett requests sent by {session_id}:"]

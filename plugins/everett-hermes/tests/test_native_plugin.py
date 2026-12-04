@@ -1424,6 +1424,7 @@ class InstallationNoticeTest(unittest.TestCase):
             sid = "shared-session"
             env = {"HOME": tmp, "EVERETT_HOME": tmp, "PATH": "/usr/bin:/bin",
                    "EVERETT_AUTH_PROVIDER": "cloudflare", "EVERETT_AUTH_BASE_URL": issuer}
+            requests = []
             for profile, label in ((active, "first conversation"), (replacement, "second conversation")):
                 profile.mkdir()
                 with closing(sqlite3.connect(profile / "state.db")) as db, db:
@@ -1437,6 +1438,18 @@ class InstallationNoticeTest(unittest.TestCase):
                     env={**env, "HERMES_HOME": str(profile)}, capture_output=True, text=True,
                 )
                 self.assertEqual(queued.returncode, 0, queued.stderr)
+                target = f"{profile.name}-target"
+                transcript = root / ".claude" / "projects" / "app" / f"{target}.jsonl"
+                transcript.parent.mkdir(parents=True, exist_ok=True)
+                transcript.write_text(json.dumps({"sessionId": target, "type": "ai-title", "aiTitle": target}) + "\n")
+                request = subprocess.run(
+                    [binary, "send", label, "--to", target, "--mode", "inbox", "--json"],
+                    env={**env, "HERMES_HOME": str(profile),
+                         "EVERETT_SESSION_ID": sid, "EVERETT_HARNESS_NAME": "hermes"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(request.returncode, 0, request.stderr)
+                requests.append(f"{json.loads(request.stdout)['message_id']} -> {target}")
             creds = root / ".everett" / "cloudflare-auth.json"
             with os.fdopen(os.open(creds, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
                 json.dump({
@@ -1454,12 +1467,17 @@ class InstallationNoticeTest(unittest.TestCase):
                 before = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertIn("messages", before)
                 self.assertEqual([item["text"] for item in before["messages"]], ["first conversation"])
+                sent = ctx.commands["everett"]["handler"]
+                self.assertIn(requests[0], sent("sent", session_id=sid))
                 legacy = EVERETT_MOD.EverettMcpClient(binary, session_id=sid, profile_home=active)
                 self.addCleanup(legacy.close)
                 legacy.initialize()
                 legacy.call_tool("everett_whoami", {}, timeout=10)
                 os.replace(replacement / "state.db", active / "state.db")
                 self.assertEqual(old_db.execute("SELECT title FROM sessions").fetchone(), ("first conversation",))
+                stale_sent = sent("sent", session_id=sid)
+                self.assertNotIn(requests[1], stale_sent)
+                self.assertIn("Could not read sent Everett requests", stale_sent)
                 after = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertTrue(after.get("isError"), after)
                 self.assertIsNone(ctx.hooks["pre_verify"][0](session_id=sid))
@@ -1474,6 +1492,7 @@ class InstallationNoticeTest(unittest.TestCase):
                 restarted = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertIn("messages", restarted)
                 self.assertEqual([item["text"] for item in restarted["messages"]], ["second conversation"])
+                self.assertIn(requests[1], sent("sent", session_id=sid))
 
     def test_hooks_keep_unverified_installation_rows_private(self):
         with tempfile.TemporaryDirectory() as tmp:

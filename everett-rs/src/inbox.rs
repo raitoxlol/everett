@@ -436,7 +436,10 @@ pub(crate) fn rotate_hermes_installation(id: &str) -> Result<()> {
     let failed = |error| EverettError::new(4, format!("Cannot rotate the Hermes delivery generation: {error}"));
     let mut db = Connection::open_with_flags(profile.database(), OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(failed)?;
     db.busy_timeout(Duration::ZERO).map_err(failed)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    // Set exclusive locking before the first WAL access. A normal WAL write
+    // transaction can commit with a reader still blocking its checkpoint.
+    db.pragma_update(None, "locking_mode", "EXCLUSIVE").map_err(failed)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive).map_err(failed)?;
     if Installation::read_database(&tx).map_err(failed)? != expected {
         return Err(EverettError::new(4, "The Hermes database changed before rotation."));
     }
@@ -496,7 +499,9 @@ pub(crate) fn rebind(recipient: Recipient<'_>, message_id: &str) -> Result<()> {
         if found || row.get("to").and_then(Value::as_str) != Some(recipient.id)
             || row.get("ts").and_then(Value::as_f64).is_none_or(|ts| now() - ts >= TTL)
             || row.get("to_harness").is_some_and(|value| value.as_str() != Some(recipient.harness))
-            || row.get("to_hermes_profile").and_then(Value::as_str).is_some_and(|value| Installation::parse(value).is_some())
+            || row.get("to_hermes_profile").is_some_and(|value| {
+                recipient.harness != "hermes" || !value.as_str().is_some_and(Installation::is_legacy)
+            })
             || (row.contains_key("to_harness") && recipient.harness != "hermes")
         {
             return Err(unavailable());
@@ -1334,7 +1339,7 @@ fn context_locked(
         }
         let claim = previous.remove("migration_recipient");
         let historical_installation = if recipient.installation.is_some() {
-            let installation = hermes_lineage_installation(recipient.id, claim.as_ref(), &previous)?;
+            let installation = hermes_lineage_installation(recipient.id, &previous)?;
             if installation.is_none() {
                 // Keep the original record as an outbound hold. A verified
                 // pickup can still persist its own lineage while evidence is
@@ -1352,6 +1357,9 @@ fn context_locked(
         let binding = json!([owner.harness, owner.installation]);
         if let Some(claim) = claim {
             if claim != binding {
+                if receiving && owner.installation.is_some() {
+                    continue;
+                }
                 return Err(unresolved());
             }
         } else {
@@ -1398,26 +1406,20 @@ fn lineage_parent(row: &Map<String, Value>) -> Option<&str> {
         .get("relay_message_id").and_then(Value::as_str)
 }
 
-fn hermes_lineage_installation(
-    id: &str, claim: Option<&Value>, context: &Map<String, Value>,
-) -> Result<Option<Installation>> {
-    if let Some(claim) = claim {
-        return Ok(if claim[0] == "hermes" {
-            claim[1].as_str().and_then(Installation::parse)
-        } else {
-            None
-        });
-    }
+fn hermes_lineage_installation(id: &str, context: &Map<String, Value>) -> Result<Option<Installation>> {
     let Some(parent) = context.get("relay_message_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
     let rows = read_inbox(id, true)?;
     let mut related = rows.iter().filter(|row| {
-        let provenance = row.get("relay_lineage").and_then(Value::as_object).unwrap_or(row);
-        lineage_parent(row) == Some(parent) && [
-            "relay_sender_owner", "relay_owner", "relay_device", "relay_recipient_device", "relay_grant_id",
+        // Forwarded local rows repeat the parent under relay_lineage. Only
+        // the original ingress row can establish where that pickup happened.
+        let original = !row.contains_key("relay_lineage")
+            && row.get("relay_message_id").and_then(Value::as_str) == Some(parent);
+        original && [
+            "relay_sender_owner", "relay_owner", "relay_device", "relay_recipient_device", "relay_grant_id", "hops",
         ].into_iter().all(|key| {
-            context.get(key).filter(|value| !value.is_null()).is_none_or(|value| provenance.get(key) == Some(value))
+            context.get(key).filter(|value| !value.is_null()).is_none_or(|value| row.get(key) == Some(value))
         })
     });
     let installation = |row: &Map<String, Value>| {

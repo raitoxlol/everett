@@ -1406,15 +1406,20 @@ fn hermes_stale_wal_with_same_stamp_cannot_hide_an_epoch_change() {
 
 #[test]
 fn hermes_fresh_pickup_cannot_inherit_known_older_legacy_lineage() {
-    hermes_fresh_pickup_with_legacy_lineage(true);
+    hermes_fresh_pickup_with_legacy_lineage(true, false);
 }
 
 #[test]
 fn hermes_fresh_pickup_preserves_ambiguous_lineage_until_evidence_returns() {
-    hermes_fresh_pickup_with_legacy_lineage(false);
+    hermes_fresh_pickup_with_legacy_lineage(false, false);
 }
 
-fn hermes_fresh_pickup_with_legacy_lineage(retain_parent: bool) {
+#[test]
+fn hermes_forwarded_descendant_cannot_claim_legacy_pickup() {
+    hermes_fresh_pickup_with_legacy_lineage(false, true);
+}
+
+fn hermes_fresh_pickup_with_legacy_lineage(retain_parent: bool, descendant: bool) {
     let f = fixture();
     let old = hermes_installation(&f, "old", "same");
     let current = hermes_installation(&f, "current", "same");
@@ -1430,13 +1435,18 @@ fn hermes_fresh_pickup_with_legacy_lineage(retain_parent: bool) {
     let inbox = f.home().join(".everett/inbox/same.jsonl");
     let mut rows: Vec<Value> = std::fs::read_to_string(&inbox).unwrap().lines()
         .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let old_hops = if descendant { 1 } else { 3 };
     rows[0]["relay_message_id"] = json!("older-parent");
-    rows[0]["hops"] = json!(3);
+    rows[0]["hops"] = json!(old_hops);
     rows[0]["external"] = json!(true);
-    rows[1]["relay_message_id"] = json!("fresh-parent");
+    if descendant {
+        rows[1]["relay_lineage"] = json!({"relay_message_id":"older-parent"});
+    } else {
+        rows[1]["relay_message_id"] = json!("fresh-parent");
+    }
     rows[1]["hops"] = json!(1);
     std::fs::write(&inbox, common::jsonl(if retain_parent { &rows[..] } else { &rows[1..] })).unwrap();
-    let legacy_context = json!({"relay_message_id":"older-parent","hops":3,"external":true});
+    let legacy_context = json!({"relay_message_id":"older-parent","hops":old_hops,"external":true});
     let legacy = f.write(".everett/inbox/relay-context/hermes/same.json", &legacy_context.to_string());
 
     let picked = installation_cli(&f, &current, "same", &["inbox", "--json"]);
@@ -1457,9 +1467,12 @@ fn hermes_fresh_pickup_with_legacy_lineage(retain_parent: bool) {
     assert!(!legacy.exists());
     let sent: Value = serde_json::from_str(&std::fs::read_to_string(
         f.home().join(".everett/inbox/target.jsonl")).unwrap()).unwrap();
-    assert_eq!(sent["relay_lineage"]["relay_message_id"], "fresh-parent");
-    let old_send = installation_cli(&f, &old, "same", &["send", "old followup", "--to", target, "--mode", "inbox"]);
-    assert_eq!(old_send.status.code(), Some(7), "{old_send:?}");
+    assert_eq!(sent["relay_lineage"]["relay_message_id"], if descendant { "older-parent" } else { "fresh-parent" });
+    assert_eq!(sent.get("external").and_then(Value::as_bool), None);
+    if !descendant {
+        let old_send = installation_cli(&f, &old, "same", &["send", "old followup", "--to", target, "--mode", "inbox"]);
+        assert_eq!(old_send.status.code(), Some(7), "{old_send:?}");
+    }
 }
 
 #[test]
@@ -1490,6 +1503,82 @@ fn rebind_refuses_unreadable_acknowledgements() {
     tty.expect("cannot read inbox acknowledgements").unwrap();
     tty.expect(expectrl::Eof).unwrap();
     assert!(!std::fs::read_to_string(row).unwrap().contains("to_harness"));
+}
+
+#[test]
+fn hermes_rebind_accepts_only_recognized_legacy_bindings() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let path = f.home().join(".everett/inbox/same.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (binding, eligible) in [
+        (json!("v2-damaged"), false),
+        (json!("v1-damaged"), false),
+        (json!(format!("v2-{}", "a".repeat(64))), false),
+        (json!(format!("v3-{}", "a".repeat(64))), false),
+        (Value::Null, false),
+        (json!(format!("v1-{}", "a".repeat(64))), true),
+    ] {
+        let row = json!({
+            "id":"mlegacy","to":"same","to_harness":"hermes","to_hermes_profile":binding,
+            "from":"human","text":"legacy content","ts":now(),"kind":"message"
+        });
+        std::fs::write(&path, common::jsonl(std::slice::from_ref(&row))).unwrap();
+        let mut command = common::fixture_command(&f.home());
+        command.args(["inbox", "--session", "same", "--rebind", "mlegacy"]).env("HERMES_HOME", &a);
+        let mut tty = expectrl::Session::spawn(command).unwrap();
+        tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+        tty.expect(expectrl::Eof).unwrap();
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if eligible {
+            assert_eq!(picked_up(&f, &a, "same")[0]["text"], "legacy content");
+        } else {
+            assert_eq!(stored, row, "invalid binding was rewritten");
+            assert_eq!(picked_up(&f, &a, "same"), json!([]));
+        }
+    }
+}
+
+#[test]
+fn hermes_rotation_does_not_commit_while_a_wal_reader_blocks_checkpoint() {
+    let f = fixture();
+    let a = hermes_installation(&f, "hermes-a", "same");
+    let database = a.join("state.db");
+    let wal = rusqlite::Connection::open(&database).unwrap();
+    let epoch = "1".repeat(32);
+    wal.execute("UPDATE state_meta SET value=?1 WHERE key='db_file_generation'", ["a".repeat(32)]).unwrap();
+    wal.pragma_update(None, "application_id", 0x2aaaaaaa).unwrap();
+    wal.execute("INSERT INTO state_meta VALUES ('everett_delivery_epoch', ?1)", [&epoch]).unwrap();
+    wal.pragma_update(None, "journal_mode", "WAL").unwrap();
+    wal.execute("INSERT INTO state_meta VALUES ('other', 'pin a WAL frame')", []).unwrap();
+    let mut reader = rusqlite::Connection::open(&database).unwrap();
+    let snapshot = reader.transaction().unwrap();
+    let read_epoch = |db: &rusqlite::Connection| db.query_row(
+        "SELECT value FROM state_meta WHERE key='everett_delivery_epoch'", [], |row| row.get::<_, String>(0),
+    ).unwrap();
+    assert_eq!(read_epoch(&snapshot), epoch);
+    let command = || {
+        let mut command = common::fixture_command(&f.home());
+        command.args(["inbox", "--session", "same", "--rotate-installation"]).env("HERMES_HOME", &a);
+        command
+    };
+    let mut tty = expectrl::Session::spawn(command()).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect(expectrl::Eof).unwrap();
+    assert_eq!(read_epoch(&wal), epoch, "failed rotation changed the live epoch");
+    assert!(installation_cli(&f, &a, "same", &["inbox", "--recipient-installation"]).status.success());
+
+    drop(snapshot);
+    drop(reader);
+    drop(wal);
+    let mut tty = expectrl::Session::spawn(command()).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect("ROTATED  Hermes installation for same").unwrap();
+    tty.expect(expectrl::Eof).unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    assert_ne!(read_epoch(&db), epoch);
+    assert_eq!(db.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)).unwrap(), "wal");
+    assert!(installation_cli(&f, &a, "same", &["inbox", "--recipient-installation"]).status.success());
 }
 
 #[test]

@@ -6,6 +6,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::adapters::{external, grok as grok_adapter, hermes};
+
 use crate::error::{EverettError, Result};
 use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
 use crate::session::{file_mtime, now, Session};
@@ -646,8 +647,7 @@ impl Delivery {
             Self::Resume => false,
         };
         if uses_local_inbox {
-            crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
-            Recipient::new(&session.id, &session.harness).installation(false)?;
+            local_inbox_target(session)?;
         }
         Ok(())
     }
@@ -910,7 +910,8 @@ pub(crate) fn queue_conversation_inbox(
     let who = sender_info_as(Some(caller), Some(caller_harness));
     let owner = to.owner()?.ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
     let recipient = inbox::Recipient::new(to.id, &owner);
-    let message = post_inbox_message(recipient, text, &who, None)?;
+    let installation = recipient.installation(false)?;
+    let message = post_inbox_message(recipient.pinned(installation.as_ref()), text, &who, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
         ("to".into(), json!(to.id)),
@@ -929,6 +930,18 @@ pub(crate) struct InboxOptions<'a> {
     pub poll: f64,
     pub key: Option<&'a str>,
     pub t3_binding: Option<&'a inbox::t3_dispatch::Binding>,
+}
+
+fn local_inbox_target(session: &Session) -> Result<Recipient<'_>> {
+    let recipient = Recipient::new(&session.id, &session.harness).pinned(session.hermes_installation.as_ref());
+    if session.harness == "hermes" && session.hermes_installation.is_none() {
+        return Err(EverettError::new(4, format!(
+            "Cannot verify the Hermes installation selected for inbox {:?}.", session.id
+        )));
+    }
+    crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
+    recipient.verify_current(false)?;
+    Ok(recipient)
 }
 
 pub(crate) fn send_inbox_with_options(
@@ -975,8 +988,7 @@ pub(crate) fn send_inbox_with_options(
     }
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
-    crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
-    let message = post_inbox_message(inbox::Recipient::new(&session.id, &session.harness), text, &who, t3_binding)?;
+    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding)?;
     let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
             Ok(value) => value,
@@ -1189,4 +1201,49 @@ fn post_local_reply(
     out.insert("reply_to".into(), original.get("id").cloned().unwrap_or(Value::Null));
     out.insert("to".into(), message.get("to").cloned().unwrap_or(Value::Null));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_hermes_session_cannot_enqueue_to_a_replacement_database() {
+        if !crate::test_support::isolated("send::tests::selected_hermes_session_cannot_enqueue_to_a_replacement_database") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let profile = home.path().join(".hermes");
+        std::fs::create_dir(&profile).unwrap();
+        let original = profile.join("state.db");
+        let replacement = home.path().join("replacement.db");
+        for (path, label) in [(&original, "original"), (&replacement, "replacement")] {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, title TEXT, last_activity_at REAL);
+                CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+            db.execute("INSERT INTO sessions VALUES ('same', 'cli', ?1, ?2, ?1)", rusqlite::params![now(), label]).unwrap();
+            db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
+        }
+        let sessions = crate::registry::scan(24.0, true, None, "hermes");
+        let selected = crate::registry::find_cli_target("same", &sessions).unwrap();
+        assert_eq!(selected.title, "original");
+        let (preview, routed) = crate::route::route_for_send("original", &sessions, Some("local"), None).unwrap();
+        let routed = routed.expect("expected a route to the original session");
+        assert_eq!(routed.id, selected.id);
+        assert!(preview["session"].get("hermes_installation").is_none());
+        std::fs::rename(&original, home.path().join("original.db")).unwrap();
+        std::fs::rename(&replacement, &original).unwrap();
+        for session in [&selected, &routed] {
+            let result = send_inbox(session, "for the selected conversation", 0.0, None, 1.0, None);
+            assert_eq!(result.unwrap_err().code, 4);
+        }
+        assert!(inbox::read("same").is_empty());
+
+        let current = crate::registry::scan(24.0, true, None, "hermes").pop().unwrap();
+        assert_eq!(current.title, "replacement");
+        send_inbox(&current, "for the replacement", 0.0, None, 1.0, None).unwrap();
+        assert_eq!(inbox::read("same")[0]["text"], "for the replacement");
+    }
 }

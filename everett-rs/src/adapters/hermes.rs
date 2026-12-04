@@ -172,13 +172,21 @@ pub fn messages(path: &PathBuf, session_id: &str, limit: usize) -> Result<Vec<(S
 }
 
 pub fn read_db(profile: &str, path: &PathBuf, since_hours: f64) -> Result<Vec<Session>, String> {
-    let con = connect(path).map_err(|e| e.to_string())?;
+    let db = connect(path).map_err(|e| e.to_string())?;
+    let con = db.unchecked_transaction().map_err(|e| e.to_string())?;
     let cols = columns(&con, "sessions");
     for required in ["id", "source", "started_at"] {
         if !cols.contains(required) {
             return Ok(Vec::new());
         }
     }
+    // Bind the routing row to the same SQLite snapshot. Unstamped or
+    // unverifiable profiles can still be listed, but cannot receive a send.
+    let installation = generation(&con).ok().flatten().and_then(|stamp| {
+        let database = path.canonicalize().ok()?;
+        check_wal_generation(&database, &stamp).ok()?;
+        Some(Installation::from_generation(&stamp))
+    });
     let mut active: Vec<&str> = ["last_activity_at", "ended_at"]
         .into_iter()
         .filter(|c| cols.contains(*c))
@@ -274,6 +282,7 @@ pub fn read_db(profile: &str, path: &PathBuf, since_hours: f64) -> Result<Vec<Se
         let prof = get_text("profile_name");
         s.profile = if prof.is_empty() { profile.to_string() } else { prof };
         s.source = source;
+        s.hermes_installation = installation.clone();
         out.push(s);
     }
     Ok(out)
@@ -309,9 +318,11 @@ impl TryFrom<String> for Installation {
 
 impl Installation {
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let digest = value.strip_prefix("v2-")?;
-        (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
-            .then(|| Self(value.to_owned()))
+        valid_binding(value, "v2-").then(|| Self(value.to_owned()))
+    }
+
+    pub(crate) fn is_legacy(value: &str) -> bool {
+        valid_binding(value, "v1-")
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -339,6 +350,12 @@ impl Installation {
     pub(crate) fn read_database(db: &Connection) -> rusqlite::Result<Option<Self>> {
         Ok(generation(db)?.as_ref().map(Self::from_generation))
     }
+}
+
+fn valid_binding(value: &str, version: &str) -> bool {
+    value.strip_prefix(version).is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
 }
 
 pub(crate) fn deserialize_stored_installation<'de, D>(

@@ -208,17 +208,22 @@ The human inbox keeps ID-only pickup. For a pending local legacy row whose
 intended recipient you know, run
 `everett inbox --session SESSION_ID --rebind MESSAGE_ID` in a direct terminal
 using the intended profile. Everett requires independent discovery and readable
-acknowledgements. The command binds one pending row and prints a receipt. Ask the
-sender to resend if the row has expired, belongs to a different verified
-installation, or exists only as an unbound relay request.
+acknowledgements. A Hermes row is eligible with no generation field or a
+well-formed version-one binding. The command binds one pending row and prints a
+receipt. Ask the sender to resend if the row has expired, has a current-format
+or unrecognized binding, or exists only as an unbound relay request.
 
-Hermes delivery and replies also require the database generation. A database
+Hermes delivery and replies also require the database generation. Local sends
+bind the request to the generation observed with the selected session. If
+verification detects a replacement before enqueueing, the send fails. A database
 move or a restore of the same database carries its generation. To treat a restored
 copy as a new installation, stop Hermes for that profile and run
 `everett inbox --session SESSION_ID --rotate-installation` from a direct terminal
 with the intended `HERMES_HOME`. Restart Hermes, register its relay addresses
 again, and ask senders to resend work queued for the old generation. Rotation
-writes and checkpoints an Everett-specific epoch in the selected database.
+requires exclusive SQLite access before writing and checkpointing an
+Everett-specific epoch in the selected database. If a reader holds the WAL,
+the command fails before changing the epoch. Close the connection and retry.
 Everett compares the Hermes stamp and epoch in the physical database with the
 generation SQLite reads through an active write-ahead log. Delivery stops if
 they disagree. Close Hermes and its database connections before restoring a
@@ -231,12 +236,14 @@ Subscriptions, relay lineage, and hop memory follow the receiving session,
 harness, and Hermes generation where applicable. Resubscribe from the intended
 session to activate an older or rotated subscription.
 
-When a retained parent row proves that legacy Hermes relay lineage belongs to an
-earlier generation, Everett moves the lineage into that generation's scope.
-If the parent is missing or ambiguous, Everett can still reveal and acknowledge
-new messages that carry the current generation. It preserves the ambiguous
-lineage and holds outbound forwarding, replies, and prompt delivery that depend
-on it. To recover, restore the original generation-bound parent row from a
+Everett moves legacy Hermes relay lineage when a retained original ingress row
+matches the parent ID, recorded provenance, and hop count and identifies the
+historical generation. A forwarded row carrying the same parent ID cannot
+establish the original pickup. If the evidence is missing or ambiguous, Everett
+can still reveal and acknowledge new messages that carry the current generation.
+It preserves the ambiguous lineage and holds outbound forwarding, replies, and
+prompt delivery that depend on it. To recover, restore the original
+generation-bound parent row from a
 trusted Everett inbox backup while preserving current rows. The next lineage
 check uses that evidence to place the legacy record in its original scope.
 

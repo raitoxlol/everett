@@ -323,6 +323,25 @@ def register(ctx: Any) -> None:
             bind_live_session(resolve_binary(), session_id, cwd=cwd or None)
 
     # 1. Register Everett MCP tools as first-class native Hermes tools with per-session identity.
+    def call_session_tool(name: str, args: Mapping[str, Any], session_id: str | None) -> str:
+        if not valid_session_id(session_id):
+            return pool.call_tool(name, args, session_id=session_id)
+        sid = str(session_id)
+        with _pin_session_generation(sid) as gen, pool.pin_generation(sid) as ticket:
+            if ticket is None or _session_generation(sid) != gen:
+                return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
+            cwd = _session_cwd(ctx)
+            if not _remember_session(sid, cwd=cwd, expected_gen=gen):
+                return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
+            return pool.call_tool(
+                name,
+                args,
+                session_id=sid,
+                cwd=cwd or None,
+                generation_ticket=ticket,
+                recipient=pinned_recipient(sid),
+            )
+
     tools = discover_tools(resolve_binary())
     for tool in tools:
         tool_name = str(tool["name"])
@@ -334,23 +353,7 @@ def register(ctx: Any) -> None:
         def _make_handler(name: str):
             def _handler(args: Mapping[str, Any] | None = None, session_id: str | None = None, **_kw: Any) -> str:
                 clean_args = dict(args) if isinstance(args, Mapping) else {}
-                if not valid_session_id(session_id):
-                    return pool.call_tool(name, clean_args, session_id=session_id)
-                sid = str(session_id)
-                with _pin_session_generation(sid) as gen, pool.pin_generation(sid) as ticket:
-                    if ticket is None or _session_generation(sid) != gen:
-                        return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
-                    cwd = _session_cwd(ctx)
-                    if not _remember_session(sid, cwd=cwd, expected_gen=gen):
-                        return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
-                    return pool.call_tool(
-                        name,
-                        clean_args,
-                        session_id=sid,
-                        cwd=cwd or None,
-                        generation_ticket=ticket,
-                        recipient=pinned_recipient(sid),
-                    )
+                return call_session_tool(name, clean_args, session_id)
 
             return _handler
 
@@ -684,6 +687,7 @@ def register(ctx: Any) -> None:
                 live_wake_enabled=lambda: wake_watcher is not None,
                 live_wake_note=_live_wake_note,
                 peek_inbox_ids=peek_inbox_ids,
+                sent_requests=lambda sid: call_session_tool("everett_sent", {}, sid),
                 on_session_key=lambda sid, key: _remember_session(sid, session_key=key),
             ),
             description="Inspect Everett status, local sessions, inbox, card, sent requests, and shared core.",

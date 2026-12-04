@@ -837,8 +837,8 @@ fn webhook_retry_reloads_after_authorization_without_holding_the_ledger_lock() {
 }
 
 #[test]
-fn polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active() {
-    if !crate::test_support::isolated("relay::tests::polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active") {
+fn polling_activity_counts_only_successful_ingress_publication() {
+    if !crate::test_support::isolated("relay::tests::polling_activity_counts_only_successful_ingress_publication") {
         return;
     }
     let _env = RECEIVER_ENV_LOCK.lock().unwrap();
@@ -873,9 +873,10 @@ fn polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active() {
         ("relay:pending", Ok(page(vec![envelope.clone()], true))),
         ("relay:observe", Err("network")),
     ]);
-    assert!(rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
+    let mut dormant = DormantIngress::default();
+    assert!(!rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false, &mut dormant)).unwrap());
     let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
-    assert!(path.exists());
+    assert!(path.exists() && has_stage(&b, &ingress, &dormant));
     assert!(inbox::read("recipient").is_empty());
     let mut recovered = TestClient::fake(vec![
         ("relay:observe", Ok(json!({}))),
@@ -1027,17 +1028,17 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
             "uncertainty/own revocation must not delete the sole ciphertext inside publisher"
         );
     }
-    let mut transient = TestClient::fake(vec![("relay:observe", Err("network"))]);
-    rt.block_on(publish_staged(
-        &mut transient,
-        &b,
-        &denied_path,
-        &StagedFile::Bare(Box::new(denied_row.clone())),
-        &denied_row,
-        &Attestation::default(),
-    ))
-    .unwrap();
-    assert!(denied_path.exists());
+    let mut transient = TestClient::fake(vec![
+        ("relay:observe", Err("network")),
+        ("relay:pending", Ok(json!({"serverNow":milliseconds(),"envelopes":[],"isDone":true,"continueCursor":""}))),
+    ]);
+    let ingress = denied_path.parent().unwrap();
+    let mut dormant = DormantIngress::default();
+    let mut deferred = false;
+    assert!(!rt.block_on(receive(
+        &mut transient, &b, ingress, &mut RejectedCache::new(), &mut deferred, &mut dormant,
+    )).unwrap(), "failed publication must not count as relay activity");
+    assert!(denied_path.exists() && has_stage(&b, ingress, &dormant));
     // Failure publishing to the inbox after the backend deleted the row must
     // retain encrypted staging. An invalid inbox path is deterministic offline.
     let blocked = incoming("blocked");
@@ -3960,14 +3961,6 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
 
     fs::rename(&profile, &original).unwrap();
     let source = IngressSource::Staged(Some(&installation));
-    assert_eq!(import_ingress(&bob, &bound, &attestation, milliseconds(), true, source).err().unwrap().code,
-        INBOX_UNAVAILABLE);
-    fixture_hermes_db(&profile, "recipient");
-    assert!(matches!(
-        import_ingress(&bob, &bound, &attestation, milliseconds(), true, source).unwrap(),
-        ImportCheck::Dormant(DormantHermes::Waiting { .. })
-    ));
-    assert!(inbox::read("recipient").is_empty());
     let page = |envelopes: &[Envelope]| json!({
         "serverNow":milliseconds(),
         "envelopes":envelopes.iter().map(|envelope| json!({
@@ -3975,10 +3968,22 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
         })).collect::<Vec<_>>(),
         "isDone":true, "continueCursor":""
     });
-    let mut client = TestClient::fake(vec![("relay:pending", Ok(page(&[envelope, unstaged, pending.clone()])))]);
     let mut deferred = false;
     let mut dormant = DormantIngress::default();
     let mut rejected = RejectedCache::new();
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page(&[])))]);
+    assert!(!rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap(),
+        "a missing stage owner must not count as relay activity");
+    assert!(!deferred && !has_stage(&bob, &ingress, &dormant));
+    assert!(bound_path.exists() && !dormant.reconsider(milliseconds()));
+
+    fixture_hermes_db(&profile, "recipient");
+    assert!(matches!(
+        import_ingress(&bob, &bound, &attestation, milliseconds(), true, source).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
+    assert!(inbox::read("recipient").is_empty());
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page(&[envelope, unstaged, pending.clone()])))]);
     let busy = rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap();
     assert!(!busy, "dormant Hermes stages must not hold polling at five seconds");
     assert!(!deferred, "dormant envelopes must not trigger backend retries");

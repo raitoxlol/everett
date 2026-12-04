@@ -1873,7 +1873,7 @@ impl DormantHermes {
     fn message(&self) -> &'static str {
         match self {
             Self::Unbound(reason) => reason,
-            Self::Waiting { .. } => "The original Hermes relay route points to a different generation.",
+            Self::Waiting { .. } => "The original Hermes relay route's generation is unavailable.",
         }
     }
 }
@@ -2044,8 +2044,6 @@ fn import_ingress(
                             "The staged Hermes row has no verified original installation.",
                         )));
                     }
-                    crate::registry::validate_inbox_owner(&harness, &session)
-                        .map_err(|error| unavailable(error.message))?;
                     if installation.as_ref().is_some_and(|pin| token != pin.route_token(&session)) {
                         return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
                             "The staged Hermes installation disagrees with the signed route generation.",
@@ -2055,11 +2053,14 @@ fn import_ingress(
                         Some(pin) => HermesGeneration::Installation(pin),
                         None => HermesGeneration::Route(token),
                     };
-                    let current = recipient.installation(false).map_err(|error| unavailable(error.message))?
-                        .ok_or_else(|| unavailable("Cannot verify the Hermes delivery generation.".into()))?;
-                    if !generation.matches(&session, &current) {
+                    let current = crate::adapters::hermes::inbox_profile(&session)
+                        .map(|profile| profile.and_then(|profile| profile.existing_installation()))
+                        .map_err(|error| unavailable(error.message))?;
+                    let Some(current) = current.filter(|current| generation.matches(&session, current)) else {
                         return Ok(ImportCheck::Dormant(DormantHermes::Waiting { session, generation }));
-                    }
+                    };
+                    crate::registry::validate_inbox_owner(&harness, &session)
+                        .map_err(|error| unavailable(error.message))?;
                     if !attested && !crate::registry::scan(24.0 * 365.0, true, None, &harness)
                         .iter().any(|listed| listed.id == session && listed.harness == harness)
                     {
@@ -2997,6 +2998,12 @@ async fn check_own_identity(client: &mut RelayClient, keys: &Keys) -> Result<boo
     }
 }
 
+enum StagePublication {
+    Published,
+    Inactive,
+    Dormant(DormantHermes),
+}
+
 async fn publish_staged(
     client: &mut RelayClient,
     keys: &Keys,
@@ -3004,7 +3011,7 @@ async fn publish_staged(
     staged: &StagedFile,
     envelope: &Envelope,
     attestation: &Attestation,
-) -> Result<Option<DormantHermes>> {
+) -> Result<StagePublication> {
     // Authorize the encrypted ingress before publishing plaintext. A committed
     // observation can recover after TTL, so authenticate at a time inside it.
     let validation_at = milliseconds().min(envelope.expires_at.saturating_sub(1));
@@ -3012,13 +3019,13 @@ async fn publish_staged(
     let source = IngressSource::Staged(installation.as_ref());
     match import_ingress(keys, envelope, attestation, validation_at, false, source) {
         Ok(ImportCheck::Ready(_)) => {}
-        Ok(ImportCheck::Dormant(reason)) => return Ok(Some(reason)),
+        Ok(ImportCheck::Dormant(reason)) => return Ok(StagePublication::Dormant(reason)),
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
             if !matches!(error.code, INBOX_UNAVAILABLE | 6) {
                 remove_stage(path, staged)?;
             }
-            return Ok(None);
+            return Ok(StagePublication::Inactive);
         }
     }
     let authorization = signed_observation(
@@ -3036,16 +3043,16 @@ async fn publish_staged(
             if check_own_identity(client, keys).await? {
                 remove_stage(path, staged)?;
             }
-            return Ok(None);
+            return Ok(StagePublication::Inactive);
         }
         // A transient mutation failure can have committed. Retain this encrypted
         // stage, but continue handling independently authorized envelopes.
-        return Ok(None);
+        return Ok(StagePublication::Inactive);
     }
     match finish_staged(keys, path, staged, envelope, attestation, authorization) {
         Err(error) if error.code == INBOX_UNAVAILABLE => {
             eprintln!("everett relay: staged publication deferred: {}", error.message);
-            Ok(None)
+            Ok(StagePublication::Inactive)
         }
         result => result,
     }
@@ -3086,7 +3093,7 @@ fn finish_staged(
     envelope: &Envelope,
     attestation: &Attestation,
     authorization: Result<()>,
-) -> Result<Option<DormantHermes>> {
+) -> Result<StagePublication> {
     if let Err(error) = authorization {
         // Auth/grant/key revocation is terminal for cached query data. Network/timeouts
         // retain only encrypted staging, so an uncertain committed delivery can recover.
@@ -3100,10 +3107,10 @@ fn finish_staged(
     let installation = staged.installation();
     let source = IngressSource::Staged(installation.as_ref());
     match import_ingress(keys, envelope, attestation, milliseconds().min(envelope.expires_at.saturating_sub(1)), true, source)? {
-        ImportCheck::Dormant(reason) => Ok(Some(reason)),
+        ImportCheck::Dormant(reason) => Ok(StagePublication::Dormant(reason)),
         ImportCheck::Ready(_) => {
             remove_stage(path, staged)?;
-            Ok(None)
+            Ok(StagePublication::Published)
         }
     }
 }
@@ -3181,10 +3188,10 @@ async fn receive(
         if envelope.recipient_owner == keys.device.owner
             && envelope.to_device == keys.device.device_id
         {
-            if let Some(reason) = publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
-                dormant.park(path, reason, None);
-            } else {
-                busy = true;
+            match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
+                StagePublication::Published => busy = true,
+                StagePublication::Inactive => {}
+                StagePublication::Dormant(reason) => dormant.park(path, reason, None),
             }
         }
     }
@@ -3235,10 +3242,10 @@ async fn receive(
             stage.installation = installation;
             let staged = StagedFile::Row(Box::new(stage));
             write(&path, &staged)?;
-            if let Some(reason) = publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
-                dormant.park(path, reason, None);
-            } else {
-                busy = true;
+            match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
+                StagePublication::Published => busy = true,
+                StagePublication::Inactive => {}
+                StagePublication::Dormant(reason) => dormant.park(path, reason, None),
             }
         }
         if page.is_done {
