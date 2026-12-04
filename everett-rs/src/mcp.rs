@@ -1897,7 +1897,7 @@ fn tool_broadcast(
         ("sent".into(), json!(sent)),
         ("failed".into(), json!(results.len() - sent)),
         ("delivery".into(), json!("sequential")),
-        ("partial_delivery_possible".into(), json!(possibly_delivered > 0 && possibly_failed > 0)),
+        ("partial_delivery_possible".into(), json!(results.len() > 1 && possibly_delivered > 0 && possibly_failed > 0)),
         ("results".into(), json!(results)),
     ]))
 }

@@ -623,6 +623,26 @@ fn broadcast_counts_retained_unconfirmed_nudge_as_possible_delivery_and_failure(
 }
 
 #[test]
+fn broadcast_single_unconfirmed_target_is_not_partial_delivery() {
+    let fx = fixture();
+    let thread = "broadcast-t3-single";
+    plant_t3_thread(&fx, thread, "broadcast-provider-single");
+    let t3 = failing_t3_send(&fx, thread);
+    let result = mcp_calls(
+        &fx,
+        &[],
+        &[("EVERETT_T3_BIN", &t3), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_broadcast", json!({"targets":[thread],"text":"continue","timeout":1}))],
+    )
+    .remove(0);
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["results"][0]["ok"], false, "{receipt}");
+    assert!(receipt["results"][0]["message_id"].as_str().unwrap_or("").starts_with('m'), "{receipt}");
+    assert_eq!(receipt["partial_delivery_possible"], false, "{receipt}");
+}
+
+#[test]
 fn broadcast_confirmed_successes_do_not_count_retained_inbox_ids_as_failures() {
     let fx = fixture();
     let thread = "broadcast-t3-success";
