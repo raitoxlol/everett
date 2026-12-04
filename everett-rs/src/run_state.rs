@@ -32,31 +32,6 @@ impl RunState {
         Ok(next)
     }
 
-    /// Furthest state evidenced by Everett's legacy confirmation booleans.
-    /// Later confirmations imply the causal earlier transitions: a picked-up
-    /// run was accepted and started, and a reply is evidence of completion.
-    pub fn from_confirmations(
-        dispatch_confirmed: bool,
-        pickup_confirmed: bool,
-        completion_confirmed: bool,
-        reply_confirmed: bool,
-    ) -> Self {
-        let mut events = Vec::new();
-        if dispatch_confirmed || pickup_confirmed || completion_confirmed || reply_confirmed {
-            events.push(Event::DispatchConfirmed);
-        }
-        if pickup_confirmed || completion_confirmed || reply_confirmed {
-            events.extend([Event::Accepted, Event::Started]);
-        }
-        if completion_confirmed || reply_confirmed {
-            events.push(Event::Completed);
-        }
-        if reply_confirmed {
-            events.push(Event::Replied);
-        }
-        drive(&events)
-    }
-
     /// Furthest state explicitly evidenced by a verified T3 run status.
     pub fn t3_status(status: &str, reply_observed: bool) -> Option<Self> {
         use Event as E;

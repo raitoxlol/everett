@@ -1541,7 +1541,9 @@ pub fn cmd_recall(query: &str, project: Option<&str>, scope: Option<&str>, limit
 
 fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
     let identity = crate::host::caller_identity();
-    let authorized = intent.resolve(&identity)?.authorize()?;
+    let binding = if identity.get("session_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        { crate::control::CallerBinding::HostBound } else { crate::control::CallerBinding::LocalHuman };
+    let authorized = intent.resolve(&identity)?.authorize(binding)?;
     crate::control::execute(&authorized)
 }
 

@@ -735,16 +735,12 @@ fn control_pipeline<'a>(
             ToolFailure::Tool(error)
         }
     };
+    let binding = if identity.get("session_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        { crate::control::CallerBinding::HostBound } else { crate::control::CallerBinding::Unbound };
     let authorized = intent
         .resolve(identity)
-        .and_then(|resolved| resolved.authorize())
+        .and_then(|resolved| resolved.authorize(binding))
         .map_err(legacy_params)?;
-    if action == crate::control::Action::Send && !authorized.is_t3() && authorized.caller().id == crate::inbox::HUMAN {
-        return Err(ToolFailure::Tool(EverettError::new(
-            2,
-            "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
-        )));
-    }
     Ok(authorized)
 }
 

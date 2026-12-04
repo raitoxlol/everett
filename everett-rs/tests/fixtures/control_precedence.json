@@ -3,12 +3,16 @@
   "rows": [
     {
       "name": "control/threads/create-only-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "threads",
         "model": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -32,12 +36,16 @@
     },
     {
       "name": "control/capabilities/create-only-provider",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "capabilities",
         "provider": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -61,12 +69,16 @@
     },
     {
       "name": "control/wake/create-only-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "wake",
         "model": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -90,12 +102,16 @@
     },
     {
       "name": "control/read/create-only-effort",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "read",
         "effort": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -119,12 +135,16 @@
     },
     {
       "name": "control/stop/create-only-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "stop",
         "model": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -148,8 +168,11 @@
     },
     {
       "name": "control/start/create-only-not-applicable",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -157,6 +180,7 @@
         "text": "x",
         "model": "bogus-model"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -180,8 +204,11 @@
     },
     {
       "name": "control/start/blank-text-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -189,6 +216,7 @@
         "text": " ",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -212,8 +240,11 @@
     },
     {
       "name": "control/start/blank-text-unknown-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -221,6 +252,7 @@
         "text": " ",
         "model": "bogus-model"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -244,8 +276,11 @@
     },
     {
       "name": "control/start/zero-timeout-unknown-provider",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -254,6 +289,7 @@
         "timeout": 0,
         "provider": "bogus-provider"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -277,8 +313,11 @@
     },
     {
       "name": "control/start/empty-provider",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -286,6 +325,7 @@
         "text": "x",
         "provider": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -309,8 +349,11 @@
     },
     {
       "name": "control/start/empty-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -318,6 +361,7 @@
         "text": "x",
         "model": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -341,8 +385,11 @@
     },
     {
       "name": "control/start/empty-effort",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -350,6 +397,7 @@
         "text": "x",
         "effort": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -381,8 +429,11 @@
     },
     {
       "name": "control/start/unknown-effort",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "claude",
@@ -390,6 +441,7 @@
         "text": "x",
         "effort": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -421,14 +473,18 @@
     },
     {
       "name": "control/start/bad-harness-blank-text",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "bogus",
         "cwd": ".",
         "text": " "
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -440,8 +496,11 @@
     },
     {
       "name": "control/start/bad-harness-unknown-effort",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "bogus",
@@ -449,6 +508,7 @@
         "text": "x",
         "effort": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -460,14 +520,18 @@
     },
     {
       "name": "control/start/bad-harness-missing-cwd",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "bogus",
         "cwd": "missing-cwd",
         "text": "x"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -479,8 +543,11 @@
     },
     {
       "name": "control/start/bad-harness-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "bogus",
@@ -488,6 +555,7 @@
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -499,13 +567,17 @@
     },
     {
       "name": "control/start/t3-missing-destination",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "t3",
         "text": "x"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -529,14 +601,18 @@
     },
     {
       "name": "control/start/t3-missing-destination-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "t3",
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -560,13 +636,17 @@
     },
     {
       "name": "control/start/t3-blank-text-missing-destination",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "harness": "t3",
         "text": " "
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -590,13 +670,17 @@
     },
     {
       "name": "control/start/empty-harness-missing-cwd",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "start",
         "cwd": "missing-cwd",
         "text": "x"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -620,12 +704,16 @@
     },
     {
       "name": "control/send/missing-target",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "text": "x"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -637,13 +725,17 @@
     },
     {
       "name": "control/send/blank-target",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "session": " ",
         "text": "x"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -660,13 +752,17 @@
     },
     {
       "name": "control/send/blank-text",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "session": "target",
         "text": " "
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -678,14 +774,18 @@
     },
     {
       "name": "control/send/blank-text-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "session": "target",
         "text": " ",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -709,13 +809,17 @@
     },
     {
       "name": "control/send/missing-target-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -739,13 +843,17 @@
     },
     {
       "name": "control/send/missing-target-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "text": "x",
         "model": "bogus-model"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -769,13 +877,17 @@
     },
     {
       "name": "control/send/missing-target-empty-provider",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "text": "x",
         "provider": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -799,13 +911,17 @@
     },
     {
       "name": "control/send/missing-target-unknown-effort",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "text": "x",
         "effort": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -829,14 +945,18 @@
     },
     {
       "name": "control/send/blank-target-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "session": " ",
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -860,14 +980,18 @@
     },
     {
       "name": "control/send/valid-target-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "session": "target",
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -891,14 +1015,18 @@
     },
     {
       "name": "control/send/unbound-nont3-valid-target",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "session": "target",
         "text": "x",
         "timeout": 5
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -915,13 +1043,17 @@
     },
     {
       "name": "control/send/unbound-missing-target-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "send",
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -945,11 +1077,15 @@
     },
     {
       "name": "control/wake/targetless",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "wake"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -973,12 +1109,16 @@
     },
     {
       "name": "control/wake/targetless-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "wake",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1002,11 +1142,15 @@
     },
     {
       "name": "control/wake/unbound-targetless",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "wake"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1030,11 +1174,15 @@
     },
     {
       "name": "control/read/targetless",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "read"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1051,12 +1199,16 @@
     },
     {
       "name": "control/read/targetless-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "read",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1073,12 +1225,16 @@
     },
     {
       "name": "control/read/blank-target",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "read",
         "session": " "
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1095,11 +1251,15 @@
     },
     {
       "name": "control/read/unbound-targetless",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "read"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1116,11 +1276,15 @@
     },
     {
       "name": "control/stop/alone",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "stop"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1144,12 +1308,16 @@
     },
     {
       "name": "control/stop/zero-timeout",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "stop",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1173,12 +1341,16 @@
     },
     {
       "name": "control/capabilities/bad-harness",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "capabilities",
         "harness": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1190,12 +1362,16 @@
     },
     {
       "name": "control/threads/unbound-model",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "threads",
         "model": "bogus-model"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1219,12 +1395,16 @@
     },
     {
       "name": "control/capabilities/unbound-provider",
+      "interface": "mcp",
       "tool": "everett_control",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "action": "capabilities",
         "provider": "bogus-provider"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1248,11 +1428,15 @@
     },
     {
       "name": "send/missing-text",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "to": "target"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1264,12 +1448,16 @@
     },
     {
       "name": "send/blank-text",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": " ",
         "to": "target"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1281,13 +1469,17 @@
     },
     {
       "name": "send/blank-text-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": " ",
         "to": "target",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1299,12 +1491,16 @@
     },
     {
       "name": "send/zero-timeout-targetless",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1316,13 +1512,17 @@
     },
     {
       "name": "send/zero-timeout-with-target",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1334,13 +1534,17 @@
     },
     {
       "name": "send/blank-target-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": " ",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1352,13 +1556,17 @@
     },
     {
       "name": "send/unknown-provider",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "provider": "bogus-provider"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1370,13 +1578,17 @@
     },
     {
       "name": "send/empty-provider",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "provider": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1388,13 +1600,17 @@
     },
     {
       "name": "send/unknown-model",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "model": "bogus-model"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1406,13 +1622,17 @@
     },
     {
       "name": "send/empty-model",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "model": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1424,13 +1644,17 @@
     },
     {
       "name": "send/unknown-effort",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "effort": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1442,13 +1666,17 @@
     },
     {
       "name": "send/empty-effort",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "effort": ""
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1460,14 +1688,18 @@
     },
     {
       "name": "send/bad-harness-spawn-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "spawn": true,
         "harness": "bogus",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1479,13 +1711,17 @@
     },
     {
       "name": "send/spawn-unbound",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "spawn": true,
         "harness": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1497,13 +1733,17 @@
     },
     {
       "name": "send/resume-unbound",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "mode": "resume"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1520,13 +1760,17 @@
     },
     {
       "name": "send/ping-unbound-valid-target",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": false,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "timeout": 5
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1543,8 +1787,11 @@
     },
     {
       "name": "send/spawn-blank-cwd-zero-timeout",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "spawn": true,
@@ -1552,6 +1799,7 @@
         "dir": " ",
         "timeout": 0
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1563,13 +1811,17 @@
     },
     {
       "name": "send/invalid-mode",
+      "interface": "mcp",
       "tool": "everett_send",
       "bound": true,
+      "hops": false,
+      "muse": false,
       "arguments": {
         "text": "x",
         "to": "target",
         "mode": "bogus"
       },
+      "argv": [],
       "response": {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1577,6 +1829,217 @@
           "code": -32602,
           "message": "\"mode\" must be one of ping, auto, resume, inbox"
         }
+      }
+    },
+    {
+      "name": "control/send/hop-limit-blank-t3-text",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "thread": "thread-1",
+        "text": " "
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Hop limit reached (3/3): this request was already forwarded 3 times between sessions. Answer it here instead of forwarding again."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/send/hop-limit-unbound-nont3",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "session": "target",
+        "text": "x",
+        "timeout": 5
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Hop limit reached (3/3): this request was already forwarded 3 times between sessions. Answer it here instead of forwarding again."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/read/muse",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": true,
+      "arguments": {
+        "action": "read",
+        "session": "m-1"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "read is not supported for muse sessions yet."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "cli/control/threads-missing-launcher",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": null,
+      "argv": [
+        "control",
+        "threads"
+      ],
+      "response": {
+        "exit": 4,
+        "stderr": "everett: T3 Code CLI (t3) is unavailable. Set EVERETT_T3_BIN or install t3 on PATH or in ~/.t3/bin.\n",
+        "stdout": ""
+      }
+    },
+    {
+      "name": "cli/control/capabilities-bad-harness",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": null,
+      "argv": [
+        "control",
+        "capabilities",
+        "--harness",
+        "bogus"
+      ],
+      "response": {
+        "exit": 2,
+        "stderr": "everett: {\"code\":\"invalid_request\",\"harness\":\"bogus\",\"op\":\"read\",\"message\":\"unknown harness \\\"bogus\\\"\",\"accepted\":[\"t3\",\"claude\",\"codex\",\"omp\",\"pi\",\"hermes\",\"grok\",\"devin\",\"muse\"]}\n",
+        "stdout": ""
+      }
+    },
+    {
+      "name": "cli/control/read-muse",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": true,
+      "arguments": null,
+      "argv": [
+        "control",
+        "read",
+        "--session",
+        "m-1"
+      ],
+      "response": {
+        "exit": 4,
+        "stderr": "everett: read is not supported for muse sessions yet.\n",
+        "stdout": ""
+      }
+    },
+    {
+      "name": "cli/control/start-not-a-cli-action",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": null,
+      "argv": [
+        "control",
+        "start"
+      ],
+      "response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'start'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
+      }
+    },
+    {
+      "name": "cli/control/send-not-a-cli-action",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": null,
+      "argv": [
+        "control",
+        "send"
+      ],
+      "response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'send'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
+      }
+    },
+    {
+      "name": "cli/control/wake-not-a-cli-action",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": null,
+      "argv": [
+        "control",
+        "wake"
+      ],
+      "response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'wake'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
+      }
+    },
+    {
+      "name": "cli/control/stop-not-a-cli-action",
+      "interface": "cli",
+      "tool": "",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": null,
+      "argv": [
+        "control",
+        "stop"
+      ],
+      "response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'stop'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
       }
     }
   ]

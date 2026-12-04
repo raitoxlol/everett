@@ -14,15 +14,30 @@ const FIXTURE_PATH: &str = "tests/fixtures/control_precedence.json";
 #[derive(Clone)]
 struct Row {
     name: String,
+    interface: &'static str,
     tool: &'static str,
     bound: bool,
+    hops: bool,
+    muse: bool,
     args: Value,
+    argv: Vec<String>,
+}
+
+fn cli_row(name: &str, argv: &[&str], muse: bool) -> Row {
+    Row {
+        name: name.to_string(), interface: "cli", tool: "", bound: false, hops: false, muse,
+        args: Value::Null, argv: argv.iter().map(|arg| arg.to_string()).collect(),
+    }
 }
 
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
     let mut row = |name: &str, tool: &'static str, bound: bool, args: Value| {
-        rows.push(Row { name: name.to_string(), tool, bound, args });
+        rows.push(Row {
+            name: name.to_string(), interface: "mcp", tool, bound, hops: false, muse: false,
+            args, argv: Vec::new(),
+        });
+        rows.len() - 1
     };
 
     for (action, field) in [
@@ -97,6 +112,23 @@ fn rows() -> Vec<Row> {
     row("send/spawn-blank-cwd-zero-timeout", "everett_send", true, json!({"text":"x","spawn":true,"harness":"bogus","dir":" ","timeout":0}));
     row("send/invalid-mode", "everett_send", true, json!({"text":"x","to":"target","mode":"bogus"}));
 
+    let hop_t3 = row("control/send/hop-limit-blank-t3-text", "everett_control", true,
+        json!({"action":"send","thread":"thread-1","text":" "}));
+    let hop_nont3 = row("control/send/hop-limit-unbound-nont3", "everett_control", false,
+        json!({"action":"send","session":"target","text":"x","timeout":5}));
+    let muse_read = row("control/read/muse", "everett_control", true, json!({"action":"read","session":"m-1"}));
+    rows[hop_t3].hops = true;
+    rows[hop_nont3].hops = true;
+    rows[muse_read].muse = true;
+
+    rows.push(cli_row("cli/control/threads-missing-launcher", &["control", "threads"], false));
+    rows.push(cli_row("cli/control/capabilities-bad-harness", &["control", "capabilities", "--harness", "bogus"], false));
+    rows.push(cli_row("cli/control/read-muse", &["control", "read", "--session", "m-1"], true));
+    rows.push(cli_row("cli/control/start-not-a-cli-action", &["control", "start"], false));
+    rows.push(cli_row("cli/control/send-not-a-cli-action", &["control", "send"], false));
+    rows.push(cli_row("cli/control/wake-not-a-cli-action", &["control", "wake"], false));
+    rows.push(cli_row("cli/control/stop-not-a-cli-action", &["control", "stop"], false));
+
     rows
 }
 
@@ -113,16 +145,58 @@ fn seed(home: &Path) {
     fs::File::open(&session).unwrap().set_modified(old).unwrap();
 }
 
-fn call(binary: &Path, fixture: &Fixture, row: &Row) -> Value {
+fn seed_muse(home: &Path) {
+    let data = home.join(".local/share/muse");
+    let log_dir = data.join("sessions/2026/12/04/m-1");
+    fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("session.jsonl");
+    fs::write(&log, r#"{"payload_type":"runtime.user_intent.accepted","payload":{"model_messages":[{"content":[{"kind":"text","text":"muse task"}]}]}}
+"#).unwrap();
+    let db = rusqlite::Connection::open(data.join("session-index.db")).unwrap();
+    let now_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i64;
+    db.execute_batch("CREATE TABLE sessions (
+        session_id TEXT PRIMARY KEY, session_stream_id TEXT, session_dir TEXT,
+        session_log_path TEXT, layout TEXT, workspace_root TEXT, workspace_key TEXT,
+        provider_id TEXT, model_id TEXT, git_branch TEXT, title TEXT,
+        first_user_prompt TEXT, created_at_us INTEGER, updated_at_us INTEGER);").unwrap();
+    db.execute(
+        "INSERT INTO sessions (session_id, session_stream_id, session_dir, session_log_path,
+            layout, workspace_root, title, first_user_prompt, created_at_us, updated_at_us)
+         VALUES ('m-1','s-1',?1,?2,'v1',?3,'Muse task','muse task',?4,?4)",
+        rusqlite::params![log_dir.to_string_lossy().to_string(), log.to_string_lossy().to_string(),
+            home.to_string_lossy().to_string(), now_us - 60_000_000],
+    ).unwrap();
+}
+
+fn command(binary: &Path, fixture: &Fixture, row: &Row) -> Command {
     let mut command = Command::new(binary);
-    command.arg("mcp").env_clear().current_dir(fixture.home())
+    if row.interface == "cli" {
+        command.args(&row.argv);
+    } else {
+        command.arg("mcp");
+    }
+    command.env_clear().current_dir(fixture.home())
         .env("HOME", fixture.home()).env("EVERETT_HOME", fixture.home())
         .env("EVERETT_NOTIFY", "none").env("EVERETT_HOP_LIMIT", "on")
         .env("PATH", common::HERMETIC_PATH)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if row.bound {
         command.env("EVERETT_SESSION_ID", "caller").env("EVERETT_HARNESS_NAME", "claude");
     }
+    if row.hops {
+        command.env("EVERETT_HOPS", "3");
+    }
+    command
+}
+
+fn cli_call(binary: &Path, fixture: &Fixture, row: &Row) -> Value {
+    let output = command(binary, fixture, row).output().unwrap();
+    json!({"exit":output.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&output.stderr),"stdout":String::from_utf8_lossy(&output.stdout)})
+}
+
+fn mcp_call(binary: &Path, fixture: &Fixture, row: &Row) -> Value {
+    let mut command = command(binary, fixture, row);
+    command.stderr(Stdio::null());
     let mut child = command.spawn().unwrap();
     let messages = [
         json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"precedence","version":"0"}}}),
@@ -135,6 +209,10 @@ fn call(binary: &Path, fixture: &Fixture, row: &Row) -> Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let line = stdout.lines().rfind(|line| line.contains("\"id\":1")).unwrap_or_else(|| panic!("no call response for {}: {stdout}", row.name));
     serde_json::from_str(line).unwrap()
+}
+
+fn call(binary: &Path, fixture: &Fixture, row: &Row) -> Value {
+    if row.interface == "cli" { cli_call(binary, fixture, row) } else { mcp_call(binary, fixture, row) }
 }
 
 fn everett_files(home: &Path) -> Vec<String> {
@@ -169,7 +247,8 @@ fn control_and_send_match_9470270_precedence_rows() {
         let generated = rows.iter().map(|row| {
             let fixture = fixture();
             seed(&fixture.home());
-            json!({"name":row.name,"tool":row.tool,"bound":row.bound,"arguments":row.args,"response":call(&binary, &fixture, row)})
+            if row.muse { seed_muse(&fixture.home()); }
+            json!({"name":row.name,"interface":row.interface,"tool":row.tool,"bound":row.bound,"hops":row.hops,"muse":row.muse,"arguments":row.args,"argv":row.argv,"response":call(&binary, &fixture, row)})
         }).collect::<Vec<_>>();
         fs::write(fixture_file(), serde_json::to_string_pretty(&json!({"base":BASE,"rows":generated})).unwrap() + "\n").unwrap();
         return;
@@ -183,10 +262,15 @@ fn control_and_send_match_9470270_precedence_rows() {
     for (row, expected) in rows.iter().zip(expected) {
         assert_eq!(expected["name"], json!(row.name), "fixture row order drifted");
         assert_eq!(expected["tool"], row.tool, "{} tool drifted", row.name);
+        assert_eq!(expected["interface"], row.interface, "{} interface drifted", row.name);
         assert_eq!(expected["bound"], row.bound, "{} binding drifted", row.name);
+        assert_eq!(expected["hops"], row.hops, "{} hop setup drifted", row.name);
+        assert_eq!(expected["muse"], row.muse, "{} muse setup drifted", row.name);
         assert_eq!(expected["arguments"], row.args, "{} arguments drifted; regenerate the fixture", row.name);
+        assert_eq!(expected["argv"], json!(row.argv), "{} argv drifted; regenerate the fixture", row.name);
         let fixture = fixture();
         seed(&fixture.home());
+        if row.muse { seed_muse(&fixture.home()); }
         let before = everett_files(&fixture.home());
         let actual = call(&binary, &fixture, row);
         if actual != expected["response"] {
@@ -195,7 +279,7 @@ fn control_and_send_match_9470270_precedence_rows() {
         let after = everett_files(&fixture.home());
         let unexpected = after.iter().filter(|path| path.as_str() != ".everett/mcp.log" && !before.contains(*path)).collect::<Vec<_>>();
         let log = fs::read_to_string(fixture.home().join(".everett/mcp.log")).unwrap_or_default();
-        let call_logged = row.tool == "everett_control" && log.contains("\"event\":\"call\"");
+        let call_logged = row.interface == "mcp" && row.tool == "everett_control" && log.contains("\"event\":\"call\"");
         if !unexpected.is_empty() || call_logged {
             side_effects.push(format!("{}: unexpected {unexpected:?}, call-logged {}", row.name, call_logged));
         }

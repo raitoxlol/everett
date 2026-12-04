@@ -27,16 +27,6 @@ fn every_state_event_pair_matches_the_transition_table() {
 }
 
 #[test]
-fn confirmations_cap_legacy_receipts_at_the_evidenced_state() {
-    use RunState as S;
-    assert_eq!(RunState::from_confirmations(false, false, false, false), S::Queued);
-    assert_eq!(RunState::from_confirmations(true, false, false, false), S::Delivered);
-    assert_eq!(RunState::from_confirmations(true, true, false, false), S::Running);
-    assert_eq!(RunState::from_confirmations(true, true, true, false), S::Completed);
-    assert_eq!(RunState::from_confirmations(true, true, true, true), S::Replied);
-}
-
-#[test]
 fn dispatch_confirmation_alone_never_completes() {
     let delivered = RunState::Queued.advance(Event::DispatchConfirmed).unwrap();
     assert_eq!(delivered, RunState::Delivered);

@@ -104,6 +104,9 @@ impl Intent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerBinding { HostBound, LocalHuman, Unbound }
+
 pub struct Resolved<'a> {
     intent: Intent,
     caller: crate::inbox::Recipient<'a>,
@@ -113,8 +116,8 @@ pub struct Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
-    pub fn authorize(self) -> Result<Authorized<'a>> {
-        validate_operation(&self)?;
+    pub fn authorize(self, binding: CallerBinding) -> Result<Authorized<'a>> {
+        validate_operation(&self, binding)?;
         Ok(Authorized(Inner { resolved: self }))
     }
 }
@@ -256,7 +259,7 @@ fn support_allowed(harness: &str, op: Op, support: Support) -> Result<()> {
     }
 }
 
-fn validate_operation(resolved: &Resolved<'_>) -> Result<()> {
+fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<()> {
     let intent = &resolved.intent;
     let harness = resolved.harness.as_str();
     let spec = crate::capability::spec(harness);
@@ -269,16 +272,20 @@ fn validate_operation(resolved: &Resolved<'_>) -> Result<()> {
             if harness != "t3" && resolved.session.is_none() {
                 return Err(invalid(harness, Op::Steer, "send needs session or thread"));
             }
-            if intent.text.trim().is_empty() {
-                let message = if harness == "t3" { "text must not be empty." } else { "\"text\" must not be empty" };
-                return Err(EverettError::new(2, message));
-            }
+            crate::send::hop_env_for_recipient(resolved.caller)?;
             let (op, support) = if harness == "t3" {
                 (Op::Steer, spec.map(|spec| spec.ops.steer))
             } else {
                 (Op::Resume, spec.map(|spec| spec.ops.resume))
             };
-            support_allowed(harness, op, support.unwrap_or(Support::Impossible("Everett has no verified control capability for this harness")))
+            support_allowed(harness, op, support.unwrap_or(Support::Impossible("Everett has no verified control capability for this harness")))?;
+            if harness != "t3" && binding == CallerBinding::Unbound {
+                return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
+            }
+            if intent.text.trim().is_empty() {
+                return Err(EverettError::new(2, if harness == "t3" { "text must not be empty." } else { "\"text\" must not be empty" }));
+            }
+            Ok(())
         }
         Action::Wake => {
             let support = crate::capability::control_wake_support(harness);
@@ -292,6 +299,9 @@ fn validate_operation(resolved: &Resolved<'_>) -> Result<()> {
         Action::Read => {
             if resolved.thread.is_empty() && resolved.session.is_none() {
                 return Err(EverettError::new(2, "read needs session or thread."));
+            }
+            if harness == "muse" {
+                return Err(EverettError::new(4, "read is not supported for muse sessions yet."));
             }
             let support = spec.map(|spec| spec.ops.read).unwrap_or(Support::Impossible("Everett has no verified control capability for this harness"));
             support_allowed(harness, Op::Read, support)
@@ -457,6 +467,20 @@ fn ping_failure(failure: crate::send::PingFailure) -> EverettError {
     }
 }
 
+fn ping_run_state(out: &Map<String, Value>) -> RunState {
+    let reply = out.get("reply").and_then(Value::as_str).unwrap_or("");
+    if out.contains_key("command") {
+        RunState::synchronous(!reply.trim().is_empty())
+    } else if out.get("delivered").and_then(Value::as_bool) == Some(true) {
+        accepted_state()
+    } else if out.get("message_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        || out.get("pinged").and_then(Value::as_bool) == Some(true) {
+        step(RunState::Queued, Event::DispatchConfirmed)
+    } else {
+        RunState::Queued
+    }
+}
+
 fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
     let session = auth.session().ok_or_else(|| EverettError::new(2, "send needs session or thread"))?;
     let caller = auth.caller();
@@ -465,15 +489,7 @@ fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
     let timeout = clamp_timeout(auth.timeout(), auth.wait())?;
     let mut out = crate::send::ping_with_binding(session, auth.text(), timeout, caller_id, caller_harness, None)
         .map_err(ping_failure)?;
-    let reply = out.get("reply").and_then(Value::as_str).unwrap_or("");
-    let state = if out.get("delivered").and_then(Value::as_bool) == Some(true) {
-        RunState::synchronous(!reply.trim().is_empty())
-    } else if out.get("message_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
-        || out.get("pinged").and_then(Value::as_bool) == Some(true) {
-        accepted_state()
-    } else {
-        RunState::Queued
-    };
+    let state = ping_run_state(&out);
     out.insert("state".into(), json!(state));
     out.insert("session".into(), Value::Object(crate::mcp::session_brief(session)));
     out.insert("decision".into(), json!("SESSION"));
@@ -552,7 +568,7 @@ pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, 
     intent.text = text.to_string();
     intent.wait = wait;
     intent.timeout = timeout;
-    let authorized = intent.resolve_with_session(&identity, session.cloned())?.authorize()?;
+    let authorized = intent.resolve_with_session(&identity, session.cloned())?.authorize(CallerBinding::LocalHuman)?;
     if !authorized.is_t3() {
         return Err(EverettError::new(4, "No T3 thread resolves to this target."));
     }
@@ -632,9 +648,39 @@ mod tests {
         identity.insert("harness".into(), json!("claude"));
         let mut intent = Intent::new(Action::Read);
         intent.thread = "thread-1".into();
-        let authorized = intent.resolve(&identity).unwrap().authorize().unwrap();
+        let authorized = intent.resolve(&identity).unwrap().authorize(CallerBinding::LocalHuman).unwrap();
         let error = wake(&authorized).unwrap_err();
         assert!(error.message.contains("does not match"), "{error}");
+    }
+
+
+    #[test]
+    fn unbound_cannot_authorize_a_non_t3_send() {
+        let identity = Map::new();
+        let session = Session::new("codex", "target", ".", "", "", 0.0);
+        let mut intent = Intent::new(Action::Send);
+        intent.session = "target".into();
+        intent.text = "go".into();
+        let authorized = intent
+            .resolve_with_session(&identity, Some(session))
+            .unwrap()
+            .authorize(CallerBinding::Unbound);
+        let error = match authorized {
+            Err(error) => error,
+            Ok(_) => panic!("unbound caller authorized a non-T3 send"),
+        };
+        assert!(error.message.contains("host-bound MCP session"), "{error}");
+    }
+
+    #[test]
+    fn inbox_pickup_receipts_for_claude_and_omp_are_not_completed() {
+        for receipt in [
+            json!({"mode":"ping","transport":"omp-extension","delivered":true,"queued":false,"message_id":"m1","reply":null,"wake":{"state":"extension_pending"}}),
+            json!({"mode":"ping","delivered":true,"queued":false,"message_id":"m1","reply":null,"wake":{"state":"prompt_sent"}}),
+        ] {
+            let out = receipt.as_object().unwrap();
+            assert_eq!(ping_run_state(out), RunState::Accepted, "{receipt}");
+        }
     }
 
     #[test]
