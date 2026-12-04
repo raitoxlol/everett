@@ -11,7 +11,7 @@ fn fake_harness(fx: &common::Fixture, name: &str) -> PathBuf {
     let bin = fx.home().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/{name}-argv\"\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n"
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.174.0'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"$HOME/{name}-argv\"\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n"
     );
     let path = bin.join(name);
     fs::write(&path, script).unwrap();
@@ -565,9 +565,11 @@ fn wake_cells_are_scoped_to_control_and_send_entry_points() {
     let send = &claude_wake["entry_points"]["everett_send mode=ping"];
     assert_eq!(send["state"], "partial", "{claude_wake}");
     assert!(send["reason"].as_str().unwrap_or("").contains("native"), "{claude_wake}");
+    assert!(send["reason"].as_str().unwrap_or("").contains("T3-bound"), "{claude_wake}");
     let omp_send = &row("omp")["ops"]["wake"]["entry_points"]["everett_send mode=ping"];
     assert_eq!(omp_send["state"], "partial", "{omp_send}");
     assert!(omp_send["reason"].as_str().unwrap_or("").contains("watcher"), "{omp_send}");
+    assert!(omp_send["reason"].as_str().unwrap_or("").contains("T3-bound"), "{omp_send}");
     assert_eq!(row("t3")["ops"]["wake"]["entry_points"]["everett_control action=wake"]["state"], "supported");
 }
 
@@ -681,7 +683,8 @@ fn local_t3_selection_is_rejected_before_dispatch_and_plain_cwd_start_is_allowed
 fn codex_catalog_must_be_fresh_and_match_the_cli_version() {
     for (version, fetched, needle) in [
         ("0.173.0", chrono::Utc::now().to_rfc3339(), "different CLI version"),
-        ("0.174.0", "2020-01-01T00:00:00+00:00".to_string(), "older than 14 days"),
+        ("0.174.0", (chrono::Utc::now() - chrono::Duration::hours(348)).to_rfc3339(), "older than 14 days"),
+        ("0.174.0", (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(), "future-dated"),
     ] {
         let fx = fixture();
         fx.write(".codex/models_cache.json", &json!({"client_version":version,"fetched_at":fetched,"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,"supported_reasoning_levels":[{"effort":"high"}]}]}).to_string());
@@ -714,4 +717,65 @@ fn stop_and_empty_start_do_not_write_mcp_log() {
         let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
         assert!(!log.contains("\"event\":\"call\""), "rejected call logged: {log}");
     }
+}
+
+
+#[test]
+fn codex_catalog_matches_the_version_of_the_spawned_executable() {
+    let fx = fixture();
+    write_codex_catalog(&fx);
+    let bin = fake_harness(&fx, "codex");
+    let codex = bin.join("codex");
+    let script = fs::read_to_string(&codex).unwrap().replace("codex-cli 0.174.0", "codex-cli 0.175.0");
+    fs::write(&codex, script).unwrap();
+    let catalog = fx.home().join(".codex/models_cache.json");
+    let raw = fs::read_to_string(&catalog).unwrap().replace("0.174.0", "0.175.0");
+    fs::write(&catalog, raw).unwrap();
+    let result = call(&fx, &bin, json!({"action":"start","harness":"codex","cwd":fx.home().to_string_lossy().to_string(),"text":"prove dynamic version","model":"gpt-6.2-sol","effort":"xhigh"}));
+    assert_eq!(result["isError"], false, "{result}");
+}
+
+#[test]
+fn codex_catalog_honors_config_override() {
+    let fx = fixture();
+    let custom = fx.home().join("custom-catalog.json");
+    fs::write(&custom, json!({"client_version":"0.174.0","fetched_at":chrono::Utc::now().to_rfc3339(),"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,"supported_reasoning_levels":[{"effort":"xhigh"}]}]}).to_string()).unwrap();
+    fx.write(".codex/config.toml", &format!("model_catalog_json = {:?}\n", custom.to_string_lossy()));
+    let bin = fake_harness(&fx, "codex");
+    let result = call(&fx, &bin, json!({"action":"start","harness":"codex","cwd":fx.home().to_string_lossy().to_string(),"text":"prove override","model":"gpt-6.2-sol","effort":"xhigh"}));
+    assert_eq!(result["isError"], false, "{result}");
+}
+
+#[test]
+fn non_codex_effort_selection_is_unsupported_before_dispatch() {
+    for harness in ["claude", "omp", "pi", "hermes", "grok", "devin", "muse"] {
+        let fx = fixture();
+        let bin = fake_harness(&fx, harness);
+        let result = call(&fx, &bin, json!({"action":"start","harness":harness,"cwd":fx.home().to_string_lossy().to_string(),"text":"must not run","effort":"high"}));
+        let error = control_error(&result);
+        assert_eq!(error["code"], "unsupported_selection", "{harness}: {error}");
+        assert!(!fx.home().join(format!("{harness}-argv")).exists(), "{harness} spawned");
+    }
+}
+
+#[test]
+fn t3_missing_destination_and_zero_timeout_do_not_write_mcp_log() {
+    for args in [
+        json!({"action":"start","harness":"t3","text":"build"}),
+        json!({"action":"start","harness":"t3","cwd":".","text":"build","timeout":0}),
+    ] {
+        let fx = fixture();
+        let t3 = fake_t3(&fx);
+        let result = call_t3(&fx, &t3, args);
+        assert_eq!(result["isError"], true, "{result}");
+        let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+        assert!(!log.contains("\"event\":\"call\""), "invalid start logged: {log}");
+    }
+}
+
+#[test]
+fn markdown_uses_the_same_provider_and_binding_predicates_as_json() {
+    let text = everett::capability::markdown();
+    assert!(text.contains("protocol-4 local runtime does not validate exact provider"), "{text}");
+    assert!(text.contains("T3-bound"), "{text}");
 }
