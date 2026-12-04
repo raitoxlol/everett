@@ -58,10 +58,16 @@ fn route_local_picks_matching_session() {
 }
 
 fn write_claude_session(fx: &common::Fixture, id: &str, requests: &[&str], title: Option<&str>) {
+    write_claude_session_in(fx, id, requests, title, &fx.home());
+}
+
+fn write_claude_session_in(
+    fx: &common::Fixture, id: &str, requests: &[&str], title: Option<&str>, cwd: &std::path::Path,
+) {
     let mut rows: Vec<Value> = requests
         .iter()
         .map(|request| {
-            json!({"type": "user", "sessionId": id, "cwd": fx.home(),
+            json!({"type": "user", "sessionId": id, "cwd": cwd,
                 "message": {"role": "user", "content": request}})
         })
         .collect();
@@ -69,6 +75,21 @@ fn write_claude_session(fx: &common::Fixture, id: &str, requests: &[&str], title
         rows.push(json!({"type": "ai-title", "sessionId": id, "aiTitle": title}));
     }
     fx.write(&format!(".claude/projects/app/{id}.jsonl"), &common::jsonl(&rows));
+}
+
+fn assert_cli_mcp_route(
+    fx: &common::Fixture, query: &str, decision: &str, confidence: f64, recipient: Option<&str>,
+) {
+    let cli = parse(&fx.run(&["route", query, "--router", "local", "--json"]));
+    let mcp = common::mcp_calls(
+        fx, &[], &[], &[("everett_route", json!({"text": query, "router": "local"}))],
+    );
+    let mcp = common::tool_json(&mcp[0]);
+    let outcome = |route: &Value| (
+        route["decision"].clone(), route["confidence"].clone(), route["session"]["id"].clone(),
+    );
+    let expected = (json!(decision), json!(confidence), json!(recipient));
+    assert_eq!([outcome(&cli), outcome(&mcp)], [expected.clone(), expected], "CLI {cli}\nMCP {mcp}");
 }
 
 fn fixture_with_titled_session() -> common::Fixture {
@@ -278,6 +299,53 @@ fn regenerating_an_auto_card_keeps_tied_sessions_ambiguous() {
     let agent = parse(&fx.run(&args));
     assert_eq!(agent["session"]["id"], "c-1", "{agent}");
     assert_eq!(agent["confidence"], 0.70);
+}
+
+#[test]
+fn route_deduplicates_reordered_requests_across_the_display_cutoff() {
+    let fx = fixture();
+    let alpha = " alpha".repeat(40);
+    let beta = " beta".repeat(40);
+    let opening = format!("zirconium{alpha}{beta}");
+    let reordered = format!("zirconium{beta}{alpha}");
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[&opening, &opening], None);
+    }
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+    assert_cli_mcp_route(&fx, "beta", "NEW", 0.72, None);
+
+    write_claude_session(&fx, "c-1", &[&opening, &reordered], None);
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    write_claude_session(&fx, "c-1", &[&opening, &opening], Some(&reordered));
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+    assert_cli_mcp_route(&fx, "beta", "SESSION", 0.99, Some("c-1"));
+
+    let independent = format!("zirconium{beta} gamma");
+    write_claude_session(&fx, "c-1", &[&opening, &independent], None);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+    assert_cli_mcp_route(&fx, "gamma", "NEW", 0.72, None);
+}
+
+#[test]
+fn route_ignores_a_coordinator_phrase_from_the_generated_card_project() {
+    let fx = fixture();
+    let project = fx.home().join("coordinate sessions");
+    write_claude_session_in(&fx, "c-1", &["zirconium"], None, &project);
+    write_claude_session(&fx, "c-2", &["zirconium"], None);
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    let card = fx.write(".everett/cards/c-1.md", "<!-- everett:auto -->\n");
+    let regenerated = fx.run(&["cards", "--regenerate-auto"]);
+    assert!(regenerated.status.success(), "{regenerated:?}");
+    let body = std::fs::read_to_string(card).unwrap();
+    assert!(body.contains("What: Coordinate sessions: zirconium\nState: zirconium"), "{body}");
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    fx.write(".everett/cards/c-1.md", &format!("{body}Next: Coordinate sessions\n"));
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.99, Some("c-2"));
+    fx.write(".everett/cards/c-1.md", "What: Coordinate sessions: zirconium\n");
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.99, Some("c-2"));
 }
 
 #[test]

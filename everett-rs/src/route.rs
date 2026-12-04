@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
 use crate::search_terms::{is_search_term, tokens, words};
-use crate::session::{now, project_match_key, IndexedText, Session};
+use crate::session::{now, project_match_key, IndexedText, RoutingText, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 pub const JEV_MODEL: &str = "jev-1.13.0";
@@ -74,13 +73,22 @@ const COORDINATOR_TERMS: &[&str] = &[
     "delegating to",
 ];
 
+fn routing_card(session: &Session) -> RoutingText<'_> {
+    let source = session.indexed_card.as_ref().and_then(|card| card.preserved_source(&session.card));
+    // A display-only auto card has no assistant excerpt with known provenance.
+    let fallback = if session.card_source.as_deref() == Some("auto") { "" } else { &session.card };
+    source.unwrap_or_else(|| RoutingText::displayed(fallback))
+}
+
 /// True for a session whose activity is mostly talking about/steering other sessions.
 pub fn is_coordinator(session: &Session) -> bool {
-    let text = format!("{} {} {} {}", session.card, session.title, session.first_user, session.last_user)
-        .to_lowercase();
-    COORDINATOR_TERMS.iter().any(|term| {
-        text.match_indices(term).any(|(i, _)| {
-            i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()
+    let card = routing_card(session);
+    [card.visible(), &session.title, &session.first_user, &session.last_user].into_iter().any(|field| {
+        let text = field.to_lowercase();
+        COORDINATOR_TERMS.iter().any(|term| {
+            text.match_indices(term).any(|(i, _)| {
+                i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()
+            })
         })
     })
 }
@@ -277,45 +285,73 @@ fn search_terms(words: &[String]) -> HashSet<&str> {
     words.iter().map(String::as_str).filter(|word| is_search_term(word)).collect()
 }
 
+struct FieldEvidence<'a> {
+    matches: HashSet<&'a str>,
+    visible_context: HashSet<&'a str>,
+    source_context: HashSet<&'a str>,
+}
+
+impl FieldEvidence<'_> {
+    fn corroborates(&self, other: &Self) -> bool {
+        // The visible terms must support both matches. Compare the full sources
+        // too, since different display cutoffs can give copies different context.
+        [(&self.visible_context, &other.visible_context), (&self.source_context, &other.source_context)]
+            .into_iter().all(|(left, right)| !left.is_subset(right) && !right.is_subset(left))
+    }
+}
+
 fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, usize> {
     let project = project_match_key(session);
-    let opening = IndexedText::words_for(&session.first_user, session.indexed_first_user.as_ref());
-    let latest = IndexedText::words_for(&session.last_user, session.indexed_last_user.as_ref());
-    let title = IndexedText::words_for(&session.title, session.indexed_title.as_ref());
+    let opening = IndexedText::routing_source(&session.first_user, session.indexed_first_user.as_ref()).words();
+    let latest = IndexedText::routing_source(&session.last_user, session.indexed_last_user.as_ref()).words();
+    let title = IndexedText::routing_source(&session.title, session.indexed_title.as_ref()).words();
+    let card = routing_card(session).words();
     let project = words(&project);
-    let mut title_terms = search_terms(&title);
-    if !title_terms.is_empty() && title_is_opening_excerpt(&title_terms, &opening) {
+
+    let mut title_terms = search_terms(title.visible());
+    let opening_terms = search_terms(opening.visible());
+    let latest_terms = search_terms(latest.visible());
+    let project_terms = search_terms(&project);
+    let mut card_terms = search_terms(card.visible());
+
+    let title_source = search_terms(&title.all);
+    let opening_source = search_terms(&opening.all);
+    let latest_source = search_terms(&latest.all);
+    let card_source = search_terms(&card.all);
+
+    if !title_terms.is_empty() && title_terms.is_subset(&opening_terms)
+        && title_is_opening_excerpt(&title_source, &opening.all)
+    {
         title_terms.clear();
     }
-    let opening_terms = search_terms(&opening);
-    let latest_terms = search_terms(&latest);
-    let project_terms = search_terms(&project);
-
-    let auto_card = session.card_source.as_deref() == Some("auto");
-    let card = if auto_card {
-        // A display-only auto card has no assistant excerpt with known provenance.
-        Cow::Borrowed(session.indexed_card.as_ref()
-            .and_then(|card| card.preserved_words(&session.card))
-            .unwrap_or_default())
-    } else {
-        IndexedText::words_for(&session.card, session.indexed_card.as_ref())
-    };
-    let mut card_terms = search_terms(&card);
-    if auto_card && [&title_terms, &opening_terms, &latest_terms, &project_terms]
-        .iter().any(|source| card_terms.is_subset(source))
+    if session.card_source.as_deref() == Some("auto")
+        && [
+            (&title_terms, &title_source),
+            (&opening_terms, &opening_source),
+            (&latest_terms, &latest_source),
+            (&project_terms, &project_terms),
+        ].iter().any(|(visible, source)| card_terms.is_subset(visible) && card_source.is_subset(source))
     {
         card_terms.clear();
     }
-    let fields = [title_terms, opening_terms, latest_terms, project_terms, card_terms]
-        .map(|terms| -> (HashSet<_>, HashSet<_>) {
-            terms.into_iter().partition(|term| query.binary_search_by(|q| q.as_str().cmp(term)).is_ok())
-        });
+    let in_query = |term: &&str| query.binary_search_by(|q| q.as_str().cmp(term)).is_ok();
+    let fields = [
+        (title_terms, title_source),
+        (opening_terms, opening_source),
+        (latest_terms, latest_source),
+        (project_terms.clone(), project_terms),
+        (card_terms, card_source),
+    ].map(|(visible, source)| {
+        let (matches, visible_context) = visible.into_iter().partition(in_query);
+        let source_context = source.into_iter().filter(|term| !in_query(term)).collect();
+        FieldEvidence { matches, visible_context, source_context }
+    });
 
     query.iter().filter_map(|term| {
-        let mut matching = fields.iter().filter(|(matches, _)| matches.contains(term.as_str())).peekable();
+        let mut matching = fields.iter().filter(|field| field.matches.contains(term.as_str())).peekable();
         matching.peek()?;
-        let units = if matching.clone().any(|(matches, context)| {
-            matches.len() >= 2 || context.len() <= 1
+        let units = if matching.clone().any(|field| {
+            field.matches.len() >= 2 || field.visible_context.len() <= 1
         }) {
             ORDINARY_MATCH_UNITS
         } else {
@@ -323,14 +359,9 @@ fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a 
         };
         // Corroboration requires focus in both fields, even for fields with
         // several matches.
-        let mut contexts = matching.filter_map(|(matches, context)| {
-            (matches.len() >= context.len()).then_some(context)
-        });
-        while let Some(context) = contexts.next() {
-            // Each corroborating field must supply context the other lacks.
-            if contexts.clone().any(|other| {
-                !context.is_subset(other) && !other.is_subset(context)
-            }) {
+        let mut focused = matching.filter(|field| field.matches.len() >= field.visible_context.len());
+        while let Some(field) = focused.next() {
+            if focused.clone().any(|other| field.corroborates(other)) {
                 return Some((term.as_str(), CORROBORATED_MATCH_UNITS));
             }
         }

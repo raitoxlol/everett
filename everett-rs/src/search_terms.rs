@@ -13,21 +13,35 @@ fn token_re() -> &'static Regex {
 }
 
 pub(crate) fn words(text: &str) -> Vec<String> {
-    normalized_words_through(&text.to_lowercase(), usize::MAX)
+    words_at_boundary(text, text.len()).all
 }
 
-pub(crate) fn words_through(text: &str, display_end: usize) -> Vec<String> {
+pub(crate) struct BoundaryWords {
+    pub(crate) all: Vec<String>,
+    visible_count: usize,
+}
+
+impl BoundaryWords {
+    pub(crate) fn visible(&self) -> &[String] {
+        &self.all[..self.visible_count]
+    }
+}
+
+pub(crate) fn words_at_boundary(text: &str, display_end: usize) -> BoundaryWords {
+    let normalized = text.to_lowercase();
     // Map the display boundary through expansions such as İ to i + combining dot.
     // Greek final sigma changes spelling with context but occupies the same width.
-    let normalized_end = text[..display_end].to_lowercase().len();
-    normalized_words_through(&text.to_lowercase(), normalized_end)
-}
-
-fn normalized_words_through(text: &str, end: usize) -> Vec<String> {
-    token_re().find_iter(text)
-        .take_while(|word| word.end() <= end)
-        .map(|word| word.as_str().to_string())
-        .collect()
+    let normalized_end = if display_end == text.len() {
+        normalized.len()
+    } else {
+        text[..display_end].to_lowercase().len()
+    };
+    let mut visible_count = 0;
+    let all = token_re().find_iter(&normalized).map(|word| {
+        visible_count += usize::from(word.end() <= normalized_end);
+        word.as_str().to_string()
+    }).collect();
+    BoundaryWords { all, visible_count }
 }
 
 pub(crate) fn is_search_term(term: &str) -> bool {

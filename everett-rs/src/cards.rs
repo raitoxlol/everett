@@ -89,12 +89,12 @@ fn indexed_card(body: &str, source: &str) -> IndexedText {
     }
     // What and State are excerpts of requests or fall back to the title or project.
     // Those sources already have their own fields. Only Next comes from the assistant.
-    let words = body.split_once("\nNext: ").map_or_else(Vec::new, |(before, next)| {
+    let excerpt = body.split_once("\nNext: ").map_or_else(IndexedText::default, |(before, next)| {
         let used = clean(before, DISPLAY_LIMIT).chars().count() + " Next: ".len();
         let next = next.lines().next().unwrap_or_default();
-        IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used)).into_words()
+        IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used))
     });
-    card.with_words(words)
+    card.with_routing_excerpt(excerpt)
 }
 
 /// Prefer the session's own card over extracted text, unless the card went stale.

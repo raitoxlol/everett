@@ -1,12 +1,14 @@
-use std::borrow::Cow;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::search_terms::{words_at_boundary, BoundaryWords};
 
 pub const CHUNK: usize = 64 * 1024;
 pub const USER_WRAPPERS: &[&str] = &["<pasted_content"];
@@ -22,22 +24,47 @@ pub const PASTEABLE_TAGS: &[&str] = &[
     "canvas", "template", "slot",
 ];
 
-/// Display text and, when the source is longer, its complete words at the same boundary.
+/// Display text with its routing source when the two differ.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IndexedText {
     pub(crate) display: String,
-    words: Option<Vec<String>>,
+    source: Option<Arc<TextExcerpt>>,
+}
+
+#[derive(Debug)]
+struct TextExcerpt {
+    text: String,
+    display_end: usize,
+}
+
+pub(crate) struct RoutingText<'a> {
+    text: &'a str,
+    display_end: usize,
+}
+
+impl<'a> RoutingText<'a> {
+    pub(crate) fn displayed(text: &'a str) -> Self {
+        Self { text, display_end: text.len() }
+    }
+
+    pub(crate) fn visible(&self) -> &'a str {
+        &self.text[..self.display_end]
+    }
+
+    pub(crate) fn words(&self) -> BoundaryWords {
+        words_at_boundary(self.text, self.display_end)
+    }
 }
 
 impl IndexedText {
     pub(crate) fn new(text: &str, limit: usize) -> Self {
-        let mut display = clean_text(text);
-        let words = display.char_indices().nth(limit).map(|(end, _)| {
-            let words = crate::search_terms::words_through(&display, end);
-            display.truncate(end);
-            words
-        });
-        Self { display, words }
+        let text = clean_text(text);
+        if let Some((display_end, _)) = text.char_indices().nth(limit) {
+            let display = text[..display_end].to_owned();
+            Self { display, source: Some(Arc::new(TextExcerpt { text, display_end })) }
+        } else {
+            Self::from_display(text)
+        }
     }
 
     pub(crate) fn request(text: &str) -> Self {
@@ -45,20 +72,19 @@ impl IndexedText {
     }
 
     pub(crate) fn from_display(display: String) -> Self {
-        Self { display, words: None }
+        Self { display, source: None }
     }
 
-    pub(crate) fn into_words(self) -> Vec<String> {
-        self.words.unwrap_or_else(|| crate::search_terms::words(&self.display))
-    }
-
-    pub(crate) fn with_words(mut self, words: Vec<String>) -> Self {
-        self.words = Some(words);
+    pub(crate) fn with_routing_excerpt(mut self, excerpt: Self) -> Self {
+        self.source = Some(excerpt.source.unwrap_or_else(|| Arc::new(TextExcerpt {
+            display_end: excerpt.display.len(),
+            text: excerpt.display,
+        })));
         self
     }
 
     fn assign(self, display: &mut String, indexed: &mut Option<Self>) {
-        if self.words.is_some() {
+        if self.source.is_some() {
             display.clone_from(&self.display);
             *indexed = Some(self);
         } else {
@@ -67,14 +93,17 @@ impl IndexedText {
         }
     }
 
-    pub(crate) fn preserved_words(&self, display: &str) -> Option<&[String]> {
+    pub(crate) fn preserved_source(&self, display: &str) -> Option<RoutingText<'_>> {
         // Session display fields can also be populated directly by callers.
-        self.words.as_deref().filter(|_| self.display == display)
+        self.source.as_ref().filter(|_| self.display == display).map(|source| RoutingText {
+            text: &source.text,
+            display_end: source.display_end,
+        })
     }
 
-    pub(crate) fn words_for<'a>(display: &str, indexed: Option<&'a Self>) -> Cow<'a, [String]> {
-        indexed.and_then(|entry| entry.preserved_words(display))
-            .map_or_else(|| Cow::Owned(crate::search_terms::words(display)), Cow::Borrowed)
+    pub(crate) fn routing_source<'a>(display: &'a str, indexed: Option<&'a Self>) -> RoutingText<'a> {
+        indexed.and_then(|entry| entry.preserved_source(display))
+            .unwrap_or_else(|| RoutingText::displayed(display))
     }
 }
 

@@ -620,10 +620,11 @@ a term when each has a non-query term the other lacks. This raises the term to
 
 A title that matches the distinct terms in the start of its opening request
 uses the opening's evidence. Whole-word excerpts can repeat or reorder terms.
-When Everett caps a title or request for display, local routing uses only complete
-terms from the original text within that limit. Automatic cards use the underlying
-request, title, or project evidence for What and State. An assistant excerpt in
-Next can supply independent evidence. The generated labels add no terms.
+Local routing scores complete terms within each field's display limit. It checks
+the full source Everett received for duplicate evidence, so reordering a copy
+across the display limit cannot corroborate a match. Automatic cards use the
+underlying request, title, or project evidence for What and State. Routing can
+use the assistant excerpt in Next for matching and coordinator detection.
 For a fixed query and source relationship, adding matching terms preserves
 existing support.
 
