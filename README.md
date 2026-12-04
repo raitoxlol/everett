@@ -610,21 +610,24 @@ Everett has two routers with the same output:
 - **jev** (default when a key is set) uses the [Jev](https://typesafe.ai) System One model to make a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
 
 The local router weights each distinct query term by how rarely it appears across
-sessions. A field is focused when it has at least as many distinct query terms as
-other terms. A term gets its normal weight when it matches a focused field or a
-field with at least two distinct query matches. A term gets 75% of its normal
-weight when every matching field contains just that one query term and at
-least two other terms. Two focused fields corroborate
-a term when each has a non-query term the other lacks. This raises the term to
-150% of its normal weight, once per session.
+sessions. Each source is identified by its full set of distinct terms, with
+Unicode canonical and case variants treated as copies. A complete term can match
+wherever it appears within a field's display limit. Non-query terms in the full
+source still count as context when a copy's display limit hides them.
+
+A source is focused when it has at least as many distinct visible query matches
+as non-query terms. A term gets its normal weight when it matches a focused
+source or a source with at least two distinct visible query matches. It gets 75%
+of its normal weight when every matching source contains one visible query match
+and at least two non-query terms. Two focused sources corroborate a term when
+each has a non-query term the other lacks. This raises the term to 150% of its
+normal weight, once per session.
 
 A title that matches the distinct terms in the start of its opening request
-uses the opening's evidence. Whole-word excerpts can repeat or reorder terms.
-Local routing scores complete terms within each field's display limit. It checks
-the full source Everett received for duplicate evidence, so reordering a copy
-across the display limit cannot corroborate a match. Automatic cards use the
-underlying request, title, or project evidence for What and State. Routing can
-use the assistant excerpt in Next for matching and coordinator detection.
+shares the opening's source. Whole-word excerpts can repeat or reorder terms.
+Automatic cards use the underlying request, title, or project evidence for
+What and State. Routing can use the assistant excerpt in Next for matching and
+coordinator detection.
 For a fixed query and source relationship, adding matching terms preserves
 existing support.
 

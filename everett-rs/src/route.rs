@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -6,7 +7,7 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
-use crate::search_terms::{is_search_term, tokens, words};
+use crate::search_terms::{canonical_terms, canonical_word, tokens, words};
 use crate::session::{now, project_match_key, IndexedText, RoutingText, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -263,110 +264,152 @@ const ORDINARY_MATCH_UNITS: usize = 4;
 const CORROBORATED_MATCH_UNITS: usize = 6;
 const MIN_COVERAGE: f64 = 0.2;
 
+type SourceTerms<'a> = BTreeSet<Cow<'a, str>>;
+
 // An excerpt contains the complete terms in an initial segment of its opening.
-fn title_is_opening_excerpt(title: &HashSet<&str>, opening: &[String]) -> bool {
-    let mut remaining = title.clone();
-    for word in opening {
-        if title.contains(word.as_str()) {
-            remaining.remove(word.as_str());
-            if remaining.is_empty() {
-                return true;
-            }
-            continue;
-        }
-        if is_search_term(word) {
+fn title_is_opening_excerpt(title: &SourceTerms<'_>, opening: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    for word in canonical_terms(opening) {
+        if !title.contains(&word) {
             return false;
+        }
+        seen.insert(word);
+        if seen.len() == title.len() {
+            return true;
         }
     }
     false
 }
 
-fn search_terms(words: &[String]) -> HashSet<&str> {
-    words.iter().map(String::as_str).filter(|word| is_search_term(word)).collect()
-}
-
 struct FieldEvidence<'a> {
     matches: HashSet<&'a str>,
-    visible_context: HashSet<&'a str>,
-    source_context: HashSet<&'a str>,
+    distinct_matches: usize,
+    context: BTreeSet<&'a str>,
 }
 
-impl FieldEvidence<'_> {
+impl<'a> FieldEvidence<'a> {
+    fn from_source(
+        source: &'a SourceTerms<'a>,
+        matches: HashSet<&'a str>,
+        query: &HashMap<&str, Cow<'_, str>>,
+        canonical_query: &HashSet<&str>,
+    ) -> Option<Self> {
+        if matches.is_empty() {
+            return None;
+        }
+        let distinct_matches = matches
+            .iter()
+            .map(|word| query[*word].as_ref())
+            .collect::<HashSet<_>>()
+            .len();
+        let context = source
+            .iter()
+            .map(Cow::as_ref)
+            .filter(|word| !canonical_query.contains(word))
+            .collect();
+        Some(Self {
+            matches,
+            distinct_matches,
+            context,
+        })
+    }
+
+    fn is_focused(&self) -> bool {
+        self.distinct_matches >= self.context.len()
+    }
+
     fn corroborates(&self, other: &Self) -> bool {
-        // The visible terms must support both matches. Compare the full sources
-        // too, since different display cutoffs can give copies different context.
-        [(&self.visible_context, &other.visible_context), (&self.source_context, &other.source_context)]
-            .into_iter().all(|(left, right)| !left.is_subset(right) && !right.is_subset(left))
+        !self.context.is_subset(&other.context) && !other.context.is_subset(&self.context)
     }
 }
 
-fn document_evidence<'a>(session: &Session, query: &'a [String]) -> HashMap<&'a str, usize> {
-    let project = project_match_key(session);
-    let opening = IndexedText::routing_source(&session.first_user, session.indexed_first_user.as_ref()).words();
-    let latest = IndexedText::routing_source(&session.last_user, session.indexed_last_user.as_ref()).words();
+fn document_evidence<'a>(
+    session: &Session,
+    query: &HashMap<&'a str, Cow<'_, str>>,
+    canonical_query: &HashSet<&str>,
+) -> HashMap<&'a str, usize> {
+    let opening =
+        IndexedText::routing_source(&session.first_user, session.indexed_first_user.as_ref())
+            .words();
+    let latest =
+        IndexedText::routing_source(&session.last_user, session.indexed_last_user.as_ref()).words();
     let title = IndexedText::routing_source(&session.title, session.indexed_title.as_ref()).words();
     let card = routing_card(session).words();
-    let project = words(&project);
+    let project = words(&project_match_key(session));
 
-    let mut title_terms = search_terms(title.visible());
-    let opening_terms = search_terms(opening.visible());
-    let latest_terms = search_terms(latest.visible());
-    let project_terms = search_terms(&project);
-    let mut card_terms = search_terms(card.visible());
+    let opening_source = canonical_terms(&opening.all).collect();
+    let latest_source = canonical_terms(&latest.all).collect();
+    let title_source = canonical_terms(&title.all).collect();
+    let card_source: SourceTerms<'_> = canonical_terms(&card.all).collect();
+    let project_source = canonical_terms(&project).collect();
 
-    let title_source = search_terms(&title.all);
-    let opening_source = search_terms(&opening.all);
-    let latest_source = search_terms(&latest.all);
-    let card_source = search_terms(&card.all);
-
-    if !title_terms.is_empty() && title_terms.is_subset(&opening_terms)
-        && title_is_opening_excerpt(&title_source, &opening.all)
-    {
-        title_terms.clear();
+    let title_identity = if title_is_opening_excerpt(&title_source, &opening.all) {
+        &opening_source
+    } else {
+        &title_source
+    };
+    let card_identity = if session.card_source.as_deref() == Some("auto") {
+        [
+            title_identity,
+            &opening_source,
+            &latest_source,
+            &project_source,
+        ]
+        .into_iter()
+        .filter(|source| card_source.is_subset(source))
+        .min_by_key(|source| source.len())
+        .unwrap_or(&card_source)
+    } else {
+        &card_source
+    };
+    // Copies share one full source. Any copy can expose a whole term within
+    // its display limit, but clipping a copy cannot shrink the source context.
+    let mut matches_by_source = BTreeMap::<_, HashSet<_>>::new();
+    for (source, visible) in [
+        (title_identity, title.visible()),
+        (&opening_source, opening.visible()),
+        (&latest_source, latest.visible()),
+        (&project_source, project.as_slice()),
+        (card_identity, card.visible()),
+    ] {
+        let matches = visible
+            .iter()
+            .map(String::as_str)
+            .filter(|word| query.contains_key(word));
+        matches_by_source.entry(source).or_default().extend(matches);
     }
-    if session.card_source.as_deref() == Some("auto")
-        && [
-            (&title_terms, &title_source),
-            (&opening_terms, &opening_source),
-            (&latest_terms, &latest_source),
-            (&project_terms, &project_terms),
-        ].iter().any(|(visible, source)| card_terms.is_subset(visible) && card_source.is_subset(source))
-    {
-        card_terms.clear();
-    }
-    let in_query = |term: &&str| query.binary_search_by(|q| q.as_str().cmp(term)).is_ok();
-    let fields = [
-        (title_terms, title_source),
-        (opening_terms, opening_source),
-        (latest_terms, latest_source),
-        (project_terms.clone(), project_terms),
-        (card_terms, card_source),
-    ].map(|(visible, source)| {
-        let (matches, visible_context) = visible.into_iter().partition(in_query);
-        let source_context = source.into_iter().filter(|term| !in_query(term)).collect();
-        FieldEvidence { matches, visible_context, source_context }
-    });
+    let fields: Vec<_> = matches_by_source
+        .into_iter()
+        .filter_map(|(source, matches)| {
+            FieldEvidence::from_source(source, matches, query, canonical_query)
+        })
+        .collect();
 
-    query.iter().filter_map(|term| {
-        let mut matching = fields.iter().filter(|field| field.matches.contains(term.as_str())).peekable();
-        matching.peek()?;
-        let units = if matching.clone().any(|field| {
-            field.matches.len() >= 2 || field.visible_context.len() <= 1
-        }) {
-            ORDINARY_MATCH_UNITS
-        } else {
-            INCIDENTAL_MATCH_UNITS
-        };
-        // Corroboration requires focus in both fields, even for fields with
-        // several matches.
-        let mut focused = matching.filter(|field| field.matches.len() >= field.visible_context.len());
-        while let Some(field) = focused.next() {
-            if focused.clone().any(|other| field.corroborates(other)) {
-                return Some((term.as_str(), CORROBORATED_MATCH_UNITS));
+    query
+        .keys()
+        .filter_map(|&term| {
+            let mut matching = fields
+                .iter()
+                .filter(|field| field.matches.contains(term))
+                .peekable();
+            matching.peek()?;
+            let units = if matching
+                .clone()
+                .any(|field| field.distinct_matches >= 2 || field.is_focused())
+            {
+                ORDINARY_MATCH_UNITS
+            } else {
+                INCIDENTAL_MATCH_UNITS
+            };
+            let mut focused = matching.filter(|field| field.is_focused());
+            while let Some(field) = focused.next() {
+                if focused.clone().any(|other| field.corroborates(other)) {
+                    return Some((term, CORROBORATED_MATCH_UNITS));
+                }
             }
-        }
-        Some((term.as_str(), units))
-    }).collect()
+            Some((term, units))
+        })
+        .collect()
 }
 
 /// [(lexical/project score, option key, coverage)] best first, with recency breaking score ties.
@@ -380,7 +423,15 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
         return Vec::new();
     }
     let terms = query.len().max(1) as f64;
-    let docs: Vec<_> = sessions.iter().map(|session| document_evidence(session, &query)).collect();
+    let query_forms: HashMap<_, _> = query
+        .iter()
+        .map(|term| (term.as_str(), canonical_word(term)))
+        .collect();
+    let canonical_query = query_forms.values().map(Cow::as_ref).collect();
+    let docs: Vec<_> = sessions
+        .iter()
+        .map(|session| document_evidence(session, &query_forms, &canonical_query))
+        .collect();
     // Terms at the same document frequency share an inverse weight. Aggregate
     // integer units before multiplying so equal support profiles tie exactly.
     let mut terms_by_frequency = BTreeMap::<usize, Vec<&str>>::new();

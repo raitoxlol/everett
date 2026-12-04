@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
+use caseless::Caseless;
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in", "is", "it",
@@ -46,6 +49,22 @@ pub(crate) fn words_at_boundary(text: &str, display_end: usize) -> BoundaryWords
 
 pub(crate) fn is_search_term(term: &str) -> bool {
     !STOP_WORDS.contains(&term) && (term.chars().count() > 1 || !term.is_ascii())
+}
+
+// Canonical caseless identity for a word already lowercased by the lexer.
+// Lexical matching uses the original word and its display boundary.
+pub(crate) fn canonical_word(word: &str) -> Cow<'_, str> {
+    if word.is_ascii() {
+        Cow::Borrowed(word)
+    } else {
+        Cow::Owned(word.chars().nfd().default_case_fold().nfc().collect())
+    }
+}
+
+pub(crate) fn canonical_terms(words: &[String]) -> impl Iterator<Item = Cow<'_, str>> {
+    words.iter()
+        .map(|word| canonical_word(word))
+        .filter(|word| is_search_term(word))
 }
 
 pub(crate) fn tokens(text: &str) -> Vec<String> {

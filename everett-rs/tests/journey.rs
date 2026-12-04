@@ -321,10 +321,89 @@ fn route_deduplicates_reordered_requests_across_the_display_cutoff() {
     assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
     assert_cli_mcp_route(&fx, "beta", "SESSION", 0.99, Some("c-1"));
 
-    let independent = format!("zirconium{beta} gamma");
-    write_claude_session(&fx, "c-1", &[&opening, &independent], None);
-    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+    // Each of these sources has two non-query terms in its full text.
+    let broad_latest = format!("zirconium{beta} gamma");
+    write_claude_session(&fx, "c-1", &[&opening, &broad_latest], None);
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
     assert_cli_mcp_route(&fx, "gamma", "NEW", 0.72, None);
+
+    let focused_opening = format!("zirconium{alpha}");
+    let focused_latest = format!("zirconium{beta}");
+    write_claude_session(&fx, "c-2", &[&focused_opening, &focused_opening], None);
+    write_claude_session(&fx, "c-1", &[&focused_opening, &focused_latest], None);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+    write_claude_session(&fx, "c-1", &[&focused_opening, &focused_opening], Some("zirconium beta"));
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+}
+
+fn cutoff_copy() -> String {
+    format!("alpha zirconium {}beta", "the ".repeat(50))
+}
+
+#[test]
+fn route_does_not_promote_a_reordered_copy_at_the_display_cutoff() {
+    let fx = fixture();
+    let opening = "zirconium alpha beta";
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[opening, opening], None);
+    }
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    let copy = cutoff_copy();
+    write_claude_session(&fx, "c-1", &[opening, &copy], None);
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn send_spawn_keeps_source_copies_ambiguous() {
+    let cutoff = cutoff_copy();
+    for (opening, copy) in [
+        ("zirconium alpha beta", cutoff.as_str()),
+        ("zirconium οσ", "zirconium ΟΣ"),
+        ("zirconium café", "zirconium cafe\u{301}"),
+    ] {
+        let fx = fixture();
+        let path = claude_argv_stub(&fx);
+        write_claude_session(&fx, "c-1", &[opening, copy], None);
+        write_claude_session(&fx, "c-2", &[opening, opening], None);
+        set_claude_activity(&fx, "c-1", 3600);
+        set_claude_activity(&fx, "c-2", 3600);
+
+        let args = ["send", "zirconium", "--router", "local", "--spawn", "--json"];
+        let out = fx.run_stdin(&args, "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sent = parse(&out);
+        let argv = std::fs::read_to_string(fx.home().join("claude-argv")).ok();
+        assert_eq!(sent["decision"], "ASK", "{copy:?}: {sent}\nClaude argv: {argv:?}");
+        assert_eq!(sent["confidence"], 0.55, "{sent}");
+        assert_ne!(sent["delivered"], true, "{sent}");
+        assert_ne!(sent["spawn"], true, "{sent}");
+        assert!(argv.is_none(), "{argv:?}");
+    }
+}
+
+fn assert_unicode_request_copy_is_ambiguous(original: &str, copy: &str, copy_term: &str) {
+    let fx = fixture();
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[original, original], None);
+    }
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+    assert_cli_mcp_route(&fx, copy_term, "NEW", 0.72, None);
+
+    write_claude_session(&fx, "c-1", &[original, copy], None);
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+    assert_cli_mcp_route(&fx, copy_term, "SESSION", 0.99, Some("c-1"));
+}
+
+#[test]
+fn route_deduplicates_unicode_casefolded_requests() {
+    assert_unicode_request_copy_is_ambiguous("zirconium οσ", "zirconium ΟΣ", "ος");
+}
+
+#[test]
+fn route_deduplicates_unicode_canonical_requests() {
+    assert_unicode_request_copy_is_ambiguous("zirconium café", "zirconium cafe\u{301}", "cafe\u{301}");
 }
 
 #[test]
