@@ -169,6 +169,37 @@ class BinaryDiscoveryTests(unittest.TestCase):
         self.assertIn("everett login", result["error"])
         self.assertIn("restart Hermes", result["error"])
 
+    def test_pool_call_preserves_json_rpc_tool_errors_verbatim(self):
+        binary = self.home / "jsonrpc-error" / "everett"
+        binary.parent.mkdir()
+        message = "Invalid params: hours must be a number"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            "    print('everett 2.6.0')\n"
+            "    raise SystemExit(0)\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}}}), flush=True)\n"
+            "    elif method == 'tools/call':\n"
+            f"        print(json.dumps({{'jsonrpc': '2.0', 'id': req_id, 'error': {{'code': -32602, 'message': {message!r}}}}}), flush=True)\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o755)
+        pool = EVERETT.McpPool(lambda: str(binary), max_clients=1)
+        try:
+            result = json.loads(pool.call_tool("everett_ls", {"hours": "bad"}, session_id="test-session"))
+        finally:
+            pool.close_all()
+        self.assertTrue(result.get("isError"))
+        self.assertEqual(result["error"], message)
+        self.assertNotIn("Everett unavailable", result["error"])
+
     def test_pool_call_reports_old_version(self):
         binary = self._fake_binary(self.home / ".local" / "bin" / "everett", version="2.3.9")
         pool = EVERETT.McpPool(lambda: str(binary), max_clients=1)

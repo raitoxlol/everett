@@ -35,6 +35,21 @@ fn declared_tools() -> Vec<String> {
     names
 }
 
+fn missing_declared_tools(
+    declared: &std::collections::BTreeSet<String>,
+    live: &[Value],
+) -> Vec<String> {
+    let live_names: std::collections::BTreeSet<&str> = live
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    declared
+        .iter()
+        .filter(|name| !live_names.contains(name.as_str()))
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn hermes_tool_snapshot_matches_live_mcp_tools_list() {
     let fx = fixture();
@@ -53,6 +68,13 @@ fn hermes_tool_snapshot_matches_live_mcp_tools_list() {
         .filter(|tool| declared.contains(tool["name"].as_str().unwrap_or("")))
         .cloned()
         .collect();
+    let missing = missing_declared_tools(&declared, &live);
+    if !missing.is_empty() {
+        panic!(
+            "Everett MCP tools/list is missing plugin.yaml-declared Hermes tools: {}. Restore server support or update plugin.yaml before regenerating the snapshot.",
+            missing.join(", ")
+        );
+    }
     let generated = serde_json::to_string_pretty(&live).unwrap() + "\n";
     let path = snapshot_path();
     if std::env::var_os("EVERETT_UPDATE_SNAPSHOTS").is_some() {
@@ -65,4 +87,15 @@ fn hermes_tool_snapshot_matches_live_mcp_tools_list() {
             "plugins/everett-hermes/everett_tools.json is stale. Regenerate it with: cd everett-rs && EVERETT_UPDATE_SNAPSHOTS=1 cargo test --test hermes_tool_snapshot"
         );
     }
+}
+
+#[test]
+fn manifest_only_names_are_reported() {
+    let declared =
+        std::collections::BTreeSet::from(["everett_ls".to_string(), "everett_tasks".to_string()]);
+    let live = vec![serde_json::json!({"name": "everett_ls"})];
+    assert_eq!(
+        missing_declared_tools(&declared, &live),
+        vec!["everett_tasks".to_string()]
+    );
 }

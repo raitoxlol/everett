@@ -10,9 +10,6 @@
 ### Fixed
 
 - Unauthorized native-start project, model, or effort selections are rejected before journaling or dispatch with the permitted project aliases and model/effort pairs in the denial.
-
-### Fixed
-
 - Generate the Hermes plugin fallback tool catalog from the canonical Rust MCP `tools/list` snapshot so offline schemas no longer drift; unreachable runtimes now return an install/login/restart error.
 
 ## 2.6.0 (2026-12-04)

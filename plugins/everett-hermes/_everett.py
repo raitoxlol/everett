@@ -134,6 +134,10 @@ class EverettBridgeError(RuntimeError):
     pass
 
 
+class EverettMcpRemoteError(EverettBridgeError):
+    """JSON-RPC error response from a running Everett MCP server."""
+
+
 def _executable_file(path: Path) -> bool:
     """True only for a regular file that is executable (symlinks to one are fine)."""
     try:
@@ -508,7 +512,7 @@ class EverettMcpClient:
                 if "error" in message:
                     err = message["error"]
                     text = err.get("message") if isinstance(err, dict) else str(err)
-                    raise EverettBridgeError(text or f"Everett MCP {method} failed.")
+                    raise EverettMcpRemoteError(text or f"Everett MCP {method} failed.")
                 result = message.get("result")
                 if not isinstance(result, dict):
                     raise EverettBridgeError(f"Everett MCP {method} returned a non-object result.")
@@ -923,6 +927,8 @@ class McpPool:
                             })
                     result = client.call_tool(name, arguments, timeout=timeout)
                     return normalize_tool_result(name, result)
+                except EverettMcpRemoteError as exc:
+                    return json.dumps({"error": str(exc), "isError": True})
                 except (EverettBridgeError, OSError) as exc:
                     last_error = str(exc)
                     broken = True
