@@ -6,10 +6,17 @@
 
 - Native gateway start receipts now distinguish `caller_requested` (the explicit caller fields, with omissions as null), `configured` (the owner-approved selection Everett dispatched), and attested `effective` execution metadata with `effective_source`. `requested` remains for one release as a deprecated alias of `configured`; migrate receipt readers to `caller_requested` and `configured`. Receipts written by earlier gateway versions remain readable but are not promoted to attested execution. New request-ID fingerprints include raw optional-field presence, so exact retries must use the same omission or explicit-value shape.
 - Gateway `everett_whoami` now reports a deterministic per-connection tool `catalog` fingerprint and sorted tool names. Hosted readiness diagnostics compare the client's cached catalog with it and report missing or extra tools so operators know when to refresh the connector catalog.
+- Make `everett_control` capability-aware: `capabilities` reports the verified per-harness operation/selection matrix and `start` validates `provider`/`model`/`effort` before side effects. Unverifiable selections fail closed rather than being silently dropped or applied (#330).
+- Narrow `everett_control wake` to real T3 thread nudges. Migration: for other sessions use `everett_send` with `mode: "inbox"` to queue explicitly or `send` to resume (#330).
+- Mark Muse resume unsupported: `muse exec --session-id` assigns an id rather than continuing prior context, while `muse resume` is interactive and accepts no prompt (#330).
 
 ### Fixed
 
 - Unauthorized native-start project, model, or effort selections are rejected before journaling or dispatch with the permitted project aliases and model/effort pairs in the denial.
+
+### Removed
+
+- Remove `everett_control action=stop`, which could never stop a session. Migration: query `action=capabilities` for the harness's `cancel` support instead (#330).
 
 ## 2.6.0 (2026-12-04)
 
