@@ -104,6 +104,18 @@ pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
 
 /// Headless command that starts a NEW session with this request.
 pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Vec<String>> {
+    spawn_command_with_selection(harness, text, session_id, out_file, &crate::capability::Selection::default())
+}
+
+/// Headless start argv. Base flags live here; every provider/model/effort flag
+/// comes from capability::validate so execution cannot drift from the matrix.
+pub fn spawn_command_with_selection(
+    harness: &str,
+    text: &str,
+    session_id: &str,
+    out_file: &str,
+    selection: &crate::capability::Selection,
+) -> Result<Vec<String>> {
     if crate::harness::EXTERNAL.contains(&harness) {
         return Err(EverettError::new(
             2,
@@ -113,12 +125,13 @@ pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str
     if text.trim().is_empty() {
         return Err(EverettError::new(2, "The request must not be empty."));
     }
-    match harness {
-        "claude" => Ok(if session_id.is_empty() {
+    let validated = crate::capability::validate(harness, selection).map_err(|error| error.everett())?;
+    let mut cmd = match harness {
+        "claude" => if session_id.is_empty() {
             vec!["claude".into(), "--print".into(), text.into()]
         } else {
             vec!["claude".into(), "--session-id".into(), session_id.into(), "--print".into(), text.into()]
-        }),
+        },
         "codex" => {
             let mut cmd = vec!["codex".into(), "exec".into(), "--skip-git-repo-check".into()];
             if !out_file.is_empty() {
@@ -126,23 +139,31 @@ pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str
                 cmd.push(out_file.into());
             }
             cmd.push(text.into());
-            Ok(cmd)
+            cmd
         }
-        "omp" => Ok(vec!["omp".into(), "-p".into(), text.into()]),
-        "pi" => Ok(vec!["pi".into(), "-p".into(), text.into()]),
-        "hermes" => Ok(vec!["hermes".into(), "chat".into(), "-Q".into(), "-q".into(), text.into()]),
-        "grok" => Ok(if session_id.is_empty() {
+        "omp" => vec!["omp".into(), "-p".into(), text.into()],
+        "pi" => vec!["pi".into(), "-p".into(), text.into()],
+        "hermes" => vec!["hermes".into(), "chat".into(), "-Q".into(), "-q".into(), text.into()],
+        "grok" => if session_id.is_empty() {
             vec!["grok".into(), "-p".into(), text.into()]
         } else {
             vec!["grok".into(), "--session-id".into(), session_id.into(), "-p".into(), text.into()]
-        }),
-        "devin" => Ok(vec!["devin".into(), "-p".into(), text.into()]),
-        "muse" => Ok(vec!["muse".into(), "exec".into(), text.into()]),
-        other => Err(EverettError::new(
+        },
+        "devin" => vec!["devin".into(), "-p".into(), text.into()],
+        "muse" => vec!["muse".into(), "exec".into(), text.into()],
+        other => return Err(EverettError::new(
             2,
             format!("Cannot spawn harness {:?}; choose one of {}.", other, crate::harness::SPAWNABLE.join(", ")),
         )),
+    };
+    if !validated.argv.is_empty() {
+        let prompt = cmd.pop();
+        cmd.extend(validated.argv);
+        if let Some(prompt) = prompt {
+            cmd.push(prompt);
+        }
     }
+    Ok(cmd)
 }
 
 pub(crate) struct HeadlessCommand {
@@ -152,9 +173,19 @@ pub(crate) struct HeadlessCommand {
 
 impl HeadlessCommand {
     pub fn new(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Self> {
+        Self::new_with_selection(harness, text, session_id, out_file, &crate::capability::Selection::default())
+    }
+
+    pub fn new_with_selection(
+        harness: &str,
+        text: &str,
+        session_id: &str,
+        out_file: &str,
+        selection: &crate::capability::Selection,
+    ) -> Result<Self> {
         let out_file = if harness == "codex" { out_file } else { "" };
         Ok(Self {
-            argv: spawn_command(harness, text, session_id, out_file)?,
+            argv: spawn_command_with_selection(harness, text, session_id, out_file, selection)?,
             output: (!out_file.is_empty()).then(|| PathBuf::from(out_file)),
         })
     }
