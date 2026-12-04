@@ -778,13 +778,29 @@ fn open_browser(pending: &Pending) -> Result<()> {
 #[cfg(unix)]
 fn open_browser(pending: &Pending) -> Result<()> {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let mut child = match std::process::Command::new(opener)
+    let mut command = std::process::Command::new(opener);
+    command
         .arg(&pending.verification_uri_complete)
+        .env_clear()
+        .envs(crate::execution::inherited_env())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::null());
+    for key in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "DESKTOP_SESSION",
+        "BROWSER",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
             eprintln!("Could not open the browser; open the link above on any device.");
