@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 2.6.0 (2026-12-04)
+
+### Added
+
+- Add a native Windows x64 beta with a checksum-verifying PowerShell installer. The beta covers local sessions and inboxes, Claude Code MCP registration and background-session wake, the tunnel watchdog, and scheduled memory merges (#302–#307).
+- Allow native T3 launches to pin the runtime mode and record which mode the provider accepted (#309).
+
+### Changed
+
+- A saturated relay drain schedules 32 inbox reads for 32 distinct jobs, down from 36 verification reads in the same fixture. The relay test asserts `(32, 32)`. Missing or unacknowledged rows can each add at most one strict confirmation reread, for a bound of 64 physical reads without livelock (#318).
+- Cache recipient ownership checks so each session is scanned at most once per drain. In the 160-transcript, 41-job probe, scans fell from 32 to 1. The median unoptimized drain time fell from 14.86 s to 0.69 s in paired runs (#318).
+- Use an index for due webhook deliveries and avoid replaying unchanged relay history during reconciliation (#312, #323).
+- Qualify release archives on matching native hosts and tighten tagged publication checks for the source revision, ruleset, and uploaded assets (#303, #327).
+
+### Fixed
+
+- Count overlapping routing evidence only once and stop generated cards from corroborating the transcript they came from. Track generated-card provenance and clipped text so incomplete excerpts cannot skew a match. Keep Hermes fallback sessions visible without giving their fallback text weight in local routing (#320).
+- Resolve Codex profiles on network shares and have `doctor` compare Windows UNC paths lexically. The installer rejects unsafe settings changes, and rollback diagnostics distinguish permission errors from other failures (#317).
+- Preserve relay wake attempts across crashes, roll back the wake ledger if syncing after a rename fails, and bind sender lookup to the original sender. Recheck process liveness and keep pre-launch failures retryable. If Claude Code reports that a prompt was never sent, defer the wake for retry (#318).
+- Carry the Hermes database generation through local sends, SSH, gateways, rotation, and parked delivery. Resume against the canonical database path so a copied profile cannot receive another profile's handoff. A broken sibling database no longer blocks a headless send to the intended profile (#311).
+- Validate relay inbox publication under lock and preserve encrypted staged messages when inbox input is corrupt. Bind claims and retries to their origin, recover expired claims across mixed versions with a dedicated recovery RPC, and prevent duplicate publication across origins or equivalent recipient aliases. Reuse validation results while the inputs remain unchanged (#323).
+- Scope T3 prompt lookup to the requested thread, report actual shared-memory changes in core receipts, and propagate skill command failures through the JSON exit status (#310, #313, #319).
+- Tighten gateway OAuth introspection routing and correct terminal runtime-status summaries (#322, #326).
+
 ## 2.5.4 (2026-12-02)
 
 ### Changed
