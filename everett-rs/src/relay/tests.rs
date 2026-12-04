@@ -3779,6 +3779,66 @@ fn receiver_defers_missing_queue_without_losing_its_wake() {
 
 #[cfg(unix)]
 #[test]
+fn receiver_recovers_wake_after_malformed_inbox_row() {
+    if !crate::test_support::isolated("relay::tests::receiver_recovers_wake_after_malformed_inbox_row") {
+        return;
+    }
+    receiver_recovers_wake_after_inbox_repair(|row| [&row[..row.len() - 2], b"\n"].concat());
+}
+
+#[cfg(unix)]
+#[test]
+fn receiver_recovers_wake_after_inbox_row_merges_with_torn_append() {
+    if !crate::test_support::isolated("relay::tests::receiver_recovers_wake_after_inbox_row_merges_with_torn_append") {
+        return;
+    }
+    receiver_recovers_wake_after_inbox_repair(|row| [b"{\"id\":", row].concat());
+}
+
+#[cfg(unix)]
+#[test]
+fn receiver_recovers_wake_after_torn_final_inbox_row() {
+    if !crate::test_support::isolated("relay::tests::receiver_recovers_wake_after_torn_final_inbox_row") {
+        return;
+    }
+    receiver_recovers_wake_after_inbox_repair(|row| row[..row.len() - 2].to_vec());
+}
+
+#[cfg(unix)]
+fn receiver_recovers_wake_after_inbox_repair(corrupt: fn(&[u8]) -> Vec<u8>) {
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
+    let row = fs::read(&queue).unwrap();
+    assert!(row.ends_with(b"}\n"));
+    crate::storage::save(&queue, &corrupt(&row)).unwrap();
+
+    let job_path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let invocations = home.path().join("claude-invocations");
+    crate::storage::save(&invocations, b"").unwrap();
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let before_repair: receiver_wake::Job = read(&job_path).unwrap();
+    let before_invocations = fs::read_to_string(&invocations).unwrap();
+
+    crate::storage::save(&queue, &row).unwrap();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let after_repair: receiver_wake::Job = read(&job_path).unwrap();
+    let after_invocations = fs::read_to_string(&invocations).unwrap();
+
+    assert!(
+        matches!(before_repair.state, receiver_wake::State::Deferred { ref reason, .. }
+            if reason.contains("malformed record on line 1"))
+            && matches!(after_repair.state, receiver_wake::State::PromptSent { .. }),
+        "expected deferral then prompt after repair, got {:?} then {:?}",
+        before_repair.state, after_repair.state,
+    );
+    assert!(!before_invocations.lines().any(|line| line == "--resume"));
+    assert_eq!(after_invocations.lines().filter(|line| *line == "--resume").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn receiver_initial_trust_skips_jobs_expired_since_snapshot() {
     if !crate::test_support::isolated("relay::tests::receiver_initial_trust_skips_jobs_expired_since_snapshot") {
         return;

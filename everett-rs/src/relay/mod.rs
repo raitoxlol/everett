@@ -2838,20 +2838,27 @@ fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInb
         return Ok(MissingQueue);
     };
     let at = session::now();
-    let mut matching_digest = false;
+    let mut status = NotPending;
     for message in messages.iter().filter(|message| {
         message.get("id").and_then(Value::as_str) == Some(&imported.local_id)
     }) {
         let digest_matches = message.get("relay_digest").and_then(Value::as_str) == Some(&imported.digest);
-        matching_digest |= digest_matches;
+        if digest_matches {
+            status = UnverifiedRecipient;
+        }
         if message.get("to").and_then(Value::as_str) == Some(&imported.session_id)
             && message.get("to_harness").and_then(Value::as_str) == Some(&imported.harness)
             && inbox::row_is_current(message, at)
         {
-            return Ok(if digest_matches { Pending } else { NotPending });
+            status = if digest_matches { Pending } else { NotPending };
+            break;
         }
     }
-    Ok(if matching_digest { UnverifiedRecipient } else { NotPending })
+    if matches!(status, NotPending) {
+        // A tolerant read can hide this wake's own unreadable row.
+        inbox::read_inbox(&imported.session_id, true)?;
+    }
+    Ok(status)
 }
 
 fn local_message_id(envelope: &Envelope) -> String {
