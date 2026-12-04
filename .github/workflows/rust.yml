@@ -73,6 +73,11 @@ jobs:
           relay::tests::round_eleven_cross_owner_expiry_keeps_uncertain_ciphertext
           relay::tests::round_eleven_policy_exclusions_do_not_spend_the_wake_budget
           relay::tests::round_eleven_failed_sender_checks_rotate_the_wake_budget
+          relay::tests::round_twelve_pickup_preserves_unreadable_inbox_and_ack
+          relay::tests::round_twelve_same_envelope_from_two_origins_has_independent_claims
+          relay::tests::round_twelve_reply_reuses_ciphertext_after_origin_and_card_changes
+          relay::tests::round_twelve_one_unreachable_sender_cannot_spend_the_drain
+          relay::tests::round_twelve_publication_reuses_validation_until_inbox_changes
           relay::tests::unbound_legacy_stage_files_are_retained_without_observing
           relay::tests::per_agent_key_paths_and_exact_idempotent_ciphertext_retry
           relay::tests::generated_thread_retries_reject_unsafe_records_before_mutation

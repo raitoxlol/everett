@@ -470,9 +470,29 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     recipientDeviceInput: Device,
     recoveringExpiredRecipient = false,
   ): Promise<RpcResult<null>> {
+    // Accept the recovery flag from recipients running the preceding version.
+    return this.#crossOwnerObservation(recipientOwnerInput, oInput, recipientDeviceInput,
+      recoveringExpiredRecipient ? 'recover' : 'record');
+  }
+
+  async recoverCrossOwnerDelivery(
+    recipientOwner: string,
+    observation: Observation,
+    recipient: Device,
+  ): Promise<RpcResult<null>> {
+    return this.#crossOwnerObservation(recipientOwner, observation, recipient, 'recover');
+  }
+
+  #crossOwnerObservation(
+    recipientOwnerInput: string,
+    oInput: Observation,
+    recipientDeviceInput: Device,
+    mode: 'record' | 'recover',
+  ): RpcResult<null> {
     try {
       const recipientOwner = z.string().min(1).max(4096).parse(recipientOwnerInput);
       const o = observationSchema.parse(oInput);
+      if (mode === 'recover' && o.state !== 'delivered') throw new RelayError('invalid_request', 400);
       const recipient = deviceSchema.parse(recipientDeviceInput);
       const now = Date.now();
       const rejection = this.ctx.storage.transactionSync(() => {
@@ -502,7 +522,7 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
           return o.state === 'delivered' ? 'delivery_never_committed' : 'message_expired';
         }
         // An expired recipient can only recover a delivery that already committed here.
-        if (recoveringExpiredRecipient && a.state === 'queued') return 'message_expired';
+        if (mode === 'recover') return a.state === 'queued' ? 'message_expired' : null;
         if (a.state === 'queued' && o.state !== 'delivered') throw new RelayError('delivery_required');
         const state = stateRank[o.state] > stateRank[a.state] ? o.state : a.state;
         const newClaim = o.state === 'claimed' && e.claimedAt === undefined;
@@ -1079,7 +1099,13 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
       if (expired) throw new RelayError('message_expired');
       if (a.state === 'queued') throw new RelayError('delivery_required');
     }
-    const recorded = await this.#ownerStub(o.senderOwner).verifyAndRecordCrossOwnerObservation(owner, o, recipient, expired);
+    const sender = this.#ownerStub(o.senderOwner);
+    const recorded = expired
+      // Older senders may lack this RPC. Retry later with the encrypted stage intact.
+      ? await sender.recoverCrossOwnerDelivery(owner, o, recipient).catch(() => {
+        throw new RelayError('service_unavailable', 503);
+      })
+      : await sender.verifyAndRecordCrossOwnerObservation(owner, o, recipient);
     if (!recorded.ok) throw new RelayError(recorded.error, recorded.status);
     this.ctx.storage.transactionSync(() => {
       const latest = this.#attempt(o.messageId);

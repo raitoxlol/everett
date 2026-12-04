@@ -1,6 +1,5 @@
 pub mod crypto;
 mod diagnostics;
-mod file_version;
 mod notifications;
 pub(crate) mod queue;
 pub(crate) mod receiver;
@@ -30,9 +29,9 @@ use std::{
 use crate::adapters::hermes::Installation;
 use crate::cloudflare_auth::RelayRequestError;
 use crate::error::{EverettError, Result};
+use crate::storage::FileVersion;
 use crate::{inbox, peer, send, session};
 use crypto::{Device, Envelope, Keys, Parent};
-use file_version::FileVersion;
 use thread::{StoredThreadMessage, ThreadMember, ThreadRef};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -164,6 +163,8 @@ struct Outgoing {
     peer: String,
     envelope: Envelope,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_intent: Option<String>,
     session: String,
     harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none",
@@ -1117,7 +1118,7 @@ pub fn send_address_as(
             external_untrusted: cross_owner || external_context,
             recipient_generation: resolved.recipient_generation,
         };
-        let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None, sender_installation)?;
+        let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None, sender_installation, None)?;
         if outgoing.envelope.expires_at <= milliseconds() {
             return Err(bad(
                 "request expired; use a new idempotency key only if you intend a new send",
@@ -1376,7 +1377,7 @@ fn prepare(
     sender_installation: Option<Installation>,
 ) -> Result<(PathBuf, Outgoing)> {
     let pin = paired(name, &keys.device.owner)?;
-    prepare_for(name, pin, false, key, payload, keys, parent, sender_installation)
+    prepare_for(name, pin, false, key, payload, keys, parent, sender_installation, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1389,6 +1390,7 @@ fn prepare_for(
     keys: &Keys,
     parent: Option<Parent>,
     sender_installation: Option<Installation>,
+    reply_intent: Option<String>,
 ) -> Result<(PathBuf, Outgoing)> {
     valid(key)?;
     payload.validate()?;
@@ -1414,7 +1416,15 @@ fn prepare_for(
         key,
     );
     let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-    if let Some(existing) = reuse_outgoing(&path, &digest, keys, &pin)? {
+    if let Some(mut existing) = reuse_outgoing(&path, &digest, keys, &pin, reply_intent.as_deref())? {
+        if existing.sender_installation != sender_installation {
+            return Err(bad("idempotency key already used for another Hermes installation"));
+        }
+        if existing.reply_intent.is_none() && reply_intent.is_some() {
+            // The full legacy digest matched, so this request can also prove the reply intent.
+            existing.reply_intent = reply_intent;
+            write(&path, &existing)?;
+        }
         return Ok((path, existing));
     }
     let outgoing = Outgoing {
@@ -1429,6 +1439,7 @@ fn prepare_for(
             parent.clone(),
         )?,
         digest,
+        reply_intent,
         session,
         harness,
         sender_installation,
@@ -1453,6 +1464,7 @@ fn reuse_outgoing(
     digest: &str,
     keys: &Keys,
     pin: &Paired,
+    reply_intent: Option<&str>,
 ) -> Result<Option<Outgoing>> {
     match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1460,7 +1472,11 @@ fn reuse_outgoing(
         Ok(_) => {}
     }
     let existing = outgoing_receipt(path)?;
-    if existing.digest != digest
+    let same_request = match (existing.reply_intent.as_deref(), reply_intent) {
+        (Some(saved), Some(intent)) => saved == intent,
+        _ => existing.digest == digest,
+    };
+    if !same_request
         || existing.envelope.owner != keys.device.owner
         || existing.envelope.recipient_owner != pin.device.owner
         || existing.envelope.grant_id != pin.grant_id
@@ -1703,10 +1719,21 @@ pub(crate) fn retain_reply(
         Sha256::digest(json!([origin, parent.owner, mid]).to_string())
     );
     let sender_installation = sender.installation(true)?;
+    let reply_intent = format!(
+        "{:x}",
+        Sha256::digest(json!([
+            &parent,
+            who["sender"].as_str().unwrap_or(inbox::HUMAN),
+            who["from_harness"].as_str().unwrap_or(""),
+            text.trim()
+        ]).to_string())
+    );
     let mid = mid.to_string();
     runtime(async move {
         let mut client = verified_client(credential, origin).await?;
-        let (path, outgoing) = prepare_for(&name, pin, attested, &reply_key, &payload, &keys, Some(parent), sender_installation)?;
+        let (path, outgoing) = prepare_for(
+            &name, pin, attested, &reply_key, &payload, &keys, Some(parent), sender_installation, Some(reply_intent),
+        )?;
         post(&mut client, &path, &outgoing).await?;
         observe_reply(&mut client, &keys, &path).await?;
         Ok(serde_json::from_value(json!({"mode":"relay-reply","message_id":outgoing.envelope.message_id,"reply_to":mid,"state":"queued","pickup":"live relay"})).unwrap())
@@ -2078,9 +2105,15 @@ fn import_at_origin(
             let unavailable = |message| EverettError::new(INBOX_UNAVAILABLE, message);
             let _guard = publish.then(|| crate::storage::lock(&root().join("inbox.lock"))).transpose()?;
             let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
-            let local_id = local_message_id(envelope);
+            let legacy_id = local_message_id(envelope);
+            let local_id = origin.map_or_else(|| legacy_id.clone(), |origin| origin_message_id(origin, &legacy_id));
             let existing = if !reply_to.is_empty() || harness == "hermes" {
-                inbox::retained_in(&session, &local_id).map_err(|error| unavailable(error.message))?
+                match inbox::retained_in(&session, &local_id).map_err(|error| unavailable(error.message))? {
+                    Some(row) => Some(row),
+                    None if local_id != legacy_id => inbox::retained_in(&session, &legacy_id)
+                        .map_err(|error| unavailable(error.message))?,
+                    None => None,
+                }
             } else {
                 None
             };
@@ -2100,7 +2133,7 @@ fn import_at_origin(
                     return Err(bad("retained row does not match the original recipient"));
                 }
                 retained_harness = stored.to_owned();
-                inbox::Recipient::new(&session, &retained_harness)
+                inbox::Recipient::new(&session, &retained_harness).pinned(installation.as_ref().or(reply_installation.as_ref()))
             } else if !reply_to.is_empty() {
                 if harness == "hermes" && reply_installation.is_none() {
                     return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
@@ -2163,7 +2196,7 @@ fn import_at_origin(
                 extra_value["relay_sender_device"] = json!(attestation.sender_device);
             }
             let extra = serde_json::from_value(extra_value).map_err(bad)?;
-            inbox::post_relay(
+            let published = inbox::post_relay(
                 recipient,
                 &text,
                 &format!("{}/{from_harness}/{from}", envelope.from_device),
@@ -2177,7 +2210,9 @@ fn import_at_origin(
                 &from_harness,
                 &from_card,
                 extra,
+                origin.map(|_| legacy_id.as_str()),
             )?;
+            let local_id = published["id"].as_str().expect("relay publication uses a string ID");
             if reply_to.is_empty() {
                 record_receiver_import(
                     keys,
@@ -2187,7 +2222,7 @@ fn import_at_origin(
                         harness,
                         sender_session: &from,
                         sender_harness: &from_harness,
-                        local_id: &local_id,
+                        local_id,
                         digest: &digest,
                         external_untrusted,
                         hops,
@@ -2204,7 +2239,7 @@ fn import_at_origin(
                         harness: harness.to_owned(),
                         sender_session: from.clone(),
                         sender_harness: from_harness.clone(),
-                        message_id: local_id.clone(),
+                        message_id: local_id.to_owned(),
                         created_at_ms: envelope.created_at,
                         is_reply: false,
                         external: envelope.owner != envelope.recipient_owner
@@ -2562,16 +2597,14 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
 }
 
 struct ReceiverAuthorization {
-    policy_revision: crate::storage::FileRevision,
-    credential_revision: crate::storage::FileRevision,
+    policy_revision: FileVersion,
+    credential_revision: FileVersion,
     credential: crate::cloudflare_auth::Credential,
     origin: String,
 }
 
 impl ReceiverAuthorization {
     fn capture(root: &Path, imported: &crate::receiver_wake::Imported) -> Option<Self> {
-        use crate::storage::FileRevision;
-
         let policy_revision = FileRevision::read_regular(&crate::receiver_wake::policy_path(root))?;
         let credential_revision = FileRevision::read_regular(&crate::cloudflare_auth::credential_path())?;
         crate::cloudflare_auth::require_provider().ok()?;
@@ -2584,8 +2617,6 @@ impl ReceiverAuthorization {
     }
 
     fn is_current(&self, root: &Path) -> bool {
-        use crate::storage::FileRevision;
-
         crate::cloudflare_auth::require_provider().is_ok()
             && self.credential.relay_origin().is_ok_and(|origin| origin == self.origin)
             && FileRevision::read_regular(&crate::receiver_wake::policy_path(root)).as_ref()
@@ -3157,10 +3188,14 @@ enum StagedFile {
     Bare(Box<Envelope>),
 }
 
+fn origin_message_id(origin: &str, unscoped_id: &str) -> String {
+    let digest = Sha256::digest(json!([origin, unscoped_id]).to_string());
+    format!("relay-{digest:x}")
+}
+
 fn stage_path(ingress: &Path, origin: &str, envelope: &Envelope) -> PathBuf {
-    let id = local_message_id(envelope);
-    let digest = Sha256::digest(json!([origin, id]).to_string());
-    ingress.join(format!("relay-{digest:x}.json"))
+    let id = origin_message_id(origin, &local_message_id(envelope));
+    ingress.join(format!("{id}.json"))
 }
 
 fn read_staged(path: &Path) -> Result<Staged> {
@@ -3600,7 +3635,7 @@ async fn run_native(
     );
     let mut rejected = RejectedCache::new();
     let mut reconciliation = ReconcileCache::default();
-    let mut delay = 5;
+        let mut delay = 5;
     let mut polling = PollSchedule::new(tokio::time::Instant::now());
     let mut registered = false;
     let mut notices: Option<notifications::Listener> = None;

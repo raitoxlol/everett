@@ -6,6 +6,7 @@ import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
 import { chacha20poly1305 } from '@noble/ciphers/chacha';
 import { handleRequest, type Env } from '../src/index';
+import { OwnerRelay } from '../src/owner-relay';
 import { bindingVerifier } from '../src/auth';
 import { boundedText } from '../src/http-body';
 import {
@@ -992,6 +993,43 @@ describe('Cross-org named inbox and grant allowlist', () => {
 
     const resolved = await call(bob.p, 'resolveInbox', { address });
     expect(resolved.session).toBe(ok[0].value.session);
+  });
+
+  it('keeps expired recipient recovery read-only when the sender uses the legacy RPC', async () => {
+    const alice = await agent(org(), 'alice', 'admin', 1);
+    const bob = await agent(org(), 'bob', 'admin', 5);
+    const address = 'claude@wmm.10462';
+    await call(bob.p, 'registerInbox', { address, harness: 'claude', session: 'inbox-b' });
+    const grant = await call(bob.p, 'grantInbox', {
+      address, senderOwner: namespace(alice.p), senderDeviceId: alice.p.agentId,
+    });
+    const message = envelope(alice, bob, { grantId: grant.grantId });
+    await call(alice.p, 'enqueue', { envelope: message });
+    await runInDurableObject(bob.stub, (_, state) => {
+      state.storage.sql.exec('UPDATE attempts SET expires_at=1');
+      state.storage.sql.exec('UPDATE messages SET expires_at=1');
+    });
+    await runDurableObjectAlarm(bob.stub);
+    // Legacy senders accept only the original arguments and expose no recovery RPC.
+    const record = OwnerRelay.prototype.verifyAndRecordCrossOwnerObservation;
+    vi.spyOn(OwnerRelay.prototype, 'verifyAndRecordCrossOwnerObservation')
+      .mockImplementation(function (this: OwnerRelay, owner, observation, recipient) {
+        return record.call(this, owner, observation, recipient);
+      });
+    const recovery = Object.getOwnPropertyDescriptor(OwnerRelay.prototype, 'recoverCrossOwnerDelivery');
+    Reflect.deleteProperty(OwnerRelay.prototype, 'recoverCrossOwnerDelivery');
+    let result;
+    try {
+      result = await bob.stub.relay(bob.p, 'observe', observe(bob, message));
+    } finally {
+      if (recovery) Object.defineProperty(OwnerRelay.prototype, 'recoverCrossOwnerDelivery', recovery);
+    }
+    expect(await call(alice.p, 'status', { fromDevice: alice.p.agentId, messageId: message.messageId }))
+      .toMatchObject({ state: 'queued' });
+    expect(result).toMatchObject({ ok: false, error: 'service_unavailable', status: 503 });
+    expect(await runInDurableObject(bob.stub, (_, state) =>
+      state.storage.sql.exec<{ state: string }>('SELECT state FROM attempts WHERE message_id=?', message.messageId).one().state))
+      .toBe('expired');
   });
 
   it('finishes partial cross-owner delivery after expiry and proves untouched delivery expired', async () => {

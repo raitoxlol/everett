@@ -1,3 +1,4 @@
+mod relay_publication;
 pub(crate) mod t3_dispatch;
 
 use std::cell::OnceCell;
@@ -5,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use crate::error::{EverettError, Result};
 use crate::paths;
 use crate::proc::{parent_args, pid_alive};
 use crate::session::{home, now};
-use crate::storage::FileRevision;
+use crate::storage::FileVersion;
 
 pub const MAX_BATCH: usize = 5;
 pub const MAX_TEXT: usize = 2000;
@@ -165,18 +166,12 @@ thread_local! {
     pub(crate) static SHORT_APPEND_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn append_locked_until(
-    target: &Path,
-    line: &str,
-    deadline: Option<Instant>,
-    durable: bool,
-) -> Result<()> {
-    check_deadline(deadline)?;
+fn open_inbox_append(target: &Path) -> Result<fs::File> {
     if let Some(parent) = target.parent() {
         crate::storage::private_dir(parent)?;
     }
     #[cfg(unix)]
-    let mut f = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
@@ -186,39 +181,41 @@ fn append_locked_until(
         .map_err(|error| inbox_write_error(target, error))?;
     #[cfg(unix)]
     {
-        if !f
-            .metadata()
-            .map_err(|error| inbox_write_error(target, error))?
-            .is_file()
-        {
-            return Err(inbox_write_error(
-                target,
-                io::Error::other("expected a regular inbox file"),
-            ));
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata().map_err(|error| inbox_write_error(target, error))?;
+        if !metadata.is_file() {
+            return Err(inbox_write_error(target, io::Error::other("expected a regular inbox file")));
         }
-        let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            let _ = file.set_permissions(PermissionsExt::from_mode(0o600));
+        }
     }
     #[cfg(windows)]
-    let mut f = crate::storage::open_private_lock(target)
+    let file = crate::storage::open_private_lock(target)
         .map_err(|error| inbox_write_error(target, error))?;
+    Ok(file)
+}
+
+fn append_inbox_line(
+    file: &mut fs::File,
+    target: &Path,
+    line: &str,
+    deadline: Option<Instant>,
+) -> Result<()> {
     check_deadline(deadline)?;
-    repair_inbox_tail(&mut f).map_err(|error| inbox_write_error(target, error))?;
+    repair_inbox_tail(file).map_err(|error| inbox_write_error(target, error))?;
     check_deadline(deadline)?;
     #[cfg(test)]
     if let Some(len) = SHORT_APPEND_AT.take() {
-        f.write_all(&line.as_bytes()[..len])
+        file.write_all(&line.as_bytes()[..len])
             .map_err(|error| inbox_write_error(target, error))?;
         return Err(inbox_write_error(
             target,
             std::io::Error::other("injected short append"),
         ));
     }
-    f.write_all(line.as_bytes())
-        .map_err(|error| inbox_write_error(target, error))?;
-    if durable {
-        sync_post(&f, target)?;
-    }
-    Ok(())
+    file.write_all(line.as_bytes())
+        .map_err(|error| inbox_write_error(target, error))
 }
 
 /// The caller holds the inbox lock. Preserve a complete legacy row without a
@@ -469,7 +466,7 @@ pub(crate) fn post_with_deadline(
     deadline: Option<Instant>,
 ) -> Result<Map<String, Value>> {
     post_inner(
-        to, text, sender, kind, reply_to, hops, from_harness, from_card, extra, deadline, false,
+        to, text, sender, kind, reply_to, hops, from_harness, from_card, extra, deadline, Publication::Local,
     )
 }
 
@@ -484,10 +481,17 @@ pub(crate) fn post_relay(
     from_harness: &str,
     from_card: &str,
     extra: Map<String, Value>,
+    legacy_id: Option<&str>,
 ) -> Result<Map<String, Value>> {
     post_inner(
-        to, text, sender, kind, reply_to, hops, from_harness, from_card, Some(extra), None, true,
+        to, text, sender, kind, reply_to, hops, from_harness, from_card,
+        Some(extra), None, Publication::Relay { legacy_id },
     )
+}
+
+enum Publication<'a> {
+    Local,
+    Relay { legacy_id: Option<&'a str> },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,7 +506,7 @@ fn post_inner(
     from_card: &str,
     extra: Option<Map<String, Value>>,
     deadline: Option<Instant>,
-    durable: bool,
+    publication: Publication<'_>,
 ) -> Result<Map<String, Value>> {
     let text = text.trim();
     if text.is_empty() {
@@ -537,86 +541,23 @@ fn post_inner(
         label_external(&mut message);
     }
     let target = path(to.id)?;
-    let line = serde_json::to_string(&message).unwrap() + "\n";
     let _guard = if let Some(deadline) = deadline {
         lock_file_until(&target, deadline)?
     } else {
         lock_file(&target)?
     };
-    if durable && sync_matching_relay_row(&target, to.id, &message)? {
-        return Ok(message);
+    if let Publication::Relay { legacy_id } = publication {
+        return relay_publication::publish(&target, to.id, message, legacy_id);
     }
-    #[cfg(windows)]
-    if durable {
-        match target.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Publish a new inbox name with a write-through rename.
-                crate::storage::save_durable(&target, line.as_bytes())?;
-                return Ok(message);
-            }
-            Err(error) => return Err(inbox_write_error(&target, error)),
-            Ok(_) => {}
-        }
-    }
-    append_locked_until(&target, &line, deadline, durable)?;
+    check_deadline(deadline)?;
+    let line = serde_json::to_string(&message).unwrap() + "\n";
+    let mut file = open_inbox_append(&target)?;
+    append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
 }
 
 fn inbox_write_error(path: &Path, error: std::io::Error) -> EverettError {
     EverettError::new(2, format!("cannot write {}: {error}", path.display()))
-}
-
-fn sync_post(file: &fs::File, path: &Path) -> Result<()> {
-    file.sync_all()
-        .map_err(|error| inbox_write_error(path, error))?;
-    #[cfg(unix)]
-    crate::storage::parent_directory(path)?
-        .sync_all()
-        .map_err(|error| inbox_write_error(path, error))?;
-    Ok(())
-}
-
-/// The caller holds the session lock. Confirm publication and flush through the
-/// same handle because a previous append may have returned a durability error.
-fn sync_matching_relay_row(
-    target: &Path,
-    session_id: &str,
-    message: &Map<String, Value>,
-) -> Result<bool> {
-    let mut file = match crate::storage::open_regular_update(target) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(inbox_write_error(target, error)),
-    };
-    let mut matched = false;
-    {
-        let mut reader = BufReader::new(&mut file);
-        let mut bytes = Vec::new();
-        while reader.read_until(b'\n', &mut bytes)
-            .map_err(|error| inbox_read_error(session_id, error))? != 0
-        {
-            // An error anywhere in the inbox would also prevent recipient pickup.
-            let row = parse_inbox_row(&bytes, session_id, None)?;
-            bytes.clear();
-            let Some(row) = row.filter(|row| row.get("id") == message.get("id")) else {
-                continue;
-            };
-            if row.get("relay_digest") != message.get("relay_digest")
-                || row.get("to") != message.get("to")
-                || row.get("text") != message.get("text")
-                || row.get("relay_origin").zip(message.get("relay_origin"))
-                    .is_some_and(|(published, incoming)| published != incoming)
-            {
-                return Err(EverettError::new(2, "duplicate relay message id has different content or origin"));
-            }
-            matched = true;
-        }
-    }
-    if matched {
-        repair_inbox_tail(&mut file).map_err(|error| inbox_write_error(target, error))?;
-        sync_post(&file, target)?;
-    }
-    Ok(matched)
 }
 
 fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installation: Option<&Installation>) {
@@ -736,6 +677,7 @@ fn read_queue_bytes(path: &Path) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static PUBLICATION_ROWS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static JSON_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -848,15 +790,15 @@ pub(crate) fn read_inbox_snapshot(session_id: &str, strict: bool) -> Result<Inbo
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingRevision {
-    queue: Option<FileRevision>,
-    done: Option<FileRevision>,
+    queue: Option<FileVersion>,
+    done: Option<FileVersion>,
 }
 
 /// A missing file is a revision. Other metadata errors prevent cache reuse.
 pub(crate) fn pending_revision(session_id: &str) -> Option<PendingRevision> {
     Some(PendingRevision {
-        queue: FileRevision::read(&path(session_id).ok()?).ok()?,
-        done: FileRevision::read(&done_path(session_id)).ok()?,
+        queue: FileVersion::read_entry(&path(session_id).ok()?).ok()?,
+        done: FileVersion::read_entry(&done_path(session_id)).ok()?,
     })
 }
 
@@ -891,6 +833,12 @@ fn eligible_pending(
             valid_id(id) && row_is_current(m, at) && seen.insert(id.to_owned())
         })
         .collect()
+}
+
+fn include_pending(message: &Map<String, Value>, seen: &mut HashSet<String>, now: f64) -> bool {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let ts = message.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+    valid_id(id) && now - ts < TTL && seen.insert(id.to_owned())
 }
 
 pub fn mark_done(session_id: &str, ids: &[&str]) {
@@ -1872,11 +1820,10 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
-/// ids still on disk.
-fn compact(session_id: &str, target: &Path) {
-    // An absent queue may be restored with records whose acknowledgements still apply.
-    let Ok(Some(messages)) = read_inbox_if_present(session_id, false) else { return };
-    let Ok(done) = read_done_ids(session_id) else { return };
+/// ids still on disk, and reap stale live records.
+fn compact(session_id: &str, target: &Path, messages: Vec<Map<String, Value>>) {
+    let Ok(done) = read_acknowledgments(&done_path(session_id)) else { return };
+    let done: HashSet<&str> = done.split_whitespace().collect();
     let now = now();
     let kept: Vec<Map<String, Value>> = messages
         .into_iter()
@@ -1891,14 +1838,14 @@ fn compact(session_id: &str, target: &Path) {
         .collect();
     let body: String = kept
         .iter()
-        .filter_map(|m| serde_json::to_string(&Value::Object(m.clone())).ok())
+        .filter_map(|m| serde_json::to_string(m).ok())
         .map(|s| s + "\n")
         .collect();
     if rewrite_compacted_file(target, &body).is_err() {
         return;
     }
     let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, target);
-    let live_done: Vec<String> = done.iter().filter(|id| keep_ids.contains(id.as_str())).cloned().collect();
+    let live_done: Vec<&str> = done.iter().copied().filter(|id| keep_ids.contains(id)).collect();
     if live_done.len() != done.len() {
         let done_target = done_path(session_id);
         let body: String = live_done.iter().map(|i| format!("{i}\n")).collect();
@@ -1965,7 +1912,9 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
         }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max().unwrap_or(0);
         record_hops_for(selection.recipient(), max_hops);
     }
-    compact(session_id, &target);
+    if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
+        compact(session_id, &target, messages);
+    }
     reap_stale(now());
     text
 }

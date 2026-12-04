@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 const FIXTURE_ORIGIN: &str = "https://relay.example";
 
+static NATIVE_DEVICE_CALLS: Mutex<Vec<String>> = Mutex::new(vec![]);
 static NATIVE_DEVICES: Mutex<Vec<Device>> = Mutex::new(vec![]);
 static NATIVE_SCRIPT: Mutex<std::collections::VecDeque<(&'static str, std::result::Result<Value, &'static str>)>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -381,6 +382,7 @@ fn per_agent_key_paths_and_exact_idempotent_ciphertext_retry() {
         grant_id: None,
     };
     let out = Outgoing {
+        reply_intent: None,
         peer: "peer".into(),
         envelope: a
             .seal(&b.device, "key", &payload(1), 1000, TTL, None, None)
@@ -400,32 +402,32 @@ fn per_agent_key_paths_and_exact_idempotent_ciphertext_retry() {
     };
     write(&path, &out).unwrap();
     assert_eq!(
-        reuse_outgoing(&path, "digest", &a, &pin)
+        reuse_outgoing(&path, "digest", &a, &pin, None)
             .unwrap()
             .unwrap()
             .envelope,
         out.envelope
     );
-    assert!(reuse_outgoing(&path, "different-body", &a, &pin).is_err());
+    assert!(reuse_outgoing(&path, "different-body", &a, &pin, None).is_err());
     let rotated = Keys::new(
         a.device.owner.clone(),
         a.device.device_id.clone(),
         [9; 32],
         [10; 32],
     );
-    assert!(reuse_outgoing(&path, "digest", &rotated, &pin).is_err());
+    assert!(reuse_outgoing(&path, "digest", &rotated, &pin, None).is_err());
     let mut legacy = Outgoing { relay_origin: None, ..out.clone() };
     write(&path, &legacy).unwrap();
-    let error = reuse_outgoing(&path, "digest", &a, &pin).err().unwrap();
+    let error = reuse_outgoing(&path, "digest", &a, &pin, None).err().unwrap();
     assert!(error.message.contains("no verified relay origin"));
     legacy.direct = Some(pin.clone());
     write(&path, &legacy).unwrap();
-    assert_eq!(reuse_outgoing(&path, "digest", &a, &pin).unwrap().unwrap().envelope, out.envelope);
+    assert_eq!(reuse_outgoing(&path, "digest", &a, &pin, None).unwrap().unwrap().envelope, out.envelope);
     let mut changed = pin;
     changed.deployment = "https://second-relay.example".into();
-    assert!(reuse_outgoing(&path, "digest", &a, &changed).is_err());
+    assert!(reuse_outgoing(&path, "digest", &a, &changed, None).is_err());
     changed.grant_id = Some("changed-grant".into());
-    assert!(reuse_outgoing(&path, "digest", &a, &changed).is_err());
+    assert!(reuse_outgoing(&path, "digest", &a, &changed, None).is_err());
 }
 
 #[test]
@@ -1363,7 +1365,7 @@ fn staged_publication_checks_the_intended_inbox() {
     let envelope = sender
         .seal(&recipient.device, "intended-inbox", &payload(1), now, TTL, Some(grant()), None)
         .unwrap();
-    let local_id = local_message_id(&envelope);
+    let local_id = origin_message_id(FIXTURE_ORIGIN, &local_message_id(&envelope));
     let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
     let attestation = Attestation {
         inbox: Some(InboxBinding {
@@ -1420,6 +1422,7 @@ fn reconciliation_recovers_legacy_group_owned_outgoing() {
             .unwrap();
         let id = envelope.message_id.clone();
         let out = Outgoing {
+            reply_intent: None,
             peer: "id:agent-b".into(),
             envelope,
             digest: "fixture".into(),
@@ -1509,6 +1512,7 @@ fn idle_reconciliation_reads_history_only_on_the_first_tick() {
     for number in 0..OUTGOING {
         let id = format!("posted-{number}");
         let out = Outgoing {
+            reply_intent: None,
             peer: "id:agent-b".into(),
             envelope: a.seal(&b.device, &id, &payload(1), milliseconds() - TTL, TTL, None, None).unwrap(),
             digest: "fixture".into(),
@@ -1565,6 +1569,7 @@ fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
         .seal(&recipient.device, "fixture", &payload(1), milliseconds(), TTL, None, None)
         .unwrap();
     let mut record = Outgoing {
+        reply_intent: None,
         peer: "id:agent-b".into(),
         envelope,
         digest: "fixture".into(),
@@ -1781,6 +1786,7 @@ fn newly_posted_local_requests_keep_polling_active_without_reposting() {
         (TTL + 1, State::Queued, false),
     ] {
         let out = Outgoing {
+            reply_intent: None,
             peer: "id:agent-b".into(),
             envelope: a.seal(&b.device, "posted-activity", &payload(1), milliseconds() - age, TTL, None, None).unwrap(),
             digest: "fixture".into(), session: "sender".into(), harness: "claude".into(),
@@ -2347,7 +2353,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
         &json!({"version":1,"enabled":true,"allow":[{"session_id":session_id,"cwd":cwd,"sender_device_id":a.device.device_id}]}),
     )
     .unwrap();
-    let local_id = local_message_id(&envelope);
+    let local_id = origin_message_id(FIXTURE_ORIGIN, &local_message_id(&envelope));
     let ingress = root().join("ingress");
     crate::storage::private_dir(&ingress).unwrap();
     let path = ingress.join(format!("{local_id}.json"));
@@ -2394,14 +2400,15 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     let inbox_path = inbox::path(session_id).unwrap();
     let saved_inbox = inbox_path.with_extension("saved");
     fs::rename(&inbox_path, &saved_inbox).unwrap();
-    drain_receiver_wakes(&b, &mut ReceiverWakeDrain::default()).unwrap();
+    let mut wake_drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&b, &mut wake_drain).unwrap();
     assert_eq!(
         receiver_wake::pending(&root(), milliseconds()).unwrap().len(),
         1,
         "a missing inbox file permanently skipped the queued wake",
     );
     fs::create_dir(&inbox_path).unwrap();
-    drain_receiver_wakes(&b, &mut ReceiverWakeDrain::default()).unwrap();
+    drain_receiver_wakes(&b, &mut wake_drain).unwrap();
     assert_eq!(
         receiver_wake::pending(&root(), milliseconds()).unwrap().len(),
         1,
@@ -2435,7 +2442,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
         })
     );
     assert_eq!(attaches, 1);
-    import_inner(&b, &envelope, &Attestation::default(), now, true).unwrap();
+    import_at_origin(&b, &envelope, &Attestation::default(), now, true, Some(FIXTURE_ORIGIN)).unwrap();
     assert!(receiver_wake::pending(&root(), now).unwrap().is_empty());
     assert_eq!(attaches, 1);
 }
@@ -2469,6 +2476,7 @@ enum OlderWakeJobs {
     MissingInbox,
     Excluded,
     UnverifiedSender,
+    UnreachableFlood,
 }
 
 fn check_wake_batch(older_jobs: OlderWakeJobs) {
@@ -2483,7 +2491,8 @@ fn check_wake_batch(older_jobs: OlderWakeJobs) {
     let missing = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
     let ready = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
     let cwd = fs::canonicalize(home.path()).unwrap().to_string_lossy().into_owned();
-    let older_sender = if older_jobs == OlderWakeJobs::UnverifiedSender { "unknown-agent" } else { &sender.device.device_id };
+    let unknown_sender = matches!(older_jobs, OlderWakeJobs::UnverifiedSender | OlderWakeJobs::UnreachableFlood);
+    let older_sender = if unknown_sender { "unknown-agent" } else { &sender.device.device_id };
     let mut rules = vec![
         json!({"session_id":ready,"cwd":cwd,"sender_device_id":sender.device.device_id}),
         json!({"session_id":missing,"cwd":cwd,"sender_device_id":older_sender}),
@@ -2518,7 +2527,7 @@ fn check_wake_batch(older_jobs: OlderWakeJobs) {
             hops: 1,
             external: false,
         }, first_check).unwrap());
-        if index == 32 || older_jobs == OlderWakeJobs::UnverifiedSender {
+        if index == 32 || unknown_sender {
             let extra = serde_json::from_value(json!({"id":local_id,"relay_digest":digest})).unwrap();
             inbox::post(session_id, "wake fixture", "", "message", "", 1, "claude", "", Some(extra)).unwrap();
         }
@@ -2530,10 +2539,14 @@ fn check_wake_batch(older_jobs: OlderWakeJobs) {
             "version":1, "enabled":true, "allow":rules,
         })).unwrap();
     }
-    let mut drain = ReceiverWakeDrain::default();
-    drain_receiver_wakes(&recipient, &mut drain).unwrap();
-    if older_jobs != OlderWakeJobs::Excluded {
-        drain_receiver_wakes(&recipient, &mut drain).unwrap();
+    NATIVE_DEVICE_CALLS.lock().unwrap().clear();
+    let mut wake_drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&recipient, &mut wake_drain).unwrap();
+    if older_jobs == OlderWakeJobs::UnreachableFlood {
+        assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), vec!["unknown-agent", &sender.device.device_id],
+            "one unreachable sender spent the lookup budget before the ready sender");
+    } else if older_jobs != OlderWakeJobs::Excluded {
+        drain_receiver_wakes(&recipient, &mut wake_drain).unwrap();
     }
     let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
     assert_eq!(jobs.len(), 33, "older jobs must stay deferred");
@@ -5025,7 +5038,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
     assert!(receiver_wake::pending(&root(), now).unwrap().is_empty(), "cross-org imports never open receiver wake");
 
     // Bob replies; the reply binds the attested sender bundle and the same grant.
-    let local_id = local_message_id(&request_envelope);
+    let local_id = origin_message_id(FIXTURE_ORIGIN, &local_message_id(&request_envelope));
     *NATIVE_SCRIPT.lock().unwrap() = vec![
         ("relay:enqueue", Ok(json!({"state":"queued"}))),
         ("relay:observe", Ok(json!({}))),
@@ -5320,7 +5333,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
         Err("Cloudflare relay denied: revoked grant"),
     )]
     .into();
-    let local_id = local_message_id(&envelope);
+    let local_id = origin_message_id(FIXTURE_ORIGIN, &local_message_id(&envelope));
     assert!(crate::send::reply_as(&local_id, "too late", Some("inbox-b"), Some("claude")).is_err());
     let paths = crate::paths::glob(&root().join("outgoing"), "*.json");
     assert_eq!(paths.len(), 1);
@@ -5400,7 +5413,7 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
 
     // Turning off external sends also blocks cross-org replies and background reconcile retries.
     crate::access::set_settings(None, Some("allowlist"), Some(false), None).unwrap();
-    let local_id = local_message_id(&envelope);
+    let local_id = origin_message_id(FIXTURE_ORIGIN, &local_message_id(&envelope));
     let reply_err =
         crate::send::reply_as(&local_id, "blocked reply", Some("inbox-b"), Some("claude"))
             .unwrap_err();
@@ -5824,7 +5837,7 @@ fn round_eleven_claims_stay_on_the_publishing_origin() {
         ("relay:observe", Ok(json!({}))),
     ]);
     rt.block_on(publish_fixture(&mut client_a, &recipient, &stage)).unwrap();
-    let mid = local_message_id(&envelope);
+    let mid = origin_message_id(FIXTURE_ORIGIN, &local_message_id(&envelope));
     inbox::claim_pending("recipient", &[&mid]).unwrap();
 
     let mut client_b = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
@@ -5927,4 +5940,179 @@ fn round_eleven_cross_owner_expiry_keeps_uncertain_ciphertext() {
     assert_eq!(rt.block_on(publish_fixture(&mut refused, &recipient, &other)).unwrap(), StageOutcome::Settled);
     assert!(!other.exists());
     assert_eq!(inbox::pending("recipient", None).len(), 1);
+}
+
+#[test]
+fn round_twelve_pickup_preserves_unreadable_inbox_and_ack() {
+    if !crate::test_support::isolated("relay::tests::round_twelve_pickup_preserves_unreadable_inbox_and_ack") {
+        return;
+    }
+    let (_home, recipient, stage, _) = publication_fixture();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    let id = inbox::read("recipient")[0]["id"].as_str().unwrap().to_owned();
+    inbox::claim_pending("recipient", &[&id]).unwrap();
+    let target = inbox::path("recipient").unwrap();
+    let done = inbox::done_path("recipient");
+    let original = fs::read(&target).unwrap();
+    let acknowledgements = fs::read(&done).unwrap();
+    let mut corrupt = original.clone();
+    corrupt.extend_from_slice(b"\"\xff\"\n");
+    crate::storage::save(&target, &corrupt).unwrap();
+    assert_eq!(crate::hooks_common::hook_main("pi_inbox", &["recipient".into()]), 0);
+    assert_eq!((fs::read(&target).unwrap(), fs::read(&done).unwrap()), (corrupt, acknowledgements));
+    crate::storage::save(&target, &original).unwrap();
+    assert!(inbox::take("recipient").is_empty(), "repair must preserve the claim");
+}
+
+#[test]
+fn round_twelve_same_envelope_from_two_origins_has_independent_claims() {
+    if !crate::test_support::isolated("relay::tests::round_twelve_same_envelope_from_two_origins_has_independent_claims") {
+        return;
+    }
+    let (_home, recipient, stage_a, envelope) = publication_fixture();
+    let origin_b = "https://other-relay.example";
+    let stage_b = stage_path(stage_a.parent().unwrap(), origin_b, &envelope);
+    let attestation = read_staged(&stage_a).unwrap().attestation();
+    write(&stage_b, &Staged::new(&envelope, &attestation, origin_b)).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client_a = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    let mut client_b = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    client_b.origin = origin_b.into();
+    assert_eq!(rt.block_on(publish_fixture(&mut client_a, &recipient, &stage_a)).unwrap(), StageOutcome::Settled);
+    let id_a = inbox::read("recipient")[0]["id"].as_str().unwrap().to_owned();
+    inbox::claim_pending("recipient", &[&id_a]).unwrap();
+    assert_eq!(rt.block_on(publish_fixture(&mut client_b, &recipient, &stage_b)).unwrap(), StageOutcome::Settled);
+    assert!(!stage_b.exists());
+    let pending = inbox::pending("recipient", None);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["relay_origin"], origin_b);
+    assert_ne!(pending[0]["id"], id_a);
+    let mut cache = ReconcileCache::default();
+    let mut rejected = RejectedCache::new();
+    assert!(!rt.block_on(reconcile(&mut client_b, &recipient, &mut rejected, &mut cache)).unwrap());
+    assert!(rt.block_on(reconcile(&mut client_a, &recipient, &mut rejected, &mut cache)).unwrap());
+    assert_eq!(client_b.calls.len(), 1, "relay B inherited relay A's claim");
+    let id_b = pending[0]["id"].as_str().unwrap();
+    inbox::claim_pending("recipient", &[id_b]).unwrap();
+    assert!(rt.block_on(reconcile(&mut client_b, &recipient, &mut rejected, &mut cache)).unwrap());
+    assert_eq!(client_b.calls[1].1["messageId"], envelope.message_id);
+    assert_eq!(inbox::done_ids("recipient"), [id_a, id_b.to_owned()].into_iter().collect());
+
+    // Recreate a pre-upgrade row and prove its acknowledgement still applies on A.
+    let target = inbox::path("recipient").unwrap();
+    let mut legacy = inbox::read("recipient").remove(0);
+    let legacy_id = local_message_id(&envelope);
+    legacy["id"] = json!(legacy_id);
+    crate::storage::save(&target, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    inbox::mark_done("recipient", &[&legacy_id]);
+    write(&stage_a, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
+    let mut retry = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut retry, &recipient, &stage_a)).unwrap(), StageOutcome::Settled);
+    let rows = inbox::read("recipient");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], legacy_id);
+    assert!(inbox::pending("recipient", None).is_empty());
+    write(&stage_b, &Staged::new(&envelope, &attestation, origin_b)).unwrap();
+    let mut other = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    other.origin = origin_b.into();
+    assert_eq!(rt.block_on(publish_fixture(&mut other, &recipient, &stage_b)).unwrap(), StageOutcome::Settled);
+    assert_eq!(inbox::read("recipient").len(), 2, "origin B reused A's legacy row");
+}
+
+#[test]
+fn round_twelve_reply_reuses_ciphertext_after_origin_and_card_changes() {
+    if !crate::test_support::isolated("relay::tests::round_twelve_reply_reuses_ciphertext_after_origin_and_card_changes") {
+        return;
+    }
+    let (_home, recipient, stage, _) = publication_fixture();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap();
+    let original = inbox::read("recipient").pop().unwrap();
+    let mut who: Map<String, Value> = serde_json::from_value(json!({
+        "sender":"recipient","from_harness":"claude","from_card":"initial card"
+    })).unwrap();
+    let text = "The same reply";
+    *NATIVE_SCRIPT.lock().unwrap() = vec![("relay:enqueue", Err("interrupted reply"))].into();
+    assert!(retain_reply(&original, text, &who, 2).is_err());
+    let paths = crate::paths::glob(&root().join("outgoing"), "*.json");
+    assert_eq!(paths.len(), 1);
+    let initial: Outgoing = read(&paths[0]).unwrap();
+    assert!(!initial.posted);
+    std::env::set_var("EVERETT_AUTH_BASE_URL", "https://other-relay.example");
+    assert!(retain_reply(&original, text, &who, 2).is_err());
+    std::env::remove_var("EVERETT_AUTH_BASE_URL");
+    who["from_card"] = json!("updated card");
+    assert!(retain_reply(&original, "changed reply", &who, 2).is_err());
+    let mut other_caller = who.clone();
+    other_caller["sender"] = json!("other session");
+    assert!(retain_reply(&original, text, &other_caller, 2).is_err());
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        ("relay:enqueue", Ok(json!({"state":"queued"}))),
+        ("relay:observe", Ok(json!({}))),
+    ].into();
+    let reply = retain_reply(&original, text, &who, 2).unwrap();
+    assert_eq!(reply["message_id"], initial.envelope.message_id);
+    let saved: Outgoing = read(&paths[0]).unwrap();
+    assert!(saved.posted);
+    assert_eq!(saved.envelope, initial.envelope);
+    let calls = NATIVE_CALLS.lock().unwrap();
+    assert_eq!(calls[0], calls[1], "retry sent a different encrypted envelope");
+    assert_eq!(calls.len(), 3);
+}
+
+#[test]
+fn round_twelve_one_unreachable_sender_cannot_spend_the_drain() {
+    if !crate::test_support::isolated("relay::tests::round_twelve_one_unreachable_sender_cannot_spend_the_drain") {
+        return;
+    }
+    check_wake_batch(OlderWakeJobs::UnreachableFlood);
+}
+
+#[test]
+fn round_twelve_publication_reuses_validation_until_inbox_changes() {
+    if !crate::test_support::isolated("relay::tests::round_twelve_publication_reuses_validation_until_inbox_changes") {
+        return;
+    }
+    let (_home, recipient, stage, _) = publication_fixture();
+    let (sender, _) = cross_org_devices();
+    let attestation = read_staged(&stage).unwrap().attestation();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    inbox::PUBLICATION_ROWS_PARSED.set(0);
+    for _ in 0..16 {
+        let envelope = cross_org_envelope(&sender, &recipient, "recipient", &grant());
+        write(&stage, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
+        let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+        assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    }
+    assert_eq!(inbox::pending("recipient", None).len(), 16);
+    assert!(inbox::PUBLICATION_ROWS_PARSED.get() <= 16, "16 appends parsed {} old rows", inbox::PUBLICATION_ROWS_PARSED.get());
+
+    let path = inbox::path("recipient").unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut corrupt = original.clone();
+    // Change a byte after the first valid row, without changing file length.
+    let last_row = original[..original.len() - 1].iter().rposition(|&byte| byte == b'\n').unwrap() + 1;
+    corrupt[last_row] = 0xff;
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    crate::storage::save(&path, &corrupt).unwrap();
+    fs::File::options().write(true).open(&path).unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+    let envelope = cross_org_envelope(&sender, &recipient, "recipient", &grant());
+    write(&stage, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+    crate::storage::save(&path, &original).unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    assert_eq!(inbox::pending("recipient", None).len(), 17);
 }
