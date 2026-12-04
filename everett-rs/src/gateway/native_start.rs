@@ -328,6 +328,45 @@ pub(super) fn status_tool() -> Tool {
     })).expect("native status schema")
 }
 
+fn receipt_policy(policy: &Policy, receipt: &Value) -> Result<Policy, String> {
+    let mut selected = policy.clone();
+    let configured = receipt.get("configured");
+    let project_id = receipt
+        .get("project_id")
+        .or_else(|| configured.and_then(|value| value.get("project_id")))
+        .and_then(Value::as_str);
+    let provider = receipt
+        .get("configured_provider")
+        .or_else(|| configured.and_then(|value| value.get("provider")))
+        .and_then(Value::as_str);
+    if let Some(project_id) = project_id {
+        let default_matches = project_id == policy.project_id
+            && provider.is_none_or(|provider| provider == policy.provider);
+        if !default_matches {
+            let grant = policy
+                .approved_projects
+                .values()
+                .find(|grant| {
+                    project_id == grant.project_id
+                        && provider.is_none_or(|provider| provider == grant.provider)
+                })
+                .ok_or("native receipt no longer matches an approved project/provider")?;
+            selected.project_id = grant.project_id.clone();
+            selected.provider = grant.provider.clone();
+        }
+    } else if provider.is_some_and(|provider| provider != policy.provider) {
+        return Err("native receipt no longer matches an approved project/provider".into());
+    }
+    selected.runtime_mode = match receipt
+        .get("configured_runtime_mode")
+        .or_else(|| configured.and_then(|value| value.get("runtime_mode")))
+    {
+        None | Some(Value::Null) => None,
+        Some(mode) => serde_json::from_value(mode.clone()).map_err(|_| STORE_ERROR)?,
+    };
+    Ok(selected)
+}
+
 pub(super) async fn status(
     binding: &Binding,
     policy: &Policy,
@@ -387,34 +426,13 @@ pub(super) async fn status(
     if receipt["request_id"] != key {
         return Err(STORE_ERROR.into());
     }
+    let selected = receipt_policy(policy, &receipt)?;
+    cached_receipt(&raw, key, &selected, &receipt["requested"])?;
     if receipt["dispatch_confirmed"] != true {
-        cached_receipt(&raw, key, policy, &receipt["requested"])?;
         return Ok(
             json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"no_accepted_run","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
         );
     }
-    let mut selected = policy.clone();
-    let default_matches = receipt["project_id"] == policy.project_id
-        && !receipt
-            .get("configured_provider")
-            .is_some_and(|v| v != &policy.provider);
-    if !default_matches {
-        let grant = policy
-            .approved_projects
-            .values()
-            .find(|g| {
-                receipt["project_id"] == g.project_id
-                    && receipt["configured_provider"] == g.provider
-            })
-            .ok_or("accepted run no longer matches an approved project/provider")?;
-        selected.project_id = grant.project_id.clone();
-        selected.provider = grant.provider.clone();
-    }
-    selected.runtime_mode = match receipt.get("configured_runtime_mode") {
-        None | Some(Value::Null) => None,
-        Some(mode) => serde_json::from_value(mode.clone()).map_err(|_| STORE_ERROR)?,
-    };
-    cached_receipt(&raw, key, &selected, &receipt["requested"])?;
     if selected.mcp_endpoint.is_none() {
         return Ok(
             json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"legacy_dispatch_only","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
@@ -490,6 +508,12 @@ fn valid_configured_selection(value: &Value, policy: &Policy) -> bool {
         && object.get("runtime_mode").is_some_and(|mode| {
             mode.is_null() || serde_json::from_value::<RuntimeMode>(mode.clone()).is_ok()
         })
+}
+
+fn modern_receipt(value: &Value) -> bool {
+    value.get("caller_requested").is_some()
+        || value.get("configured").is_some()
+        || value.get("effective_source").is_some()
 }
 
 fn cached_receipt(
@@ -602,9 +626,7 @@ fn cached_receipt(
     {
         return Err(STORE_ERROR.into());
     }
-    let modern = value.get("caller_requested").is_some()
-        || value.get("configured").is_some()
-        || value.get("effective_source").is_some();
+    let modern = modern_receipt(&value);
     if modern {
         let configured = value.get("configured").ok_or(STORE_ERROR)?;
         if !valid_caller_requested(&value["caller_requested"])
@@ -756,7 +778,7 @@ pub(super) async fn start(
     );
     let request_key =
         hash(&serde_json::to_vec(&(&binding.agent_id, key)).map_err(|_| STORE_ERROR)?);
-    let fingerprint = hash(
+    let legacy_fingerprint = hash(
         &if selection == policy.default_selection() {
             serde_json::to_vec(&(policy, text))
         } else {
@@ -764,6 +786,10 @@ pub(super) async fn start(
         }
         .map_err(|_| STORE_ERROR)?,
     );
+    let fingerprint = hash(
+        &serde_json::to_vec(&(policy, text, &caller)).map_err(|_| STORE_ERROR)?,
+    );
+    let legacy_requested = json!(selection);
     let unknown = json!({"state":"dispatch_unconfirmed","dispatch_confirmed":false,"diagnostic":DispatchDiagnostic::InterruptedOrPending,"request_id":key,
         "caller_requested":caller.clone(),"configured":configured.clone(),"requested":requested.clone(),"effective":null,"effective_source":EFFECTIVE_SOURCE_UNOBSERVED,
         "pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false,
@@ -782,12 +808,20 @@ pub(super) async fn start(
             .optional()
             .map_err(|_| STORE_ERROR)?;
         if let Some((old, result)) = prior {
-            if old != fingerprint {
+            let stored: Value = serde_json::from_str(&result).map_err(|_| STORE_ERROR)?;
+            let modern = modern_receipt(&stored);
+            let matches = if modern {
+                old == fingerprint
+            } else {
+                old == legacy_fingerprint
+            };
+            if !matches {
                 return Err(
                     "request_id belongs to a different native start request or owner policy".into(),
                 );
             }
-            return cached_receipt(&result, key, policy, &requested);
+            let expected_requested = if modern { &requested } else { &legacy_requested };
+            return cached_receipt(&result, key, policy, expected_requested);
         }
         let count: i64 = tx
             .query_row(

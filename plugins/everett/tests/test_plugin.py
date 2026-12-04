@@ -145,6 +145,15 @@ class HostedReadiness(unittest.TestCase):
         self.assertIn('invalid_tool_catalog', readiness.check(self.whoami, {'tools': [None]}, RESOURCE)['errors'])
 
 
+class SkillGuidance(unittest.TestCase):
+    def test_receipt_guidance_distinguishes_caller_configured_and_effective(self):
+        text = (ROOT / 'skills' / 'everett' / 'SKILL.md').read_text()
+        self.assertIn('caller_requested', text)
+        self.assertIn('configured', text)
+        self.assertIn('effective_source', text)
+        self.assertNotIn('Verify `effective` against `requested`', text)
+
+
 class PluginArtifact(unittest.TestCase):
     def test_reproducible_single_app_package_with_truthful_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:

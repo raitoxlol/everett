@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Native gateway start receipts now distinguish `caller_requested` (the explicit caller fields, with omissions as null), `configured` (the owner-approved selection Everett dispatched), and attested `effective` execution metadata with `effective_source`. `requested` remains for one release as a deprecated alias of `configured`; migrate receipt readers to `caller_requested` and `configured`. Receipts written by earlier gateway versions remain readable but are not promoted to attested execution.
+- Native gateway start receipts now distinguish `caller_requested` (the explicit caller fields, with omissions as null), `configured` (the owner-approved selection Everett dispatched), and attested `effective` execution metadata with `effective_source`. `requested` remains for one release as a deprecated alias of `configured`; migrate receipt readers to `caller_requested` and `configured`. Receipts written by earlier gateway versions remain readable but are not promoted to attested execution. New request-ID fingerprints include raw optional-field presence, so exact retries must use the same omission or explicit-value shape.
 - Gateway `everett_whoami` now reports a deterministic per-connection tool `catalog` fingerprint and sorted tool names. Hosted readiness diagnostics compare the client's cached catalog with it and report missing or extra tools so operators know when to refresh the connector catalog.
 
 ### Fixed

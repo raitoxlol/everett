@@ -354,6 +354,48 @@ fn catalog_fingerprint(tools_list_result: &Value) -> String {
     hex::encode(digest)[..16].to_string()
 }
 
+fn legacy_policy_fingerprint(policy: Value, text: &str) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&(policy, text)).unwrap());
+    hex::encode(digest)
+}
+
+fn legacy_cli_policy_fingerprint(text: &str) -> String {
+    legacy_policy_fingerprint(json!({
+        "owner_account":"github:alice",
+        "client_id":"https://chatgpt.com/oauth/client.json",
+        "command":std::env::current_exe().unwrap(),
+        "project_id":"fixed-project",
+        "provider":"fixed-provider",
+        "model":"fixed-model"
+    }), text)
+}
+
+fn legacy_model_policy_fingerprint(endpoint: &str, text: &str) -> String {
+    let grant = |project_id, provider, runtime: Option<&str>| {
+        let mut value = json!({"project_id":project_id,"provider":provider});
+        if let Some(runtime) = runtime { value["runtime_mode"] = json!(runtime); }
+        value
+    };
+    let policy = json!({
+        "owner_account":"github:alice",
+        "client_id":"https://chatgpt.com/oauth/client.json",
+        "command":std::env::current_exe().unwrap(),
+        "project_id":"fixed-project",
+        "provider":"fixed-provider",
+        "model":"gpt-6.2-sol",
+        "effort":"xhigh",
+        "runtime_mode":"full-access",
+        "mcp_endpoint":endpoint,
+        "allowed_selections":[{"model":"gpt-6.1-sol","effort":"high"}],
+        "approved_projects":{
+            "everett-fixture":grant("fixed-project","fixed-provider",None),
+            "same-project-auto":grant("fixed-project","fixed-provider",Some("auto")),
+            "teresis-fixture":grant("second-project","second-provider",Some("auto"))
+        }
+    });
+    legacy_policy_fingerprint(policy, text)
+}
+
 fn assert_catalog_matches(whoami: &Value, tools_list_result: &Value) {
     let mut names = tools_list_result["tools"].as_array().unwrap().iter()
         .map(|tool| tool["name"].as_str().unwrap().to_string())
@@ -645,7 +687,8 @@ fn owner_native_start_is_explicit_isolated_and_durable() {
         old_receipt.as_object_mut().unwrap().remove(field);
     }
     let con = rusqlite::Connection::open(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
-    con.execute("UPDATE starts SET result=?1",[old_receipt.to_string()]).unwrap();
+    let origin_fingerprint = legacy_cli_policy_fingerprint(args["text"].as_str().unwrap());
+    con.execute("UPDATE starts SET result=?1,fingerprint=?2",rusqlite::params![old_receipt.to_string(),origin_fingerprint]).unwrap();
     let old_status = success(&native_call(restarted,'b',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":args["request_id"]})));
     assert_eq!(old_status["receipt"]["thread_id"], receipt["thread_id"]);
     assert_eq!(old_status["reconciliation"]["diagnostic"], "legacy_dispatch_only");
@@ -1840,7 +1883,10 @@ fn owner_agent_permission_journey() {
     let native = everett::mcp::tools().iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>();
     assert_eq!(names(&catalog), native);
     let call = |id, name, arguments| run(id, "tools/call", json!({"name":name,"arguments":arguments}));
-    let whoami = success(&call(3, "everett_whoami", json!({})));
+    let raw_whoami = call(3, "everett_whoami", json!({}));
+    let whoami = success(&raw_whoami);
+    let text_copy: Value = serde_json::from_str(raw_whoami["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_copy["catalog"], whoami["catalog"], "text clients must see the same catalog");
     assert_eq!(whoami["session_id"], "dot-one");
     assert_catalog_matches(&whoami, &catalog["result"]);
     let full_catalog_version = whoami["catalog"]["version"].clone();
@@ -2238,7 +2284,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     cfg["native_start"]["model"] = json!("gpt-6.2-sol");
     cfg["native_start"]["effort"] = json!("xhigh");
     cfg["native_start"]["runtime_mode"] = json!("full-access");
-    cfg["native_start"]["mcp_endpoint"] = json!(endpoint);
+    cfg["native_start"]["mcp_endpoint"] = json!(endpoint.clone());
     cfg["native_start"]["allowed_selections"] = json!([{"model":"gpt-6.1-sol","effort":"high"}]);
     cfg["native_start"]["approved_projects"] = json!({
         "everett-fixture":{"project_id":"fixed-project","provider":"fixed-provider"},
@@ -2327,13 +2373,23 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     old_shape["requested"] = selected.clone();
     old_shape["effective"] = selected.clone();
     let journal = rusqlite::Connection::open(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
-    journal.execute("UPDATE starts SET result=?1", [old_shape.to_string()]).unwrap();
+    let modern_fingerprint: String = journal.query_row("SELECT fingerprint FROM starts", [], |row| row.get(0)).unwrap();
+    let origin_fingerprint = legacy_model_policy_fingerprint(&endpoint, "explicit dispatch");
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![old_shape.to_string(), origin_fingerprint]).unwrap();
     let compat = status();
     assert_eq!(compat["receipt"]["thread_id"], response["thread_id"]);
     assert_eq!(compat["reconciliation"]["pickup_confirmed"], false);
     assert_eq!(compat["reconciliation"]["completion_confirmed"], false);
     assert_eq!(compat["reconciliation"]["reply_confirmed"], false);
-    journal.execute("UPDATE starts SET result=?1", [response.to_string()]).unwrap();
+    assert_eq!(success(&call(args.clone())), old_shape, "origin-shape receipts must replay unchanged");
+    let old_unconfirmed = json!({"state":"dispatch_unconfirmed","dispatch_confirmed":false,
+        "diagnostic":"interrupted_or_pending","request_id":args["request_id"],"requested":selected,
+        "effective":null,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false,
+        "recovery":"Reuse this request_id and identical text to read its receipt. Do not launch under a new ID until the owner reconciles T3; a previous dispatch may have succeeded."});
+    journal.execute("UPDATE starts SET result=?1", [old_unconfirmed.to_string()]).unwrap();
+    assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
+    assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
     let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
@@ -2431,6 +2487,12 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(unknown["diagnostic"], "t3_runtime_mode_attestation_unavailable");
     assert_eq!(native_outcome(&call(args)), unknown);
     assert_eq!(launches.lock().unwrap().len(), 8);
+    let uncertain_second = json!({"identity_handle":identity["identity_handle"],"request_id":"native-second-project-unconfirmed-123","text":"wrong effective selection","project":"teresis-fixture"});
+    let uncertain = native_outcome(&call(uncertain_second.clone()));
+    assert_eq!(uncertain["dispatch_confirmed"], false);
+    assert_eq!(uncertain["configured"]["project_id"], "second-project");
+    let uncertain_status = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":uncertain_second["request_id"]})));
+    assert_eq!(uncertain_status["reconciliation"]["diagnostic"], "no_accepted_run");
     let mut second = json!({"identity_handle":identity["identity_handle"],"request_id":"native-second-project-request-123456","text":"second synthetic project","project":"teresis-fixture"});
     let accepted = success(&call(second.clone()));
     assert_eq!(accepted["project_id"],"second-project");
@@ -2469,9 +2531,11 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(success(&call(same_project)),same_accepted);
     second["project"] = json!("everett-fixture");
     denied(&call(second));
-    assert_eq!(success(&call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"everett-fixture"}))),response);
-    assert_eq!(launches.lock().unwrap().len(),10);
-    assert_eq!(launches.lock().unwrap()[8]["modelSelection"]["instanceId"],"second-provider");
-    assert_eq!(launches.lock().unwrap()[8]["runtimeMode"],"auto");
+    let changed_raw = call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"default","model":"gpt-6.2-sol","effort":"xhigh"}));
+    let conflict = denial_text(&changed_raw);
+    assert!(conflict.contains("request_id belongs to a different native start request"), "{conflict}");
+    assert_eq!(launches.lock().unwrap().len(),11);
+    assert_eq!(launches.lock().unwrap()[9]["modelSelection"]["instanceId"],"second-provider");
     assert_eq!(launches.lock().unwrap()[9]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap()[10]["runtimeMode"],"auto");
 }

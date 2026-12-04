@@ -732,6 +732,7 @@ impl Gateway {
                     if let Some(content) = result.structured_content.as_mut().filter(|content| content.is_object()) {
                         let tools = connection_tools(binding, None)?;
                         content["catalog"] = tool_catalog(&tools, include_result_type)?;
+                        result.content = vec![ContentBlock::text(content.to_string())];
                     }
                 }
                 Ok(result)

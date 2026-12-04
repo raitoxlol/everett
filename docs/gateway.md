@@ -399,11 +399,13 @@ in `allowed_selections`, for example
 `[{"model":"gpt-6.1-sol","effort":"high"}]`. The resolved pair must match the
 default or an allowed pair and be available on the fixed provider. For a
 legacy CLI grant, omit both arguments. Keep the private handle and reuse the
-same request ID and inputs after a timeout or reconnect. A private identity is
-required so retry scope survives
-normal account/client reapproval. Another chat cannot read or retry that chat's
-receipt. While a request has a journal reservation, changing the text, resolved
-pair, or owner policy under the same ID is rejected.
+same request ID and inputs after a timeout or reconnect. Inputs include whether
+optional `project`, `model` and `effort` fields were present; explicitly sending
+`"default"` is not the same retry as omitting `project`. A private identity is
+required so retry scope survives normal account/client reapproval. Another chat
+cannot read or retry that chat's receipt. While a request has a journal
+reservation, changing the text, resolved pair, raw input presence, or owner
+policy under the same ID is rejected.
 
 The optional `approved_projects` map adds selectable aliases, without replacing
 or widening the original default grant. Each entry fixes both identifiers:

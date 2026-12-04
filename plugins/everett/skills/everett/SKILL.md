@@ -67,8 +67,11 @@ fixes each project and provider and grants model and effort pairs. Read
 If the named project is absent, report that it needs separate owner approval.
 Never substitute a raw project ID, directory entry or another transport. When the
 tool advertises model and effort, omit them to use the defaults or send a
-granted pair. Verify `effective` against `requested` for a selection
-claim. Legacy CLI receipts report `effective: null`.
+granted pair. `caller_requested` records the choices this caller sent, while
+`configured` records the owner-approved selection Everett dispatched. Only
+`effective`, together with `effective_source`, is observed truth. A null
+`effective` means the selection is unverified; legacy CLI receipts always leave
+it null with `effective_source: "unobserved"`.
 `dispatch_not_started` confirms a preflight rejection. After resolving the
 diagnostic, retry it with the original request ID and inputs.
 
