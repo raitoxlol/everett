@@ -1,12 +1,40 @@
 #!/usr/bin/env python3
 """Check saved, nonsecret hosted MCP evidence. Never dispatch a model."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
 BASE_TOOLS = {'everett_whoami', 'everett_identity', 'everett_send', 'everett_inbox', 'everett_card'}
+
+
+# Catalog fingerprints use canonical JSON: sorted object keys, no whitespace, UTF-8 strings, array order preserved; hash with SHA-256 and keep the first 16 hex characters.
+def canonical_json(value):
+    if value is None:
+        return 'null'
+    if value is True:
+        return 'true'
+    if value is False:
+        return 'false'
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (int, float)):
+        return json.dumps(value, allow_nan=False, separators=(',', ':'))
+    if isinstance(value, list):
+        return '[' + ','.join(canonical_json(item) for item in value) + ']'
+    if isinstance(value, dict):
+        body = ','.join(
+            json.dumps(key, ensure_ascii=False) + ':' + canonical_json(value[key])
+            for key in sorted(value)
+        )
+        return '{' + body + '}'
+    raise TypeError('catalog evidence must contain only JSON values')
+
+
+def catalog_version(catalog):
+    return hashlib.sha256(canonical_json(catalog).encode('utf-8')).hexdigest()[:16]
 
 
 def check(whoami, catalog, resource, require_native_start=False, *, require_event_pickup=False):
@@ -103,10 +131,15 @@ def check(whoami, catalog, resource, require_native_start=False, *, require_even
     expected_catalog = whoami.get('catalog')
     if expected_catalog is not None:
         expected_names = expected_catalog.get('tools') if isinstance(expected_catalog, dict) else None
+        expected_version = expected_catalog.get('version') if isinstance(expected_catalog, dict) else None
+        valid_version = isinstance(expected_version, str) and re.fullmatch(r'[0-9a-f]{16}', expected_version)
         if (not isinstance(expected_names, list)
-                or any(not isinstance(name, str) or not name for name in expected_names)):
+                or any(not isinstance(name, str) or not name for name in expected_names)
+                or not valid_version):
             errors.append('invalid_whoami_catalog')
         else:
+            if catalog_version(catalog) != expected_version:
+                errors.append('client_catalog_version_mismatch')
             expected = set(expected_names)
             missing = sorted(expected - names)
             extra = sorted(names - expected)

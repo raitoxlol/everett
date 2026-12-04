@@ -23,6 +23,22 @@ def module(name):
 builder, readiness = module('build'), module('check')
 RESOURCE = 'https://example.test/mcp/owner'
 APP = 'asdk_app_' + 'a' * 32
+CATALOG_VECTOR_VERSION = '3f510aea86d50a90'
+CATALOG_VECTOR = {'tools': [{
+    'name': 'everett_start',
+    'description': 'Start α run\nwith "quotes"',
+    'inputSchema': {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['request_id', 'text'],
+        'properties': {
+            'request_id': {'type': 'string', 'minLength': 32, 'maxLength': 128},
+            'text': {'type': 'string', 'minLength': 1, 'maxLength': 16000},
+            'effort': {'type': 'string', 'enum': ['low', 'high'], 'default': 'low'},
+        },
+    },
+    'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True},
+}]}
 
 
 class HostedReadiness(unittest.TestCase):
@@ -32,7 +48,7 @@ class HostedReadiness(unittest.TestCase):
                        'gateway_resource': RESOURCE, 'gateway_auth': {'mode': 'oauth'},
                        'session_id': 'chat-disposable', 'capabilities': {'native_session_start': True}}
         self.catalog = {'tools': [{'name': name} for name in readiness.BASE_TOOLS | {'everett_start'}]}
-        self.whoami['catalog'] = {'version': '0123456789abcdef',
+        self.whoami['catalog'] = {'version': readiness.catalog_version(copy.deepcopy(self.catalog)),
                                   'tools': sorted(row['name'] for row in self.catalog['tools'])}
 
     def run_check(self, **kwargs):
@@ -47,10 +63,23 @@ class HostedReadiness(unittest.TestCase):
         self.assertTrue(self.run_check()['destination_directory_registered'])
 
     def test_live_stale_catalog_failure_and_refresh(self):
+        index, start = next((index, row) for index, row in enumerate(self.catalog['tools']) if row['name'] == 'everett_start')
         self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
         self.assertIn('native_start_client_catalog_stale', self.run_check()['errors'])
-        self.catalog['tools'].append({'name': 'everett_start'})
+        self.catalog['tools'].insert(index, start)
         self.assertTrue(self.run_check()['checks_passed'])
+
+    def test_catalog_fingerprint_cross_language_vector(self):
+        self.assertEqual(readiness.catalog_version(copy.deepcopy(CATALOG_VECTOR)), CATALOG_VECTOR_VERSION)
+
+    def test_catalog_version_detects_schema_drift_with_unchanged_names(self):
+        self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
+        start = next(tool for tool in self.catalog['tools'] if tool['name'] == 'everett_start')
+        start['inputSchema'] = {'type': 'object', 'properties': {'effort': {'type': 'string', 'enum': ['low']}}}
+        result = self.run_check()
+        self.assertIn('client_catalog_version_mismatch', result['errors'])
+        self.assertNotIn('client_catalog_missing_tools', result['errors'])
+        self.assertNotIn('client_catalog_extra_tools', result['errors'])
 
     def test_catalog_diff_reports_missing_extra_names_and_refresh_step(self):
         self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
@@ -89,6 +118,8 @@ class HostedReadiness(unittest.TestCase):
             inbox['inputSchema'] = {'type': 'object', 'properties': {
                 'message_id': {'type': 'string'}, 'identity_handle': {'type': 'string'},
             }}
+            self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
+            whoami.write_text(json.dumps(self.whoami))
             tools.write_text(json.dumps(self.catalog))
             refreshed = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
@@ -114,6 +145,7 @@ class HostedReadiness(unittest.TestCase):
         self.catalog['tools'].append({'name': 'everett_start_status', 'inputSchema': {'properties': {
             'request_id': {'type': 'string'}, 'identity_handle': {'type': 'string'}}}})
         self.whoami['catalog']['tools'] = sorted(row['name'] for row in self.catalog['tools'])
+        self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
         self.assertTrue(self.run_check()['checks_passed'])
         self.assertFalse(self.run_check()['native_dispatch_verified'])
 
@@ -121,6 +153,7 @@ class HostedReadiness(unittest.TestCase):
         self.whoami['capabilities']['native_session_start'] = False
         self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
         self.whoami['catalog']['tools'] = sorted(row['name'] for row in self.catalog['tools'])
+        self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
         self.assertTrue(self.run_check()['checks_passed'])
         self.assertIn('native_start_not_granted', self.run_check(require_native_start=True)['errors'])
 

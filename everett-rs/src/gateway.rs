@@ -542,6 +542,7 @@ fn require_text(args: &Map<String, Value>, key: &str, max: usize) -> Result<(), 
 }
 
 
+// Catalog fingerprints use canonical JSON: sorted object keys, no whitespace, UTF-8 strings, array order preserved; hash with SHA-256 and keep the first 16 hex characters.
 fn canonical_json(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
@@ -1666,6 +1667,27 @@ mod tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn catalog_fingerprint_cross_language_vector() {
+        let tools_list = json!({"tools":[{
+            "name":"everett_start",
+            "description":"Start α run\nwith \"quotes\"",
+            "inputSchema":{
+                "type":"object",
+                "additionalProperties":false,
+                "required":["request_id","text"],
+                "properties":{
+                    "request_id":{"type":"string","minLength":32,"maxLength":128},
+                    "text":{"type":"string","minLength":1,"maxLength":16000},
+                    "effort":{"type":"string","enum":["low","high"],"default":"low"}
+                }
+            },
+            "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}
+        }]});
+        let digest = hex::encode(Sha256::digest(canonical_json(&tools_list).as_bytes()));
+        assert_eq!(&digest[..16], "3f510aea86d50a90");
     }
 
     #[test]
