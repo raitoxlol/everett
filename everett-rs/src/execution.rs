@@ -132,22 +132,16 @@ fn passes_to_child(name: &str) -> bool {
 }
 
 fn bare_origin(value: &str) -> bool {
-    // Check the raw text, not only the parsed URL: the child receives `value`
-    // verbatim, and normalization (`/x/..`, `%2e%2e`) could hide a credential.
-    let Some((_, rest)) = value.split_once("://") else { return false };
-    let (authority, tail) = rest.find(['/', '?', '#']).map_or((rest, ""), |i| rest.split_at(i));
-    if authority.is_empty() || authority.contains(['@', '%']) || !(tail.is_empty() || tail == "/") {
-        return false;
-    }
+    // The child receives `value` verbatim, so the raw text itself must already be
+    // the canonical origin. Anything the parser would normalize away (`/x/..`,
+    // `%2e%2e`, backslashes, tabs, newlines, userinfo) fails this equality.
     let Ok(url) = url::Url::parse(value) else { return false };
     let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none()
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
+        return false;
+    }
+    let origin = url.origin().ascii_serialization();
+    value == origin || value.strip_suffix('/') == Some(origin.as_str())
 }
 
 fn passes_value_to_child(name: &str, value: &std::ffi::OsStr) -> bool {
@@ -304,6 +298,8 @@ mod tests {
         assert!(bare_origin("https://auth.example.com"));
         assert!(bare_origin("https://auth.example.com/"));
         assert!(bare_origin("http://127.0.0.1:8787"));
+        assert!(bare_origin("http://localhost:8787/"));
+        assert!(bare_origin("https://[::1]:8443"));
         for bad in [
             "https://auth.example.com/sk-secret/..",
             "https://auth.example.com/sk-secret/%2e%2e",
@@ -315,6 +311,12 @@ mod tests {
             "https://auth.example.com//",
             "javascript:alert(1)",
             "http://auth.example.com",
+            "https://auth.example.com\\sk-secret\\..",
+            "https://auth.example.com/sk\tsecret/..",
+            "https://auth.ex\nample.com",
+            " https://auth.example.com",
+            "HTTPS://auth.example.com",
+            "https:///",
         ] {
             assert!(!bare_origin(bad), "{bad} must not pass to a child");
         }
