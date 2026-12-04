@@ -262,6 +262,7 @@ discoverable to local agents.
 
 - `everett_identity`: creates, lists or revokes logical chat identities under this authorization.
 - `everett_whoami`: reads the identity selected by the private handle, or the legacy connection identity.
+  Its `catalog` field contains `version`, the first 16 hexadecimal characters of the SHA-256 digest of the canonical JSON for this connection's exact `tools/list` result, and `tools`, the sorted tool names in that result. The same tool-list construction feeds both responses, so a grant change or stale client cache is directly comparable.
 - `everett_core`: reads the granted global and fixed project core.
 - `everett_inbox`: reads only this binding's inbox. Existing backend semantics
   mark messages delivered unless `peek=true`; this is not a transactional work
@@ -465,8 +466,11 @@ pairs and required private handle/request ID/text, and expose read-only
 `everett_start_status` with required string `identity_handle` and `request_id`,
 `additionalProperties=false`. Preserve structured nested whoami/receipt/status
 results and expose `everett_directory` for existing-thread handoffs. A plugin
-bundle update alone does not refresh the hosted app catalog. Never route around
-a missing alias or stale schema with another plugin or local T3 tool.
+bundle update alone does not refresh the hosted app catalog. Compare the client's
+saved `tools/list` names with `everett_whoami.catalog.tools`; missing or extra
+names mean the client must refresh the existing Everett app or connector tool list
+and save fresh evidence. Never route around a missing alias or stale schema with
+another plugin or local T3 tool.
 
 Before dispatch, the gateway commits a reservation in the private
 `~/.everett/gateway-starts.sqlite` journal. A confirmed MCP preflight failure
@@ -482,9 +486,15 @@ tokens or handles. It retains at most 256 requests per issuer/resource/account/
 client scope; reaching the limit requires owner reconciliation.
 
 `state=dispatch_confirmed` requires a valid T3 receipt with the exact project
-ID and nonempty thread/run IDs. `requested` contains the resolved model and
-effort. `effective` contains the verified selection for MCP dispatch and is
-null for legacy CLI or uncertain receipts. The receipt establishes T3 dispatch.
+ID and nonempty thread/run IDs. `caller_requested` preserves the caller's explicit
+`project`, `model` and `effort` arguments, with omitted fields represented as null.
+`configured` is the validated selection Everett dispatched: `project_id`, `provider`,
+`model`, `effort` and `runtime_mode`. `requested` remains for one release as a
+deprecated alias of `configured`; migrate receipt readers to `caller_requested` for
+caller input and `configured` for dispatched owner policy. `effective` contains only
+the selection attested by the T3 MCP launch/thread readback, with
+`effective_source="t3_native_launch"`; it is null with `effective_source="unobserved"`
+for legacy CLI or uncertain receipts. The receipt establishes T3 dispatch.
 `native_session_id=null` means the gateway has not established the native
 provider's session identity. Pickup, completion and correlated reply remain
 explicitly unconfirmed. The returned thread ID is not an Everett destination;

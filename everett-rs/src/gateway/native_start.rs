@@ -150,17 +150,46 @@ impl Policy {
         Ok(())
     }
 
+    fn permitted_projects(&self) -> String {
+        std::iter::once("default")
+            .chain(self.approved_projects.keys().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn permitted_selections(&self) -> String {
+        let pair = |model: &str, effort: Option<Effort>| {
+            let effort = effort
+                .and_then(|effort| serde_json::to_value(effort).ok())
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "owner-fixed-effort".into());
+            format!("{model}/{effort}")
+        };
+        std::iter::once(pair(&self.model, self.effort))
+            .chain(self.allowed_selections.iter().map(|selection| pair(&selection.model, Some(selection.effort))))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn project_error(&self, reason: &str) -> String {
+        format!("{reason}; permitted project aliases: {}", self.permitted_projects())
+    }
+
+    fn selection_error(&self, reason: &str) -> String {
+        format!("{reason}; permitted model/effort pairs: {}", self.permitted_selections())
+    }
+
     fn resolve_project(&self, args: &Map<String, Value>) -> Result<Self, String> {
         let alias = match args.get("project") {
             None => "default",
-            Some(value) => value.as_str().ok_or("project must be an approved alias")?,
+            Some(value) => value.as_str().ok_or_else(|| self.project_error("project must be an approved alias"))?,
         };
         let mut selected = self.clone();
         if alias != "default" {
             let grant = self
                 .approved_projects
                 .get(alias)
-                .ok_or("project is not owner-approved")?;
+                .ok_or_else(|| self.project_error("project is not owner-approved"))?;
             selected.project_id = grant.project_id.clone();
             selected.provider = grant.provider.clone();
             if grant.runtime_mode.is_some() {
@@ -204,16 +233,16 @@ impl Policy {
         if self.mcp_endpoint.is_none()
             && (args.contains_key("model") || args.contains_key("effort"))
         {
-            return Err("explicit model or effort requires the T3 MCP transport".into());
+            return Err(self.selection_error("explicit model or effort requires the T3 MCP transport"));
         }
         let model = match args.get("model") {
-            Some(value) => value.as_str().ok_or("model must be a string")?,
+            Some(value) => value.as_str().ok_or_else(|| self.selection_error("model must be a string"))?,
             None => &self.model,
         };
         let effort = match args.get("effort") {
             Some(value) => Some(
                 serde_json::from_value::<Effort>(value.clone())
-                    .map_err(|_| "effort must be a supported reasoning effort string")?,
+                    .map_err(|_| self.selection_error("effort must be a supported reasoning effort string"))?,
             ),
             None => self.effort,
         };
@@ -226,7 +255,7 @@ impl Policy {
         {
             return Ok(selection);
         }
-        Err("model and effort must match an owner-authorized pair".into())
+        Err(self.selection_error("model and effort must match an owner-authorized pair"))
     }
 
     pub(super) fn permits(&self, agent: Option<&OAuthAgent>) -> bool {
@@ -431,6 +460,38 @@ fn valid_receipt_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn valid_caller_requested(value: &Value) -> bool {
+    let Some(object) = value.as_object() else { return false };
+    object.len() == 3
+        && ["project", "model", "effort"].iter().all(|key| {
+            object.get(*key).is_some_and(|value| {
+                value.is_null()
+                    || value.as_str().is_some_and(|text| {
+                        !text.is_empty()
+                            && if *key == "effort" {
+                                serde_json::from_value::<Effort>(value.clone()).is_ok()
+                            } else {
+                                valid_receipt_id(text)
+                            }
+                    })
+            })
+        })
+}
+
+fn valid_configured_selection(value: &Value, policy: &Policy) -> bool {
+    let Some(object) = value.as_object() else { return false };
+    object.len() == 5
+        && object.get("project_id") == Some(&json!(policy.project_id))
+        && object.get("provider") == Some(&json!(policy.provider))
+        && object.get("model").and_then(Value::as_str).is_some_and(valid_receipt_id)
+        && object.get("effort").is_some_and(|effort| {
+            effort.is_null() || serde_json::from_value::<Effort>(effort.clone()).is_ok()
+        })
+        && object.get("runtime_mode").is_some_and(|mode| {
+            mode.is_null() || serde_json::from_value::<RuntimeMode>(mode.clone()).is_ok()
+        })
+}
+
 fn cached_receipt(
     raw: &str,
     key: &str,
@@ -440,7 +501,7 @@ fn cached_receipt(
     if raw.len() > MAX_RESULT {
         return Err(STORE_ERROR.into());
     }
-    let mut value: Value = serde_json::from_str(raw).map_err(|_| STORE_ERROR)?;
+    let value: Value = serde_json::from_str(raw).map_err(|_| STORE_ERROR)?;
     let object = value.as_object().ok_or(STORE_ERROR)?;
     if value["request_id"] != key
         || [
@@ -503,6 +564,9 @@ fn cached_receipt(
             k.as_str(),
             "requested"
                 | "effective"
+                | "caller_requested"
+                | "configured"
+                | "effective_source"
                 | "configured_provider"
                 | "effective_provider"
                 | "configured_runtime_mode"
@@ -538,6 +602,29 @@ fn cached_receipt(
     {
         return Err(STORE_ERROR.into());
     }
+    let modern = value.get("caller_requested").is_some()
+        || value.get("configured").is_some()
+        || value.get("effective_source").is_some();
+    if modern {
+        let configured = value.get("configured").ok_or(STORE_ERROR)?;
+        if !valid_caller_requested(&value["caller_requested"])
+            || !valid_configured_selection(configured, policy)
+            || value.get("requested") != Some(configured)
+        {
+            return Err(STORE_ERROR.into());
+        }
+        let source = value
+            .get("effective_source")
+            .and_then(Value::as_str)
+            .ok_or(STORE_ERROR)?;
+        if value["effective"].is_null() {
+            if source != EFFECTIVE_SOURCE_UNOBSERVED {
+                return Err(STORE_ERROR.into());
+            }
+        } else if source != EFFECTIVE_SOURCE_T3_NATIVE_LAUNCH || value["effective"] != *configured {
+            return Err(STORE_ERROR.into());
+        }
+    }
     let effective = if value["dispatch_confirmed"] == true && policy.mcp_endpoint.is_some() {
         requested.clone()
     } else {
@@ -551,9 +638,36 @@ fn cached_receipt(
     {
         return Err(STORE_ERROR.into());
     }
-    value["requested"] = requested.clone();
-    value["effective"] = effective;
     Ok(value)
+}
+
+const EFFECTIVE_SOURCE_UNOBSERVED: &str = "unobserved";
+const EFFECTIVE_SOURCE_T3_NATIVE_LAUNCH: &str = "t3_native_launch";
+
+fn caller_requested(args: &Map<String, Value>) -> Value {
+    json!({
+        "project": args.get("project").cloned().unwrap_or(Value::Null),
+        "model": args.get("model").cloned().unwrap_or(Value::Null),
+        "effort": args.get("effort").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn configured_selection(policy: &Policy, selection: Selection<'_>) -> Value {
+    json!({
+        "project_id": policy.project_id,
+        "provider": policy.provider,
+        "model": selection.model,
+        "effort": selection.effort,
+        "runtime_mode": policy.runtime_mode,
+    })
+}
+
+fn effective_selection(dispatch_confirmed: bool, policy: &Policy, configured: &Value) -> (Value, &'static str) {
+    if dispatch_confirmed && policy.mcp_endpoint.is_some() {
+        (configured.clone(), EFFECTIVE_SOURCE_T3_NATIVE_LAUNCH)
+    } else {
+        (Value::Null, EFFECTIVE_SOURCE_UNOBSERVED)
+    }
 }
 
 fn hash(value: &[u8]) -> String {
@@ -622,7 +736,9 @@ pub(super) async fn start(
         })
         .ok_or("request_id must be 32..128 URL-safe characters")?;
     let selection = policy.resolve_selection(&args)?;
-    let requested = json!(selection);
+    let caller = caller_requested(&args);
+    let configured = configured_selection(policy, selection);
+    let requested = configured.clone();
     super::require_text(&args, "text", 16000)?;
     let text = args["text"].as_str().expect("validated text");
     let oauth = binding
@@ -649,7 +765,7 @@ pub(super) async fn start(
         .map_err(|_| STORE_ERROR)?,
     );
     let unknown = json!({"state":"dispatch_unconfirmed","dispatch_confirmed":false,"diagnostic":DispatchDiagnostic::InterruptedOrPending,"request_id":key,
-        "requested":requested,"effective":null,
+        "caller_requested":caller.clone(),"configured":configured.clone(),"requested":requested.clone(),"effective":null,"effective_source":EFFECTIVE_SOURCE_UNOBSERVED,
         "pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false,
         "recovery":RECOVERY});
     let mut con = journal(binding)?;
@@ -716,13 +832,14 @@ pub(super) async fn start(
     };
     let result = match receipt {
         Ok(receipt) => {
+            let (effective, effective_source) = effective_selection(true, policy, &configured);
             let mut value = json!({"state":"dispatch_confirmed","dispatch_confirmed":true,"request_id":key,
             "thread_id":receipt["threadId"],"run_id":receipt["runId"],"project_id":receipt["projectId"],
-            "requested":requested,
+            "caller_requested":caller.clone(),"configured":configured.clone(),"requested":requested.clone(),
             "configured_provider":policy.provider,
             "effective_provider":policy.mcp_endpoint.as_ref().map(|_| &policy.provider),
             "receipt_mode":if policy.mcp_endpoint.is_some() { "attested" } else { "legacy" },
-            "effective":policy.mcp_endpoint.as_ref().map(|_| &requested),
+            "effective":effective,"effective_source":effective_source,
             "native_session_id":null,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false});
             if let Some(runtime_mode) = policy.runtime_mode {
                 value["configured_runtime_mode"] = json!(runtime_mode);
@@ -738,7 +855,7 @@ pub(super) async fn start(
             .map_err(|_| STORE_ERROR)?;
             return Ok(
                 json!({"state":"dispatch_not_started","dispatch_confirmed":false,
-                "diagnostic":code,"request_id":key,"requested":requested,"effective":null,
+                "diagnostic":code,"request_id":key,"caller_requested":caller.clone(),"configured":configured.clone(),"requested":requested.clone(),"effective":null,"effective_source":EFFECTIVE_SOURCE_UNOBSERVED,
                 "pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false,
                 "recovery":"Resolve the T3 preflight issue and retry with the same request_id and inputs."}),
             );

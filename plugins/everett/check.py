@@ -96,10 +96,30 @@ def check(whoami, catalog, resource, require_native_start=False, *, require_even
                     not isinstance(props.get(key), dict) or props[key].get('type') != 'string'
                     for key in ('request_id', 'identity_handle')):
                 errors.append('native_status_client_catalog_stale')
-    return {'checks_passed': not errors, 'errors': errors, 'native_start_granted': granted is True,
-            'native_start_registered': 'everett_start' in names,
-            'destination_directory_registered': 'everett_directory' in names,
-            'native_dispatch_verified': False}
+    result = {'checks_passed': not errors, 'errors': errors, 'native_start_granted': granted is True,
+              'native_start_registered': 'everett_start' in names,
+              'destination_directory_registered': 'everett_directory' in names,
+              'native_dispatch_verified': False}
+    expected_catalog = whoami.get('catalog')
+    if expected_catalog is not None:
+        expected_names = expected_catalog.get('tools') if isinstance(expected_catalog, dict) else None
+        if (not isinstance(expected_names, list)
+                or any(not isinstance(name, str) or not name for name in expected_names)):
+            errors.append('invalid_whoami_catalog')
+        else:
+            expected = set(expected_names)
+            missing = sorted(expected - names)
+            extra = sorted(names - expected)
+            if missing:
+                errors.append('client_catalog_missing_tools')
+            if extra:
+                errors.append('client_catalog_extra_tools')
+            result['client_catalog_missing_tools'] = missing
+            result['client_catalog_extra_tools'] = extra
+            result['client_catalog_refresh'] = ('Refresh the existing Everett app or connector tool list in the client, '
+                                                'then save the updated tools/list evidence for the same connection.')
+    result['checks_passed'] = not errors
+    return result
 
 
 if __name__ == '__main__':
