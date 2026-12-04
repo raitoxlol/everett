@@ -367,6 +367,21 @@ fn receipt_policy(policy: &Policy, receipt: &Value) -> Result<Policy, String> {
     Ok(selected)
 }
 
+
+fn reconciliation_with_state(receipt: &Value, mut reconciliation: Value) -> Value {
+    if let Some(object) = reconciliation.as_object_mut() {
+        let flag = |key: &str| object.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let state = crate::run_state::RunState::from_confirmations(
+            receipt.get("dispatch_confirmed").and_then(Value::as_bool).unwrap_or(false),
+            flag("pickup_confirmed"),
+            flag("completion_confirmed"),
+            flag("reply_confirmed"),
+        );
+        object.insert("state".into(), json!(state));
+    }
+    reconciliation
+}
+
 pub(super) async fn status(
     binding: &Binding,
     policy: &Policy,
@@ -430,12 +445,12 @@ pub(super) async fn status(
     cached_receipt(&raw, key, &selected, &receipt["requested"])?;
     if receipt["dispatch_confirmed"] != true {
         return Ok(
-            json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"no_accepted_run","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
+            json!({"receipt":receipt,"reconciliation":reconciliation_with_state(&receipt, json!({"source":null,"diagnostic":"no_accepted_run","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}))}),
         );
     }
     if selected.mcp_endpoint.is_none() {
         return Ok(
-            json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"legacy_dispatch_only","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
+            json!({"receipt":receipt,"reconciliation":reconciliation_with_state(&receipt, json!({"source":null,"diagnostic":"legacy_dispatch_only","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}))}),
         );
     }
     let copy = receipt.clone();
@@ -445,6 +460,7 @@ pub(super) async fn status(
             .await
             .map_err(|_| "native status unavailable")?;
     let reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
+    let reconciliation = reconciliation_with_state(&receipt, reconciliation);
     Ok(json!({"receipt":receipt,"reconciliation":reconciliation}))
 }
 

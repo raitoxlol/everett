@@ -217,8 +217,34 @@ pub fn spec(harness: &str) -> Option<&'static HarnessSpec> {
     if harness == "t3" { Some(&T3) } else { HEADLESS.iter().find(|spec| spec.harness == harness) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlHarness {
+    T3, Claude, Codex, Omp, Pi, Hermes, Grok, Devin, Muse,
+}
+
+impl ControlHarness {
+    pub const ALL: &[ControlHarness] = &[
+        Self::T3, Self::Claude, Self::Codex, Self::Omp, Self::Pi, Self::Hermes, Self::Grok, Self::Devin, Self::Muse,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::T3 => "t3", Self::Claude => "claude", Self::Codex => "codex", Self::Omp => "omp",
+            Self::Pi => "pi", Self::Hermes => "hermes", Self::Grok => "grok", Self::Devin => "devin", Self::Muse => "muse",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|harness| harness.as_str() == value)
+    }
+
+    pub fn names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|harness| harness.as_str()).collect()
+    }
+}
+
 pub fn control_harnesses() -> Vec<&'static str> {
-    std::iter::once("t3").chain(crate::harness::SPAWNABLE.iter().copied()).collect()
+    ControlHarness::names()
 }
 
 fn specs() -> impl Iterator<Item = &'static HarnessSpec> {
@@ -278,7 +304,7 @@ pub fn unverifiable_selection_reason(harness: &str) -> String {
 
 /// The one selection seam: every non-empty create-time selection fails closed today.
 pub fn validate(harness: &str, selection: &Selection) -> std::result::Result<(), ControlError> {
-    if spec(harness).is_none() {
+    if ControlHarness::parse(harness).is_none() || spec(harness).is_none() {
         return Err(ControlError::new(
             ControlCode::InvalidRequest,
             harness,
