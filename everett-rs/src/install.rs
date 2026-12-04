@@ -645,7 +645,17 @@ pub fn mcp_status(harness: &str) -> (String, String) {
         Ok(e) => e,
         Err(e) => return ("invalid".into(), format!("cannot read {}: {}", mcp_path(harness).display(), e)),
     };
-    let codex_home = (harness == "codex").then(|| crate::paths::realpath(&codex::data_home()));
+    let codex_home = if harness == "codex" && entry.is_some() {
+        let home = codex::data_home();
+        match codex::resolve_profile(&home) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                return ("invalid".into(), format!("cannot resolve CODEX_HOME {home:?}: {error}"));
+            }
+        }
+    } else {
+        None
+    };
     mcp_entry_status(harness, entry.as_ref(), codex_home.as_deref())
 }
 
@@ -822,22 +832,18 @@ fn update_toml_entry(
     Ok(document.to_string())
 }
 
-fn canonicalize_for_preview(path: &Path) -> std::io::Result<PathBuf> {
-    #[cfg(windows)]
-    let resolve = SettingsFile::preview_profile_path;
-    #[cfg(not(windows))]
-    let resolve = Path::canonicalize;
-    match resolve(path) {
+fn resolve_codex_profile_for_preview(path: &Path) -> std::io::Result<PathBuf> {
+    match codex::resolve_profile(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let (Some(parent), Some(component)) = (path.parent(), path.components().next_back()) else {
                 return Err(error);
             };
-            let ancestor = canonicalize_for_preview(parent)?;
+            let ancestor = resolve_codex_profile_for_preview(parent)?;
             if component == std::path::Component::ParentDir {
                 return Ok(ancestor.parent().unwrap_or(&ancestor).to_path_buf());
             }
             let candidate = ancestor.join(component);
-            match resolve(&candidate) {
+            match codex::resolve_profile(&candidate) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
                 result => result,
             }
@@ -886,16 +892,16 @@ pub fn mcp_snippet(harness: &str) -> String {
         }
         "codex" => {
             let home = codex::data_home();
-            let canonical = match canonicalize_for_preview(&home) {
+            let selected = match resolve_codex_profile_for_preview(&home) {
                 Ok(path) => path,
                 Err(error) => return format!("# Cannot resolve CODEX_HOME {home:?}: {error}"),
             };
-            let Some(home) = canonical.to_str() else {
+            let Some(home) = selected.to_str() else {
                 return "# Cannot register Everett MCP with a non-UTF-8 canonical CODEX_HOME.".into();
             };
             format!(
                 "# append to {:?}\n{}",
-                canonical.join("config.toml"),
+                selected.join("config.toml"),
                 toml_mcp_block(harness, Some(home))
             )
         }

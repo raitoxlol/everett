@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 // Compile these settings tests without the unrelated Unix-only library tests.
 #[path = "../src/install/settings.rs"]
 mod settings;
+#[path = "../src/windows_profile.rs"]
+mod windows_profile;
 
 fn everett(home: &Path, codex_home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_everett"));
@@ -154,11 +156,58 @@ fn smb_settings_updates_report_manual_install_without_staging() {
             let entry = &config["mcp_servers"]["everett"];
             assert_eq!(entry["args"][0].as_str(), Some("mcp"));
             let printed_home = Path::new(entry["env"]["CODEX_HOME"].as_str().unwrap());
+            assert_eq!(printed_home, std::path::absolute(profile.path()).unwrap());
             assert_eq!(
                 printed_home,
-                settings::SettingsFile::preview_profile_path(profile.path()).unwrap()
+                windows_profile::resolve(profile.path()).unwrap()
             );
             assert_eq!(fs::read(printed_home.join(name)).unwrap(), original);
+            fs::write(&live, format!("{}\n{preview}", String::from_utf8_lossy(original))).unwrap();
+            let doctor = everett(home.path(), profile.path())
+                .arg("doctor")
+                .output()
+                .unwrap();
+            let output = String::from_utf8(doctor.stdout).unwrap();
+            if let Some(check) = output.lines().find(|line| {
+                line.starts_with("[ok  ]   codex") && line.contains("tools over stdio")
+            }) {
+                println!("SMB preview and doctor: {check}");
+            } else {
+                failures.push(format!("doctor rejected the SMB preview:\n{output}"));
+            }
+
+            let sessions = profile.path().join("sessions/2026/12/04");
+            fs::create_dir_all(&sessions).unwrap();
+            let id = "smb-session";
+            let title = "Quartz pipeline on the network share";
+            fs::write(
+                sessions.join("rollout.jsonl"),
+                format!("{}\n", json!({"type": "session_meta", "payload": {"id": id, "cwd": home.path()}})),
+            )
+            .unwrap();
+            fs::write(
+                profile.path().join("session_index.jsonl"),
+                format!("{}\n", json!({"id": id, "thread_name": title})),
+            )
+            .unwrap();
+            let listing = everett(home.path(), profile.path())
+                .args(["ls", "--harness", "codex", "--json"])
+                .output()
+                .unwrap();
+            assert!(listing.status.success(), "{listing:?}");
+            let listed: Vec<Value> = serde_json::from_slice(&listing.stdout).unwrap();
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0]["id"], id);
+            assert_eq!(listed[0]["title"], title);
+            let routing = everett(home.path(), profile.path())
+                .args(["route", title, "--router", "local", "--json"])
+                .output()
+                .unwrap();
+            assert!(routing.status.success(), "{routing:?}");
+            let route: Value = serde_json::from_slice(&routing.stdout).unwrap();
+            assert_eq!(route["decision"], "SESSION", "{route}");
+            assert_eq!(route["session"]["id"], id);
+            println!("SMB session listing and routing found {id}");
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -1,13 +1,13 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::{
-    ffi::{OsStrExt, OsStringExt},
+    ffi::OsStrExt,
     fs::{MetadataExt, OpenOptionsExt},
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -24,19 +24,19 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CommitTransaction, CreateFileTransactedW, CreateTransaction, FileDispositionInfo,
-    FileRemoteProtocolInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFileType, GetFinalPathNameByHandleW,
+    GetFileInformationByHandle, GetFileType,
     GetVolumeInformationByHandleW, MoveFileTransactedW, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_MODE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, SYNCHRONIZE,
-    TRANSACTION_DO_NOT_PROMOTE, VOLUME_NAME_DOS,
+    TRANSACTION_DO_NOT_PROMOTE,
 };
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_TRANSACTIONS;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+use crate::windows_profile;
 
 const SHARE_ALL: FILE_SHARE_MODE = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -75,7 +75,7 @@ impl Directory {
         }
         Ok(Self {
             lock: None,
-            network: is_network(path, &file),
+            network: windows_profile::is_network(path, &file),
             file,
         })
     }
@@ -87,47 +87,12 @@ impl Directory {
             .open(path)
     }
 
-    pub(super) fn preview_path(path: &Path) -> io::Result<PathBuf> {
-        // Preview must stay read-only, including when the profile is missing.
-        match Self::open_directory(path) {
-            Ok(file) if is_network(path, &file) => std::path::absolute(path),
-            _ => path.canonicalize(),
-        }
-    }
-
     pub(super) fn path(&self, requested: &Path) -> io::Result<PathBuf> {
-        // SMB normalization queries each ancestor, even when opening the
-        // profile itself succeeded. Use the accessible name of the same
-        // directory. Publication verifies its identity against the handle.
-        if self.network {
-            return std::path::absolute(requested);
-        }
-        let mut buffer = vec![0; 260];
-        loop {
-            // The handle and writable UTF-16 buffer live through the call.
-            let len = unsafe {
-                GetFinalPathNameByHandleW(
-                    self.file.as_raw_handle(),
-                    buffer.as_mut_ptr(),
-                    buffer.len() as u32,
-                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-                )
-            } as usize;
-            if len == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if len < buffer.len() {
-                return Ok(PathBuf::from(OsString::from_wide(&buffer[..len])));
-            }
-            buffer.resize(len + 1, 0);
-        }
+        windows_profile::path_for_handle(requested, &self.file, self.network)
     }
 
     pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
-        let named = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
+        let named = windows_profile::open_metadata(path)?;
         if self.same_file(&self.file, &named)? && self.path(path)? == path {
             return Ok(());
         }
@@ -226,6 +191,21 @@ impl Directory {
         )
     }
 
+    pub(super) fn verify_file(&self, name: &str) -> io::Result<()> {
+        let file = self.open_child(
+            OsStr::new(name),
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            0,
+            SHARE_ALL,
+        )?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        Ok(())
+    }
+
     fn read_child(
         &self,
         name: &str,
@@ -261,7 +241,7 @@ impl Directory {
     pub(super) fn require_transactions(&self, path: &Path) -> io::Result<()> {
         // A share may be hosted on NTFS. Check both names because Windows
         // can resolve a loopback share to its local backing directory.
-        if self.network || is_unc(path) {
+        if self.network || windows_profile::is_unc(path) {
             return Err(manual_update(
                 "the settings directory is on a network share",
             ));
@@ -494,31 +474,6 @@ impl Transaction {
         // Synchronous commit completes before the transaction handle is closed.
         win_result(unsafe { CommitTransaction(self.0.as_raw_handle()) }).map_err(transaction_error)
     }
-}
-
-fn is_network(path: &Path, file: &File) -> bool {
-    if is_unc(path) {
-        return true;
-    }
-    // A mapped drive or reparse point can also lead to a remote handle.
-    let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
-    // The handle and writable output live through the call.
-    unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileRemoteProtocolInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
-        ) != 0
-    }
-}
-
-fn is_unc(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
-    )
 }
 
 fn manual_update(reason: impl std::fmt::Display) -> io::Error {

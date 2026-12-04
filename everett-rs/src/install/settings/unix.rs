@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    accessat, fstat, mkdirat, open, openat, statat, unlinkat, Access, AtFlags, Mode, OFlags,
+    accessat, fstat, mkdirat, open, openat, statat, unlinkat, Access, AtFlags, FileType, Mode, OFlags,
 };
 use rustix::io::Errno;
 
@@ -217,6 +217,14 @@ impl Directory {
 
     pub(super) fn read_for_move(&self, name: &str) -> io::Result<File> {
         self.read(name)
+    }
+
+    pub(super) fn verify_file(&self, name: &str) -> io::Result<()> {
+        let entry = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        Ok(())
     }
 
     pub(super) fn create(&self, name: &str) -> io::Result<File> {

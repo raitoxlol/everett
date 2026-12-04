@@ -28,11 +28,6 @@ pub(super) struct SettingsFile {
 }
 
 impl SettingsFile {
-    #[cfg(windows)]
-    pub(super) fn preview_profile_path(profile: &Path) -> io::Result<PathBuf> {
-        Directory::preview_path(profile)
-    }
-
     pub(super) fn open(profile: &Path, name: &'static str) -> Result<Self, String> {
         let mut directory = Directory::open_or_create(profile).map_err(|error| {
             #[cfg(unix)]
@@ -334,18 +329,23 @@ impl SettingsFile {
     }
 
     fn recovery_location(&self, name: &str) -> String {
+        let entry = self.directory.verify_file(name);
         let profile = self
             .path
             .parent()
             .expect("settings have a profile directory");
         let verified = self.directory.path(profile).ok().filter(|path| {
-            path.is_absolute()
-                && self.directory.read(name).is_ok()
-                && self.directory.verify_path(path).is_ok()
+            path.is_absolute() && self.directory.verify_path(path).is_ok()
         });
-        match verified {
-            Some(path) => path.join(name).display().to_string(),
-            None => format!("{name} in the moved profile directory"),
+        let Some(path) = verified else {
+            return format!("{name} in the moved profile directory");
+        };
+        match entry {
+            Ok(()) => path.join(name).display().to_string(),
+            Err(error) => format!(
+                "{name} in {} (cannot verify the recovery file: {error})",
+                path.display()
+            ),
         }
     }
 
@@ -600,6 +600,59 @@ mod tests {
     #[test]
     fn rollback_retains_edits_to_update() {
         rollback_retains_published_edits(true, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_reports_a_write_only_recovery_file_in_the_original_profile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can read a write-only file.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let live = profile.path().join("hooks.json");
+        fs::write(&live, "original").unwrap();
+        let mut original = fs::OpenOptions::new().append(true).open(&live).unwrap();
+        let settings = SettingsFile::open(profile.path(), "hooks.json").unwrap();
+        let original_path = settings.path.clone();
+        AFTER_PUBLISH.set(Some(Box::new(move || {
+            original.write_all(b" with user edits").unwrap();
+            original
+                .set_permissions(Permissions::from_mode(0o200))
+                .unwrap();
+            fs::set_permissions(live, Permissions::from_mode(0o200)).unwrap();
+        })));
+        let error = settings.replace("installer output").unwrap_err();
+        fs::set_permissions(&original_path, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::read_to_string(original_path).unwrap(),
+            "installer output"
+        );
+        let recovery = fs::read_dir(profile.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".everett-hooks.json.displaced-")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&recovery).unwrap().permissions().mode() & 0o777,
+            0o200
+        );
+        fs::set_permissions(&recovery, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&recovery).unwrap(),
+            "original with user edits"
+        );
+        assert!(
+            error.contains(recovery.canonicalize().unwrap().to_str().unwrap()),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

@@ -24,6 +24,15 @@ pub(crate) fn data_home() -> PathBuf {
     home_override().unwrap_or_else(|| absolute_home(home().join(".codex")))
 }
 
+pub(crate) fn resolve_profile(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::windows_profile::resolve(path)
+    }
+    #[cfg(not(windows))]
+    path.canonicalize()
+}
+
 fn payload(d: &Map<String, Value>) -> Option<&Map<String, Value>> {
     if d.get("type").and_then(|v| v.as_str()) != Some("response_item") {
         return None;
@@ -144,7 +153,7 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
 }
 
 pub fn scan(since_hours: f64) -> Vec<Session> {
-    let Ok(root) = data_home().canonicalize() else {
+    let Ok(root) = resolve_profile(&data_home()) else {
         return Vec::new();
     };
     let names = thread_names_in(&root);
