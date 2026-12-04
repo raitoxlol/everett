@@ -80,25 +80,39 @@ fn routing_card(session: &Session) -> RoutingText<'_> {
     source.unwrap_or_else(|| RoutingText::displayed(fallback))
 }
 
-/// True for a session whose activity is mostly talking about/steering other sessions.
-pub fn is_coordinator(session: &Session) -> bool {
-    let card = routing_card(session);
-    [card.visible(), &session.title, &session.first_user, &session.last_user].into_iter().any(|field| {
-        let text = field.to_lowercase();
-        COORDINATOR_TERMS.iter().any(|term| {
-            text.match_indices(term).any(|(i, _)| {
-                i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()
-            })
+fn mentions_coordinating(text: &str) -> bool {
+    let text = text.to_lowercase();
+    COORDINATOR_TERMS.iter().any(|term| {
+        text.match_indices(term).any(|(i, _)| {
+            i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()
         })
     })
 }
 
+/// Jev's role detection includes the displayed card and joined field boundaries.
+pub fn is_coordinator(session: &Session) -> bool {
+    mentions_coordinating(&format!(
+        "{} {} {} {}", session.card, session.title, session.first_user, session.last_user,
+    ))
+}
+
+fn is_local_coordinator(session: &Session) -> bool {
+    let card = routing_card(session);
+    [card.visible(), &session.title, &session.first_user, &session.last_user]
+        .into_iter()
+        .any(mentions_coordinating)
+}
+
 pub fn describe(session: &Session) -> String {
+    describe_with_role(session, is_coordinator(session))
+}
+
+fn describe_with_role(session: &Session, coordinator: bool) -> String {
     let project = {
         let p = project_match_key(session);
         if p.is_empty() { "no-project".to_string() } else { p }
     };
-    let role = if is_coordinator(session) { " role=coordinator" } else { "" };
+    let role = if coordinator { " role=coordinator" } else { "" };
     let prefix = format!("[{}] project={}{} cwd={}", session.harness, project, role, session.cwd);
     if !session.card.is_empty() {
         return format!("{} — {}", prefix, session.card);
@@ -115,6 +129,15 @@ pub fn describe(session: &Session) -> String {
 /// Candidate sessions for routing: never the caller's own session; coordinators are dropped
 /// unless the request explicitly names that coordinator's own project.
 pub fn relevant_sessions(text: &str, sessions: &[Session], caller_id: Option<&str>) -> Vec<Session> {
+    relevant_sessions_with(text, sessions, caller_id, is_coordinator)
+}
+
+fn relevant_sessions_with(
+    text: &str,
+    sessions: &[Session],
+    caller_id: Option<&str>,
+    coordinator: fn(&Session) -> bool,
+) -> Vec<Session> {
     let request = words(text);
     let without_caller: Vec<Session> = sessions
         .iter()
@@ -123,11 +146,11 @@ pub fn relevant_sessions(text: &str, sessions: &[Session], caller_id: Option<&st
         .collect();
     let mut filtered: Vec<Session> = without_caller
         .iter()
-        .filter(|s| !is_coordinator(s) || names_project(&request, s))
+        .filter(|s| !coordinator(s) || names_project(&request, s))
         .cloned()
         .collect();
     let mut pool = if filtered.is_empty() { without_caller } else { std::mem::take(&mut filtered) };
-    pool.sort_by_key(|s| (!names_project(&request, s), is_coordinator(s)));
+    pool.sort_by_key(|s| (!names_project(&request, s), coordinator(s)));
     pool
 }
 
@@ -314,7 +337,9 @@ fn document_evidence<'a>(
     let latest =
         IndexedText::routing_source(&session.last_user, session.indexed_last_user.as_ref()).words();
     let title = IndexedText::routing_source(&session.title, session.indexed_title.as_ref()).words();
-    let card = routing_card(session).words();
+    let card = routing_card(session);
+    let card_incomplete = card.incomplete;
+    let card = card.words();
     let project_name = project_match_key(session);
     let project = RoutingText::displayed(&project_name).words();
 
@@ -329,8 +354,10 @@ fn document_evidence<'a>(
     } else {
         &title_source
     };
-    let card_identity = if session.card_source.as_deref() == Some("auto") {
-        [
+    let card_identity = if card_incomplete {
+        None
+    } else if session.card_source.as_deref() == Some("auto") {
+        Some([
             title_identity,
             &opening_source,
             &latest_source,
@@ -339,9 +366,20 @@ fn document_evidence<'a>(
         .into_iter()
         .filter(|source| card_source.is_subset(source))
         .min_by_key(|source| source.len())
-        .unwrap_or(&card_source)
+        .unwrap_or(&card_source))
     } else {
-        &card_source
+        Some(&card_source)
+    };
+    // A word-limited Next has no full identity. It can support exact
+    // matches, but cannot establish focus or lend context to another source.
+    let incomplete_matches: HashSet<&str> = if card_incomplete {
+        card.visible_spellings()
+            .filter_map(|(spelling, _)| query.get(spelling))
+            .flatten()
+            .copied()
+            .collect()
+    } else {
+        HashSet::new()
     };
     // Copies share one full source. Any copy can expose a whole term within
     // its display limit, but clipping a copy cannot shrink the source context.
@@ -351,8 +389,7 @@ fn document_evidence<'a>(
         (&opening_source, &opening),
         (&latest_source, &latest),
         (&project_source, &project),
-        (card_identity, &card),
-    ] {
+    ].into_iter().chain(card_identity.map(|identity| (identity, &card))) {
         let visible = visible_by_source.entry(source).or_default();
         visible.terms.extend(terms.visible_terms());
         for (spelling, source_keys) in terms.visible_spellings() {
@@ -382,8 +419,11 @@ fn document_evidence<'a>(
                 .iter()
                 .filter(|source| source.matches.contains(term))
                 .peekable();
-            matching.peek()?;
-            let units = if matching
+            let incomplete_match = incomplete_matches.contains(term);
+            if !incomplete_match {
+                matching.peek()?;
+            }
+            let units = if (incomplete_match && incomplete_matches.len() >= 2) || matching
                 .clone()
                 .any(|source| source.matches.len() >= 2 || source.focused)
             {
@@ -413,10 +453,7 @@ pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, Stri
     }
     let mut query_forms = QueryForms::new();
     for (spelling, keys) in query.visible_spellings() {
-        let mut keys = keys.peekable();
-        if keys.peek().is_some() {
-            query_forms.entry(spelling).or_default().extend(keys);
-        }
+        query_forms.entry(spelling).or_default().extend(keys);
     }
     let terms = canonical_query.len().max(1) as f64;
     let docs: Vec<_> = sessions
@@ -487,8 +524,12 @@ fn describe_candidate(session: &Session) -> String {
     format!("id={} {}", session.id, describe(session))
 }
 
+fn describe_local_candidate(session: &Session) -> String {
+    format!("id={} {}", session.id, describe_with_role(session, is_local_coordinator(session)))
+}
+
 pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id: Option<&str>) -> Map<String, Value> {
-    let sessions = relevant_sessions(text, sessions, caller_id);
+    let sessions = relevant_sessions_with(text, sessions, caller_id, is_local_coordinator);
     if sessions.is_empty() {
         let mut r = local_route_result(text, "new", 0.95);
         r.insert("decision".into(), json!("NEW"));
@@ -502,7 +543,7 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
         r.insert("suggested".into(), Value::Null);
         r.insert(
             "candidates".into(),
-            json!(sessions.iter().take(3).map(describe_candidate).collect::<Vec<_>>()),
+            json!(sessions.iter().take(3).map(describe_local_candidate).collect::<Vec<_>>()),
         );
         return r;
     }
@@ -526,11 +567,11 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
         let candidates: Vec<String> = std::iter::once(&ranked[eligible])
             .chain(other_candidates)
             .take(3)
-            .map(|(_, key, _)| describe_candidate(&sessions[key[1..].parse::<usize>().unwrap_or(0)]))
+            .map(|(_, key, _)| describe_local_candidate(&sessions[key[1..].parse::<usize>().unwrap_or(0)]))
             .collect();
         let mut r = local_route_result(text, "none", (confidence * 1000.0).round() / 1000.0);
         r.insert("decision".into(), json!("ASK"));
-        r.insert("suggested".into(), json!(describe_candidate(&sessions[best_idx])));
+        r.insert("suggested".into(), json!(describe_local_candidate(&sessions[best_idx])));
         r.insert("candidates".into(), json!(candidates));
         return r;
     }

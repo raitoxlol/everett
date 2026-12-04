@@ -620,9 +620,10 @@ terms share one source.
 A source is focused when it has at least as many distinct visible query matches
 as context terms in its full text. Context excludes canonical query terms and
 any canonical terms whose original spans overlap a matched spelling in that
-source. A term gets its normal weight when it matches a focused source or a
-source with at least two distinct visible query matches. It gets 75% when all matching sources have one visible match and at least
-two context terms. Two focused sources corroborate a shared match when each
+source, including spellings that map to zero query terms. A term gets its normal
+weight when it matches a focused source or a source with at least two distinct
+visible query matches. A single match without demonstrated focus gets 75% of
+normal weight. Two focused sources corroborate a shared match when each
 shows a complete context term absent from the other's full text.
 Corroboration raises the term to 150% of its normal weight, once per session.
 
@@ -630,11 +631,17 @@ A title that matches the distinct terms in the start of its opening request
 shares the opening's source. Whole-word excerpts can repeat or reorder terms.
 Automatic cards use the underlying request, title, or project evidence for
 What and State. The local router uses the assistant excerpt in Next for
-matching and coordinator detection. Generated cards mark whether Next came from the
-assistant or a template. Older automatic cards retain their transcript
-excerpts, and the legacy Hermes fallback phrase stays display-only.
-For a fixed query and source relationship, adding matching terms preserves
-existing support.
+matching and coordinator detection. Generated cards mark whether Next came
+from the assistant or a template. Older automatic cards retain their transcript
+excerpts, and the legacy Hermes fallback phrase stays display-only. A
+word-limited Next row ending in the generator's ellipsis supplies exact
+matches. Focus and corroboration require a complete source identity. The
+character display limit retains that full identity for comparison while
+hiding terms beyond the limit. For a fixed query and source relationship,
+adding matching terms preserves existing support.
+
+Jev uses the displayed card, title, and requests for coordinator filtering and
+role tags.
 
 Coverage counts each canonical query term once. The router totals integer weights at
 each document frequency before applying rarity, so equal support at every

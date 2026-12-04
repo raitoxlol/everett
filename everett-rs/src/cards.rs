@@ -142,9 +142,11 @@ fn indexed_card(body: &str, source: CardSource, harness: &str) -> IndexedText {
             return None;
         }
         let used = clean(before, DISPLAY_LIMIT).chars().count() + " Next: ".len();
-        Some(IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used)))
+        let incomplete = next.ends_with(auto::WORD_LIMIT_SUFFIX);
+        Some((IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used)), incomplete))
     });
-    card.with_routing_excerpt(excerpt.unwrap_or_default())
+    let (excerpt, incomplete) = excerpt.unwrap_or_default();
+    card.with_routing_excerpt(excerpt, incomplete)
 }
 
 /// Prefer the session's own card over extracted text, unless the card went stale.

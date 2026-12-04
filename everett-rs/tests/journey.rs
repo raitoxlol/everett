@@ -526,6 +526,126 @@ fn round_19_exact_matches_cannot_corroborate_themselves_as_context() {
 }
 
 #[test]
+fn round_20_route_keeps_word_clipped_next_from_corroborating() {
+    let fx = fixture();
+    let next = format!("zirconium gamma {}beta", "the ".repeat(14));
+    let opening = "zirconium beta";
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[opening], None);
+    }
+    let transcript = fx.home().join(".claude/projects/app/c-1.jsonl");
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(transcript).unwrap(),
+        "{}",
+        json!({"type":"assistant", "message":{"content":[{"type":"text", "text":format!("Next: {next}")}]}})
+    ).unwrap();
+    let card = fx.write(
+        ".everett/cards/c-1.md",
+        &format!("<!-- everett:auto -->\nWhat: Review filters\nState: Review filters\nNext: {next}\n"),
+    );
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+
+    let regenerated = fx.run(&["cards", "--regenerate-auto"]);
+    assert!(regenerated.status.success(), "{regenerated:?}");
+    let body = std::fs::read_to_string(card).unwrap();
+    assert!(body.contains(&format!("Next: zirconium gamma {}…", "the ".repeat(13))), "{body}");
+    assert_ambiguous_route_and_send(&fx, "zirconium");
+
+    let legacy = body.replace("<!--everett:next=assistant-->", "");
+    fx.write(".everett/cards/c-1.md", &legacy);
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+    assert_cli_mcp_route(&fx, "gamma", "SESSION", 0.99, Some("c-1"));
+
+    fx.write(".everett/cards/c-1.md", &legacy.replace("the …", ""));
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+}
+
+#[test]
+fn round_20_route_uses_hidden_context_at_the_card_display_cutoff() {
+    let fx = fixture();
+    let opening = "zirconium hafnium beta";
+    for id in ["c-1", "c-2"] {
+        write_claude_session(&fx, id, &[opening], None);
+    }
+    let visible = format!("zirconium hafnium gamma {}", "・".repeat(300));
+    let card = format!("<!-- everett:auto -->\nWhat: Review filters\nState: Ready\nNext: {visible}");
+    fx.write(
+        ".everett/cards/c-1.md",
+        &format!("{card} beta<!--everett:next=assistant-->\n"),
+    );
+    let listing = fx.ls_json();
+    let displayed = listing.iter().find(|session| session["id"] == "c-1").unwrap()["card"]
+        .as_str().unwrap();
+    assert_eq!(displayed.chars().count(), 300, "{displayed}");
+    assert!(!displayed.contains("beta"), "{displayed}");
+    assert_ambiguous_route_and_send(&fx, "zirconium hafnium");
+
+    fx.write(".everett/cards/c-1.md", &format!("{card}<!--everett:next=assistant-->\n"));
+    assert_cli_mcp_route(&fx, "zirconium hafnium", "SESSION", 0.70, Some("c-1"));
+}
+
+#[test]
+fn round_20_exact_spellings_with_no_query_keys_still_exclude_context() {
+    let fx = fixture();
+    let query = "zirconium =\u{338}";
+    let opening = "zirconium \u{338}";
+    write_claude_session(&fx, "c-1", &[opening, "zirconium beta"], None);
+    write_claude_session(&fx, "c-2", &[opening], None);
+    assert_ambiguous_route_and_send(&fx, query);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.70, Some("c-1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn round_20_jev_retains_auto_card_coordinator_filter_and_role() {
+    let fx = fixture();
+    let project = fx.home().join("dispatch-lab");
+    std::fs::create_dir(&project).unwrap();
+    write_claude_session_in(&fx, "c-1", &["zirconium"], None, &project);
+    write_claude_session(&fx, "c-2", &["zirconium"], None);
+    set_claude_activity(&fx, "c-1", 1800);
+    set_claude_activity(&fx, "c-2", 3600);
+    fx.write(".everett/cards/c-1.md", "<!-- everett:auto -->\nWhat: Coordinator\nState: Ready\n");
+    fx.write(".everett/config.toml", "typesafe_api_key = \"fixture\"\n");
+    let path = claude_argv_stub(&fx);
+    let run = |query, url: &str| {
+        let env = [("EVERETT_JEV_URL", url), ("PATH", &path)];
+        let cli = parse(&fx.run_stdin(&["route", query, "--router", "jev", "--json"], "", &env));
+        let mcp = common::mcp_calls(
+            &fx, &[], &env, &[("everett_route", json!({"text": query, "router": "jev"}))],
+        );
+        (cli, common::tool_json(&mcp[0]))
+    };
+    let url = common::jev_stub(200, r#"{"answers":{"route":{"choice":"s0","confidence":0.9}}}"#);
+    let (cli, mcp) = run("zirconium", &url);
+    let sent = parse(&fx.run_stdin(
+        &["send", "zirconium", "--router", "jev", "--spawn", "--json"], "",
+        &[("EVERETT_JEV_URL", &url), ("PATH", &path)],
+    ));
+    let argv = std::fs::read_to_string(fx.home().join("claude-argv")).unwrap();
+
+    let url = common::jev_stub(200, r#"{"answers":{"route":{"choice":"s0","confidence":0.5}}}"#);
+    let (project_cli, project_mcp) = run("dispatch lab zirconium", &url);
+    let evidence = format!("CLI {cli}\nMCP {mcp}\nSend {sent}\nClaude argv: {argv:?}\nProject CLI {project_cli}\nProject MCP {project_mcp}");
+    for route in [&cli, &mcp] {
+        assert_eq!(route["router"], "jev", "{evidence}");
+        assert_eq!(route["decision"], "SESSION", "{evidence}");
+        assert_eq!(route["confidence"], 0.9, "{evidence}");
+        assert_eq!(route["session"]["id"], "c-2", "{evidence}");
+    }
+    assert_eq!(argv, "--resume\nc-2\n--print\nzirconium\n", "{evidence}");
+    for route in [&project_cli, &project_mcp] {
+        assert_eq!(route["decision"], "ASK", "{evidence}");
+        assert_eq!(route["confidence"], 0.5, "{evidence}");
+        let suggested = route["suggested"].as_str().unwrap();
+        assert!(suggested.starts_with("id=c-1 "), "{evidence}");
+        assert!(suggested.contains(" role=coordinator "), "{evidence}");
+    }
+    assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);
+}
+
+#[test]
 fn round_19_hermes_fallback_card_is_display_only() {
     let fx = fixture();
     let db = fx.home().join(".hermes/state.db");

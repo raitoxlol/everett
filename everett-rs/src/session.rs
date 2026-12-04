@@ -29,6 +29,7 @@ pub const PASTEABLE_TAGS: &[&str] = &[
 pub(crate) struct IndexedText {
     pub(crate) display: String,
     source: Option<Arc<TextExcerpt>>,
+    incomplete: bool,
 }
 
 #[derive(Debug)]
@@ -40,11 +41,12 @@ struct TextExcerpt {
 pub(crate) struct RoutingText<'a> {
     text: &'a str,
     display_end: usize,
+    pub(crate) incomplete: bool,
 }
 
 impl<'a> RoutingText<'a> {
     pub(crate) fn displayed(text: &'a str) -> Self {
-        Self { text, display_end: text.len() }
+        Self { text, display_end: text.len(), incomplete: false }
     }
 
     pub(crate) fn visible(&self) -> &'a str {
@@ -61,7 +63,11 @@ impl IndexedText {
         let text = clean_text(text);
         if let Some((display_end, _)) = text.char_indices().nth(limit) {
             let display = text[..display_end].to_owned();
-            Self { display, source: Some(Arc::new(TextExcerpt { text, display_end })) }
+            Self {
+                display,
+                source: Some(Arc::new(TextExcerpt { text, display_end })),
+                incomplete: false,
+            }
         } else {
             Self::from_display(text)
         }
@@ -72,14 +78,15 @@ impl IndexedText {
     }
 
     pub(crate) fn from_display(display: String) -> Self {
-        Self { display, source: None }
+        Self { display, ..Self::default() }
     }
 
-    pub(crate) fn with_routing_excerpt(mut self, excerpt: Self) -> Self {
+    pub(crate) fn with_routing_excerpt(mut self, excerpt: Self, incomplete: bool) -> Self {
         self.source = Some(excerpt.source.unwrap_or_else(|| Arc::new(TextExcerpt {
             display_end: excerpt.display.len(),
             text: excerpt.display,
         })));
+        self.incomplete = incomplete;
         self
     }
 
@@ -98,6 +105,7 @@ impl IndexedText {
         self.source.as_ref().filter(|_| self.display == display).map(|source| RoutingText {
             text: &source.text,
             display_end: source.display_end,
+            incomplete: self.incomplete,
         })
     }
 

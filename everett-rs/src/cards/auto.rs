@@ -9,6 +9,8 @@ use crate::session::{clean, home, read_edges, scan_full, Session};
 
 use super::{ASSISTANT_NEXT_MARKER, AUTO_MARKER};
 
+pub(super) const WORD_LIMIT_SUFFIX: &str = " …";
+
 fn table_separator() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$").unwrap())
@@ -32,7 +34,7 @@ pub(crate) fn word_limit(text: &str, limit: usize) -> String {
     if limit == 0 {
         return "…".to_string();
     }
-    format!("{} …", words[..limit - 1].join(" "))
+    format!("{}{WORD_LIMIT_SUFFIX}", words[..limit - 1].join(" "))
 }
 
 fn sentence(text: &str) -> String {
