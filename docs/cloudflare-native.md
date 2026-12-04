@@ -106,8 +106,9 @@ A restart can retry a wake interrupted during validation, including the sender t
 If the directory sync fails after the attempt rename, the relay tries to restore the
 previous deferred state under the ledger lock. After a successful rollback, the relay
 continues the drain and can retry that wake later. A confirmed connector launch failure
-or an explicit Claude report that the prompt was not sent returns the wake to deferred
-when the ledger write succeeds.
+returns the wake to deferred when the ledger write succeeds. The relay also defers when
+Claude's delivery status for the target's short session ID explicitly says the prompt
+was not sent. It accounts for terminal escapes and wrapped lines when reading that status.
 If the relay exits after recording the attempt, either before launch or while the connector
 runs, recovery marks the remaining attempt uncertain and suppresses automatic retry.
 The relay also suppresses a retry if the connector ran and reported ambiguous delivery

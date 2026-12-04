@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::Instant;
 #[cfg(unix)]
 use std::time::Duration;
@@ -23,6 +24,7 @@ use fs2::FileExt;
 
 #[cfg(windows)]
 mod windows;
+use regex::Regex;
 use serde_json::Value;
 
 use crate::error::{EverettError, Result};
@@ -429,7 +431,7 @@ fn attach_with(checked: CheckedWake<'_>, runner: &dyn WakeRunner) -> WakeOutcome
         }
         Ok(result)
             if result.client_pid != prepared.target_pid
-                && result.output.contains("Your prompt was not sent") =>
+                && prompt_delivery_denied(&result.output, short) =>
         {
             WakeOutcome::PromptNotSent {
                 detail: "Claude reported that the prompt was not sent.".into(),
@@ -452,6 +454,18 @@ fn attach_with(checked: CheckedWake<'_>, runner: &dyn WakeRunner) -> WakeOutcome
             detail: format!("could not confirm the Claude prompt through the PTY: {error}"),
         },
     }
+}
+
+fn prompt_delivery_denied(output: &str, short: &str) -> bool {
+    static TERMINAL_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
+            .unwrap()
+    });
+    let text = TERMINAL_ESCAPE.replace_all(output, " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let header = format!(" is running in the background ({short}). ");
+    text.split_once(&header)
+        .is_some_and(|(_, status)| status.starts_with("Your prompt was not sent to it: "))
 }
 
 fn checked_capture(runner: &dyn WakeRunner, argv: &[String], cwd: &str) -> Result<RunOutput> {
@@ -1037,7 +1051,7 @@ mod tests {
     #[test]
     fn explicit_delivery_denial_and_timeout_are_distinct() {
         let cwd = std::env::current_dir().unwrap();
-        let id = "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea";
+        let id = "9b72c2f9-7c1e-4367-96bf-3851c6b5eeca";
         let prepared = PreparedWake {
             binary: "/usr/bin/claude".into(),
             session_id: id.into(),
@@ -1059,7 +1073,15 @@ mod tests {
             attached: PtyOutput {
                 client_pid: target_pid + 1,
                 code: 1,
-                output: "Your prompt was not sent".into(),
+                output: concat!(
+                    "\x1b7\x1b[r\x1b8\x1b[?25hThat\x1b[6Gsession\x1b[14Gis\x1b[17Grunning",
+                    "\x1b[25Gin\x1b[28Gthe\x1b[32Gbackground\x1b[43G(9b72c2f9).",
+                    "\x1b[55GYour\x1b[60Gprompt\x1b[67Gwas\r\r\n",
+                    "not\x1b[5Gsent\x1b[10Gto\x1b[13Git:\x1b[17Ga\x1b[19Gprompt\x1b[26Gstarting",
+                    "\x1b[35Gwith\x1b[40G/\x1b[42Gwould\x1b[48Grun\x1b[52Gas\x1b[55Ga",
+                    "\x1b[57Gcommand\x1b[65Gthere.\r\r\n",
+                )
+                .into(),
                 timed_out: false,
                 cancelled: false,
             },

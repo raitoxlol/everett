@@ -1981,17 +1981,43 @@ fn round19_receiver_retries_after_failed_connector_exec() {
     assert_receiver_launch_failure_retries(home.path(), &receiver, &healthy_id, "No such file or directory");
 }
 
+// Status lines captured from Claude 2.1.336 in a Linux PTY with 100 columns.
+const CLAUDE_DENIAL_STATUS: &str = concat!(
+    "That\x1b[6Gsession\x1b[14Gis\x1b[17Grunning\x1b[25Gin\x1b[28Gthe\x1b[32Gbackground",
+    "\x1b[43G(9b72c2f9).\x1b[55GYour\x1b[60Gprompt\x1b[67Gwas\x1b[71Gnot\x1b[75Gsent",
+    "\x1b[80Gto\x1b[83Git:\x1b[87Ga\x1b[89Gprompt\r\r\n",
+    "starting\x1b[10Gwith\x1b[15G/\x1b[17Gwould\x1b[23Grun\x1b[27Gas\x1b[30Ga",
+    "\x1b[32Gcommand\x1b[40Gthere.\r\n",
+);
+const CLAUDE_AMBIGUOUS_STATUS: &str = concat!(
+    "That\x1b[6Gsession\x1b[14Gis\x1b[17Grunning\x1b[25Gin\x1b[28Gthe\x1b[32Gbackground",
+    "\x1b[43G(9b72c2f9).\x1b[55GYour\x1b[60Gprompt\x1b[67Gmay\x1b[71Gnot\x1b[75Ghave",
+    "\x1b[80Greached\x1b[88Git:\x1b[92Gits\r\r\n",
+    "background\x1b[12Gservice\x1b[20Gdidn't\x1b[27Ganswer.\r\n",
+);
+
+fn fake_receiver_claude_with_status(home: &Path, output: &str) {
+    fake_receiver_claude(home, &[HEALTHY_WAKE_SESSION]);
+    let claude = home.join("claude");
+    let script = fs::read_to_string(&claude).unwrap().replace(
+        r#"printf 'Sent your prompt to the background session (%s)\n' "${2%%-*}""#,
+        "/bin/cat claude-connector-output; exit 1",
+    );
+    fs::write(claude, script).unwrap();
+    fs::write(
+        home.join("claude-connector-output"),
+        output.replace("9b72c2f9", &HEALTHY_WAKE_SESSION[..8]),
+    )
+    .unwrap();
+}
+
 #[test]
 fn receiver_retries_when_claude_confirms_prompt_was_not_sent() {
     if !crate::test_support::isolated("relay::tests::receiver_retries_when_claude_confirms_prompt_was_not_sent") {
         return;
     }
     let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
-    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
-    let claude = home.path().join("claude");
-    let script = fs::read_to_string(&claude).unwrap()
-        .replace("Sent your prompt to the background session (%s)", "Your prompt was not sent to it: connection closed (%s)");
-    fs::write(claude, script).unwrap();
+    fake_receiver_claude_with_status(home.path(), CLAUDE_DENIAL_STATUS);
 
     let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
     let mut drain = ReceiverWakeDrain::default();
@@ -2049,12 +2075,25 @@ fn round19_receiver_suppresses_retry_after_connector_runs_without_receipt() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_suppresses_retry_after_connector_runs_without_receipt") {
         return;
     }
+    assert_receiver_does_not_retry_ambiguous_status(CLAUDE_AMBIGUOUS_STATUS);
+}
+
+#[test]
+fn receiver_suppresses_retry_when_claude_title_contains_denial() {
+    if !crate::test_support::isolated("relay::tests::receiver_suppresses_retry_when_claude_title_contains_denial") {
+        return;
+    }
+    let output = CLAUDE_AMBIGUOUS_STATUS.replacen(
+        "That\x1b[6Gsession",
+        "\"Your prompt was not sent\"",
+        1,
+    );
+    assert_receiver_does_not_retry_ambiguous_status(&output);
+}
+
+fn assert_receiver_does_not_retry_ambiguous_status(output: &str) {
     let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
-    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
-    let claude = home.path().join("claude");
-    let script = fs::read_to_string(&claude).unwrap()
-        .replace("Sent your prompt to the background session (%s)", "Your prompt may not have reached it: connection closed (%s)");
-    fs::write(claude, script).unwrap();
+    fake_receiver_claude_with_status(home.path(), output);
 
     drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
 
