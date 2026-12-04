@@ -1,8 +1,8 @@
-Everett is a neutral layer over the coding-agent sessions you already run. It reads the
-session stores your harnesses write, summarizes each session with a short card, routes a new
-request to the session it continues, delivers messages between sessions, and gives every
-session the same shared memory. You drive it from the `everett` CLI; agents drive it through
-`everett mcp`.
+Everett is a neutral MCP coordination layer over the coding-agent sessions you already run.
+It reads the session stores your harnesses write, summarizes each session with a short card,
+routes a new request to the session it continues, delivers agent-to-agent messages between
+sessions, and gives every session the same shared memory. You drive it from the `everett`
+CLI; agents drive it through `everett mcp`.
 
 It is one native binary for macOS and Linux. Local CLI sessions, routing, inboxes, hooks,
 MCP registration, and SSH peers need no account. Everett MCP tool calls require
@@ -71,7 +71,8 @@ opened read-only; a headless resume lets the harness append to its own history.
 | If you are… | Start with |
 | --- | --- |
 | Installing for the first time | [Quickstart](/quickstart/), then [Onboarding wizard](/onboarding/) |
-| Connecting two agents end to end | [Connect Claude Code and Codex](/claude-code-codex/) |
+| Connecting two agents end to end | [Connect Claude Code and Codex](/claude-code-codex/) or [Two Claude Code sessions](/two-claude-code-sessions/) |
+| Choosing a coordination approach | [Everett and alternatives](/everett-alternatives/) |
 | Learning the vocabulary | [Core concepts](/concepts/) |
 | An AI agent with Everett tools | [Agent operating guide](/agent-guide/) and [MCP tools reference](/mcp/) |
 | Looking up a command | [CLI reference](/cli/) |

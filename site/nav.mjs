@@ -11,7 +11,7 @@
 
 export const site = {
   name: 'Everett',
-  tagline: 'Route requests, messages, and shared memory across your coding-agent sessions.',
+  tagline: 'Coordinate multi-agent coding work with routing, MCP messaging, and shared memory across coding-agent sessions.',
   repo: 'https://github.com/raitoxlol/everett',
   branch: 'main',
 };
@@ -33,6 +33,9 @@ export const groups = [
       { slug: 'concepts', title: 'Core concepts', authored: true,
         summary: 'Sessions, cards, routing, delivery modes, inboxes, events, shared core, and transports in one place.',
         readWhen: 'You want the vocabulary used by every other page.' },
+      { slug: 'everett-alternatives', title: 'Everett and alternatives', file: 'docs/everett-vs-agent-coordination-alternatives.md',
+        summary: 'Honest comparison with Claude Code Agent Teams, Codex subagents, AgentDM, and codex-orchestrator.',
+        readWhen: 'You are deciding whether native single-harness features are enough or you need cross-harness coordination.' },
       { slug: 'dashboard', title: 'Local dashboard', file: 'README.md', sections: ['Demo'],
         summary: 'The read-only loopback dashboard and example CLI output.',
         readWhen: 'You want to see every session at a glance in a browser.' },
@@ -54,6 +57,9 @@ export const groups = [
       { slug: 'claude-code-codex', title: 'Connect Claude Code and Codex', authored: true,
         summary: 'Step-by-step: install Everett, register both agents, identify sessions, send a request, and read the correlated reply.',
         readWhen: 'You want Claude Code and Codex (or any two local agents) to exchange work through Everett.' },
+      { slug: 'two-claude-code-sessions', title: 'Two Claude Code sessions', file: 'docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md',
+        summary: 'Agent-driven Everett handoff and reply between two Claude Code sessions, with wake and inbox limits.',
+        readWhen: 'You want one Claude Code session to message another through Everett.' },
       { slug: 'message-delivery', title: 'Delivery policy', file: 'docs/message-delivery.md',
         summary: 'Default local sends, attached OMP sessions, queue exceptions, receipts, and wake proofs.',
         readWhen: 'You need the exact contract behind `send` receipts and queue fallback.' },
@@ -81,7 +87,7 @@ export const groups = [
       { slug: 'agent-guide', title: 'Agent operating guide', authored: true,
         summary: 'Rules and recipes for an agent using Everett through MCP: identity, sending, replying, memory, events.',
         readWhen: 'You are an AI agent with Everett tools, or you are writing instructions for one.' },
-      { slug: 'mcp', title: 'MCP tools reference', file: 'README.md', sections: ['For agents: MCP'],
+      { slug: 'mcp', title: 'MCP tools reference', file: 'README.md', sections: ['Everett MCP tools for coding agents'],
         summary: 'Every `everett_*` tool, its arguments, registration per harness, caller identity, and safety.',
         readWhen: 'You need the exact name and arguments of an Everett MCP tool.' },
       { slug: 'mcp-identity', title: 'MCP caller identity', file: 'docs/mcp-identity.md',
