@@ -3137,6 +3137,9 @@ impl DormantIngress {
             signature: envelope.signature.clone(),
             expires_at: envelope.expires_at,
         });
+        if matches!(reason, DormantHermes::Waiting { .. }) {
+            self.generation_retry = None;
+        }
         self.entries.insert(path, (reason, pending));
     }
 
@@ -3175,8 +3178,9 @@ impl DormantIngress {
             waiting = true;
             true
         });
+        let previous_retry = self.generation_retry.filter(|_| !ready);
         self.generation_retry = waiting.then(|| {
-            let delay = self.generation_retry.map_or(Duration::from_secs(5), |(_, delay)| {
+            let delay = previous_retry.map_or(Duration::from_secs(5), |(_, delay)| {
                 (delay * 2).min(Duration::from_secs(300))
             });
             (tick + delay, delay)

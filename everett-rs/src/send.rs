@@ -212,11 +212,17 @@ pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<
     if session.harness != "hermes" {
         return Ok(());
     }
-    let recipient = selected_inbox_recipient(session)?;
+    selected_inbox_recipient(session)?;
     let database = hermes::resume_database(hermes_resume_profile(session), Path::new(&session.cwd), env);
-    recipient.verify_current_at(&database).map_err(|error| EverettError::new(4, format!(
-        "{} Select the current session again or use --mode inbox for generation-bound delivery.",
-        error.message,
+    let profile = hermes::inbox_profile_at(&database, &session.id)
+        .map_err(|error| EverettError::new(4, error.message))?;
+    let current = profile.as_ref().map(hermes::InboxProfile::installation).transpose()?;
+    if current.is_some() && current == session.hermes_installation {
+        return Ok(());
+    }
+    Err(EverettError::new(4, format!(
+        "Cannot verify the Hermes installation selected for {:?}. Select the current session again or use --mode inbox for generation-bound delivery.",
+        session.id,
     )))
 }
 
@@ -285,7 +291,7 @@ fn send_with_for(
 ) -> Result<SendResult> {
     require_local_prompt_for(caller)?;
     let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let command = resume_command(session, text, Some(&child))?;
+    let mut command = resume_command(session, text, Some(&child))?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
@@ -336,6 +342,10 @@ fn send_with_for(
             6,
             format!("{} exited with status {}.", session.harness, result.code),
         ));
+    }
+    if session.harness == "codex" {
+        // Keep the Codex receipt's command name after launching the resolved executable.
+        command[0] = session.harness.clone();
     }
     Ok(SendResult { command, reply: result.stdout.trim().to_string() })
 }
@@ -1289,6 +1299,12 @@ mod tests {
         assert!(!started.exists(), "Everett launched Hermes after its database was replaced");
         assert!(resume.err().unwrap().message.contains("--mode inbox"));
         assert!(ping.err().unwrap().message.contains("--mode inbox"));
+
+        std::fs::write(&active, "").unwrap();
+        let error = send(&selected, "for the original", 3.0, 0.0, None).err().unwrap();
+        assert!(error.message.contains("Retry when the profile store is readable"));
+        assert!(!error.message.contains("--mode inbox"));
+        assert!(!started.exists(), "Everett launched Hermes with an unreadable database");
         assert!(inbox::read("same").is_empty());
     }
 
@@ -1338,7 +1354,8 @@ mod tests {
         let sessions = crate::registry::scan(24.0, true, None, "hermes");
         let selected = crate::registry::find_cli_target("same", &sessions).unwrap();
         assert_eq!(selected.title, "original");
-        let (preview, routed) = crate::route::route_for_send("original", &sessions, Some("local"), None).unwrap();
+        let crate::route::RouteSelection { response: preview, session: routed } =
+            crate::route::route_selection("original", &sessions, Some("local"), None).unwrap();
         let routed = routed.expect("expected a route to the original session");
         assert_eq!(routed.id, selected.id);
         assert!(preview["session"].get("hermes_installation").is_none());

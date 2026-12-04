@@ -545,40 +545,48 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
 
     let mut owner = None;
     for path in paths {
-        let database = match path.canonicalize() {
-            Ok(database) => database,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(ownership_unavailable(&path, error)),
-        };
-        let inspect = || -> rusqlite::Result<(usize, Option<DatabaseGeneration>)> {
-            let mut db = connect(&database)?;
-            db.busy_timeout(std::time::Duration::ZERO)?;
-            let tx = db.transaction()?;
-            let count = tx.query_row(
-                "SELECT SUM(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
-                 FROM sessions WHERE id COLLATE NOCASE = ?1",
-                [id], |row| row.get::<_, Option<usize>>(0),
-            )?.unwrap_or(0);
-            let stamp = if count == 1 { generation(&tx)? } else { None };
-            Ok((count, stamp))
-        };
-        crate::storage::open_regular_read(&database)
-            .map_err(|error| ownership_unavailable(&database, error))?;
-        let inspect = || inspect().map_err(|error| ownership_unavailable(&database, error));
-        let (count, stamp) = inspect()?;
-        match count {
-            0 => {}
-            1 if owner.is_none() => {
-                if path.canonicalize().as_ref().ok() != Some(&database) || inspect()? != (count, stamp.clone()) {
-                    return Err(ownership_unavailable(&database, "database changed during verification"));
-                }
-                if let Some(stamp) = &stamp {
-                    check_wal_generation(&database, stamp)?;
-                }
-                owner = Some(InboxProfile { database, generation: stamp });
+        if let Some(profile) = inbox_profile_at(&path, id)? {
+            if owner.replace(profile).is_some() {
+                return Err(crate::inbox::owner_conflict(id));
             }
-            _ => return Err(crate::inbox::owner_conflict(id)),
         }
     }
     Ok(owner)
+}
+
+/// Verify the session and generation in one database.
+pub(crate) fn inbox_profile_at(path: &Path, id: &str) -> crate::error::Result<Option<InboxProfile>> {
+    let database = match path.canonicalize() {
+        Ok(database) => database,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ownership_unavailable(path, error)),
+    };
+    let inspect = || -> rusqlite::Result<(usize, Option<DatabaseGeneration>)> {
+        let mut db = connect(&database)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        let tx = db.transaction()?;
+        let count = tx.query_row(
+            "SELECT SUM(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
+             FROM sessions WHERE id COLLATE NOCASE = ?1",
+            [id], |row| row.get::<_, Option<usize>>(0),
+        )?.unwrap_or(0);
+        let stamp = if count == 1 { generation(&tx)? } else { None };
+        Ok((count, stamp))
+    };
+    crate::storage::open_regular_read(&database)
+        .map_err(|error| ownership_unavailable(&database, error))?;
+    let inspect = || inspect().map_err(|error| ownership_unavailable(&database, error));
+    let (count, stamp) = inspect()?;
+    match count {
+        0 => return Ok(None),
+        1 => {}
+        _ => return Err(crate::inbox::owner_conflict(id)),
+    }
+    if path.canonicalize().as_ref().ok() != Some(&database) || inspect()? != (count, stamp.clone()) {
+        return Err(ownership_unavailable(&database, "database changed during verification"));
+    }
+    if let Some(stamp) = &stamp {
+        check_wal_generation(&database, stamp)?;
+    }
+    Ok(Some(InboxProfile { database, generation: stamp }))
 }

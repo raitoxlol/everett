@@ -3997,10 +3997,11 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
     assert!(!has_stage(&bob, &ingress, &dormant));
     assert!(!dormant.reconsider(milliseconds(), tick + delay(5)), "a replacement generation cannot resume delivery");
 
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(10)), "the replacement still cannot resume delivery");
     fs::remove_dir_all(&profile).unwrap();
     fs::rename(&original, &profile).unwrap();
-    assert!(!dormant.reconsider(milliseconds(), tick + delay(14)), "a second miss doubles the interval");
-    assert!(dormant.reconsider(milliseconds(), tick + delay(15)));
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(19)), "a second miss doubles the interval");
+    assert!(dormant.reconsider(milliseconds(), tick + delay(20)));
     assert!(has_stage(&bob, &ingress, &dormant));
     let mut client = TestClient::fake(vec![
         ("relay:observe", Ok(json!({}))),
@@ -4011,6 +4012,49 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
     assert!(path.exists() && !bound_path.exists());
     assert!(!has_stage(&bob, &ingress, &dormant));
     assert_eq!(inbox::read("recipient").len(), 2);
+}
+
+#[test]
+fn dormant_hermes_retry_resets_when_mail_is_parked_and_when_a_generation_matches() {
+    if !crate::test_support::isolated("relay::tests::dormant_hermes_retry_resets_when_mail_is_parked_and_when_a_generation_matches") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    let profile = home.path().join(".hermes");
+    let database = profile.join("state.db");
+    fixture_hermes_db(&profile, "first");
+    let generation = verified_hermes_generation("first").unwrap();
+    let parked_database = profile.join("parked.db");
+    fs::rename(&database, &parked_database).unwrap();
+
+    let mut dormant = DormantIngress::default();
+    let waiting = |session: &str| DormantHermes::Waiting {
+        session: session.into(),
+        generation: HermesGeneration::Installation(generation.clone()),
+    };
+    let now = milliseconds();
+    let start = tokio::time::Instant::now();
+    let tick = |seconds| start + Duration::from_secs(seconds);
+    dormant.park("stale.json".into(), waiting("stale"), None);
+    for seconds in [0, 5, 15, 35, 75, 155, 315] {
+        assert!(!dormant.reconsider(now, tick(seconds)));
+    }
+
+    dormant.park("first.json".into(), waiting("first"), None);
+    dormant.park("second.json".into(), waiting("second"), None);
+    assert!(!dormant.reconsider(now, tick(320)));
+    fs::rename(&parked_database, &database).unwrap();
+    assert!(dormant.reconsider(now, tick(325)), "new mail should not inherit a five-minute wait");
+    assert!(!dormant.entries.contains_key(Path::new("first.json")));
+    assert!(dormant.entries.contains_key(Path::new("second.json")));
+
+    rusqlite::Connection::open(database).unwrap().execute("INSERT INTO sessions VALUES ('second')", []).unwrap();
+    assert!(!dormant.reconsider(now, tick(329)), "matching resets the retry interval to five seconds");
+    assert!(dormant.reconsider(now, tick(330)), "remaining mail should be reconsidered after five seconds");
+    assert!(!dormant.entries.contains_key(Path::new("second.json")));
+    assert!(dormant.entries.contains_key(Path::new("stale.json")));
 }
 
 #[test]

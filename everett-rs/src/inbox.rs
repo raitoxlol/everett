@@ -240,14 +240,6 @@ impl<'a> Recipient<'a> {
         Ok(())
     }
 
-    pub(crate) fn verify_current_at(self, database: &Path) -> Result<()> {
-        let profile = hermes::inbox_profile(self.id)?;
-        let profile = profile.as_ref().filter(|profile| {
-            database.canonicalize().is_ok_and(|path| path == profile.database())
-        });
-        self.installation_from_profile(profile, false).map(|_| ())
-    }
-
     pub(crate) fn reply_destination(self, installation: Option<&'a Installation>) -> Result<Self> {
         if self.harness == "hermes" && installation.is_none() {
             return Err(EverettError::new(4, "The original sender's Hermes installation is unverified."));

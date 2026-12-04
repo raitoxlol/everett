@@ -122,18 +122,25 @@ fn qualified_local_send_rejects_an_inbox_owner_hidden_from_the_registry() {
 
 #[test]
 fn qualified_local_send_rejects_an_archived_codex_inbox_owner() {
-    let f = fixture();
-    common::plant(&f, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
-    let registered = f.run(&["external", "add", "--id", "x-1", "--harness", "openai-dot"]);
-    assert!(registered.status.success(), "{registered:?}");
-    assert_eq!(f.ls_json().len(), 1, "archived Codex stays out of the registry");
+    for profile in [".codex", "custom-codex"] {
+        let f = fixture();
+        common::plant(&f, "codex.jsonl", &format!("{profile}/archived_sessions/rollout-x.jsonl"));
+        let registered = f.run(&["external", "add", "--id", "x-1", "--harness", "openai-dot"]);
+        assert!(registered.status.success(), "{registered:?}");
+        assert_eq!(f.ls_json().len(), 1, "archived Codex stays out of the registry");
 
-    let args = ["send", "test", "--to", "local:openai-dot/x-1", "--mode", "inbox"];
-    for output in [f.run(&[args.as_slice(), &["--dry-run"]].concat()), f.run(&args)] {
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
+        for extra in [&[][..], &["--dry-run"][..]] {
+            let args = ["send", "test", "--to", "local:openai-dot/x-1", "--mode", "inbox"];
+            let mut command = common::fixture_command(&f.home());
+            if profile != ".codex" {
+                command.env("CODEX_HOME", profile);
+            }
+            let output = command.args(args).args(extra).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("share a local inbox"));
+        }
+        assert!(!f.home().join(".everett/inbox/x-1.jsonl").exists());
     }
-    assert!(!f.home().join(".everett/inbox/x-1.jsonl").exists());
 }
 
 #[test]
@@ -349,6 +356,42 @@ fn hermes_reads_sessions_read_only_and_skips_broken_dbs() {
     assert!(found["h-cron"].auto && !found["h-tg"].auto);
     assert_eq!(found["root-1"].profile, "default");
     assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn hermes_headless_send_ignores_broken_siblings_but_inbox_checks_them() {
+    let f = fixture();
+    let home = f.home();
+    let cwd = home.to_str().unwrap();
+    let at = now() - 600.0;
+    for (profile, id, database) in [
+        ("default", "root-session", ".hermes/state.db"),
+        ("healthy", "named-session", ".hermes/profiles/healthy/state.db"),
+    ] {
+        make_db(&home.join(database), &[(id, "cli", at, cwd, profile, None, None, 0, at)], &[]);
+    }
+    f.write(".hermes/profiles/broken/state.db", "");
+    let hermes = f.write("bin/hermes", "#!/bin/sh\nprintf '%s\\n' \"$*\"\n");
+    std::fs::set_permissions(&hermes, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for (profile, id) in [("default", "root-session"), ("healthy", "named-session")] {
+        let inbox = f.run(&["send", "hello", "--to", id, "--mode", "inbox"]);
+        let error = String::from_utf8_lossy(&inbox.stderr);
+        assert_eq!(inbox.status.code(), Some(4), "{inbox:?}");
+        assert!(error.contains("broken/state.db"), "{error}");
+        assert!(!error.contains("--mode inbox"), "{error}");
+        assert!(!home.join(format!(".everett/inbox/{id}.jsonl")).exists());
+
+        for mode in ["resume", "ping", "auto"] {
+            let out = common::fixture_command(&home)
+                .env("PATH", format!("{}:{}", home.join("bin").display(), common::HERMETIC_PATH))
+                .args(["send", "hello", "--to", id, "--mode", mode, "--json"])
+                .output().unwrap();
+            assert!(out.status.success(), "{profile} {mode}: {}", String::from_utf8_lossy(&out.stderr));
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["reply"], format!("-p {profile} chat --resume {id} -Q -q hello"));
+        }
+    }
 }
 
 #[test]
