@@ -32,8 +32,12 @@ relay requests to Hermes use a registered address so the sender can bind the
 generation before enqueueing. For an exposed remote Hermes card, use
 `everett send "Your message" --to ADDRESS --mode inbox` with the recipient's
 registered address. After a generation change, register the address again.
-Requests already encrypted for the previous generation remain queued until expiry
-and need a fresh send.
+For delivery to the new generation, ask the sender to send a fresh request.
+The listener parks staged requests for a different generation and resumes them
+when the original generation returns. Stages without a verifiable original
+generation stay parked. Restart the listener to reconsider legacy stages after
+recovering the original signed publication evidence. Parked stages do not
+schedule backend retries or keep polling at its busy interval.
 
 Cross-account delivery is available through a private `LOCAL@SCOPE` inbox and an explicit
 grant from the receiving inbox device or an account admin. Each account enrolls and uses its

@@ -316,6 +316,8 @@ enum Cmd {
         rebind: Option<String>,
         #[arg(long, hide = true, conflicts_with_all = ["peek", "message", "reply_to", "snapshot"])]
         recipient_installation: bool,
+        #[arg(long, hide = true, requires = "recipient_installation")]
+        profile_generation: bool,
         /// revoke this Hermes database's existing Everett delivery generation
         #[arg(long, requires = "session", conflicts_with_all = ["rebind", "peek", "message", "reply_to", "snapshot", "recipient_installation"])]
         rotate_installation: bool,
@@ -1200,6 +1202,7 @@ fn main() {
             snapshot,
             rebind,
             recipient_installation,
+            profile_generation,
             rotate_installation,
         } => {
             a.session = session;
@@ -1207,7 +1210,7 @@ fn main() {
             a.message = message;
             a.reply_to = reply_to;
             a.json = json;
-            cli::cmd_inbox(&a, snapshot.as_deref(), rebind.as_deref(), recipient_installation, rotate_installation)
+            cli::cmd_inbox(&a, snapshot.as_deref(), rebind.as_deref(), recipient_installation, profile_generation, rotate_installation)
         }
         Cmd::Trunk {
             action,

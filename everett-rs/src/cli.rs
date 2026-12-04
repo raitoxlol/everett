@@ -1092,6 +1092,7 @@ pub fn cmd_inbox(
     snapshot: Option<&std::path::Path>,
     rebind: Option<&str>,
     recipient_installation: bool,
+    profile_generation: bool,
     rotate_installation: bool,
 ) -> i32 {
     let identity = crate::host::caller_identity();
@@ -1151,7 +1152,15 @@ pub fn cmd_inbox(
         };
     }
     if recipient_installation {
-        return match recipient.installation(true) {
+        let result = if profile_generation {
+            if caller.is_empty() || harness != "hermes" {
+                return 4;
+            }
+            crate::adapters::hermes::calling_installation().map(Some)
+        } else {
+            recipient.installation(true)
+        };
+        return match result {
             Ok(Some(installation)) => {
                 println!("{}", json!({"installation": installation}));
                 0

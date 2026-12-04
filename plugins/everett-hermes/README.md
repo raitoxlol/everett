@@ -99,14 +99,21 @@ Profile selection follows Hermes's home settings: a non-empty `HERMES_HOME` over
 
 The plugin passes the context-resolved `HERMES_HOME` and `EVERETT_HERMES_PROFILE` to every Everett child it starts. Inside Hermes, `everett ls`, session search, routing and `everett_send` therefore see and resume only the calling profile's `state.db`; a resume aimed at a session in another profile is refused with an error naming both profiles. Cross-profile access is an owner decision: set `hermes.cross_profile = true` in `~/.everett/config.toml`, or start Hermes with `EVERETT_HERMES_CROSS_PROFILE=1`. There is no tool argument for it, so a model cannot widen its own scope. With no profile passed (an `everett` binary run outside Hermes), listing keeps its previous all-profiles behaviour.
 
-Inbox delivery, replies, and notices use the generation recorded by Hermes in its database. The plugin pins it for the life of the session. Reopen the session once the profile is readable if verification fails or the active database changes. For inbox and delivery tools, the local binary must advertise `everettVerifiedRecipientInbox` with `installationGeneration: 2`. See [message delivery recovery](../../docs/message-delivery.md#local-send-receipts) for rebinding legacy rows, rotating a restored database, and re-registering routes.
+Inbox delivery, replies, and notices use the generation recorded in the Hermes
+database. The plugin captures it when the session starts and confirms ownership
+once Hermes persists the session row. Resumed sessions can do both at their
+first pre-LLM hook. A warm MCP child checks that pin for every delivery call,
+including relay sends and control actions that start, send, or wake sessions.
+If the profile could not be verified at startup or the database generation
+changes, reopen the session. Delivery requires a runtime that advertises
+`everettVerifiedRecipientInbox` with `installationGeneration: 2` and a native
+plugin that supplies the pin. Install updates to both before restarting Hermes
+or its gateway.
 
-
-New inbox records name the recipient's Hermes profile even when different
-`HERMES_HOME` directories share an Everett inbox. Pickup waits until Everett
-can read the profile databases and verify one owner for the session ID. Older
-Hermes rows without a profile binding stay unread until they expire. Resend any
-still-needed message to the intended profile to give it a verified binding.
+Pickup waits until Everett can read the profile databases and verify one owner
+for the session ID. Older Hermes rows without a generation binding require a
+direct-terminal rebind if eligible. See [message delivery recovery](../../docs/message-delivery.md#local-send-receipts)
+for legacy rows, restored databases, and relay registration.
 
 ## Portable and manual MCP alternatives
 
@@ -115,13 +122,13 @@ Plugins v1 metadata but not Hermes's native `plugin.yaml` manifest. It launches
 `everett mcp --harness hermes` and provides MCP tools only; it does not register the Python plugin,
 per-session native bridge, hooks, prompt context, skill, `/everett` command, automatic cards, or
 live wake. The MCP server still needs `EVERETT_SESSION_ID`/`HERMES_SESSION_ID` in its environment
-or a detectable Hermes process for session-bound calls; the portable manifest does not create
-that identity for another host.
+or a detectable Hermes process for session-bound calls. Use the native plugin
+for inbox and delivery calls that require a generation pin.
 
 The manual `everett install-mcp --hermes` entry is a separate basic setup for Hermes itself, not
 the portable Agent Plugins fallback. Use it only instead of the native plugin; the printed entry
 does not add the native plugin's per-session bridge, hooks, or commands, and a static session ID
-binds only that one session.
+binds only that one session. Use the native plugin for generation-bound delivery.
 
 ## Settings
 

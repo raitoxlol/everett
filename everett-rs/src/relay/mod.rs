@@ -1794,8 +1794,17 @@ fn delivery_status(outgoing: &Outgoing, state: &str, note: &str, relay: RelayEvi
 }
 
 pub fn agent_status(mid: &str) -> Result<Value> {
+    agent_status_for(mid, inbox::Recipient::new(inbox::HUMAN, ""))
+}
+
+pub(crate) fn agent_status_for(mid: &str, caller: inbox::Recipient<'_>) -> Result<Value> {
     let owner = relay_account()?.owner;
     let (_, outgoing) = find_outgoing(&owner, mid)?;
+    if caller.harness == "hermes" && (outgoing.harness != caller.harness || outgoing.session != caller.id
+        || outgoing.sender_installation != caller.installation(true)?)
+    {
+        return Err(bad("outgoing message belongs to another session or delivery generation"));
+    }
     status(&outgoing.peer, mid)
 }
 
@@ -1826,6 +1835,54 @@ pub fn import(keys: &Keys, envelope: &Envelope, now: i64) -> Result<()> {
 // Local inbox availability can change after the backend commits delivery.
 const INBOX_UNAVAILABLE: i32 = 4;
 
+#[derive(Clone, Copy)]
+enum IngressSource<'a> {
+    Pending,
+    Staged(Option<&'a Installation>),
+}
+
+impl<'a> IngressSource<'a> {
+    fn installation(self) -> Option<&'a Installation> {
+        match self {
+            Self::Pending => None,
+            Self::Staged(installation) => installation,
+        }
+    }
+}
+
+enum HermesGeneration {
+    Route(String),
+    Installation(Installation),
+}
+
+impl HermesGeneration {
+    fn matches(&self, session: &str, installation: &Installation) -> bool {
+        match self {
+            Self::Route(token) => *token == installation.route_token(session),
+            Self::Installation(expected) => expected == installation,
+        }
+    }
+}
+
+enum DormantHermes {
+    Unbound(&'static str),
+    Waiting { session: String, generation: HermesGeneration },
+}
+
+impl DormantHermes {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Unbound(reason) => reason,
+            Self::Waiting { .. } => "The original Hermes relay route points to a different generation.",
+        }
+    }
+}
+
+enum ImportCheck {
+    Ready(Option<Installation>),
+    Dormant(DormantHermes),
+}
+
 fn import_inner(
     keys: &Keys,
     envelope: &Envelope,
@@ -1833,17 +1890,21 @@ fn import_inner(
     now: i64,
     publish: bool,
 ) -> Result<()> {
-    import_with_installation(keys, envelope, attestation, now, publish, &mut None)
+    match import_ingress(keys, envelope, attestation, now, publish, IngressSource::Pending)? {
+        ImportCheck::Ready(_) => Ok(()),
+        ImportCheck::Dormant(reason) => Err(EverettError::new(INBOX_UNAVAILABLE, reason.message())),
+    }
 }
 
-fn import_with_installation(
+fn import_ingress(
     keys: &Keys,
     envelope: &Envelope,
     attestation: &Attestation,
     now: i64,
     publish: bool,
-    installation: &mut Option<Installation>,
-) -> Result<()> {
+    source: IngressSource<'_>,
+) -> Result<ImportCheck> {
+    let mut installation = source.installation().cloned();
     let attested = envelope.owner != keys.device.owner
         && envelope.grant_id.is_some()
         && attestation.sender_device.is_some();
@@ -1926,7 +1987,7 @@ fn import_with_installation(
                     ));
                 }
                 None
-            } else if !crate::registry::scan(24.0 * 365.0, true, None, &harness)
+            } else if harness != "hermes" && !crate::registry::scan(24.0 * 365.0, true, None, &harness)
                 .iter()
                 .any(|s| s.id == session && s.harness == harness)
                 && !receiver_policy_allows(envelope, keys, &session, &harness)
@@ -1964,26 +2025,56 @@ fn import_with_installation(
                 retained_harness = stored.to_owned();
                 inbox::Recipient::new(&session, &retained_harness)
             } else if !reply_to.is_empty() {
+                if harness == "hermes" && reply_installation.is_none() {
+                    return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
+                        "The original sender's Hermes installation is unverified.",
+                    )));
+                }
                 recipient.reply_destination(reply_installation.as_ref())
                     .map_err(|error| unavailable(error.message))?
             } else {
-                crate::registry::validate_inbox_owner(&harness, &session)
-                    .map_err(|error| unavailable(error.message))?;
-                if harness == "hermes" && recipient_generation.is_none() {
-                    return Err(unavailable("The original Hermes relay route has no bound generation.".into()));
+                if harness == "hermes" {
+                    let Some(token) = recipient_generation else {
+                        return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
+                            "The original Hermes relay route has no bound generation.",
+                        )));
+                    };
+                    if matches!(source, IngressSource::Staged(None)) {
+                        return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
+                            "The staged Hermes row has no verified original installation.",
+                        )));
+                    }
+                    crate::registry::validate_inbox_owner(&harness, &session)
+                        .map_err(|error| unavailable(error.message))?;
+                    if installation.as_ref().is_some_and(|pin| token != pin.route_token(&session)) {
+                        return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
+                            "The staged Hermes installation disagrees with the signed route generation.",
+                        )));
+                    }
+                    let generation = match installation.take() {
+                        Some(pin) => HermesGeneration::Installation(pin),
+                        None => HermesGeneration::Route(token),
+                    };
+                    let current = recipient.installation(false).map_err(|error| unavailable(error.message))?
+                        .ok_or_else(|| unavailable("Cannot verify the Hermes delivery generation.".into()))?;
+                    if !generation.matches(&session, &current) {
+                        return Ok(ImportCheck::Dormant(DormantHermes::Waiting { session, generation }));
+                    }
+                    if !attested && !crate::registry::scan(24.0 * 365.0, true, None, &harness)
+                        .iter().any(|listed| listed.id == session && listed.harness == harness)
+                    {
+                        return Err(unavailable("recipient session not found; row remains queued until TTL".into()));
+                    }
+                    installation = Some(current);
+                } else {
+                    crate::registry::validate_inbox_owner(&harness, &session)
+                        .map_err(|error| unavailable(error.message))?;
                 }
-                let verified = recipient.installation(false).map_err(|error| unavailable(error.message))?;
-                if verified.as_ref().is_some_and(|current| {
-                    recipient_generation.as_deref() != Some(&current.route_token(&session))
-                }) || installation.as_ref().is_some_and(|expected| Some(expected) != verified.as_ref()) {
-                    return Err(unavailable("The original Hermes relay route points to a different generation.".into()));
-                }
-                *installation = verified;
                 recipient.pinned(installation.as_ref())
             };
             let harness = recipient.harness;
             if !publish {
-                return Ok(());
+                return Ok(ImportCheck::Ready(installation));
             }
             if existing.is_none() {
                 let external = envelope.owner != envelope.recipient_owner || external_untrusted;
@@ -2062,7 +2153,7 @@ fn import_with_installation(
             }
         }
     }
-    Ok(())
+    Ok(ImportCheck::Ready(installation))
 }
 
 /// Admits a same-owner message for an exact Claude session the owner's receiver
@@ -2913,29 +3004,22 @@ async fn publish_staged(
     staged: &StagedFile,
     envelope: &Envelope,
     attestation: &Attestation,
-) -> Result<()> {
-    // The private durable ingress inbox is not visible to hooks/MCP until this mutation
-    // reauthorizes BOTH agents, membership, current key bundles, grant and TTL.
-    // A prior committed delivery can recover after envelope TTL: the authoritative
-    // observation rejects an expired QUEUED attempt but permits already delivered data.
-    // We still authenticate every bound field before asking that authorization barrier.
+) -> Result<Option<DormantHermes>> {
+    // Authorize the encrypted ingress before publishing plaintext. A committed
+    // observation can recover after TTL, so authenticate at a time inside it.
     let validation_at = milliseconds().min(envelope.expires_at.saturating_sub(1));
-    let previous = staged.installation();
-    let mut verified = previous.clone();
-    if let Err(error) = import_with_installation(keys, envelope, attestation, validation_at, false, &mut verified) {
-        // A stale sender pin or invalid destination is specific to this row,
-        // not evidence that our own agent has been revoked.
-        eprintln!("everett relay: staged row not published: {}", error.message);
-        if matches!(error.code, INBOX_UNAVAILABLE | 6) { return Ok(()); }
-        remove_stage(path, staged)?;
-        return Ok(());
-    }
-    if verified != previous {
-        // A bare historical ingress record may already have been accepted for
-        // a different installation. New ingress stores the verification before
-        // entering this function, so only a legacy stage reaches this branch.
-        eprintln!("everett relay: staged Hermes row has no verified original installation");
-        return Ok(());
+    let installation = staged.installation();
+    let source = IngressSource::Staged(installation.as_ref());
+    match import_ingress(keys, envelope, attestation, validation_at, false, source) {
+        Ok(ImportCheck::Ready(_)) => {}
+        Ok(ImportCheck::Dormant(reason)) => return Ok(Some(reason)),
+        Err(error) => {
+            eprintln!("everett relay: staged row not published: {}", error.message);
+            if !matches!(error.code, INBOX_UNAVAILABLE | 6) {
+                remove_stage(path, staged)?;
+            }
+            return Ok(None);
+        }
     }
     let authorization = signed_observation(
         client,
@@ -2952,16 +3036,16 @@ async fn publish_staged(
             if check_own_identity(client, keys).await? {
                 remove_stage(path, staged)?;
             }
-            return Ok(());
+            return Ok(None);
         }
         // A transient mutation failure can have committed. Retain this encrypted
         // stage, but continue handling independently authorized envelopes.
-        return Ok(());
+        return Ok(None);
     }
     match finish_staged(keys, path, staged, envelope, attestation, authorization) {
         Err(error) if error.code == INBOX_UNAVAILABLE => {
             eprintln!("everett relay: staged publication deferred: {}", error.message);
-            Ok(())
+            Ok(None)
         }
         result => result,
     }
@@ -3002,7 +3086,7 @@ fn finish_staged(
     envelope: &Envelope,
     attestation: &Attestation,
     authorization: Result<()>,
-) -> Result<()> {
+) -> Result<Option<DormantHermes>> {
     if let Err(error) = authorization {
         // Auth/grant/key revocation is terminal for cached query data. Network/timeouts
         // retain only encrypted staging, so an uncertain committed delivery can recover.
@@ -3013,22 +3097,67 @@ fn finish_staged(
     }
     // Authorization above is signed observed delivery, so TTL is no longer an
     // undelivered-row constraint. This also recovers a crash after server acceptance.
-    import_with_installation(
-        keys,
-        envelope,
-        attestation,
-        milliseconds().min(envelope.expires_at.saturating_sub(1)),
-        true,
-        &mut staged.installation(),
-    )?;
-    remove_stage(path, staged)?;
-    Ok(())
+    let installation = staged.installation();
+    let source = IngressSource::Staged(installation.as_ref());
+    match import_ingress(keys, envelope, attestation, milliseconds().min(envelope.expires_at.saturating_sub(1)), true, source)? {
+        ImportCheck::Dormant(reason) => Ok(Some(reason)),
+        ImportCheck::Ready(_) => {
+            remove_stage(path, staged)?;
+            Ok(None)
+        }
+    }
 }
 
-/// Whether encrypted ingress for this device is still waiting to be published.
-fn has_stage(keys: &Keys, ingress: &Path) -> bool {
+#[derive(Default)]
+struct DormantIngress {
+    entries: HashMap<PathBuf, (DormantHermes, Option<PendingDormantEnvelope>)>,
+}
+
+struct PendingDormantEnvelope {
+    signature: String,
+    expires_at: i64,
+}
+
+impl DormantIngress {
+    fn park(&mut self, path: PathBuf, reason: DormantHermes, pending: Option<&Envelope>) {
+        eprintln!("everett relay: dormant Hermes ingress: {}", reason.message());
+        let pending = pending.map(|envelope| PendingDormantEnvelope {
+            signature: envelope.signature.clone(),
+            expires_at: envelope.expires_at,
+        });
+        self.entries.insert(path, (reason, pending));
+    }
+
+    fn contains_pending(&self, path: &Path, envelope: &Envelope) -> bool {
+        self.entries.get(path).and_then(|(_, pending)| pending.as_ref())
+            .is_some_and(|pending| pending.signature == envelope.signature)
+    }
+
+    fn reconsider(&mut self, now: i64) -> bool {
+        let mut ready = false;
+        let mut current = HashMap::new();
+        self.entries.retain(|_, (reason, pending)| {
+            if pending.as_ref().is_some_and(|pending| pending.expires_at <= now) {
+                return false;
+            }
+            if let DormantHermes::Waiting { session, generation } = reason {
+                let installation = current.entry(session.clone()).or_insert_with(|| {
+                    inbox::Recipient::new(session, "hermes").installation(false).ok().flatten()
+                });
+                if installation.as_ref().is_some_and(|installation| generation.matches(session, installation)) {
+                    ready = true;
+                    return false;
+                }
+            }
+            true
+        });
+        ready
+    }
+}
+
+fn has_stage(keys: &Keys, ingress: &Path, dormant: &DormantIngress) -> bool {
     crate::paths::glob(ingress, "*.json").iter().any(|path| {
-        read_staged(path).is_ok_and(|(_, envelope, _)| {
+        !dormant.entries.contains_key(path) && read_staged(path).is_ok_and(|(_, envelope, _)| {
             envelope.recipient_owner == keys.device.owner
                 && envelope.to_device == keys.device.device_id
         })
@@ -3041,15 +3170,22 @@ async fn receive(
     ingress: &Path,
     rejected: &mut RejectedCache,
     retry: &mut bool,
+    dormant: &mut DormantIngress,
 ) -> Result<bool> {
     let mut busy = false;
     for path in crate::paths::glob(ingress, "*.json") {
+        if dormant.entries.contains_key(&path) {
+            continue;
+        }
         let (staged, envelope, attestation) = read_staged(&path)?;
         if envelope.recipient_owner == keys.device.owner
             && envelope.to_device == keys.device.device_id
         {
-            busy = true;
-            publish_staged(client, keys, &path, &staged, &envelope, &attestation).await?;
+            if let Some(reason) = publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
+                dormant.park(path, reason, None);
+            } else {
+                busy = true;
+            }
         }
     }
     let mut cursor: Option<String> = None;
@@ -3073,34 +3209,37 @@ async fn receive(
                 inbox: row.inbox,
                 sender_device: row.sender_device,
             };
-            let mut installation = None;
-            if let Err(error) = import_with_installation(keys, &envelope, &attestation, page.server_now, false, &mut installation) {
-                // Leave unavailable inboxes and transient network failures on
-                // the backend and schedule another scan even without a new hint.
-                if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) && !denied(&error) {
-                    *retry = true;
-                    eprintln!("everett relay: inbox row deferred: {}", error.message);
+            let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+            if path.exists() || dormant.contains_pending(&path, &envelope) {
+                continue;
+            }
+            let installation = match import_ingress(keys, &envelope, &attestation, page.server_now, false, IngressSource::Pending) {
+                Ok(ImportCheck::Ready(installation)) => installation,
+                Ok(ImportCheck::Dormant(reason)) => {
+                    dormant.park(path, reason, Some(&envelope));
                     continue;
                 }
-                if rejected.insert(
-                    local_message_id(&envelope),
-                    envelope.expires_at,
-                    page.server_now,
-                ) {
-                    eprintln!("everett relay: refusing inbox row: {}", error.message);
+                Err(error) => {
+                    // Temporary inbox and network failures can recover without a new hint.
+                    if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) && !denied(&error) {
+                        *retry = true;
+                        eprintln!("everett relay: inbox row deferred: {}", error.message);
+                    } else if rejected.insert(local_message_id(&envelope), envelope.expires_at, page.server_now) {
+                        eprintln!("everett relay: refusing inbox row: {}", error.message);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
-            if path.exists() {
-                continue;
-            }
-            busy = true;
+            };
+            dormant.entries.remove(&path);
             let mut stage = Staged::new(&envelope, &attestation);
             stage.installation = installation;
             let staged = StagedFile::Row(Box::new(stage));
             write(&path, &staged)?;
-            publish_staged(client, keys, &path, &staged, &envelope, &attestation).await?;
+            if let Some(reason) = publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
+                dormant.park(path, reason, None);
+            } else {
+                busy = true;
+            }
         }
         if page.is_done {
             break;
@@ -3197,7 +3336,8 @@ async fn run_native(
     // Retained encrypted stages retry with backoff (5s doubling to 300s) so a
     // persistently undeliverable row cannot reintroduce steady idle requests.
     let mut retry_delay = Duration::from_secs(5);
-    let mut retry_at = has_stage(keys, ingress).then(tokio::time::Instant::now);
+    let mut dormant = DormantIngress::default();
+    let mut retry_at = has_stage(keys, ingress, &dormant).then(tokio::time::Instant::now);
     loop {
         let result: Result<()> = async {
             if !registered {
@@ -3213,15 +3353,19 @@ async fn run_native(
                     _ => None,
                 }
             } else { None };
-            let retry_due = retry_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-            if generation.is_some() || retry_due || (!push && polling.is_due(tokio::time::Instant::now())) {
+            let now = tokio::time::Instant::now();
+            if dormant.reconsider(milliseconds()) {
+                retry_at = Some(now);
+            }
+            let retry_due = retry_at.is_some_and(|at| now >= at);
+            if generation.is_some() || retry_due || (!push && polling.is_due(now)) {
                 let mut deferred = false;
-                let busy = receive(&mut client, keys, ingress, &mut rejected, &mut deferred).await?;
+                let busy = receive(&mut client, keys, ingress, &mut rejected, &mut deferred, &mut dormant).await?;
                 polling.complete(tokio::time::Instant::now(), busy);
                 if let Some(epoch) = generation { consumed = epoch; }
                 // Retry deferred backend rows and retained local stages with backoff,
                 // even when the receiver gets no further hints.
-                if deferred || has_stage(keys, ingress) {
+                if deferred || has_stage(keys, ingress, &dormant) {
                     if retry_due { retry_delay = (retry_delay * 2).min(Duration::from_secs(300)); }
                     retry_at = Some(tokio::time::Instant::now() + retry_delay);
                 } else {

@@ -458,6 +458,10 @@ pub(crate) fn rotate_hermes_installation(id: &str) -> Result<()> {
     ).map_err(failed)?;
     let rotated = Installation::read_database(&tx).map_err(failed)?;
     tx.commit().map_err(failed)?;
+    let busy: u32 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(failed)?;
+    if busy != 0 {
+        return Err(EverettError::new(4, "Cannot checkpoint the new Hermes delivery epoch. Close the other Hermes database connections."));
+    }
     drop(db);
     if rotated.as_ref() != Some(&owner()?.installation()?) {
         return Err(EverettError::new(4, "The Hermes database changed during rotation."));
@@ -1278,7 +1282,7 @@ pub(crate) fn relay_context_for(recipient: Recipient<'_>) -> Result<Option<Map<S
         return read_lineage(&target);
     }
     let _guard = crate::storage::lock(&legacy.with_extension("lock"))?;
-    context_locked(bound, &target, &legacy)
+    context_locked(bound, &target, &legacy, false)
 }
 
 fn hermes_legacy_lineage(id: &str) -> PathBuf {
@@ -1313,7 +1317,9 @@ fn has_scoped_lineage(legacy: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Result<Option<Map<String, Value>>> {
+fn context_locked(
+    recipient: Recipient<'_>, target: &Path, legacy: &Path, receiving: bool,
+) -> Result<Option<Map<String, Value>>> {
     let unresolved = || EverettError::new(2, format!("cannot verify the legacy relay lineage owner for inbox {:?}", recipient.id));
     if recipient.id == HUMAN && target == legacy {
         return read_lineage(target);
@@ -1321,33 +1327,48 @@ fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Res
     let mut current = if target == legacy { None } else { read_lineage(target)? };
     for source in [legacy, hermes_legacy_lineage(recipient.id).as_path()] {
         let Some(mut previous) = read_lineage(source)? else { continue };
-        let binding = json!([recipient.harness, recipient.installation]);
         if target == source || recipient.harness.is_empty()
             || (source != legacy && recipient.installation.is_none())
         {
             return Err(unresolved());
         }
-        if let Some(claim) = previous.remove("migration_recipient") {
+        let claim = previous.remove("migration_recipient");
+        let historical_installation = if recipient.installation.is_some() {
+            let installation = hermes_lineage_installation(recipient.id, claim.as_ref(), &previous)?;
+            if installation.is_none() {
+                // Keep the original record as an outbound hold. A verified
+                // pickup can still persist its own lineage while evidence is
+                // missing, and the next send will retry the migration.
+                if receiving {
+                    continue;
+                }
+                return Err(unresolved());
+            }
+            installation
+        } else {
+            None
+        };
+        let owner = recipient.pinned(historical_installation.as_ref());
+        let binding = json!([owner.harness, owner.installation]);
+        if let Some(claim) = claim {
             if claim != binding {
                 return Err(unresolved());
             }
         } else {
-            // Establish who actually received this parent. A claimed harness or a
-            // newly discovered session with the same ID is insufficient evidence.
-            let historical_owner = crate::registry::discovered_inbox_owner(recipient.id)
-                .map_err(|_| unresolved())?;
-            if historical_owner.as_deref() != Some(recipient.harness) {
-                return Err(unresolved());
-            }
-            let parent = previous.get("relay_message_id").and_then(Value::as_str).ok_or_else(unresolved)?;
-            let addressed = recipient.matching();
-            let rows = read_inbox(recipient.id, false)?;
-            let mut related = rows.iter().filter(|row| {
-                let provenance = row.get("relay_lineage").and_then(Value::as_object).unwrap_or(row);
-                provenance.get("relay_message_id").and_then(Value::as_str) == Some(parent)
-            });
-            if !related.next().is_some_and(&addressed) || !related.all(addressed) {
-                return Err(unresolved());
+            if owner.installation.is_none() {
+                // A claimed harness alone cannot establish who received this parent.
+                let historical_owner = crate::registry::discovered_inbox_owner(owner.id)
+                    .map_err(|_| unresolved())?;
+                if historical_owner.as_deref() != Some(owner.harness) {
+                    return Err(unresolved());
+                }
+                let addressed = owner.matching();
+                let parent = previous.get("relay_message_id").and_then(Value::as_str).ok_or_else(unresolved)?;
+                let rows = read_inbox(owner.id, false)?;
+                let mut related = rows.iter().filter(|row| lineage_parent(row) == Some(parent));
+                if !related.next().is_some_and(&addressed) || !related.all(addressed) {
+                    return Err(unresolved());
+                }
             }
             previous.remove("migration_harness");
             previous.insert("migration_recipient".into(), binding);
@@ -1355,27 +1376,70 @@ fn context_locked(recipient: Recipient<'_>, target: &Path, legacy: &Path) -> Res
             sync_lineage_dir(source.parent().unwrap())?;
             previous.remove("migration_recipient");
         }
-        let merged = if let Some(current) = current {
-            let tainted = external(&previous) || external(&current);
-            let mut merged = if context_hops(&previous) > context_hops(&current) { previous } else { current };
-            if tainted {
-                merged.insert("external".into(), json!(true));
-                merged.insert("untrusted".into(), json!(true));
-            }
-            merged
-        } else {
-            previous
-        };
-        let parent = target.parent().unwrap();
+        let destination = recipient_state_path("relay-context", owner);
+        let existing = if destination == target { current.take() } else { read_lineage(&destination)? };
+        let merged = merge_lineage(previous, existing);
+        let parent = destination.parent().unwrap();
         crate::storage::private_dir(parent)?;
-        crate::storage::save(target, &serde_json::to_vec(&merged).unwrap())?;
+        crate::storage::save(&destination, &serde_json::to_vec(&merged).unwrap())?;
         sync_lineage_dir(parent)?;
         fs::remove_file(source)
             .map_err(|error| EverettError::new(2, format!("cannot retire legacy relay lineage: {error}")))?;
         sync_lineage_dir(source.parent().unwrap())?;
-        current = Some(merged);
+        if destination == target {
+            current = Some(merged);
+        }
     }
     Ok(current)
+}
+
+fn lineage_parent(row: &Map<String, Value>) -> Option<&str> {
+    row.get("relay_lineage").and_then(Value::as_object).unwrap_or(row)
+        .get("relay_message_id").and_then(Value::as_str)
+}
+
+fn hermes_lineage_installation(
+    id: &str, claim: Option<&Value>, context: &Map<String, Value>,
+) -> Result<Option<Installation>> {
+    if let Some(claim) = claim {
+        return Ok(if claim[0] == "hermes" {
+            claim[1].as_str().and_then(Installation::parse)
+        } else {
+            None
+        });
+    }
+    let Some(parent) = context.get("relay_message_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let rows = read_inbox(id, true)?;
+    let mut related = rows.iter().filter(|row| {
+        let provenance = row.get("relay_lineage").and_then(Value::as_object).unwrap_or(row);
+        lineage_parent(row) == Some(parent) && [
+            "relay_sender_owner", "relay_owner", "relay_device", "relay_recipient_device", "relay_grant_id",
+        ].into_iter().all(|key| {
+            context.get(key).filter(|value| !value.is_null()).is_none_or(|value| provenance.get(key) == Some(value))
+        })
+    });
+    let installation = |row: &Map<String, Value>| {
+        if row["to"] == id && row["to_harness"] == "hermes" {
+            row["to_hermes_profile"].as_str().and_then(Installation::parse)
+        } else {
+            None
+        }
+    };
+    let Some(first) = related.next().and_then(installation) else { return Ok(None) };
+    Ok(related.all(|row| installation(row).as_ref() == Some(&first)).then_some(first))
+}
+
+fn merge_lineage(previous: Map<String, Value>, current: Option<Map<String, Value>>) -> Map<String, Value> {
+    let Some(current) = current else { return previous };
+    let tainted = external(&previous) || external(&current);
+    let mut merged = if context_hops(&previous) > context_hops(&current) { previous } else { current };
+    if tainted {
+        merged.insert("external".into(), json!(true));
+        merged.insert("untrusted".into(), json!(true));
+    }
+    merged
 }
 
 fn sync_lineage_dir(dir: &Path) -> Result<()> {
@@ -1423,7 +1487,7 @@ fn persist_selected_context(bound: Recipient<'_>, rows: &[&Map<String, Value>]) 
     let legacy = recipient_state_path("relay-context", Recipient::new(session_id, ""));
     // The per-ID lock serializes migration and merges across all recipients.
     let _provenance_guard = crate::storage::lock(&legacy.with_extension("lock"))?;
-    let old = context_locked(bound, &target, &legacy)?;
+    let old = context_locked(bound, &target, &legacy, true)?;
     let prior_more_hops = old.as_ref().is_some_and(|old| context_hops(old) > context_hops(message));
     let source = if prior_more_hops {
         old.as_ref().unwrap()

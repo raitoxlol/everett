@@ -49,6 +49,18 @@ fn hermes_queue_only_inbox(launch: Option<&str>) -> bool {
         && std::env::var("EVERETT_HERMES_QUEUE_ONLY_INBOX").as_deref() == Ok("1")
 }
 
+fn requires_hermes_installation(name: &str, args: &Map<String, Value>) -> bool {
+    let action = args.get("action").and_then(Value::as_str);
+    match name {
+        "everett_inbox" | "everett_send" | "everett_broadcast" | "everett_sent" | "everett_status"
+        | "everett_retry" | "everett_agent_send" | "everett_agent_status" | "everett_event"
+        | "everett_subscribe" => true,
+        "everett_control" => matches!(action, Some("start" | "send" | "wake")),
+        "everett_agent_relay" => matches!(action, Some("expose" | "withdraw")),
+        _ => false,
+    }
+}
+
 fn s(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
 }
@@ -1894,7 +1906,7 @@ fn call_handler(
                 )?
             }
             "everett_agent_status" => {
-                crate::relay::agent_status(&str_arg(args, "message_id", true)?)?
+                crate::relay::agent_status_for(&str_arg(args, "message_id", true)?, crate::inbox::Recipient::caller(identity))?
             }
             _ => return Err(ToolFailure::Params("unknown agent tool".into())),
         };
@@ -2083,8 +2095,23 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
         }
     }
     let identity = call_identity(params, launch);
-    if std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV).is_some() {
-        if let Err(error) = crate::inbox::Recipient::caller(&identity).verify_current(true) {
+    let caller = crate::inbox::Recipient::caller(&identity);
+    let hermes = launch == Some("hermes") || caller.harness == "hermes";
+    let pin = std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV);
+    if hermes && (requires_hermes_installation(name, &args) || pin.is_some()) {
+        let installation = pin.as_ref().and_then(|value| value.to_str())
+            .and_then(crate::adapters::hermes::Installation::parse);
+        let Some(installation) = installation else {
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(
+                "Upgrade the Everett Hermes plugin and reopen this session to pin its delivery generation."
+            ))]), true));
+        };
+        if caller.harness != "hermes" || std::env::var("EVERETT_SESSION_ID").as_deref() != Ok(caller.id) {
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(
+                "Cannot verify the host binding for this Hermes session. Reopen it from the Everett Hermes plugin."
+            ))]), true));
+        }
+        if let Err(error) = caller.pinned(Some(&installation)).verify_current(true) {
             return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true));
         }
     }

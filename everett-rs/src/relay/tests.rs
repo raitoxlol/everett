@@ -866,14 +866,14 @@ fn polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active() {
     let mut rejected = RejectedCache::new();
     let mut invalid_client = TestClient::fake(vec![("relay:pending", Ok(page(vec![invalid], true)))]);
     let mut deferred = false;
-    assert!(!rt.block_on(receive(&mut invalid_client, &b, &ingress, &mut rejected, &mut deferred)).unwrap());
+    assert!(!rt.block_on(receive(&mut invalid_client, &b, &ingress, &mut rejected, &mut deferred, &mut DormantIngress::default())).unwrap());
     assert!(!deferred, "a forged signature is permanent, not a transient retry");
     let mut uncertain = TestClient::fake(vec![
         ("relay:pending", Ok(page(vec![], false))),
         ("relay:pending", Ok(page(vec![envelope.clone()], true))),
         ("relay:observe", Err("network")),
     ]);
-    assert!(rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false)).unwrap());
+    assert!(rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
     let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
     assert!(path.exists());
     assert!(inbox::read("recipient").is_empty());
@@ -881,11 +881,11 @@ fn polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active() {
         ("relay:observe", Ok(json!({}))),
         ("relay:pending", Ok(page(vec![], true))),
     ]);
-    assert!(rt.block_on(receive(&mut recovered, &b, &ingress, &mut rejected, &mut false)).unwrap());
+    assert!(rt.block_on(receive(&mut recovered, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
     assert!(!path.exists());
     assert_eq!(inbox::read("recipient").len(), 1);
     let mut idle = TestClient::fake(vec![("relay:pending", Ok(page(vec![], true)))]);
-    assert!(!rt.block_on(receive(&mut idle, &b, &ingress, &mut rejected, &mut false)).unwrap());
+    assert!(!rt.block_on(receive(&mut idle, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
 }
 
 #[test]
@@ -3505,7 +3505,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
         ("relay:observe", Ok(json!({}))),
     ]);
     let mut deferred = false;
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred, &mut DormantIngress::default())).unwrap();
     let messages = inbox::read("inbox-b");
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["external"], true);
@@ -3551,7 +3551,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
         ),
         ("relay:observe", Ok(json!({}))),
     ]);
-    rt.block_on(receive(&mut client, &alice, &ingress, &mut RejectedCache::new(), &mut deferred)).unwrap();
+    rt.block_on(receive(&mut client, &alice, &ingress, &mut RejectedCache::new(), &mut deferred, &mut DormantIngress::default())).unwrap();
     let (_, outgoing) = find_outgoing(&alice.device.owner, &request_envelope.message_id).unwrap();
     assert_eq!(outgoing.state, State::Replied);
     let replies = inbox::read("inbox-a");
@@ -3601,7 +3601,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
             "relay:pending",
             Ok(pending_page(vec![row], milliseconds())),
         )]);
-        rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false)).unwrap();
+        rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false, &mut DormantIngress::default())).unwrap();
         assert!(inbox::read("inbox-b").is_empty() && inbox::read("other").is_empty());
         assert_eq!(client.calls.len(), 1, "nothing authorized, observed, or imported");
     }
@@ -3615,7 +3615,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
             milliseconds(),
         )),
     )]);
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false, &mut DormantIngress::default())).unwrap();
     assert!(inbox::read("inbox-b").is_empty());
     assert_eq!(client.calls.len(), 1);
 
@@ -3628,7 +3628,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
             milliseconds(),
         )),
     )]);
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false, &mut DormantIngress::default())).unwrap();
     assert!(inbox::read("inbox-b").is_empty());
     assert_eq!(client.calls.len(), 1);
 
@@ -3740,7 +3740,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
         ("relay:observe", Ok(json!({}))),
     ]);
     let mut deferred = false;
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred, &mut DormantIngress::default())).unwrap();
     assert_eq!(inbox::read("inbox-b").len(), 1);
     *NATIVE_SCRIPT.lock().unwrap() = vec![(
         "relay:enqueue",
@@ -3888,8 +3888,8 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
 }
 
 #[test]
-fn missing_attested_hermes_installation_is_retryable_before_delivery() {
-    if !crate::test_support::isolated("relay::tests::missing_attested_hermes_installation_is_retryable_before_delivery") {
+fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
+    if !crate::test_support::isolated("relay::tests::hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation") {
         return;
     }
     let home = tempfile::tempdir().unwrap();
@@ -3903,6 +3903,7 @@ fn missing_attested_hermes_installation_is_retryable_before_delivery() {
     let Payload::Inbox { harness, .. } = &mut request else { unreachable!() };
     *harness = "hermes".into();
     let envelope = alice.seal(&bob.device, "missing-profile", &request, milliseconds(), TTL, Some(grant_id), None).unwrap();
+    let unstaged = alice.seal(&bob.device, "unstaged-unbound", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
     let attestation = Attestation {
         sender_device: Some(alice.device.clone()),
         inbox: Some(InboxBinding { address: address.into(), harness: "hermes".into(), session: "recipient".into() }),
@@ -3917,7 +3918,9 @@ fn missing_attested_hermes_installation_is_retryable_before_delivery() {
     fixture_hermes_db(&profile, "recipient");
 
     let legacy = StagedFile::Row(Box::new(Staged::new(&envelope, &attestation)));
-    let path = root().join("old-hermes-stage.json");
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
     write(&path, &legacy).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut client = TestClient::fake(vec![]);
@@ -3926,39 +3929,76 @@ fn missing_attested_hermes_installation_is_retryable_before_delivery() {
     assert!(inbox::read("recipient").is_empty());
     assert!(path.exists());
 
-    let mut installation = None;
-    let error = import_with_installation(&bob, &envelope, &attestation, milliseconds(), false, &mut installation).unwrap_err();
-    assert_eq!(error.code, INBOX_UNAVAILABLE);
-    assert!(installation.is_none());
+    assert!(matches!(
+        import_ingress(&bob, &envelope, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Unbound(_))
+    ));
     assert!(inbox::read("recipient").is_empty());
     let recipient = inbox::Recipient::new("recipient", "hermes");
     let original_generation = recipient.installation(false).unwrap().unwrap();
     let Payload::Inbox { recipient_generation, .. } = &mut request else { unreachable!() };
     *recipient_generation = Some(original_generation.route_token("recipient"));
     let bound = alice.seal(&bob.device, "bound-profile", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let pending = alice.seal(&bob.device, "pending-bound", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
     let original = home.path().join("original");
     fs::rename(&profile, &original).unwrap();
     fixture_hermes_db(&profile, "recipient");
-    assert_eq!(import_with_installation(&bob, &bound, &attestation, milliseconds(), false, &mut installation).unwrap_err().code, INBOX_UNAVAILABLE);
-    assert!(installation.is_none());
+    assert!(matches!(
+        import_ingress(&bob, &bound, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
     assert!(inbox::read("recipient").is_empty());
     fs::remove_dir_all(&profile).unwrap();
     fs::rename(&original, &profile).unwrap();
-    import_with_installation(&bob, &bound, &attestation, milliseconds(), false, &mut installation).unwrap();
-    assert!(installation.is_some());
-    let original = home.path().join("original");
+    let ImportCheck::Ready(Some(installation)) =
+        import_ingress(&bob, &bound, &attestation, milliseconds(), false, IngressSource::Pending).unwrap()
+    else { panic!("expected the original installation to qualify") };
+    let mut bound_stage = Staged::new(&bound, &attestation);
+    bound_stage.installation = Some(installation.clone());
+    let bound_path = ingress.join(format!("{}.json", local_message_id(&bound)));
+    write(&bound_path, &StagedFile::Row(Box::new(bound_stage))).unwrap();
+
     fs::rename(&profile, &original).unwrap();
-    for replacement in [false, true] {
-        if replacement {
-            fixture_hermes_db(&profile, "recipient");
-        }
-        assert_eq!(import_with_installation(&bob, &bound, &attestation, milliseconds(), true, &mut installation).unwrap_err().code, INBOX_UNAVAILABLE);
-        assert!(inbox::read("recipient").is_empty());
-    }
+    let source = IngressSource::Staged(Some(&installation));
+    assert_eq!(import_ingress(&bob, &bound, &attestation, milliseconds(), true, source).err().unwrap().code,
+        INBOX_UNAVAILABLE);
+    fixture_hermes_db(&profile, "recipient");
+    assert!(matches!(
+        import_ingress(&bob, &bound, &attestation, milliseconds(), true, source).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
+    assert!(inbox::read("recipient").is_empty());
+    let page = |envelopes: &[Envelope]| json!({
+        "serverNow":milliseconds(),
+        "envelopes":envelopes.iter().map(|envelope| json!({
+            "envelope":envelope,"inbox":attestation.inbox,"senderDevice":attestation.sender_device
+        })).collect::<Vec<_>>(),
+        "isDone":true, "continueCursor":""
+    });
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page(&[envelope, unstaged, pending.clone()])))]);
+    let mut deferred = false;
+    let mut dormant = DormantIngress::default();
+    let mut rejected = RejectedCache::new();
+    let busy = rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap();
+    assert!(!busy, "dormant Hermes stages must not hold polling at five seconds");
+    assert!(!deferred, "dormant envelopes must not trigger backend retries");
+    assert!(path.exists() && bound_path.exists(), "retain the staged ciphertext");
+    assert!(!has_stage(&bob, &ingress, &dormant));
+    assert!(!dormant.reconsider(milliseconds()), "a replacement generation cannot resume delivery");
+
     fs::remove_dir_all(&profile).unwrap();
     fs::rename(&original, &profile).unwrap();
-    import_with_installation(&bob, &bound, &attestation, milliseconds(), true, &mut installation).unwrap();
-    assert_eq!(inbox::read("recipient").len(), 1);
+    assert!(dormant.reconsider(milliseconds()));
+    assert!(has_stage(&bob, &ingress, &dormant));
+    let mut client = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:pending", Ok(page(&[pending]))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    assert!(rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());
+    assert!(path.exists() && !bound_path.exists());
+    assert!(!has_stage(&bob, &ingress, &dormant));
+    assert_eq!(inbox::read("recipient").len(), 2);
 }
 
 fn fixture_hermes_db(home: &Path, session: &str) {
@@ -4015,4 +4055,8 @@ fn hermes_relay_reply_keeps_request_installation_and_protects_idempotency() {
     std::env::set_var("HERMES_HOME", &a);
     assert_eq!(inbox::pending_for(recipient, None)[0]["text"], "for the original installation");
     assert_eq!(read::<Outgoing>(&path).unwrap().state, State::Replied);
+    assert_eq!(agent_status_for(&outgoing.envelope.message_id, recipient).unwrap()["state"], "replied");
+    std::env::set_var("HERMES_HOME", &b);
+    let error = agent_status_for(&outgoing.envelope.message_id, recipient).unwrap_err();
+    assert!(error.message.contains("another session or delivery generation"), "{error}");
 }

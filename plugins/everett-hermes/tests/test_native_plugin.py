@@ -187,7 +187,7 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print("everett " + {version!r})
     raise SystemExit(0)
-if args == ["inbox", "--recipient-installation"]:
+if args[:2] == ["inbox", "--recipient-installation"]:
     print(json.dumps({{"installation": {FIXTURE_INSTALLATION!r}}}))
     raise SystemExit(0)
 if args[:2] == ["whoami", "--json"]:
@@ -359,6 +359,33 @@ class NativePluginUnitTests(unittest.TestCase):
                 result = json.loads(pool.call_tool(name, args, session_id="hermes-test"))
                 self.assertTrue(result.get("isError"), result)
                 self.assertIn("lacks verified Hermes inbox support", result["error"])
+
+    def test_relay_and_control_delivery_require_capability_and_pin(self):
+        cases = (
+            ("everett_agent_send", {"agent": "other", "harness": "pi", "session": "s",
+                                    "text": "send", "idempotency_key": "example"}),
+            ("everett_control", {"action": "start", "project": "p", "text": "start"}),
+            ("everett_control", {"action": "send", "thread": "t", "text": "send"}),
+            ("everett_control", {"action": "wake", "thread": "t"}),
+        )
+        for capable in (False, True):
+            with self.subTest(capable=capable), tempfile.TemporaryDirectory() as tmp:
+                binary = _write_fake_everett(Path(tmp), version="2.5.0", verified_recipient_inbox=capable)
+                pool = EVERETT_MOD.McpPool(lambda: str(binary))
+                self.addCleanup(pool.close_all)
+                pinned = (EVERETT_MOD.resolved_hermes_home(), FIXTURE_INSTALLATION)
+                for name, args in cases:
+                    with self.subTest(name=name, args=args):
+                        result = json.loads(pool.call_tool(
+                            name, args, session_id="hermes-test", recipient=None if capable else pinned,
+                        ))
+                        self.assertTrue(result.get("isError"), result)
+                        self.assertIn("Cannot verify" if capable else "lacks verified Hermes inbox support", result["error"])
+                        if capable:
+                            result = json.loads(pool.call_tool(name, args, session_id="hermes-test", recipient=pinned))
+                            self.assertEqual(result["args"], args)
+                result = json.loads(pool.call_tool("everett_control", {"action": "threads"}, session_id="hermes-test"))
+                self.assertEqual(result["args"], {"action": "threads"})
 
     def test_read_only_recovers_after_crash_but_mutating_send_does_not_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1340,6 +1367,47 @@ class InstallationNoticeTest(unittest.TestCase):
                 self.assertIn(id_a, message)
                 self.assertNotIn(id_b, message)
 
+    def test_start_can_confirm_a_late_session_row_only_in_the_captured_generation(self):
+        binary = _real_everett_binary()
+        if not binary:
+            self.skipTest("requires built Everett")
+        for swap in (False, True):
+            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                active = root / "active"
+                active.mkdir()
+                profile = active / "state.db"
+                replacement = root / "replacement.db"
+                sid = "late-session"
+                env = {"HOME": tmp, "EVERETT_HOME": tmp, "PATH": "/usr/bin:/bin", "HERMES_HOME": str(active)}
+                for path, stamp in ((profile, "a" * 32), (replacement, "b" * 32)):
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, last_activity_at REAL)")
+                        db.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                        db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", (stamp,))
+                ctx = FakeContext(settings={"binary": binary})
+                with patch.dict(os.environ, env, clear=True):
+                    PLUGIN.register(ctx)
+                    try:
+                        ctx.hooks["on_session_start"][0](session_id=sid)
+                        notice = ctx.hooks["pre_llm_call"][0]
+                        self.assertIsNone(notice(session_id=sid))
+                        if swap:
+                            os.replace(replacement, profile)
+                        with closing(sqlite3.connect(profile)) as db, db:
+                            db.execute("INSERT INTO sessions VALUES (?, 'cli', ?, ?)", (sid, time.time(), time.time()))
+                        sent = subprocess.run([binary, "send", "late", "--to", sid, "--mode", "inbox", "--json"],
+                                              capture_output=True, text=True)
+                        self.assertEqual(sent.returncode, 0, sent.stderr)
+                        message = notice(session_id=sid)
+                        if swap:
+                            self.assertIsNone(message)
+                        else:
+                            self.assertIsNotNone(message)
+                            self.assertIn(json.loads(sent.stdout)["message_id"], message["context"])
+                    finally:
+                        ctx.unload()
+
     def test_warm_session_refuses_atomic_database_replacement(self):
         binary = _real_everett_binary()
         if not binary:
@@ -1386,6 +1454,10 @@ class InstallationNoticeTest(unittest.TestCase):
                 before = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertIn("messages", before)
                 self.assertEqual([item["text"] for item in before["messages"]], ["first conversation"])
+                legacy = EVERETT_MOD.EverettMcpClient(binary, session_id=sid, profile_home=active)
+                self.addCleanup(legacy.close)
+                legacy.initialize()
+                legacy.call_tool("everett_whoami", {}, timeout=10)
                 os.replace(replacement / "state.db", active / "state.db")
                 self.assertEqual(old_db.execute("SELECT title FROM sessions").fetchone(), ("first conversation",))
                 after = json.loads(inbox({"peek": True}, session_id=sid))
@@ -1393,6 +1465,12 @@ class InstallationNoticeTest(unittest.TestCase):
                 self.assertIsNone(ctx.hooks["pre_verify"][0](session_id=sid))
                 ctx.hooks["on_session_finalize"][0](session_id=sid)
                 ctx.hooks["on_session_start"][0](session_id=sid)
+                legacy_result = EVERETT_MOD.normalize_tool_result(
+                    "everett_inbox", legacy.call_tool("everett_inbox", {"peek": True}, timeout=10),
+                )
+                legacy_result = json.loads(legacy_result)
+                self.assertTrue(legacy_result.get("isError"), legacy_result)
+                self.assertIn("Upgrade the Everett Hermes plugin", legacy_result["error"])
                 restarted = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertIn("messages", restarted)
                 self.assertEqual([item["text"] for item in restarted["messages"]], ["second conversation"])

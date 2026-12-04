@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -382,23 +382,55 @@ fn generation(db: &Connection) -> rusqlite::Result<Option<DatabaseGeneration>> {
     Ok(Some(DatabaseGeneration { hermes, everett_epoch }))
 }
 
-// A stale WAL can otherwise overlay the old generation on a replacement file.
-// Hermes checkpoints a generation witness into SQLite's application ID.
-fn check_wal_generation(database: &Path, generation: &str) -> crate::error::Result<()> {
+// An in-place restore can leave an older WAL overlaying the physical file.
+fn check_wal_generation(database: &Path, expected: &DatabaseGeneration) -> crate::error::Result<()> {
     let wal = database.with_extension("db-wal");
     match fs::symlink_metadata(&wal) {
         Ok(metadata) if metadata.is_file() && metadata.len() == 0 => return Ok(()),
-        Ok(_) => {}
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(ownership_unavailable(&wal, "WAL is not a regular file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(ownership_unavailable(&wal, error)),
     }
-    let mut header = [0; 72];
-    crate::storage::open_regular_read(database).and_then(|mut file| file.read_exact(&mut header))
+    let mut uri = url::Url::from_file_path(database)
+        .map_err(|_| ownership_unavailable(database, "cannot address the physical database"))?;
+    // SQLite omits the WAL in immutable mode. Open an independent connection
+    // and compare the complete checkpointed generation, including the epoch.
+    uri.set_query(Some("immutable=1"));
+    // SQLite's default URI parser expects UNC paths in the filename segment.
+    let sqlite_uri = match uri.host_str() {
+        Some(host) => format!("file:////{host}{}?immutable=1", uri.path()),
+        None => uri.into(),
+    };
+    let physical = Connection::open_with_flags(sqlite_uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
         .map_err(|error| ownership_unavailable(database, error))?;
-    if u32::from_be_bytes(header[68..72].try_into().unwrap()) != application_id(generation) {
-        return Err(ownership_unavailable(database, "database and WAL generation differ or Hermes has not checkpointed its generation"));
+    let check = || -> rusqlite::Result<bool> {
+        let app_id: u32 = physical.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        Ok(app_id == application_id(&expected.hermes) && generation(&physical)?.as_ref() == Some(expected))
+    };
+    if !check().map_err(|error| ownership_unavailable(database, error))? {
+        return Err(ownership_unavailable(database, "database and WAL delivery generations differ or have not checkpointed"));
     }
     Ok(())
+}
+
+pub(crate) fn calling_installation() -> crate::error::Result<Installation> {
+    let path = profile_home(&home()).join("state.db");
+    let database = path.canonicalize().map_err(|error| ownership_unavailable(&path, error))?;
+    crate::storage::open_regular_read(&database).map_err(|error| ownership_unavailable(&database, error))?;
+    let inspect = || -> rusqlite::Result<Option<DatabaseGeneration>> {
+        let db = connect(&database)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        let tx = db.unchecked_transaction()?;
+        generation(&tx)
+    };
+    let inspect = || inspect().map_err(|error| ownership_unavailable(&database, error));
+    let stamp = inspect()?.ok_or_else(|| ownership_unavailable(&database, "Hermes has not stamped this database generation"))?;
+    if path.canonicalize().as_ref().ok() != Some(&database) || inspect()?.as_ref() != Some(&stamp) {
+        return Err(ownership_unavailable(&database, "database changed during verification"));
+    }
+    check_wal_generation(&database, &stamp)?;
+    Ok(Installation::from_generation(&stamp))
 }
 
 pub(crate) fn application_id(generation: &str) -> u32 {
@@ -502,7 +534,7 @@ pub(crate) fn inbox_profile(id: &str) -> crate::error::Result<Option<InboxProfil
                     return Err(ownership_unavailable(&database, "database changed during verification"));
                 }
                 if let Some(stamp) = &stamp {
-                    check_wal_generation(&database, &stamp.hermes)?;
+                    check_wal_generation(&database, stamp)?;
                 }
                 owner = Some(InboxProfile { database, generation: stamp });
             }

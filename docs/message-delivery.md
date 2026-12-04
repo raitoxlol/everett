@@ -218,15 +218,27 @@ copy as a new installation, stop Hermes for that profile and run
 `everett inbox --session SESSION_ID --rotate-installation` from a direct terminal
 with the intended `HERMES_HOME`. Restart Hermes, register its relay addresses
 again, and ask senders to resend work queued for the old generation. Rotation
-writes an Everett-specific epoch into the selected database. Copies made before
-rotation retain their old generation. Rotate again if an older backup should
-start with a fresh inbox. The same direct-terminal command initializes a
-generation for older Hermes databases that have `state_meta` and no generation
-stamp. Stop Hermes for that profile before running it.
+writes and checkpoints an Everett-specific epoch in the selected database.
+Everett compares the Hermes stamp and epoch in the physical database with the
+generation SQLite reads through an active write-ahead log. Delivery stops if
+they disagree. Close Hermes and its database connections before restoring a
+consistent backup. Copies made before rotation retain their old generation.
+Rotate again if an older backup should start with a fresh inbox. The same
+direct-terminal command initializes a generation for older Hermes databases
+that have `state_meta` and no generation stamp.
 
 Subscriptions, relay lineage, and hop memory follow the receiving session,
 harness, and Hermes generation where applicable. Resubscribe from the intended
 session to activate an older or rotated subscription.
+
+When a retained parent row proves that legacy Hermes relay lineage belongs to an
+earlier generation, Everett moves the lineage into that generation's scope.
+If the parent is missing or ambiguous, Everett can still reveal and acknowledge
+new messages that carry the current generation. It preserves the ambiguous
+lineage and holds outbound forwarding, replies, and prompt delivery that depend
+on it. To recover, restore the original generation-bound parent row from a
+trusted Everett inbox backup while preserving current rows. The next lineage
+check uses that evidence to place the legacy record in its original scope.
 
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 

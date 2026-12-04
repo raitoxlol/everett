@@ -267,8 +267,8 @@ def register(ctx: Any) -> None:
                 existing_home = meta.get("hermes_home")
                 if existing_home is not None and existing_home != profile_key:
                     return False
-                needs_pin = "installation" not in meta
-                if needs_pin:
+                needs_capture = "profile_generation" not in meta
+                if needs_capture:
                     meta["hermes_home"] = profile_key
                 if cwd:
                     meta["cwd"] = cwd
@@ -278,12 +278,23 @@ def register(ctx: Any) -> None:
                     meta["session_key"] = resolved_key
                 effective_key = meta.get("session_key") or None
                 effective_platform = meta.get("platform") or ""
-            if needs_pin:
-                installation = inbox_tracker.installation(session_id, profile_home)
+            if needs_capture:
+                generation = None
+                if profile_home is not None:
+                    generation = recipient_installation(
+                        resolve_binary(), session_id, profile_home, require_session=False,
+                    )
                 with session_meta_lock:
-                    meta["installation"] = installation or ""
-            else:
-                installation = meta.get("installation")
+                    meta["profile_generation"] = generation or ""
+            installation = meta.get("installation")
+            captured = meta["profile_generation"]
+            # Hermes can create the session row after on_session_start.
+            if installation is None and captured:
+                verified = inbox_tracker.installation(session_id, profile_home)
+                if verified == captured:
+                    installation = verified
+                    with session_meta_lock:
+                        meta["installation"] = verified
             if wake_watcher is not None and installation:
                 wake_watcher.track(
                     session_id, session_key=effective_key, platform=effective_platform,

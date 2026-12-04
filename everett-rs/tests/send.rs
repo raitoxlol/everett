@@ -1122,7 +1122,8 @@ fn headless_preflight_and_execution_resolve_path_in_the_session_directory() {
     let sent = f.run_stdin(&args, "", &[("PATH", "bin:/usr/bin:/bin")]);
     assert!(sent.status.success(), "{sent:?}");
     let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
-    assert_eq!(sent["reply"], format!("ran in {}", cwd.display()));
+    let reported = sent["reply"].as_str().unwrap().strip_prefix("ran in ").unwrap();
+    assert_eq!(Path::new(reported).canonicalize().unwrap(), cwd.canonicalize().unwrap());
     assert_eq!(sent["command"][0], preview["command"][0]);
 }
 
@@ -1367,6 +1368,98 @@ fn hermes_in_place_overwrite_does_not_inherit_inbox() {
     assert!(queued.status.success(), "{queued:?}");
     std::fs::copy(b.join("state.db"), a.join("state.db")).unwrap();
     assert_eq!(picked_up(&f, &a, "same"), json!([]));
+}
+
+#[test]
+fn hermes_stale_wal_with_same_stamp_cannot_hide_an_epoch_change() {
+    let f = fixture();
+    let active = hermes_installation(&f, "active", "same");
+    let physical = active.join("state.db");
+    let restored = f.home().join("restored.db");
+    let stamp = "12345678aaaaaaaaaaaaaaaaaaaaaaaa";
+    {
+        let db = rusqlite::Connection::open(&physical).unwrap();
+        db.execute("UPDATE state_meta SET value=?1 WHERE key='db_file_generation'", [stamp]).unwrap();
+        db.execute("INSERT INTO state_meta VALUES ('everett_delivery_epoch', ?1)", ["a".repeat(32)]).unwrap();
+        db.pragma_update(None, "application_id", 0x12345678).unwrap();
+    }
+    std::fs::copy(&physical, &restored).unwrap();
+    rusqlite::Connection::open(&restored).unwrap().execute(
+        "UPDATE state_meta SET value=?1 WHERE key='everett_delivery_epoch'", ["b".repeat(32)],
+    ).unwrap();
+    let wal = rusqlite::Connection::open(&physical).unwrap();
+    wal.pragma_update(None, "journal_mode", "WAL").unwrap();
+    wal.execute("INSERT INTO state_meta VALUES ('other', 'update the WAL metadata page')", []).unwrap();
+    let queued = f.run_stdin(&["send", "only for the old epoch", "--to", "same", "--mode", "inbox"], "",
+        &[("HERMES_HOME", active.to_str().unwrap())]);
+    assert!(queued.status.success(), "{queued:?}");
+    assert_eq!(picked_up(&f, &active, "same")[0]["text"], "only for the old epoch");
+    assert!(std::fs::metadata(physical.with_extension("db-wal")).unwrap().len() > 0);
+    std::fs::copy(&restored, &physical).unwrap();
+    assert_eq!(wal.query_row("SELECT value FROM state_meta WHERE key='everett_delivery_epoch'",
+        [], |row| row.get::<_, String>(0)).unwrap(), "a".repeat(32));
+
+    let blocked = installation_cli(&f, &active, "same", &["inbox", "--peek", "--json"]);
+    assert_eq!(blocked.status.code(), Some(4), "{blocked:?}");
+    assert!(blocked.stdout.is_empty());
+}
+
+#[test]
+fn hermes_fresh_pickup_cannot_inherit_known_older_legacy_lineage() {
+    hermes_fresh_pickup_with_legacy_lineage(true);
+}
+
+#[test]
+fn hermes_fresh_pickup_preserves_ambiguous_lineage_until_evidence_returns() {
+    hermes_fresh_pickup_with_legacy_lineage(false);
+}
+
+fn hermes_fresh_pickup_with_legacy_lineage(retain_parent: bool) {
+    let f = fixture();
+    let old = hermes_installation(&f, "old", "same");
+    let current = hermes_installation(&f, "current", "same");
+    let target = "target";
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let queue = |home: &Path, body: &str| {
+        let result = f.run_stdin(&["send", body, "--to", "same", "--mode", "inbox"], "",
+            &[("HERMES_HOME", home.to_str().unwrap())]);
+        assert!(result.status.success(), "{result:?}");
+    };
+    queue(&old, "old body");
+    queue(&current, "fresh body");
+    let inbox = f.home().join(".everett/inbox/same.jsonl");
+    let mut rows: Vec<Value> = std::fs::read_to_string(&inbox).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    rows[0]["relay_message_id"] = json!("older-parent");
+    rows[0]["hops"] = json!(3);
+    rows[0]["external"] = json!(true);
+    rows[1]["relay_message_id"] = json!("fresh-parent");
+    rows[1]["hops"] = json!(1);
+    std::fs::write(&inbox, common::jsonl(if retain_parent { &rows[..] } else { &rows[1..] })).unwrap();
+    let legacy_context = json!({"relay_message_id":"older-parent","hops":3,"external":true});
+    let legacy = f.write(".everett/inbox/relay-context/hermes/same.json", &legacy_context.to_string());
+
+    let picked = installation_cli(&f, &current, "same", &["inbox", "--json"]);
+    assert!(picked.status.success(), "{picked:?}");
+    let messages: Value = serde_json::from_slice(&picked.stdout).unwrap();
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(messages["messages"][0]["text"], "fresh body");
+
+    let send = || installation_cli(&f, &current, "same", &["send", "followup", "--to", target, "--mode", "inbox"]);
+    if !retain_parent {
+        let blocked = send();
+        assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+        assert!(legacy.exists());
+        std::fs::write(&inbox, common::jsonl(&rows)).unwrap();
+    }
+    let forwarded = send();
+    assert!(forwarded.status.success(), "{forwarded:?}");
+    assert!(!legacy.exists());
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(
+        f.home().join(".everett/inbox/target.jsonl")).unwrap()).unwrap();
+    assert_eq!(sent["relay_lineage"]["relay_message_id"], "fresh-parent");
+    let old_send = installation_cli(&f, &old, "same", &["send", "old followup", "--to", target, "--mode", "inbox"]);
+    assert_eq!(old_send.status.code(), Some(7), "{old_send:?}");
 }
 
 #[test]

@@ -645,9 +645,20 @@ def resolved_hermes_home() -> Path | None:
 
 
 _INSTALLATION_ENV = "EVERETT_HERMES_INSTALLATION"
+_INSTALLATION_TOKEN = re.compile(r"v2-[0-9a-f]{64}")
 _VERIFIED_INBOX_TOOLS = frozenset({
     "everett_inbox", "everett_send", "everett_broadcast", "everett_sent", "everett_status", "everett_retry",
+    "everett_agent_send", "everett_agent_status", "everett_event", "everett_subscribe",
 })
+
+
+def _requires_verified_inbox(name: str, arguments: Mapping[str, Any]) -> bool:
+    action = arguments.get("action")
+    return (
+        name in _VERIFIED_INBOX_TOOLS
+        or (name == "everett_control" and action in ("start", "send", "wake"))
+        or (name == "everett_agent_relay" and action in ("expose", "withdraw"))
+    )
 
 
 def build_child_env(
@@ -1223,14 +1234,14 @@ class McpPool:
                             f"Update the Everett binary at {binary} before using mode=inbox for new sends.",
                             "isError": True,
                         })
-                    if name in _VERIFIED_INBOX_TOOLS:
+                    if _requires_verified_inbox(name, arguments):
                         if not client.verified_recipient_inbox:
                             return json.dumps({
                                 "error": "This Everett runtime lacks verified Hermes inbox support. "
                                 f"Update the Everett binary at {binary}.",
                                 "isError": True,
                             })
-                        if installation is None:
+                        if not isinstance(installation, str) or not _INSTALLATION_TOKEN.fullmatch(installation):
                             return json.dumps({
                                 "error": "Cannot verify this Hermes session's installation. Reopen the session.",
                                 "isError": True,
@@ -1402,9 +1413,14 @@ def run_cli(
         return None
 
 
-def recipient_installation(binary: str | None, session_id: str, profile_home: Path) -> str | None:
+def recipient_installation(
+    binary: str | None, session_id: str, profile_home: Path, *, require_session: bool = True,
+) -> str | None:
+    arguments = ["inbox", "--recipient-installation"]
+    if not require_session:
+        arguments.append("--profile-generation")
     result = run_cli(
-        binary, ["inbox", "--recipient-installation"], session_id=session_id,
+        binary, arguments, session_id=session_id,
         profile_home=profile_home, timeout=3.0,
     )
     if result is None or result.returncode:
@@ -1412,7 +1428,7 @@ def recipient_installation(binary: str | None, session_id: str, profile_home: Pa
     try:
         data = json.loads(result.stdout)
         token = data.get("installation") if isinstance(data, dict) else None
-        return token if isinstance(token, str) and re.fullmatch(r"v2-[0-9a-f]{64}", token) else None
+        return token if isinstance(token, str) and _INSTALLATION_TOKEN.fullmatch(token) else None
     except (ValueError, TypeError):
         return None
 
