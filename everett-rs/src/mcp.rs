@@ -2256,6 +2256,13 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
             "provider/model/effort are create-only selection fields; omit them from non-start actions",
         )));
     }
+    if action == "stop" {
+        return Some(typed_error_data(crate::capability::ControlError::unsupported_operation(
+            args.get("harness").and_then(Value::as_str).unwrap_or("unknown"),
+            crate::capability::Op::Cancel,
+            "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
+        )));
+    }
     if action != "start" {
         return None;
     }
@@ -2292,12 +2299,15 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
         model,
         effort,
     };
-    let result = if !args
-        .get("project")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty()
-    {
+    if action == "start" && args.get("text").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
+        return Some(typed_error_data(crate::capability::ControlError::invalid_request(
+            if harness.is_empty() { "unknown" } else { harness },
+            crate::capability::Op::Create,
+            "text must not be empty",
+        )));
+    }
+    let project = args.get("project").and_then(Value::as_str).unwrap_or("");
+    let result = if harness == "t3" || (harness.is_empty() && !project.is_empty()) {
         crate::capability::validate_t3(&selection)
     } else if harness.is_empty() {
         Err(crate::capability::ControlError::invalid_request(

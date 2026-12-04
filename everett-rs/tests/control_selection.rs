@@ -339,7 +339,7 @@ fn committed_capability_doc_matches_the_spec() {
 fn write_codex_catalog(fx: &common::Fixture) {
     fx.write(
         ".codex/models_cache.json",
-        &json!({"models":[
+        &json!({"client_version":"0.174.0","fetched_at":chrono::Utc::now().to_rfc3339(),"models":[
             {"slug":"gpt-6.2-sol","supported_in_api":true,"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"}]},
             {"slug":"gpt-6-luna","supported_in_api":true,"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"}]}
         ]}).to_string(),
@@ -652,52 +652,66 @@ fn call_t3(fx: &common::Fixture, t3: &str, args: Value) -> Value {
 }
 
 #[test]
-fn t3_start_passes_only_provider_and_model_and_rejects_effort_before_dispatch() {
-    let fx = fixture();
-    let t3 = fake_t3(&fx);
-    let result = call_t3(
-        &fx,
-        &t3,
-        json!({"action":"start","project":"/work/p","text":"build","provider":"codex","model":"gpt"}),
-    );
-    assert_eq!(result["isError"], false, "{result}");
-    let receipt = tool_json(&result);
-    assert_eq!(
-        receipt["selection"]["requested"],
+fn local_t3_selection_is_rejected_before_dispatch_and_plain_cwd_start_is_allowed() {
+    for selection in [
         json!({"provider":"codex","model":"gpt"}),
-        "{receipt}"
-    );
-    assert_eq!(
-        receipt["selection"]["applied"],
-        json!(["--provider", "codex", "--model", "gpt"]),
-        "{receipt}"
-    );
-    assert_eq!(receipt["selection"]["effective"], Value::Null, "{receipt}");
-    assert_eq!(
-        receipt["selection"]["effective_source"], "unobserved",
-        "{receipt}"
-    );
-    let argv = fs::read_to_string(fx.home().join("t3-argv"))
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    assert_pair_in_order(&argv, "--provider", "codex");
-    assert_pair_in_order(&argv, "--model", "gpt");
-    assert!(!argv.iter().any(|arg| arg.contains("effort")), "{argv:?}");
+        json!({"model":"gpt"}),
+        json!({"effort":"high"}),
+    ] {
+        let fx = fixture();
+        let t3 = fake_t3(&fx);
+        let mut request = json!({"action":"start","project":"/work/p","text":"build"});
+        request.as_object_mut().unwrap().extend(selection.as_object().unwrap().clone());
+        let result = call_t3(&fx, &t3, request);
+        let error = control_error(&result);
+        assert_eq!(error["code"], "unsupported_selection", "{error}");
+        assert_eq!(error["harness"], "t3", "{error}");
+        assert!(!fx.home().join("t3-argv").exists(), "selection reached t3");
+    }
 
     let fx = fixture();
     let t3 = fake_t3(&fx);
-    let result = call_t3(
-        &fx,
-        &t3,
-        json!({"action":"start","project":"/work/p","text":"build","effort":"high"}),
-    );
-    let error = control_error(&result);
-    assert_eq!(error["code"], "unsupported_selection", "{error}");
-    assert_eq!(error["harness"], "t3", "{error}");
-    assert!(
-        !fx.home().join("t3-argv").exists(),
-        "effort reached the t3 CLI"
-    );
+    let cwd = fx.home().to_string_lossy().to_string();
+    let result = call_t3(&fx, &t3, json!({"action":"start","harness":"t3","cwd":cwd,"text":"build"}));
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(fx.home().join("t3-argv").exists(), "valid plain T3 cwd start did not dispatch");
+}
+
+#[test]
+fn codex_catalog_must_be_fresh_and_match_the_cli_version() {
+    for (version, fetched, needle) in [
+        ("0.173.0", chrono::Utc::now().to_rfc3339(), "different CLI version"),
+        ("0.174.0", "2020-01-01T00:00:00+00:00".to_string(), "older than 14 days"),
+    ] {
+        let fx = fixture();
+        fx.write(".codex/models_cache.json", &json!({"client_version":version,"fetched_at":fetched,"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,"supported_reasoning_levels":[{"effort":"high"}]}]}).to_string());
+        let bin = fake_harness(&fx, "codex");
+        let result = call(&fx, &bin, json!({"action":"start","harness":"codex","cwd":fx.home().to_string_lossy().to_string(),"text":"must not run","model":"gpt-6.2-sol"}));
+        let error = control_error(&result);
+        assert_eq!(error["code"], "unsupported_selection", "{error}");
+        assert!(error["message"].as_str().unwrap_or("").contains(needle), "{error}");
+    }
+}
+
+#[test]
+fn pi_effort_is_unsupported_and_rejected_before_dispatch() {
+    let fx = fixture();
+    let bin = fake_harness(&fx, "pi");
+    let result = call(&fx, &bin, json!({"action":"start","harness":"pi","cwd":fx.home().to_string_lossy().to_string(),"text":"must not run","effort":"high"}));
+    assert_eq!(control_error(&result)["code"], "unsupported_selection", "{result}");
+    assert!(!fx.home().join("pi-argv").exists());
+}
+
+#[test]
+fn stop_and_empty_start_do_not_write_mcp_log() {
+    for args in [
+        json!({"action":"stop","session":"anything"}),
+        json!({"action":"start","harness":"claude","cwd":".","text":"   "}),
+    ] {
+        let fx = fixture();
+        let result = call(&fx, &fx.home().join("bin"), args);
+        assert_eq!(result["isError"], true, "{result}");
+        let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+        assert!(!log.contains("\"event\":\"call\""), "rejected call logged: {log}");
+    }
 }

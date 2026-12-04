@@ -163,13 +163,14 @@ class ApprovalHookTests(unittest.TestCase):
         self.assertEqual(verdict["action"], "approve")
         self.assertIn("effort xhigh", verdict["message"])
 
-    def test_non_t3_control_wake_needs_no_run_approval(self):
+    def test_every_control_wake_needs_run_approval(self):
         hook = _hook(self._registered())
-        self.assertIsNone(hook(tool_name="everett_control", args={
-            "action": "wake", "harness": "claude", "session": "claude-1",
-        }))
-        verdict = hook(tool_name="everett_control", args={"action": "wake", "harness": "t3", "thread": "t3-1"})
-        self.assertEqual(verdict["action"], "approve")
+        for args in (
+            {"action": "wake", "harness": "claude", "session": "claude-1"},
+            {"action": "wake", "harness": "t3", "thread": "t3-1"},
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(hook(tool_name="everett_control", args=args)["action"], "approve")
 
     def test_broadcast_resume_or_spawn_requires_approval(self):
         ctx = self._registered()

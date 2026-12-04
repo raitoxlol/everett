@@ -359,7 +359,7 @@ const PI: HarnessSpec = HarnessSpec {
     harness: "pi",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Args { kind: EffortArgs::Flag("--thinking"), accepted: THINKING_EFFORTS },
+    effort: EffortCapability::Unsupported("pi clamps --thinking to the selected model's levels, so Everett cannot validate the exact effective effort before launch"),
     ops: ops_with(
         Support::Supported,
         Support::Unsupported("Everett's Pi integration has no verified steer surface"),
@@ -480,8 +480,8 @@ pub fn send_ping_wake_support(harness: &str) -> Support {
         WakeTransportKind::OmpWatcher => Support::Partial(
             "a live Everett OMP watcher extension can accept a nudge; consumption is unconfirmed",
         ),
-        WakeTransportKind::None => Support::Unsupported(
-            "everett_send has no harness-specific immediate wake surface; mode=inbox queues and send can resume",
+        WakeTransportKind::None => Support::Partial(
+            "supported when the session is T3-bound; otherwise there is no harness-specific immediate wake surface",
         ),
     }
 }
@@ -617,16 +617,16 @@ fn validate_token(kind: &str, value: &str, harness: &str) -> std::result::Result
 
 fn model_validation(harness: &str) -> (&'static str, &'static str) {
     match harness {
-        "codex" => ("catalog", "exact ids and per-model efforts come from codex's CLI-maintained models_cache.json"),
+        "codex" => ("catalog", "exact ids and per-model efforts come from codex's CLI-maintained catalog when it matches CLI 0.174.0 and is no older than 14 days"),
         "omp" | "pi" => ("unsupported", "the CLI fuzzy-matches model selectors, so Everett cannot prove the exact model before launch"),
         "claude" | "hermes" | "grok" | "devin" | "muse" => ("unsupported", "no local exact-model catalog or verified strict pre-launch rejection exists"),
-        "t3" => ("strict_cli", "t3 validates provider-instance/model pairs before launching a run"),
+        "t3" => ("unsupported", "the protocol-4 local runtime does not reject unknown exact models before thread creation; use the attested T3 MCP gateway path instead"),
         _ => ("unsupported", "unknown harness"),
     }
 }
 
 fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, ControlError> {
-    let path = crate::adapters::codex::data_home().join("models_cache.json");
+    let path = std::env::var("model_catalog_json").or_else(|_| std::env::var("CODEX_MODEL_CATALOG_JSON")).map(std::path::PathBuf::from).unwrap_or_else(|_| crate::adapters::codex::data_home().join("models_cache.json"));
     let error = |message: String, accepted: Vec<String>| {
         ControlError::new(
             ControlCode::UnsupportedSelection,
@@ -651,6 +651,24 @@ fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, Contro
             Vec::new(),
         )
     })?;
+    let client_version = catalog.get("client_version").and_then(Value::as_str).unwrap_or("");
+    if client_version != "0.174.0" {
+        return Err(error(
+            "codex model catalog was written by a different CLI version; run codex once to refresh its model catalog".to_string(),
+            Vec::new(),
+        ));
+    }
+    let fresh = catalog
+        .get("fetched_at")
+        .and_then(Value::as_str)
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .is_some_and(|at| chrono::Utc::now().signed_duration_since(at.with_timezone(&chrono::Utc)).num_days() <= 14);
+    if !fresh {
+        return Err(error(
+            "codex model catalog is missing or older than 14 days; run codex once to refresh its model catalog".to_string(),
+            Vec::new(),
+        ));
+    }
     let models = catalog
         .get("models")
         .and_then(Value::as_array)
@@ -821,29 +839,15 @@ pub fn validate(
 /// through to `t3`; effort is rejected because the CLI exposes only generic
 /// `--option id=value` passthrough, with ids and values dependent on the model.
 pub fn validate_t3(selection: &Selection) -> std::result::Result<(), ControlError> {
-    if let Some(provider) = &selection.provider {
-        validate_token("provider", provider, "t3")?;
-    }
-    if let Some(model) = &selection.model {
-        validate_token("model", model, "t3")?;
-    }
     if selection.provider.is_some() && selection.model.is_none() {
-        return Err(ControlError::invalid_request(
-            "t3",
-            Op::Create,
-            "provider requires model",
-        ));
+        return Err(ControlError::invalid_request("t3", Op::Create, "provider requires model"));
     }
-    if selection.effort.is_some() {
-        let reason = match T3.effort {
-            EffortCapability::Unsupported(reason) | EffortCapability::Impossible(reason) => reason,
-            EffortCapability::Args { .. } => unreachable!(),
-        };
+    if selection.provider.is_some() || selection.model.is_some() || selection.effort.is_some() {
         return Err(ControlError::new(
             ControlCode::UnsupportedSelection,
             "t3",
             Op::Create,
-            format!("effort is not supported for local T3 starts: {reason}"),
+            "provider/model/effort selection is not supported for local T3 starts because the protocol-4 runtime does not validate exact values before thread creation; use the attested T3 MCP gateway path instead",
             Vec::new(),
         ));
     }
@@ -902,7 +906,9 @@ fn row(spec: &HarnessSpec) -> Value {
         "harness": spec.harness,
         "ops": Value::Object(ops),
         "selection": {
-            "provider": if let Some(flag) = spec.provider_flag {
+            "provider": if spec.harness == "t3" {
+                json!({"state":"unsupported","reason":"the protocol-4 local runtime does not validate exact provider instances before thread creation; use the attested T3 MCP gateway path instead","argument":spec.provider_flag,"applies_to":[]})
+            } else if let Some(flag) = spec.provider_flag {
                 json!({"state":"supported","reason":Value::Null,"argument":flag,"applies_to":["create"]})
             } else {
                 json!({"state":"impossible","reason":"provider-instance selection exists only for T3 starts","applies_to":[]})
@@ -1052,7 +1058,7 @@ mod tests {
         std::env::set_var("CODEX_HOME", home.path());
         std::fs::write(
             home.path().join("models_cache.json"),
-            serde_json::json!({"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,
+            serde_json::json!({"client_version":"0.174.0","fetched_at":chrono::Utc::now().to_rfc3339(),"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,
                 "supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]}]})
             .to_string(),
         )

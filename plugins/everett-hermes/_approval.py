@@ -73,8 +73,6 @@ def _control_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | No
     if action not in ("start", "send", "wake"):
         return None
     harness = _first(args, "harness") or "auto"
-    if action == "wake" and harness != "auto" and harness != "t3":
-        return None
     target = _first(args, "session", "thread") or "the addressed session"
     directory = _first(args, "cwd", "project") or cwd or "the target's directory"
     text = args.get("text")
