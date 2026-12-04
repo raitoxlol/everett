@@ -285,10 +285,19 @@ pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
     select_pending(read(session_id), seen, at)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_READ_PENDING_ACKS: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
     let at = now();
     let messages = read_inbox(session_id, false)?;
     let seen = read_done_ids(session_id)?;
+    #[cfg(test)]
+    if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
+        after_read(session_id);
+    }
     Ok(select_pending(messages, seen, at))
 }
 

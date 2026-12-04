@@ -249,6 +249,10 @@ pub(crate) fn state_dir() -> PathBuf {
     root()
 }
 fn milliseconds() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = tests::RELAY_NOW_MS.get() {
+        return now;
+    }
     (session::now() * 1000.0) as i64
 }
 
@@ -2031,6 +2035,7 @@ const RECEIVER_WAKE_BATCH_LIMIT: usize = 32;
 const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
 const RECEIVER_WAKE_NOT_PENDING: &str = "verified inbox row was already consumed or its digest changed";
 const RECEIVER_WAKE_UNSTABLE_INBOX: &str = "could not verify a stable inbox revision";
+const RECEIVER_WAKE_EXPIRED: &str = "verified import expired before attachment";
 
 #[derive(Default)]
 struct ReceiverWakeDrain {
@@ -2159,16 +2164,7 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                 continue;
             }
         };
-        if !relay_account()
-            .is_ok_and(|account| account.owner == owner && account.agent == keys.device.device_id)
-        {
-            continue;
-        }
-        let current_policy = match crate::receiver_wake::load_policy(&receiver_root) {
-            Ok(policy) if policy.enabled => policy,
-            _ => continue,
-        };
-        if !receiver_job_allowed(&current_policy, imported) {
+        if !receiver_still_allowed(&receiver_root, imported) {
             continue;
         }
         let outcome = crate::receiver_wake::attempt(
@@ -2178,32 +2174,30 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             || Ok(checked),
             |checked, _| {
                 // Claude's last session query and the ledger claim can both block.
-                // Spend the reserved inbox read if the cached revision changed.
-                match inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT) {
-                    Some(ReceiverInboxRead::Complete(Ok(true))) => {}
-                    Some(ReceiverInboxRead::Complete(Ok(false))) => {
-                        return AttemptOutcome::Skipped(RECEIVER_WAKE_NOT_PENDING.into());
-                    }
-                    Some(ReceiverInboxRead::Complete(Err(error))) => {
-                        return AttemptOutcome::Deferred(error.message);
-                    }
-                    Some(ReceiverInboxRead::UnstableRevision) => {
-                        return AttemptOutcome::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into());
-                    }
-                    None => return AttemptOutcome::Deferred("inbox verification budget exhausted".into()),
+                // Refresh pending status and expiry before spending the final trust slot.
+                let Some(refreshed) = inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT) else {
+                    return AttemptOutcome::Deferred("inbox verification budget exhausted".into());
+                };
+                if let Err(outcome) = refreshed.require_pending() {
+                    return outcome;
+                }
+                if imported.expires_at <= milliseconds() {
+                    return AttemptOutcome::Skipped(RECEIVER_WAKE_EXPIRED.into());
                 }
                 remaining_lookups -= 1;
                 if let Err(error) = trusted(sender, &imported.sender_owner, None) {
                     sender_trust.insert(sender, false);
                     return AttemptOutcome::Deferred(error.message);
                 }
-                match receiver_inbox_pending(job) {
-                    Ok(true) => {}
-                    Ok(false) => return AttemptOutcome::Skipped(RECEIVER_WAKE_NOT_PENDING.into()),
-                    Err(error) => return AttemptOutcome::Deferred(error.message),
+                if !receiver_still_allowed(&receiver_root, imported) {
+                    return AttemptOutcome::Deferred("receiver identity or wake policy changed before attachment".into());
+                }
+                let revision = inbox::pending_revision(&imported.session_id);
+                if let Err(outcome) = read_receiver_inbox(job, revision.as_ref()).require_pending() {
+                    return outcome;
                 }
                 if imported.expires_at <= milliseconds() {
-                    return AttemptOutcome::Skipped("verified import expired before attachment".into());
+                    return AttemptOutcome::Skipped(RECEIVER_WAKE_EXPIRED.into());
                 }
                 match checked.attach() {
                     WakeOutcome::PromptSent { client_pid, target_pid } => {
@@ -2244,6 +2238,14 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
     Ok(())
 }
 
+fn receiver_still_allowed(root: &Path, imported: &crate::receiver_wake::Imported) -> bool {
+    relay_account().is_ok_and(|account| {
+        account.owner == imported.owner && account.agent == imported.recipient_device_id
+    }) && crate::receiver_wake::load_policy(root).is_ok_and(|policy| {
+        policy.enabled && receiver_job_allowed(&policy, imported)
+    })
+}
+
 fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate::receiver_wake::Imported) -> bool {
     policy.allow.iter().any(|rule| {
         rule.session_id == imported.session_id
@@ -2268,6 +2270,19 @@ struct ReceiverInboxCheck {
 enum ReceiverInboxRead {
     Complete(Result<bool>),
     UnstableRevision,
+}
+
+impl ReceiverInboxRead {
+    fn require_pending(self) -> std::result::Result<(), crate::receiver_wake::AttemptOutcome> {
+        use crate::receiver_wake::AttemptOutcome;
+
+        match self {
+            Self::Complete(Ok(true)) => Ok(()),
+            Self::Complete(Ok(false)) => Err(AttemptOutcome::Skipped(RECEIVER_WAKE_NOT_PENDING.into())),
+            Self::Complete(Err(error)) => Err(AttemptOutcome::Deferred(error.message)),
+            Self::UnstableRevision => Err(AttemptOutcome::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into())),
+        }
+    }
 }
 
 impl<'a> ReceiverInboxVerification<'a> {
@@ -2312,18 +2327,17 @@ impl<'a> ReceiverInboxVerification<'a> {
             return None;
         }
         self.reads += 1;
-        let pending = receiver_inbox_pending(job);
-        // A writer can publish a new revision while the queue or acknowledgements are read.
-        if revision != inbox::pending_revision(session_id) {
-            self.checked.remove(local_id);
-            return Some(ReceiverInboxRead::UnstableRevision);
+        let read = read_receiver_inbox(job, revision.as_ref());
+        match (&read, revision) {
+            (ReceiverInboxRead::Complete(pending), Some(revision)) => {
+                self.checked.insert(local_id, ReceiverInboxCheck { revision, pending: pending.clone() });
+            }
+            (ReceiverInboxRead::UnstableRevision, _) => {
+                self.checked.remove(local_id);
+            }
+            _ => {}
         }
-        if let Some(revision) = revision {
-            self.checked.insert(local_id, ReceiverInboxCheck { revision, pending: pending.clone() });
-        } else if pending.is_ok() {
-            return Some(ReceiverInboxRead::UnstableRevision);
-        }
-        Some(ReceiverInboxRead::Complete(pending))
+        Some(read)
     }
 
     fn retire(&mut self, root: &Path, local_id: &'a str, now: i64) -> Result<()> {
@@ -2369,6 +2383,19 @@ impl<'a> ReceiverInboxVerification<'a> {
         }
         Ok(())
     }
+}
+
+fn read_receiver_inbox(
+    job: &crate::receiver_wake::Job,
+    revision: Option<&inbox::PendingRevision>,
+) -> ReceiverInboxRead {
+    let pending = receiver_inbox_pending(job);
+    // A writer can replace the queue or acknowledgements while this snapshot is being read.
+    let latest_revision = inbox::pending_revision(&job.imported.session_id);
+    if revision != latest_revision.as_ref() || (revision.is_none() && pending.is_ok()) {
+        return ReceiverInboxRead::UnstableRevision;
+    }
+    ReceiverInboxRead::Complete(pending)
 }
 
 fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<bool> {
