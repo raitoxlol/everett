@@ -28,8 +28,16 @@ fn io_error(error: std::io::Error) -> EverettError {
 }
 
 pub(crate) fn open_regular_read(path: &Path) -> std::io::Result<File> {
+    open_regular(path, false)
+}
+
+pub(crate) fn open_regular_update(path: &Path) -> std::io::Result<File> {
+    open_regular(path, true)
+}
+
+fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(write);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]

@@ -1937,6 +1937,7 @@ impl<'a> IngressSource<'a> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum HermesGeneration {
     Route(String),
     Installation(Installation),
@@ -1956,6 +1957,7 @@ fn verified_hermes_generation(session: &str) -> Option<Installation> {
         .ok().flatten().and_then(|(_, installation)| installation)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DormantHermes {
     Unbound(&'static str),
     Waiting { session: String, generation: HermesGeneration },
@@ -1982,7 +1984,7 @@ fn import_inner(
     now: i64,
     publish: bool,
 ) -> Result<()> {
-    match import_ingress(keys, envelope, attestation, now, publish, None, IngressSource::Pending)? {
+    match import_at_origin(keys, envelope, attestation, now, publish, None, IngressSource::Pending)? {
         ImportCheck::Ready(_) => Ok(()),
         ImportCheck::Dormant(reason) => Err(EverettError::new(INBOX_UNAVAILABLE, reason.message())),
     }
@@ -2106,14 +2108,25 @@ fn import_at_origin(
             let _guard = publish.then(|| crate::storage::lock(&root().join("inbox.lock"))).transpose()?;
             let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
             let legacy_id = local_message_id(envelope);
-            let local_id = origin.map_or_else(|| legacy_id.clone(), |origin| origin_message_id(origin, &legacy_id));
             let existing = if !reply_to.is_empty() || harness == "hermes" {
-                match inbox::retained_in(&session, &local_id).map_err(|error| unavailable(error.message))? {
-                    Some(row) => Some(row),
-                    None if local_id != legacy_id => inbox::retained_in(&session, &legacy_id)
-                        .map_err(|error| unavailable(error.message))?,
-                    None => None,
+                let aliases = crate::cloudflare_auth::relay_aliases();
+                let mut ids = Vec::new();
+                if let Some(origin) = origin {
+                    ids.push(origin_message_id(origin, &legacy_id));
+                    if aliases.iter().any(|alias| alias == origin) {
+                        ids.extend(aliases.iter().filter(|alias| alias.as_str() != origin)
+                            .map(|alias| origin_message_id(alias, &legacy_id)));
+                    }
                 }
+                ids.push(legacy_id.clone());
+                inbox::retained_in(&session, &ids, |row| {
+                    origin.zip(row.get("relay_origin")).is_none_or(|(incoming, saved)| {
+                        saved.as_str().is_some_and(|saved| {
+                            crate::cloudflare_auth::canonical_relay_origin(incoming, &aliases)
+                                == crate::cloudflare_auth::canonical_relay_origin(saved, &aliases)
+                        })
+                    })
+                }).map_err(|error| unavailable(error.message))?
             } else {
                 None
             };
@@ -2182,6 +2195,13 @@ fn import_at_origin(
             };
             let harness = recipient.harness;
             if !publish {
+                return Ok(ImportCheck::Ready(installation));
+            }
+            if let Some(row) = existing.filter(|_| legacy_reply) {
+                // A legacy reply may repair its receipt only while its existing
+                // recipient-bound row remains readable and durable.
+                inbox::confirm_retained_relay_row(&session, row)?;
+                observe_reply_import(&keys.device.owner, envelope, &reply_to)?;
                 return Ok(ImportCheck::Ready(installation));
             }
             let external = envelope.owner != envelope.recipient_owner || external_untrusted;
@@ -3242,13 +3262,14 @@ async fn check_own_identity(client: &mut RelayClient, keys: &Keys) -> Result<boo
 #[derive(Debug, PartialEq, Eq)]
 enum StageOutcome {
     Settled,
+    Refused,
     Deferred,
     Dormant(DormantHermes),
 }
 
-fn stage_outcome(result: Result<()>) -> StageOutcome {
+fn stage_refusal(result: Result<()>) -> StageOutcome {
     match result {
-        Ok(()) => StageOutcome::Settled,
+        Ok(()) => StageOutcome::Refused,
         Err(error) => {
             eprintln!("everett relay: staged row deferred: {}", error.message);
             StageOutcome::Deferred
@@ -3282,7 +3303,7 @@ async fn publish_staged(
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
             if !matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
-                return Ok(stage_outcome(crate::storage::retire(path)));
+                return Ok(stage_refusal(crate::storage::retire(path)));
             }
             return Ok(StageOutcome::Deferred);
         }
@@ -3300,13 +3321,13 @@ async fn publish_staged(
             && check_own_identity(client, keys).await?
             && definitive_row_rejection(&error, envelope.owner != envelope.recipient_owner)
         {
-            return Ok(stage_outcome(crate::storage::retire(path)));
+            return Ok(stage_refusal(crate::storage::retire(path)));
         }
         return Ok(StageOutcome::Deferred);
     }
     match finish_staged(keys, path, staged) {
         Err(error) => {
-            eprintln!("everett relay: staged publication deferred: {}", error.message);
+            eprintln!("everett relay: staged row deferred: {}", error.message);
             Ok(StageOutcome::Deferred)
         }
         Ok(result) => Ok(result),
@@ -3413,17 +3434,14 @@ impl DormantIngress {
     }
 }
 
-#[cfg(test)]
-fn has_stage(keys: &Keys, ingress: &Path, dormant: &DormantIngress) -> bool {
-    crate::paths::glob(ingress, "*.json").iter().any(|path| {
-        !dormant.entries.contains_key(path) && read_staged(path).is_ok_and(|staged| {
-            staged.envelope.recipient_owner == keys.device.owner
-                && staged.envelope.to_device == keys.device.device_id
-                && staged.relay_origin.as_deref() == Some(tests::FIXTURE_ORIGIN)
-        })
-    })
+#[derive(Default)]
+struct ReceiveActivity {
+    #[cfg(test)]
+    staged: bool,
+    published: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive(
     client: &mut RelayClient,
     keys: &Keys,
@@ -3432,8 +3450,8 @@ async fn receive(
     retry: &mut bool,
     recover_stages: bool,
     dormant: &mut DormantIngress,
-) -> Result<bool> {
-    let mut busy = false;
+) -> Result<ReceiveActivity> {
+    let mut activity = ReceiveActivity::default();
     if recover_stages {
         match queue::json_paths(ingress) {
             Ok(paths) => {
@@ -3472,7 +3490,8 @@ async fn receive(
                             continue;
                         }
                         match publish_staged(client, keys, &path, &staged).await? {
-                            StageOutcome::Settled => busy = true,
+                            StageOutcome::Settled => activity.published = true,
+                            StageOutcome::Refused => {}
                             StageOutcome::Deferred => *retry = true,
                             StageOutcome::Dormant(reason) => dormant.park(path, reason, None),
                         }
@@ -3503,6 +3522,11 @@ async fn receive(
         for row in page.envelopes {
             let envelope = row.envelope;
             let path = stage_path(ingress, client.origin(), &envelope);
+            if dormant.entries.get(&path).is_some_and(|(_, pending)| pending.is_none())
+                || dormant.contains_pending(&path, &envelope)
+            {
+                continue;
+            }
             match path.symlink_metadata() {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(_) => {
@@ -3521,9 +3545,6 @@ async fn receive(
                 inbox: row.inbox,
                 sender_device: row.sender_device,
             };
-            if dormant.contains_pending(&path, &envelope) {
-                continue;
-            }
             let installation = match import_at_origin(keys, &envelope, &attestation, page.server_now, false, Some(client.origin()), IngressSource::Pending) {
                 Ok(ImportCheck::Ready(installation)) => installation,
                 Ok(ImportCheck::Dormant(reason)) => {
@@ -3552,8 +3573,11 @@ async fn receive(
                 );
                 continue;
             }
+            #[cfg(test)]
+            { activity.staged = true; }
             match publish_staged(client, keys, &path, &staged).await? {
-                StageOutcome::Settled => busy = true,
+                StageOutcome::Settled => activity.published = true,
+                StageOutcome::Refused => {}
                 StageOutcome::Deferred => *retry = true,
                 StageOutcome::Dormant(reason) => dormant.park(path, reason, None),
             }
@@ -3570,7 +3594,7 @@ async fn receive(
         }
         cursor = Some(page.continue_cursor);
     }
-    Ok(busy)
+    Ok(activity)
 }
 
 struct PollSchedule {
@@ -3689,7 +3713,7 @@ async fn run_native(
                     retry_delay = Duration::from_secs(5);
                     retry_at = None;
                 }
-                polling.complete(tokio::time::Instant::now(), received?);
+                polling.complete(tokio::time::Instant::now(), received?.published);
                 if let Some(epoch) = generation { consumed = epoch; }
             }
             if reconcile(&mut client, keys, &mut rejected, &mut reconciliation).await? && !push {

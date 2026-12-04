@@ -185,7 +185,7 @@ fn pi_hook_reports_inbox_read_errors() {
     fs::remove_dir(&queue).unwrap();
     let mut bytes = b"\"\xff\"\n".to_vec();
     bytes.extend(jsonl(&[json!({
-        "id": "request", "kind": "message", "from": "caller", "to": "worker",
+        "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": "pi",
         "text": "Check the build", "ts": everett::session::now()
     })]).as_bytes());
     fs::write(&queue, &bytes).unwrap();
@@ -203,7 +203,7 @@ fn pi_hook_reports_inbox_read_errors() {
 fn round_fourteen_pi_hook_preserves_malformed_inbox_and_ack() {
     let fx = fixture();
     let valid = jsonl(&[json!({
-        "id": "request", "kind": "message", "from": "caller", "to": "worker",
+        "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": "pi",
         "text": "Check the build", "ts": everett::session::now()
     })]);
     let body = format!("\n{{\"id\":\n{valid}");

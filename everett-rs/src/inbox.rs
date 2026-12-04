@@ -484,6 +484,13 @@ pub(crate) fn post_relay(
     )
 }
 
+pub(crate) fn confirm_retained_relay_row(session: &str, row: Map<String, Value>) -> Result<()> {
+    let target = path(session)?;
+    let _guard = lock_file(&target)?;
+    relay_publication::publish(&target, session, row, None, true)?;
+    Ok(())
+}
+
 enum Publication<'a> {
     Local,
     Relay { legacy_id: Option<&'a str> },
@@ -542,12 +549,12 @@ fn post_inner(
         lock_file(&target)?
     };
     if let Publication::Relay { legacy_id } = publication {
-        return relay_publication::publish(&target, to.id, message, legacy_id);
+        return relay_publication::publish(&target, to.id, message, legacy_id, false);
     }
     check_deadline(deadline)?;
     let line = serde_json::to_string(&message).unwrap() + "\n";
     let mut file = open_inbox_append(&target)?;
-    verify_inbox_for_publication(&file, to, deadline)
+    verify_inbox_for_publication(&file, to.id, deadline)
         .map_err(|error| EverettError::new(error.code, format!("{}: {error}", target.display())))?;
     append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
@@ -875,17 +882,13 @@ fn eligible_pending(
 ) -> Vec<Map<String, Value>> {
     messages.into_iter()
         .filter(addressed)
-        .filter(|m| {
-            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            valid_id(id) && row_is_current(m, at) && seen.insert(id.to_owned())
-        })
+        .filter(|message| include_pending(message, &mut seen, at))
         .collect()
 }
 
 fn include_pending(message: &Map<String, Value>, seen: &mut HashSet<String>, now: f64) -> bool {
     let id = message.get("id").and_then(Value::as_str).unwrap_or("");
-    let ts = message.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
-    valid_id(id) && now - ts < TTL && seen.insert(id.to_owned())
+    valid_id(id) && row_is_current(message, now) && seen.insert(id.to_owned())
 }
 
 pub fn mark_done(session_id: &str, ids: &[&str]) {
@@ -1015,8 +1018,12 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
     None
 }
 
-pub(crate) fn retained_in(session_id: &str, message_id: &str) -> Result<Option<Map<String, Value>>> {
-    let unreadable = |error| EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"));
+pub(crate) fn retained_in(
+    session_id: &str,
+    message_ids: &[String],
+    at_origin: impl Fn(&Map<String, Value>) -> bool,
+) -> Result<Option<Map<String, Value>>> {
+    let unreadable = |error| inbox_read_error(session_id, error);
     let mut file = match crate::storage::open_regular_read(&path(session_id)?) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1024,9 +1031,16 @@ pub(crate) fn retained_in(session_id: &str, message_id: &str) -> Result<Option<M
     };
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(unreadable)?;
-    Ok(text.lines().filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
-        .find(|row| row.get("id").and_then(Value::as_str) == Some(message_id)
-            && row.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty())))
+    Ok(text.lines()
+        .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+        .filter_map(|row| {
+            let id = row.get("id").and_then(Value::as_str)?;
+            let priority = message_ids.iter().position(|candidate| candidate == id)?;
+            let usable = row.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+            (usable && at_origin(&row)).then_some((priority, row))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, row)| row))
 }
 
 /// Look a message up by id in one session's inbox only; the message must be
@@ -2562,10 +2576,15 @@ mod reply_filter_tests {
         legacy.insert("id".into(), json!("legacy-binding"));
         legacy.remove("to_hermes_profile");
         let target = path(recipient.id).unwrap();
-        append(&target, &format!("{}\n", json!(legacy))).unwrap();
+        let append = |row: &Map<String, Value>| {
+            let _guard = lock_file(&target).unwrap();
+            let mut file = open_inbox_append(&target).unwrap();
+            append_inbox_line(&mut file, &target, &format!("{}\n", json!(row)), None).unwrap();
+        };
+        append(&legacy);
         legacy.insert("id".into(), json!("legacy-id-only"));
         legacy.remove("to_harness");
-        append(&target, &format!("{}\n", json!(legacy))).unwrap();
+        append(&legacy);
         assert_eq!(pending_for(recipient, None).len(), 1);
 
         std::env::set_var("HERMES_HOME", &standalone);
