@@ -307,7 +307,7 @@ pub fn begin_attempt(root: &Path, local_id: &str, now: i64) -> Result<bool> {
     job.state = State::Attempting { started_at: now };
     save_job(&path, &job)?;
     #[cfg(unix)]
-    if let Err(sync_error) = sync_dir(&dir) {
+    if let Err(sync_error) = sync_job_parent(&path) {
         // The rename is visible even though its durability is unconfirmed.
         // Restore the original state before recovery can read the ledger.
         job.state = deferred;
@@ -415,7 +415,7 @@ fn read(path: &Path) -> Result<Job> {
 fn write(path: &Path, job: &Job) -> Result<()> {
     save_job(path, job)?;
     #[cfg(unix)]
-    sync_dir(path.parent().ok_or_else(|| bad("missing ledger directory"))?)?;
+    sync_job_parent(path)?;
     Ok(())
 }
 
@@ -445,14 +445,12 @@ pub(crate) fn fail_next_ledger_sync() {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<()> {
+fn sync_job_parent(path: &Path) -> Result<()> {
     #[cfg(test)]
     if FAIL_LEDGER_SYNC.replace(false) {
         return Err(bad("injected ledger directory sync failure"));
     }
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(bad)
+    crate::storage::sync_published_parent(path)
 }
 
 #[cfg(all(test, unix))]

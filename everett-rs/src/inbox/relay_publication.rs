@@ -11,8 +11,8 @@ use crate::cloudflare_auth::{canonical_relay_origin, relay_aliases};
 use crate::relay::origin_message_id;
 
 use super::{
-    append_inbox_line, decode_inbox_line, inbox_read_error, inbox_write_error, invalid_utf8_error,
-    open_inbox_append, parse_inbox_row, repair_inbox_tail,
+    append_inbox_line, inbox_read_error, inbox_write_error, inspect_inbox_line, open_inbox_append,
+    repair_inbox_tail,
 };
 use crate::error::{EverettError, Result};
 use crate::storage::FileVersion;
@@ -78,9 +78,7 @@ impl RowIndex {
             }
             #[cfg(test)]
             super::PUBLICATION_ROWS_PARSED.set(super::PUBLICATION_ROWS_PARSED.get() + 1);
-            let line = decode_inbox_line(&bytes)
-                .map_err(|error| invalid_utf8_error(session_id, line_number, error))?;
-            if let Some(row) = line.and_then(parse_inbox_row) {
+            if let Some(row) = inspect_inbox_line(&bytes, session_id, line_number, false)? {
                 rows.insert(inbox_row_id(&row), RowIdentity::of(&row, aliases));
             }
             bytes.clear();

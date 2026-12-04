@@ -253,11 +253,6 @@ fn repair_inbox_tail(file: &mut fs::File) -> io::Result<()> {
     }
 }
 
-fn append(target: &Path, line: &str) -> Result<()> {
-    let _guard = lock_file(target)?;
-    append_locked(target, line)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Recipient<'a> {
     pub id: &'a str,
@@ -552,7 +547,7 @@ fn post_inner(
     check_deadline(deadline)?;
     let line = serde_json::to_string(&message).unwrap() + "\n";
     let mut file = open_inbox_append(&target)?;
-    verify_inbox_utf8(&file, to, deadline)
+    verify_inbox_for_publication(&file, to, deadline)
         .map_err(|error| EverettError::new(error.code, format!("{}: {error}", target.display())))?;
     append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
@@ -715,27 +710,14 @@ fn inspect_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Opt
         corrupt_row: None,
     };
     for (index, bytes) in raw.split_inclusive(|&byte| byte == b'\n').enumerate() {
-        let line_number = index + 1;
-        let error = match decode_inbox_line(bytes) {
-            Ok(Some(line)) => match parse_inbox_row(line) {
-                Some(row) => {
-                    inbox.rows.push(row);
-                    continue;
-                }
-                // Tolerant reads may ignore an incomplete final append.
-                None if line.trim().is_empty() || (!strict && !bytes.ends_with(b"\n")) => continue,
-                None => inbox_read_error(
-                    session_id,
-                    format!("malformed record on line {line_number}"),
-                ),
-            },
-            Ok(None) => continue,
-            Err(error) => invalid_utf8_error(session_id, line_number, error),
-        };
-        if strict {
-            return Err(error);
+        match inspect_inbox_line(bytes, session_id, index + 1, strict) {
+            Ok(Some(row)) => inbox.rows.push(row),
+            Ok(None) => (),
+            Err(error) if strict => return Err(error),
+            Err(error) => {
+                inbox.corrupt_row.get_or_insert(error);
+            }
         }
-        inbox.corrupt_row.get_or_insert(error);
     }
     Ok(Some(inbox))
 }
@@ -757,7 +739,7 @@ fn decode_inbox_line(bytes: &[u8]) -> std::result::Result<Option<&str>, std::str
     }
 }
 
-fn verify_inbox_utf8(file: &fs::File, session_id: &str, deadline: Option<Instant>) -> Result<()> {
+fn verify_inbox_for_publication(file: &fs::File, session_id: &str, deadline: Option<Instant>) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut bytes = Vec::new();
     for line_number in 1.. {
@@ -767,24 +749,36 @@ fn verify_inbox_utf8(file: &fs::File, session_id: &str, deadline: Option<Instant
         {
             break;
         }
-        decode_inbox_line(&bytes).map_err(|error| invalid_utf8_error(session_id, line_number, error))?;
+        inspect_inbox_line(&bytes, session_id, line_number, false)?;
         bytes.clear();
     }
     Ok(())
 }
 
-fn parse_inbox_row(line: &str) -> Option<Map<String, Value>> {
-    let Value::Object(row) = serde_json::from_str(line).ok()? else {
-        return None;
+fn inspect_inbox_line(
+    bytes: &[u8],
+    session_id: &str,
+    line_number: usize,
+    strict: bool,
+) -> Result<Option<Map<String, Value>>> {
+    let Some(line) = decode_inbox_line(bytes)
+        .map_err(|error| invalid_utf8_error(session_id, line_number, error))?
+    else {
+        return Ok(None);
     };
-    ["id", "text"]
-        .iter()
-        .all(|key| {
-            row.get(*key)
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.is_empty())
-        })
-        .then_some(row)
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str(line) {
+        Ok(Value::Object(row)) if ["id", "text"].iter().all(|key| {
+            row.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+        }) => Ok(Some(row)),
+        Err(error) if !strict && !bytes.ends_with(b"\n") && error.is_eof() => Ok(None),
+        _ => Err(inbox_read_error(
+            session_id,
+            format!("malformed record on line {line_number}"),
+        )),
+    }
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {
@@ -1879,7 +1873,7 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
-/// ids still on disk, and reap stale live records.
+/// ids still on disk.
 fn compact(session_id: &str, target: &Path, messages: Vec<Map<String, Value>>) {
     let Ok(done) = read_acknowledgments(&done_path(session_id)) else { return };
     let done: HashSet<&str> = done.split_whitespace().collect();
@@ -1963,7 +1957,10 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
     let (text, ids) = render_for(&pending, None, Some(selection.recipient()));
     if !ids.is_empty() {
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-        let Ok(acknowledged) = selection.reveal(&ids, false) else {
+        let Ok(acknowledged) = selection.reveal(&ids, false).inspect_err(|error| {
+            eprintln!("everett: {}", error.message);
+            reap_stale(now());
+        }) else {
             return String::new();
         };
         let max_hops = pending.iter().filter(|row| {
@@ -2407,7 +2404,7 @@ mod claim_tests {
         fs::write(&queue, body).unwrap();
 
         let error = read_inbox(session, true).unwrap_err();
-        assert!(error.message.contains("malformed record on line 2"), "{error}");
+        assert!(error.message.contains("invalid UTF-8 on line 2"), "{error}");
         assert_eq!(find(id).unwrap()["id"], id);
         assert_eq!(pending(session, None)[0]["id"], id);
         fs::rename(&queue, &backup).unwrap();

@@ -103,7 +103,7 @@ encrypted reply even if the session card changed.
 
 If a complete inbox row is corrupt, hook pickup reports the queue path and
 line number, delivers valid rows, and records their acknowledgements without
-compacting the queue. Invalid UTF-8 also blocks sends and replies to that
+compacting the queue. The corrupt row also blocks sends and replies to that
 inbox. The daemon keeps any encrypted stage awaiting local publication.
 
 To repair the inbox, pause writes and pickup for that session. Back up the

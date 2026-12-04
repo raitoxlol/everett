@@ -2605,8 +2605,8 @@ struct ReceiverAuthorization {
 
 impl ReceiverAuthorization {
     fn capture(root: &Path, imported: &crate::receiver_wake::Imported) -> Option<Self> {
-        let policy_revision = FileRevision::read_regular(&crate::receiver_wake::policy_path(root))?;
-        let credential_revision = FileRevision::read_regular(&crate::cloudflare_auth::credential_path())?;
+        let policy_revision = FileVersion::read(&crate::receiver_wake::policy_path(root)).ok()?;
+        let credential_revision = FileVersion::read(&crate::cloudflare_auth::credential_path()).ok()?;
         crate::cloudflare_auth::require_provider().ok()?;
         let credential = crate::cloudflare_auth::load().ok()??;
         if credential.owner != imported.owner || credential.agent_id != imported.recipient_device_id {
@@ -2619,9 +2619,9 @@ impl ReceiverAuthorization {
     fn is_current(&self, root: &Path) -> bool {
         crate::cloudflare_auth::require_provider().is_ok()
             && self.credential.relay_origin().is_ok_and(|origin| origin == self.origin)
-            && FileRevision::read_regular(&crate::receiver_wake::policy_path(root)).as_ref()
+            && FileVersion::read(&crate::receiver_wake::policy_path(root)).ok().as_ref()
                 == Some(&self.policy_revision)
-            && FileRevision::read_regular(&crate::cloudflare_auth::credential_path()).as_ref()
+            && FileVersion::read(&crate::cloudflare_auth::credential_path()).ok().as_ref()
                 == Some(&self.credential_revision)
             && !self.credential.expired()
     }
@@ -3635,7 +3635,7 @@ async fn run_native(
     );
     let mut rejected = RejectedCache::new();
     let mut reconciliation = ReconcileCache::default();
-        let mut delay = 5;
+    let mut delay = 5;
     let mut polling = PollSchedule::new(tokio::time::Instant::now());
     let mut registered = false;
     let mut notices: Option<notifications::Listener> = None;

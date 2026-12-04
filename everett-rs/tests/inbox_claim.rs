@@ -44,6 +44,7 @@ fn inbox_reads_skip_invalid_utf8_rows() {
             };
             assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
             assert_eq!(inbox["messages"][0]["id"], "request");
+            assert_eq!(std::fs::read(&queue).unwrap(), queue_body);
             if peek {
                 assert!(!done.exists());
             }

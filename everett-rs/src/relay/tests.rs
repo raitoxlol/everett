@@ -6,7 +6,6 @@ use std::sync::Mutex;
 
 const FIXTURE_ORIGIN: &str = "https://relay.example";
 
-static NATIVE_DEVICE_CALLS: Mutex<Vec<String>> = Mutex::new(vec![]);
 static NATIVE_DEVICES: Mutex<Vec<Device>> = Mutex::new(vec![]);
 static NATIVE_SCRIPT: Mutex<std::collections::VecDeque<(&'static str, std::result::Result<Value, &'static str>)>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -2755,6 +2754,7 @@ fn post_receiver_wake_inbox(imported: &receiver_wake::Imported) {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_reaches_later_wake_after_inbox_reads_are_invalidated() {
     if !crate::test_support::isolated("relay::tests::receiver_reaches_later_wake_after_inbox_reads_are_invalidated") {
@@ -2815,9 +2815,10 @@ fn receiver_retries_later_wakes_when_an_inbox_blocks_a_batch() {
     let distinct: HashSet<_> = reads.iter().collect();
     assert_eq!(
         (reads.len(), distinct.len()),
-        (RECEIVER_WAKE_BATCH_LIMIT, RECEIVER_WAKE_BATCH_LIMIT),
+        (32, 32),
         "scheduler and cursor share the verification budget, with no pre-attach reads in this drain",
     );
+    eprintln!("Saturated drain read {} jobs across {} distinct IDs", reads.len(), distinct.len());
     assert_eq!(receiver_wake_reason(&healthy_id), "new verified import");
     assert_eq!(std::mem::take(&mut *NATIVE_DEVICE_CALLS.lock().unwrap()), ["agent-a"]);
     drain_receiver_wakes(&receiver, &mut drain).unwrap();
@@ -2890,6 +2891,7 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
     }
 }
 
+#[cfg(unix)]
 fn receiver_wake_after_five_acknowledgements(
     blocked_count: usize,
 ) -> (tempfile::TempDir, Keys, String, Vec<String>) {
@@ -2930,6 +2932,7 @@ fn receiver_wake_after_five_acknowledgements(
     (home, receiver, healthy_id, acknowledged_ids)
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
     if !crate::test_support::isolated("relay::tests::receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements") {
@@ -2964,6 +2967,7 @@ fn receiver_attaches_sixth_wake_before_expiry_after_five_acknowledgements() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
     if !crate::test_support::isolated("relay::tests::receiver_rechecks_acknowledgement_after_cursor_read_before_trust") {
@@ -2993,6 +2997,7 @@ fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
     assert_eq!(reads.iter().filter(|id| *id == &healthy_id).count(), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_refreshes_sixth_wake_after_inbox_append_during_preparation() {
     if !crate::test_support::isolated("relay::tests::receiver_refreshes_sixth_wake_after_inbox_append_during_preparation") {
@@ -3006,7 +3011,7 @@ fn receiver_refreshes_sixth_wake_after_inbox_append_during_preparation() {
     healthy.imported.expires_at = expires_at;
     write(&healthy_path, &healthy).unwrap();
     let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
-    let unrelated = json!({"id": "unrelated", "ts": session::now()});
+    let unrelated = json!({"id": "unrelated", "text": "Unrelated message", "ts": session::now()});
     fake_receiver_claude_with_agents_hook(
         home.path(),
         &[HEALTHY_WAKE_SESSION],
@@ -3030,6 +3035,7 @@ fn receiver_refreshes_sixth_wake_after_inbox_append_during_preparation() {
     assert_eq!(reads.iter().filter(|id| *id == &healthy_id).count(), 3);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_skips_wake_acknowledged_during_final_claude_session_check() {
     if !crate::test_support::isolated("relay::tests::receiver_skips_wake_acknowledged_during_final_claude_session_check") {
@@ -3057,6 +3063,7 @@ fn receiver_skips_wake_acknowledged_during_final_claude_session_check() {
     assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_preserves_third_sender_lookups_after_two_final_claude_acknowledgements() {
     if !crate::test_support::isolated("relay::tests::receiver_preserves_third_sender_lookups_after_two_final_claude_acknowledgements") {
@@ -3112,6 +3119,7 @@ esac"#,
     assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_rechecks_policy_after_reserved_refresh() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_rechecks_policy_after_reserved_refresh") {
@@ -3143,6 +3151,7 @@ fn receiver_final_validation_rechecks_policy_after_reserved_refresh() {
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_rechecks_identity_after_final_trust_lookup() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_rechecks_identity_after_final_trust_lookup") {
@@ -3169,6 +3178,7 @@ fn receiver_final_validation_rechecks_identity_after_final_trust_lookup() {
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn round19_receiver_rejects_sender_result_from_transient_origin() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_sender_result_from_transient_origin") {
@@ -3197,6 +3207,7 @@ fn round19_receiver_rejects_sender_result_from_transient_origin() {
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn round19_receiver_rejects_exited_pid_before_final_trust() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_exited_pid_before_final_trust") {
@@ -3205,6 +3216,7 @@ fn round19_receiver_rejects_exited_pid_before_final_trust() {
     receiver_rejects_stale_pid_at_claude_check(2, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn round19_receiver_rejects_exited_pid_before_publishing_attempt() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_exited_pid_before_publishing_attempt") {
@@ -3213,6 +3225,7 @@ fn round19_receiver_rejects_exited_pid_before_publishing_attempt() {
     receiver_rejects_stale_pid_at_claude_check(3, 2);
 }
 
+#[cfg(unix)]
 fn receiver_rejects_stale_pid_at_claude_check(check: usize, expected_lookups: usize) {
     let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
     let mut target = std::process::Command::new("/bin/sleep").arg("20").spawn().unwrap();
@@ -3250,6 +3263,7 @@ fi"#
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id]);
 }
 
+#[cfg(unix)]
 #[test]
 fn round19_receiver_retries_after_failed_pty_allocation() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_retries_after_failed_pty_allocation") {
@@ -3264,6 +3278,7 @@ fn round19_receiver_retries_after_failed_pty_allocation() {
     assert_receiver_launch_failure_retries(home.path(), &receiver, &healthy_id, "injected openpty failure");
 }
 
+#[cfg(unix)]
 #[test]
 fn round19_receiver_retries_after_failed_connector_exec() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_retries_after_failed_connector_exec") {
@@ -3281,6 +3296,7 @@ fn round19_receiver_retries_after_failed_connector_exec() {
 }
 
 // Status lines captured from Claude 2.1.336 in a Linux PTY with 100 columns.
+#[cfg(unix)]
 const CLAUDE_DENIAL_STATUS: &str = concat!(
     "That\x1b[6Gsession\x1b[14Gis\x1b[17Grunning\x1b[25Gin\x1b[28Gthe\x1b[32Gbackground",
     "\x1b[43G(9b72c2f9).\x1b[55GYour\x1b[60Gprompt\x1b[67Gwas\x1b[71Gnot\x1b[75Gsent",
@@ -3288,6 +3304,7 @@ const CLAUDE_DENIAL_STATUS: &str = concat!(
     "starting\x1b[10Gwith\x1b[15G/\x1b[17Gwould\x1b[23Grun\x1b[27Gas\x1b[30Ga",
     "\x1b[32Gcommand\x1b[40Gthere.\r\n",
 );
+#[cfg(unix)]
 const CLAUDE_AMBIGUOUS_STATUS: &str = concat!(
     "That\x1b[6Gsession\x1b[14Gis\x1b[17Grunning\x1b[25Gin\x1b[28Gthe\x1b[32Gbackground",
     "\x1b[43G(9b72c2f9).\x1b[55GYour\x1b[60Gprompt\x1b[67Gmay\x1b[71Gnot\x1b[75Ghave",
@@ -3295,6 +3312,7 @@ const CLAUDE_AMBIGUOUS_STATUS: &str = concat!(
     "background\x1b[12Gservice\x1b[20Gdidn't\x1b[27Ganswer.\r\n",
 );
 
+#[cfg(unix)]
 fn fake_receiver_claude_with_status(home: &Path, output: &str) {
     fake_receiver_claude(home, &[HEALTHY_WAKE_SESSION]);
     let claude = home.join("claude");
@@ -3310,6 +3328,7 @@ fn fake_receiver_claude_with_status(home: &Path, output: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_retries_when_claude_confirms_prompt_was_not_sent() {
     if !crate::test_support::isolated("relay::tests::receiver_retries_when_claude_confirms_prompt_was_not_sent") {
@@ -3336,6 +3355,7 @@ fn receiver_retries_when_claude_confirms_prompt_was_not_sent() {
     assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_continues_draining_after_attempt_sync_rollback() {
     if !crate::test_support::isolated("relay::tests::receiver_continues_draining_after_attempt_sync_rollback") {
@@ -3369,6 +3389,7 @@ fn receiver_continues_draining_after_attempt_sync_rollback() {
     assert!(matches!(retried.state, receiver_wake::State::PromptSent { .. }), "{retried:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn round19_receiver_suppresses_retry_after_connector_runs_without_receipt() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_suppresses_retry_after_connector_runs_without_receipt") {
@@ -3377,6 +3398,7 @@ fn round19_receiver_suppresses_retry_after_connector_runs_without_receipt() {
     assert_receiver_does_not_retry_ambiguous_status(CLAUDE_AMBIGUOUS_STATUS);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_suppresses_retry_when_claude_title_contains_denial() {
     if !crate::test_support::isolated("relay::tests::receiver_suppresses_retry_when_claude_title_contains_denial") {
@@ -3390,6 +3412,7 @@ fn receiver_suppresses_retry_when_claude_title_contains_denial() {
     assert_receiver_does_not_retry_ambiguous_status(&output);
 }
 
+#[cfg(unix)]
 fn assert_receiver_does_not_retry_ambiguous_status(output: &str) {
     let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
     fake_receiver_claude_with_status(home.path(), output);
@@ -3405,6 +3428,7 @@ fn assert_receiver_does_not_retry_ambiguous_status(output: &str) {
     assert_eq!(read::<receiver_wake::Job>(&path).unwrap(), job);
 }
 
+#[cfg(unix)]
 fn assert_receiver_launch_failure_retries(home: &Path, receiver: &Keys, id: &str, detail: &str) {
     let path = root().join("receiver-wake/jobs").join(format!("{id}.json"));
     let failed: receiver_wake::Job = read(&path).unwrap();
@@ -3418,6 +3442,7 @@ fn assert_receiver_launch_failure_retries(home: &Path, receiver: &Keys, id: &str
     assert!(matches!(retried.state, receiver_wake::State::PromptSent { .. }), "{:?}", retried.state);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_rechecks_claude_after_trust_lookup() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_rechecks_claude_after_trust_lookup") {
@@ -3442,6 +3467,7 @@ fn receiver_final_validation_rechecks_claude_after_trust_lookup() {
     assert_eq!(invocations, "--version\nagents\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_defers_when_provider_changes_during_inbox_read() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_provider_changes_during_inbox_read") {
@@ -3452,6 +3478,7 @@ fn receiver_final_validation_defers_when_provider_changes_during_inbox_read() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_defers_when_origin_changes_during_inbox_read() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_origin_changes_during_inbox_read") {
@@ -3462,6 +3489,7 @@ fn receiver_final_validation_defers_when_origin_changes_during_inbox_read() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_defers_when_credential_expires_during_inbox_read() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_credential_expires_during_inbox_read") {
@@ -3483,6 +3511,7 @@ fn receiver_final_validation_defers_when_credential_expires_during_inbox_read() 
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_retries_wake_after_process_exits_in_final_trust_lookup() {
     const TEST: &str = "relay::tests::receiver_retries_wake_after_process_exits_in_final_trust_lookup";
@@ -3529,6 +3558,7 @@ fn receiver_retries_wake_after_process_exits_in_final_trust_lookup() {
     assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_defers_when_policy_changes_during_inbox_read() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_policy_changes_during_inbox_read") {
@@ -3541,6 +3571,7 @@ fn receiver_final_validation_defers_when_policy_changes_during_inbox_read() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_defers_when_credential_rotates_during_inbox_read() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_credential_rotates_during_inbox_read") {
@@ -3554,10 +3585,12 @@ fn receiver_final_validation_defers_when_credential_rotates_during_inbox_read() 
     });
 }
 
+#[cfg(unix)]
 fn receiver_does_not_attach_after_final_read_change(change: fn()) {
     receiver_does_not_attach_after_final_read_setup(|| {}, change);
 }
 
+#[cfg(unix)]
 fn receiver_does_not_attach_after_final_read_setup(setup: fn(), change: fn()) {
     thread_local! {
         static CHANGE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
@@ -3589,6 +3622,7 @@ fn receiver_does_not_attach_after_final_read_setup(setup: fn(), change: fn()) {
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_skips_wake_acknowledged_during_post_trust_claude_check() {
     if !crate::test_support::isolated("relay::tests::receiver_skips_wake_acknowledged_during_post_trust_claude_check") {
@@ -3617,6 +3651,7 @@ fn receiver_skips_wake_acknowledged_during_post_trust_claude_check() {
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_defers_when_inbox_changes_during_attachment_transition() {
     if !crate::test_support::isolated("relay::tests::receiver_defers_when_inbox_changes_during_attachment_transition") {
@@ -3628,6 +3663,7 @@ fn receiver_defers_when_inbox_changes_during_attachment_transition() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_defers_when_authorization_changes_during_attachment_transition() {
     if !crate::test_support::isolated("relay::tests::receiver_defers_when_authorization_changes_during_attachment_transition") {
@@ -3640,6 +3676,7 @@ fn receiver_defers_when_authorization_changes_during_attachment_transition() {
     });
 }
 
+#[cfg(unix)]
 fn receiver_defers_after_attachment_transition(reason: &str, change: fn(&receiver_wake::Job)) {
     thread_local! {
         static CHANGE: std::cell::Cell<Option<fn(&receiver_wake::Job)>> = const { std::cell::Cell::new(None) };
@@ -3664,6 +3701,7 @@ fn receiver_defers_after_attachment_transition(reason: &str, change: fn(&receive
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_retries_after_ambiguous_claude_inbox_owner_is_resolved() {
     if !crate::test_support::isolated("relay::tests::receiver_retries_after_ambiguous_claude_inbox_owner_is_resolved") {
@@ -3740,6 +3778,7 @@ fn receiver_defers_missing_queue_without_losing_its_wake() {
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_initial_trust_skips_jobs_expired_since_snapshot() {
     if !crate::test_support::isolated("relay::tests::receiver_initial_trust_skips_jobs_expired_since_snapshot") {
@@ -3781,6 +3820,7 @@ fn receiver_initial_trust_skips_jobs_expired_since_snapshot() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_reads_share_budget_with_cleanup_after_repeated_deferrals() {
     if !crate::test_support::isolated("relay::tests::receiver_final_reads_share_budget_with_cleanup_after_repeated_deferrals") {
@@ -3821,6 +3861,7 @@ fn receiver_final_reads_share_budget_with_cleanup_after_repeated_deferrals() {
     assert!(!invocations.lines().any(|line| line == "--resume"), "{invocations}");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_defers_when_acknowledgement_changes_during_read() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_acknowledgement_changes_during_read") {
@@ -3856,6 +3897,7 @@ fn receiver_final_validation_defers_when_acknowledgement_changes_during_read() {
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_final_validation_preserves_third_sender_lookups_after_two_refresh_expiries() {
     if !crate::test_support::isolated("relay::tests::receiver_final_validation_preserves_third_sender_lookups_after_two_refresh_expiries") {
@@ -4012,6 +4054,7 @@ fn receiver_rotates_senders_after_reaching_its_lookup_limit() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
     if !crate::test_support::isolated("relay::tests::receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures") {
@@ -4073,21 +4116,22 @@ fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
     }
 }
 
+#[cfg(unix)]
 fn fake_receiver_claude(home: &Path, sessions: &[&str]) {
     fake_receiver_claude_with_agents_hook(home, sessions, ":");
 }
 
+#[cfg(unix)]
 fn fake_receiver_claude_appending_to_inbox(home: &Path, sessions: &[&str], session_id: &str) {
     let queue = inbox::path(session_id).unwrap();
-    let unrelated = json!({"id": "unrelated", "ts": session::now()});
+    let unrelated = json!({"id": "unrelated", "text": "Unrelated message", "ts": session::now()});
     fake_receiver_claude_with_agents_hook(
         home, sessions, &format!("printf '%s\\n' '{unrelated}' >> '{}'", queue.display()),
     );
 }
 
+#[cfg(unix)]
 fn fake_receiver_claude_with_agents_hook(home: &Path, sessions: &[&str], agents_hook: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
     let claude = home.join("claude");
     let cwd = fs::canonicalize(home).unwrap();
     let background: Vec<_> = sessions.iter().map(|id| json!({
@@ -4117,6 +4161,7 @@ esac
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn receiver_rechecks_sender_trust_after_claude_preparation() {
     if !crate::test_support::isolated("relay::tests::receiver_rechecks_sender_trust_after_claude_preparation") {
@@ -5811,15 +5856,24 @@ fn round_eleven_unreadable_inbox_keeps_the_accepted_stage() {
     let staged = read_staged(&stage).unwrap();
     rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap();
     let rows = fs::read(&target).unwrap();
-    let mut with_corruption = rows.clone();
-    with_corruption.extend_from_slice(corrupt);
-    crate::storage::save(&target, &with_corruption).unwrap();
-    write(&stage, &staged).unwrap();
-    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
-    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
-    assert!(stage.exists(), "a matching row before corruption cannot settle publication");
-    assert_eq!(inbox::pending("recipient", None).len(), 1);
-    assert_eq!(fs::read(&target).unwrap(), with_corruption);
+    for (bad_row, diagnostic) in [
+        (corrupt.as_slice(), "invalid UTF-8 on line 2"),
+        (b"{\"id\":\n".as_slice(), "malformed record on line 2"),
+        (b"{\"id\":\"missing-text\"}".as_slice(), "malformed record on line 2"),
+    ] {
+        let mut with_corruption = rows.clone();
+        with_corruption.extend_from_slice(bad_row);
+        crate::storage::save(&target, &with_corruption).unwrap();
+        write(&stage, &staged).unwrap();
+        let error = inbox::post("recipient", "blocked", "", "message", "", 0, "", "", None).unwrap_err();
+        assert!(error.message.contains(diagnostic), "{error}");
+        assert!(error.message.contains(&*target.to_string_lossy()), "{error}");
+        let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+        assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
+        assert!(stage.exists(), "a matching row before corruption cannot settle publication");
+        assert_eq!(inbox::pending("recipient", None).len(), 1);
+        assert_eq!(fs::read(&target).unwrap(), with_corruption);
+    }
     crate::storage::save(&target, &rows).unwrap();
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
