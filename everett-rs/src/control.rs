@@ -143,7 +143,7 @@ pub(crate) fn start_for(req: &StartRequest, caller: crate::inbox::Recipient<'_>)
         return Err(EverettError::new(2, "text must not be empty."));
     }
     let selection = req.selection;
-    if req.harness == "t3" || (req.harness.is_empty() && !req.project.is_empty()) {
+    if crate::capability::t3_start_destination(req.harness, req.project) {
         crate::capability::validate_t3(selection).map_err(|error| error.everett())?;
         let project = if req.project.is_empty() {
             req.cwd

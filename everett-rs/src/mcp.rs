@@ -2307,7 +2307,7 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
         )));
     }
     let project = args.get("project").and_then(Value::as_str).unwrap_or("");
-    let result = if harness == "t3" || (harness.is_empty() && !project.is_empty()) {
+    let result = if crate::capability::t3_start_destination(harness, project) {
         crate::capability::validate_t3(&selection)
     } else if harness.is_empty() {
         Err(crate::capability::ControlError::invalid_request(

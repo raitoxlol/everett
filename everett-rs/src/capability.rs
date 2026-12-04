@@ -835,6 +835,10 @@ pub fn validate(
     })
 }
 
+pub fn t3_start_destination(harness: &str, project: &str) -> bool {
+    harness == "t3" || (harness.is_empty() && !project.is_empty())
+}
+
 /// Validate the selectable part of a T3 start. Everett passes provider/model
 /// through to `t3`; effort is rejected because the CLI exposes only generic
 /// `--option id=value` passthrough, with ids and values dependent on the model.
