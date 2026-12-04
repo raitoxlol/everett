@@ -1,17 +1,16 @@
 # Everett 2.6.0
 
-Everett 2.6.0 adds a native Windows x64 beta and improves recovery when inbox delivery or a session wake fails.
+Everett 2.6.0 is a reliability release focused on getting messages to the right agent session. It also adds a Windows x64 beta.
 
-- **Windows x64 beta.** Use a native executable for local sessions and inbox delivery, Claude Code MCP registration and background-session wake, tunnel supervision, and scheduled memory merges. The PowerShell installer verifies the archive before replacing an existing binary.
-- **Session routing.** A request excerpt counts once even when it appears in several places. Generated cards carry their source and clipping information, so repeating or truncating a transcript excerpt cannot give it extra weight. Hermes fallback sessions stay visible while their fallback text stays out of local routing scores. (#320)
-- **Codex profiles.** Setup and `doctor` handle Windows network-share paths consistently. The installer is stricter about settings changes, and rollback messages identify permission failures. (#317)
-- **Relay delivery and wake.** Everett validates inbox writes under lock, keeps encrypted staged messages when it finds corrupt inbox data, and ties claims and retries to the original sender. Recovery works with mixed versions, and equivalent recipient aliases no longer create duplicate inbox entries. Everett rechecks process liveness before waking a session and retries when Claude reports that it never sent the prompt. (#318, #323)
-- **Hermes profiles.** Everett follows the intended database generation across sends, SSH and gateways, and while delivery waits. Resumes use the canonical database path, so a copied profile cannot receive the original profile's handoff. A broken sibling profile no longer blocks a headless send. (#311)
+- **Message recovery.** Everett keeps pending messages if an inbox is damaged and remembers wake attempts across restarts. It retries when Claude Code confirms it never sent the prompt. (#318, #323)
+- **Duplicate deliveries.** Retries and different addresses for the same inbox no longer create extra copies of a message. (#318, #323)
+- **Finding the right session.** Repeated or shortened excerpts no longer give a session extra weight when Everett chooses where to send a request. Everett also keeps a handoff tied to the intended Hermes profile, even if the profile was copied or another profile is broken. (#311, #320)
+- **Windows x64 beta.** Use Everett for local sessions and inbox delivery, connect to Claude Code and wake its background sessions, keep tunnels running, and schedule memory merges. The PowerShell installer checks the download before replacing your existing copy.
+- **Codex profiles.** Setup and `everett doctor` handle profiles on Windows network shares. If setup cannot restore a setting because of a permissions problem, it says so. (#317)
 
-## Relay performance
+## If you're upgrading from 2.5.0
 
-- A saturated relay drain now schedules 32 inbox reads for 32 distinct jobs, down from 36 verification reads in the same fixture. The relay test asserts `(32, 32)`. Missing or unacknowledged rows can each add at most one strict confirmation reread, for a bound of 64 physical reads without livelock.
-- Recipient ownership is checked with at most one scan per session per drain. In the 160-transcript, 41-job probe, scans fell from 32 to 1 and median unoptimized drain time fell from 14.86 s to 0.69 s in paired runs.
+2.6.0 includes the inbox pickup and T3 session listing improvements from 2.5.4. In tests with synthetic data, inbox pickup through MCP was up to 54× faster. T3 session listing was up to 217× faster on databases without lookup indexes and about 1.3× to 6× faster on databases that already had them. [2.5.4 notes](https://github.com/raitoxlol/everett/blob/v2.5.4/RELEASE_NOTES.md)
 
 ## Install
 
@@ -26,4 +25,4 @@ everett --version
 
 On Windows x64, download `everett-x86_64-pc-windows-msvc.zip` and its matching `.sha256` file from this release. Use the [Windows setup instructions](https://github.com/raitoxlol/everett/blob/v2.6.0/README.md#windows-x64) to install and register Everett.
 
-See the [full changelog](https://github.com/raitoxlol/everett/blob/v2.6.0/CHANGELOG.md).
+See the [full changelog](https://github.com/raitoxlol/everett/blob/main/CHANGELOG.md#260-2026-12-04).

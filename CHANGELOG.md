@@ -4,27 +4,31 @@
 
 ## 2.6.0 (2026-12-04)
 
+This release focuses on reliability. Everett recovers pending messages after a crash, avoids duplicate deliveries during retries, and does a better job of finding the right agent session. Windows x64 support is available in beta.
+
 ### Added
 
-- Add a native Windows x64 beta with a checksum-verifying PowerShell installer. The beta covers local sessions and inboxes, Claude Code MCP registration and background-session wake, the tunnel watchdog, and scheduled memory merges (#302–#307).
-- Allow native T3 launches to pin the runtime mode and record which mode the provider accepted (#309).
+- Run Everett directly on Windows x64 in beta. The beta supports local sessions and inboxes, Claude Code setup and background-session wake, tunnel monitoring, and scheduled memory merges. The PowerShell installer checks the download before replacing your existing copy (#302–#307).
+- Let users choose the runtime mode when starting a T3 session and see which mode the provider accepted (#309).
 
 ### Changed
 
-- A saturated relay drain schedules 32 inbox reads for 32 distinct jobs, down from 36 verification reads in the same fixture. The relay test asserts `(32, 32)`. Missing or unacknowledged rows can each add at most one strict confirmation reread, for a bound of 64 physical reads without livelock (#318).
-- Cache recipient ownership checks so each session is scanned at most once per drain. In the 160-transcript, 41-job probe, scans fell from 32 to 1. The median unoptimized drain time fell from 14.86 s to 0.69 s in paired runs (#318).
-- Use an index for due webhook deliveries and avoid replaying unchanged relay history during reconciliation (#312, #323).
-- Qualify release archives on matching native hosts and tighten tagged publication checks for the source revision, ruleset, and uploaded assets (#303, #327).
+- Use an index to find webhook deliveries that are due. Skip unchanged message history when looking for messages to recover (#312, #323).
+- Test each release download on the system it was built for. Verify the source commit, tag protections, and uploaded files before publishing (#303, #327).
 
 ### Fixed
 
-- Count overlapping routing evidence only once and stop generated cards from corroborating the transcript they came from. Track generated-card provenance and clipped text so incomplete excerpts cannot skew a match. Keep Hermes fallback sessions visible without giving their fallback text weight in local routing (#320).
-- Resolve Codex profiles on network shares and have `doctor` compare Windows UNC paths lexically. The installer rejects unsafe settings changes, and rollback diagnostics distinguish permission errors from other failures (#317).
-- Preserve relay wake attempts across crashes, roll back the wake ledger if syncing after a rename fails, and bind sender lookup to the original sender. Recheck process liveness and keep pre-launch failures retryable. If Claude Code reports that a prompt was never sent, defer the wake for retry (#318).
-- Carry the Hermes database generation through local sends, SSH, gateways, rotation, and parked delivery. Resume against the canonical database path so a copied profile cannot receive another profile's handoff. A broken sibling database no longer blocks a headless send to the intended profile (#311).
-- Validate relay inbox publication under lock and preserve encrypted staged messages when inbox input is corrupt. Bind claims and retries to their origin, recover expired claims across mixed versions with a dedicated recovery RPC, and prevent duplicate publication across origins or equivalent recipient aliases. Reuse validation results while the inputs remain unchanged (#323).
-- Scope T3 prompt lookup to the requested thread, report actual shared-memory changes in core receipts, and propagate skill command failures through the JSON exit status (#310, #313, #319).
-- Tighten gateway OAuth introspection routing and correct terminal runtime-status summaries (#322, #326).
+- Count a request excerpt once when matching a session, even if it also appears on a session card or in shortened form. Keep Hermes sessions with missing history visible in the session list (#320).
+- Handle Codex profiles on Windows network shares in setup and `everett doctor`. The installer checks settings before changing them and tells you if a permissions problem prevents it from restoring them (#317).
+- Remember attempts to wake sessions after a crash. Check that the target session is still running before waking it. Retry when a wake attempt never starts or Claude Code confirms it never sent the prompt (#318).
+- Keep a Hermes handoff tied to the intended profile, even if delivery has to wait or the profile has been copied. A broken profile no longer blocks a send to a different profile (#311).
+- Keep pending messages encrypted if an inbox is damaged, and recover interrupted deliveries between devices running different Everett versions. Keep retries tied to the original sender and prevent duplicate inbox entries when different addresses lead to the same inbox (#323).
+- Look up T3 prompts only in the requested thread. Report whether shared memory changed and show skill command failures in JSON output (#310, #313, #319).
+- Send gateway sign-in checks to the right place and report final session status accurately (#322, #326).
+
+### If you're upgrading from 2.5.0
+
+This release includes the inbox pickup and T3 session listing improvements from 2.5.4. In tests with synthetic data, inbox pickup through MCP was up to 54× faster. T3 session listing was up to 217× faster on databases without lookup indexes and about 1.3× to 6× faster on databases that already had them. [2.5.4 notes](https://github.com/raitoxlol/everett/blob/v2.5.4/RELEASE_NOTES.md)
 
 ## 2.5.4 (2026-12-02)
 
