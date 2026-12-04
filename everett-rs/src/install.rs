@@ -823,7 +823,11 @@ fn update_toml_entry(
 }
 
 fn canonicalize_for_preview(path: &Path) -> std::io::Result<PathBuf> {
-    match path.canonicalize() {
+    #[cfg(windows)]
+    let resolve = SettingsFile::preview_profile_path;
+    #[cfg(not(windows))]
+    let resolve = Path::canonicalize;
+    match resolve(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let (Some(parent), Some(component)) = (path.parent(), path.components().next_back()) else {
                 return Err(error);
@@ -833,7 +837,7 @@ fn canonicalize_for_preview(path: &Path) -> std::io::Result<PathBuf> {
                 return Ok(ancestor.parent().unwrap_or(&ancestor).to_path_buf());
             }
             let candidate = ancestor.join(component);
-            match candidate.canonicalize() {
+            match resolve(&candidate) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
                 result => result,
             }

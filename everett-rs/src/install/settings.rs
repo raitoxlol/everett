@@ -28,6 +28,11 @@ pub(super) struct SettingsFile {
 }
 
 impl SettingsFile {
+    #[cfg(windows)]
+    pub(super) fn preview_profile_path(profile: &Path) -> io::Result<PathBuf> {
+        Directory::preview_path(profile)
+    }
+
     pub(super) fn open(profile: &Path, name: &'static str) -> Result<Self, String> {
         let mut directory = Directory::open_or_create(profile).map_err(|error| {
             #[cfg(unix)]
@@ -189,7 +194,7 @@ impl SettingsFile {
                 let recovery = self
                     .directory
                     .retract(&staged, self.name, &name)
-                    .map(|retained| retained.then(|| self.recovery_path(&name)));
+                    .map(|retained| retained.then(|| self.recovery_location(&name)));
                 return Err(self.report_rollback(error, recovery));
             }
             return Err(error);
@@ -284,12 +289,13 @@ impl SettingsFile {
                         .map_err(|rollback| {
                             io::Error::other(format!(
                                 "cannot restore exchanged settings from {}: {rollback}",
-                                self.recovery_path(name).display()
+                                self.recovery_location(name)
                             ))
                         })?;
                 }
                 // Either inode may have been edited while it was live.
-                self.retain_displaced(staged, name).map(Some)
+                self.retain_displaced(staged, name)
+                    .map(|recovery| Some(self.recovery_location(&recovery)))
             })();
             return Err(self.report_rollback(error, recovery));
         }
@@ -301,10 +307,10 @@ impl SettingsFile {
     fn report_rollback(
         &self,
         error: io::Error,
-        recovery: io::Result<Option<PathBuf>>,
+        recovery: io::Result<Option<String>>,
     ) -> io::Error {
         let message = match recovery {
-            Ok(Some(path)) => format!("{error}; settings retained at {}", path.display()),
+            Ok(Some(location)) => format!("{error}; settings retained at {location}"),
             Ok(None) => error.to_string(),
             Err(rollback) => format!("{error}; settings rollback failed ({rollback})"),
         };
@@ -327,28 +333,33 @@ impl SettingsFile {
         )
     }
 
-    fn recovery_path(&self, name: &str) -> PathBuf {
+    fn recovery_location(&self, name: &str) -> String {
         let profile = self
             .path
             .parent()
             .expect("settings have a profile directory");
-        self.directory
-            .path(profile)
-            .unwrap_or_else(|_| profile.to_owned())
-            .join(name)
+        let verified = self.directory.path(profile).ok().filter(|path| {
+            path.is_absolute()
+                && self.directory.read(name).is_ok()
+                && self.directory.verify_path(path).is_ok()
+        });
+        match verified {
+            Some(path) => path.join(name).display().to_string(),
+            None => format!("{name} in the moved profile directory"),
+        }
     }
 
-    fn retain_displaced(&self, file: &File, name: &str) -> io::Result<PathBuf> {
+    fn retain_displaced(&self, file: &File, name: &str) -> io::Result<String> {
         let recovery = self.recovery_name();
         self.directory
             .rename(file, name, &recovery)
             .map_err(|error| {
                 io::Error::other(format!(
                     "could not move {} to {recovery}: {error}",
-                    self.recovery_path(name).display()
+                    self.recovery_location(name)
                 ))
             })?;
-        Ok(self.recovery_path(&recovery))
+        Ok(recovery)
     }
 
     fn check_snapshot(&self, file: &mut File) -> io::Result<()> {
@@ -479,7 +490,7 @@ mod tests {
         writer.write_all(b" after rollback").unwrap();
         assert!(!live.exists());
         assert_eq!(
-            fs::read(settings.recovery_path(&name)).unwrap(),
+            fs::read(directory.path().join(&name)).unwrap(),
             b"installer and user edits after rollback"
         );
     }
@@ -582,23 +593,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rollback_retains_edits_to_first_install() {
-        rollback_retains_published_edits(false);
+        rollback_retains_published_edits(false, false);
     }
 
     #[cfg(unix)]
     #[test]
     fn rollback_retains_edits_to_update() {
-        rollback_retains_published_edits(true);
+        rollback_retains_published_edits(true, false);
     }
 
     #[cfg(unix)]
-    fn rollback_retains_published_edits(update: bool) {
+    #[test]
+    fn rollback_names_retained_edits_if_the_moved_profile_cannot_be_resolved() {
+        rollback_retains_published_edits(false, true);
+    }
+
+    #[cfg(unix)]
+    fn rollback_retains_published_edits(update: bool, hide_moved_path: bool) {
         const PROFILE: &str = "EVERETT_TEST_ROLLBACK_PROFILE";
         let Some(profile) = std::env::var_os(PROFILE) else {
-            let test = if update {
-                "install::settings::tests::rollback_retains_edits_to_update"
-            } else {
-                "install::settings::tests::rollback_retains_edits_to_first_install"
+            let test = match (update, hide_moved_path) {
+                (_, true) => {
+                    "install::settings::tests::rollback_names_retained_edits_if_the_moved_profile_cannot_be_resolved"
+                }
+                (true, false) => "install::settings::tests::rollback_retains_edits_to_update",
+                (false, false) => "install::settings::tests::rollback_retains_edits_to_first_install",
             };
             let root = tempfile::tempdir().unwrap();
             let failures: Vec<_> = CODEX_INSTALLERS
@@ -643,8 +662,11 @@ mod tests {
                 .unwrap();
             file.write_all(b"user changed the published file").unwrap();
             open_writer.replace(Some(file));
+            platform::HANDLE_PATH_UNAVAILABLE.set(hide_moved_path);
         })));
-        let error = install().unwrap_err();
+        let error = install();
+        platform::HANDLE_PATH_UNAVAILABLE.set(false);
+        let error = error.unwrap_err();
         writer
             .take()
             .unwrap()
@@ -667,10 +689,39 @@ mod tests {
                     .is_ok_and(|bytes| bytes == b"user changed the published file after rollback")
             })
             .unwrap_or_else(|| panic!("{name}: published edits became unreachable, {error}"));
-        assert!(
-            error.contains(retained.to_str().unwrap()),
-            "{name}: {error}"
-        );
+        if hide_moved_path {
+            let filename = retained.file_name().unwrap().to_str().unwrap();
+            assert!(
+                error.contains(&format!("{filename} in the moved profile directory")),
+                "{name}: {error}"
+            );
+            assert!(!error.contains(profile.join(filename).to_str().unwrap()), "{error}");
+        } else {
+            assert!(error.contains(retained.to_str().unwrap()), "{name}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_syncs_ancestors_above_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can open the test directory regardless of its mode.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let search_only = root_path.join("search-only");
+        let profile = search_only.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        fs::set_permissions(&search_only, Permissions::from_mode(0o111)).unwrap();
+        platform::SYNC_FAILURE_AT.set(Some(root_path));
+        let result = SettingsFile::open(&profile, "hooks.json");
+        platform::SYNC_FAILURE_AT.set(None);
+        fs::set_permissions(&search_only, Permissions::from_mode(0o700)).unwrap();
+        let error = result.err().expect("ancestor sync should fail");
+        assert!(error.contains("Input/output error"), "{error}");
     }
 
     #[cfg(unix)]

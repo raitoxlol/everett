@@ -3,7 +3,9 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{fstat, mkdirat, open, openat, statat, unlinkat, AtFlags, Mode, OFlags};
+use rustix::fs::{
+    accessat, fstat, mkdirat, open, openat, statat, unlinkat, Access, AtFlags, Mode, OFlags,
+};
 use rustix::io::Errno;
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -14,6 +16,9 @@ pub(super) struct Directory(File);
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static HANDLE_PATH_UNAVAILABLE: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
     pub(super) static SYNC_FAILURE_AT: std::cell::Cell<Option<PathBuf>> = const {
         std::cell::Cell::new(None)
     };
@@ -75,6 +80,10 @@ impl Directory {
     }
 
     fn handle_path(_directory: &File) -> io::Result<PathBuf> {
+        #[cfg(test)]
+        if HANDLE_PATH_UNAVAILABLE.get() {
+            return Err(Errno::NOENT.into());
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
@@ -142,13 +151,38 @@ impl Directory {
         // A previous process may have created these entries and stopped before
         // syncing them. Flush the opened profile's ancestry on every attempt.
         let mut child = self.0.try_clone()?;
+        let mut relative = PathBuf::from("..");
         loop {
-            let parent = File::from(openat(&child, "..", DIRECTORY, Mode::empty())?);
+            let parent = match openat(&child, &relative, DIRECTORY, Mode::empty()) {
+                Ok(parent) => File::from(parent),
+                Err(Errno::ACCESS) => {
+                    // A search-only parent can be traversed but cannot have
+                    // received a new entry from this installer. Keep walking
+                    // from the last readable directory to sync higher parents.
+                    accessat(&child, &relative, Access::EXEC_OK, AtFlags::EACCESS)?;
+                    if !matches!(
+                        accessat(&child, &relative, Access::WRITE_OK, AtFlags::EACCESS),
+                        Err(Errno::ACCESS | Errno::ROFS)
+                    ) {
+                        return Err(Errno::ACCESS.into());
+                    }
+                    let above = relative.join("..");
+                    let here = statat(&child, &relative, AtFlags::empty())?;
+                    let there = statat(&child, &above, AtFlags::empty())?;
+                    if (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino) {
+                        return Ok(());
+                    }
+                    relative = above;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             if self.same_file(&child, &parent)? {
                 return Ok(());
             }
             Self::sync_directory(&parent)?;
             child = parent;
+            relative = PathBuf::from("..");
         }
     }
 

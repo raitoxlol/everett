@@ -84,6 +84,13 @@ fn smb_settings_updates_report_manual_install_without_staging() {
     let Some(share) = std::env::var_os("EVERETT_TEST_SMB_SHARE") else {
         return;
     };
+    let share = Path::new(&share);
+    let ancestor = share.parent().unwrap();
+    assert_eq!(
+        fs::read_dir(ancestor).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    println!("SMB normalized-path probe: {:?}", share.canonicalize());
     let home = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     for (installer, name, original) in [
@@ -98,7 +105,7 @@ fn smb_settings_updates_report_manual_install_without_staging() {
             b"model = 'custom'\r\n".as_slice(),
         ),
     ] {
-        let profile = tempfile::tempdir_in(Path::new(&share)).unwrap();
+        let profile = tempfile::tempdir_in(share).unwrap();
         let live = profile.path().join(name);
         fs::write(&live, original).unwrap();
         let result = everett(home.path(), profile.path())
@@ -129,7 +136,30 @@ fn smb_settings_updates_report_manual_install_without_staging() {
             .output()
             .unwrap();
         assert!(preview.status.success(), "{preview:?}");
-        assert!(String::from_utf8_lossy(&preview.stdout).contains(name));
+        let preview = String::from_utf8(preview.stdout).unwrap();
+        assert!(preview.contains(name), "{preview}");
+        if installer == "install-hooks" {
+            let body = preview
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let hooks: Value = serde_json::from_str(&body).unwrap();
+            assert!(hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook codex_session_start"));
+        } else {
+            let config: toml::Value = toml::from_str(&preview).unwrap();
+            let entry = &config["mcp_servers"]["everett"];
+            assert_eq!(entry["args"][0].as_str(), Some("mcp"));
+            let printed_home = Path::new(entry["env"]["CODEX_HOME"].as_str().unwrap());
+            assert_eq!(
+                printed_home,
+                settings::SettingsFile::preview_profile_path(profile.path()).unwrap()
+            );
+            assert_eq!(fs::read(printed_home.join(name)).unwrap(), original);
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

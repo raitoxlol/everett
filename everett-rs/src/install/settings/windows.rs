@@ -24,12 +24,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CommitTransaction, CreateFileTransactedW, CreateTransaction, FileDispositionInfo,
-    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    FileRemoteProtocolInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFileType, GetFinalPathNameByHandleW,
     GetVolumeInformationByHandleW, MoveFileTransactedW, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, SYNCHRONIZE,
     TRANSACTION_DO_NOT_PROMOTE, VOLUME_NAME_DOS,
 };
@@ -41,7 +43,7 @@ const SHARE_ALL: FILE_SHARE_MODE = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHA
 pub(super) struct Directory {
     lock: Option<File>,
     file: File,
-    requested_unc: bool,
+    network: bool,
 }
 
 impl Directory {
@@ -49,11 +51,7 @@ impl Directory {
         // Resolve existing junctions and symlinks in this open. OPEN_REPARSE_POINT
         // would only affect the final component, so use it on handle-relative
         // opens of single, untrusted children below the selected directory.
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-        {
+        let file = match Self::open_directory(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -77,12 +75,33 @@ impl Directory {
         }
         Ok(Self {
             lock: None,
+            network: is_network(path, &file),
             file,
-            requested_unc: is_unc(path),
         })
     }
 
-    pub(super) fn path(&self, _requested: &Path) -> io::Result<PathBuf> {
+    fn open_directory(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    pub(super) fn preview_path(path: &Path) -> io::Result<PathBuf> {
+        // Preview must stay read-only, including when the profile is missing.
+        match Self::open_directory(path) {
+            Ok(file) if is_network(path, &file) => std::path::absolute(path),
+            _ => path.canonicalize(),
+        }
+    }
+
+    pub(super) fn path(&self, requested: &Path) -> io::Result<PathBuf> {
+        // SMB normalization queries each ancestor, even when opening the
+        // profile itself succeeded. Use the accessible name of the same
+        // directory. Publication verifies its identity against the handle.
+        if self.network {
+            return std::path::absolute(requested);
+        }
         let mut buffer = vec![0; 260];
         loop {
             // The handle and writable UTF-16 buffer live through the call.
@@ -242,7 +261,7 @@ impl Directory {
     pub(super) fn require_transactions(&self, path: &Path) -> io::Result<()> {
         // A share may be hosted on NTFS. Check both names because Windows
         // can resolve a loopback share to its local backing directory.
-        if self.requested_unc || is_unc(path) {
+        if self.network || is_unc(path) {
             return Err(manual_update(
                 "the settings directory is on a network share",
             ));
@@ -474,6 +493,23 @@ impl Transaction {
     fn commit(self) -> io::Result<()> {
         // Synchronous commit completes before the transaction handle is closed.
         win_result(unsafe { CommitTransaction(self.0.as_raw_handle()) }).map_err(transaction_error)
+    }
+}
+
+fn is_network(path: &Path, file: &File) -> bool {
+    if is_unc(path) {
+        return true;
+    }
+    // A mapped drive or reparse point can also lead to a remote handle.
+    let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
+    // The handle and writable output live through the call.
+    unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileRemoteProtocolInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+        ) != 0
     }
 }
 

@@ -63,6 +63,43 @@ fn run(fx: &Fixture, codex_home: Option<&Path>, args: &[&str]) -> String {
 }
 
 #[test]
+fn installers_accept_a_search_only_profile_ancestor() {
+    // Root can open the test directory regardless of its mode.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = fixture();
+    for (installer, name, original) in [
+        ("install-hooks", "hooks.json", r#"{"hooks":{}}"#),
+        ("install-mcp", "config.toml", "model = 'custom'\n"),
+    ] {
+        let ancestor = fx.home().join(installer);
+        let fresh = ancestor.join("fresh");
+        let existing = ancestor.join("existing");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join(name), original).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o111)).unwrap();
+        let results = [&fresh, &existing].map(|profile| {
+            fixture_command(&fx.home())
+                .env("CODEX_HOME", profile)
+                .args([installer, "--codex", "--apply"])
+                .output()
+                .unwrap()
+        });
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        for (profile, result) in [&fresh, &existing].into_iter().zip(results) {
+            assert!(
+                result.status.success(),
+                "{installer} {profile:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(fs::read_to_string(profile.join(name)).unwrap().contains("everett"));
+        }
+    }
+}
+
+#[test]
 fn listing_reads_sessions_and_titles_from_the_selected_codex_home() {
     let fx = fixture();
     seed(&fx);
