@@ -46,7 +46,7 @@ fn invoke(profile: &Path, script: &str, env: &[(&str, &str)]) -> Result<String> 
             &encoded_command(&format!("{TASK_QUERY}\n{script}")),
         ])
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .env("EVERETT_TASK_NAME", task_name(profile))
         .envs(env.iter().copied());
     let result = command

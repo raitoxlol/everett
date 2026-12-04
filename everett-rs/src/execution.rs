@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{EverettError, Result};
 
@@ -70,6 +71,8 @@ const PASS_ENV: &[&str] = &[
 const EVERETT_PASS_ENV: &[&str] = &[
     // Everett profile location; nested Everett commands must use the same store.
     "EVERETT_HOME",
+    // Absolute executable path used by installed plugins inside spawned harnesses.
+    "EVERETT_BIN",
     // Marks Everett-generated delivery so hooks and forwarding rules match the caller's context.
     "EVERETT_SEND",
     // Carries the forwarding hop count across sessions.
@@ -112,8 +115,6 @@ const EVERETT_PASS_ENV: &[&str] = &[
     "EVERETT_SKILL_DIRS",
     // Preserves the owner's routing backend choice.
     "EVERETT_ROUTER",
-    // Preserves a non-secret Jev endpoint override for tests and proxies.
-    "EVERETT_JEV_URL",
     // Preserves the owner's relay transport selection.
     "EVERETT_RELAY_TRANSPORT",
     // Lets children find the same T3 CLI override.
@@ -130,15 +131,40 @@ fn passes_to_child(name: &str) -> bool {
     PASS_ENV.contains(&name) || EVERETT_PASS_ENV.contains(&name)
 }
 
+fn bare_origin(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else { return false };
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn passes_value_to_child(name: &str, value: &std::ffi::OsStr) -> bool {
+    let valid = match name {
+        "EVERETT_AUTH_ISSUER" | "EVERETT_AUTH_BASE_URL" => value.to_str().is_some_and(bare_origin),
+        "EVERETT_AUTH_RELAY_ALIASES" => value.to_str().is_some_and(|value| {
+            value.split(',').map(str::trim).filter(|part| !part.is_empty()).all(bare_origin)
+        }),
+        _ => true,
+    };
+    valid && passes_to_child(name)
+}
+
+static NOTIFY_COMMAND_DROP_REPORTED: AtomicBool = AtomicBool::new(false);
+
 pub type ChildEnv = HashMap<String, OsString>;
 
-fn inherited_os_env() -> ChildEnv {
+fn filtered_os_env() -> ChildEnv {
     let owner_agent = std::env::var_os("EVERETT_GATEWAY_OWNER_AGENT").is_some();
     let vars = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
     #[cfg(windows)]
     let vars = vars.map(|(name, value)| (name.to_ascii_uppercase(), value));
-    let mut env: ChildEnv = vars.filter(|(name, _)| passes_to_child(name)).collect();
+    let mut env: ChildEnv = vars.filter(|(name, value)| passes_value_to_child(name, value)).collect();
     if owner_agent {
         for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
             env.remove(key);
@@ -147,8 +173,12 @@ fn inherited_os_env() -> ChildEnv {
     env
 }
 
+pub(crate) fn inherited_os_env() -> ChildEnv {
+    filtered_os_env()
+}
+
 pub(crate) fn inherited_env() -> HashMap<String, String> {
-    inherited_os_env()
+    filtered_os_env()
         .into_iter()
         .filter_map(|(name, value)| Some((name, value.into_string().ok()?)))
         .collect()
@@ -156,7 +186,12 @@ pub(crate) fn inherited_env() -> HashMap<String, String> {
 
 /// Environment for a headless harness run: card hooks stay quiet, hop count carries over.
 pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
-    let mut env = inherited_os_env();
+    if std::env::var_os("EVERETT_NOTIFY_COMMAND").is_some()
+        && !NOTIFY_COMMAND_DROP_REPORTED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!("EVERETT_NOTIFY_COMMAND is not passed to spawned agents; set notify_command in the Everett profile for nested notifications.");
+    }
+    let mut env = filtered_os_env();
     env.insert("EVERETT_SEND".into(), "1".into());
     for (k, v) in extra {
         env.insert(k.clone(), v.into());
@@ -255,6 +290,85 @@ mod tests {
                 assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
             }
         }
+    }
+
+    #[test]
+    fn child_env_drops_proxy_urls_and_invalid_auth_origins() {
+        if !crate::test_support::isolated("execution::tests::child_env_drops_proxy_urls_and_invalid_auth_origins") {
+            return;
+        }
+        for (name, value) in [
+            ("EVERETT_JEV_URL", "https://jev.example/?token=secret"),
+            ("EVERETT_AUTH_ISSUER", "https://user:pass@auth.example"),
+            ("EVERETT_AUTH_BASE_URL", "https://relay.example/?token=secret"),
+            ("EVERETT_AUTH_RELAY_ALIASES", "https://a.example,https://b.example/path"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let env = child_env(&HashMap::new());
+        for name in ["EVERETT_JEV_URL", "EVERETT_AUTH_ISSUER", "EVERETT_AUTH_BASE_URL", "EVERETT_AUTH_RELAY_ALIASES"] {
+            assert!(!env.contains_key(name), "{name} must not reach the child");
+            std::env::remove_var(name);
+        }
+
+        std::env::set_var("EVERETT_AUTH_ISSUER", "https://auth.example");
+        std::env::set_var("EVERETT_AUTH_BASE_URL", "https://relay.example:8443");
+        std::env::set_var("EVERETT_AUTH_RELAY_ALIASES", "https://auth.example,https://relay.example:8443");
+        let env = child_env(&HashMap::new());
+        assert_eq!(env.get("EVERETT_AUTH_ISSUER").map(|v| v.to_str().unwrap()), Some("https://auth.example"));
+        assert_eq!(env.get("EVERETT_AUTH_BASE_URL").map(|v| v.to_str().unwrap()), Some("https://relay.example:8443"));
+        assert_eq!(env.get("EVERETT_AUTH_RELAY_ALIASES").map(|v| v.to_str().unwrap()), Some("https://auth.example,https://relay.example:8443"));
+        for name in ["EVERETT_AUTH_ISSUER", "EVERETT_AUTH_BASE_URL", "EVERETT_AUTH_RELAY_ALIASES"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn child_env_passes_everett_bin_but_not_notify_command() {
+        if !crate::test_support::isolated("execution::tests::child_env_passes_everett_bin_but_not_notify_command") {
+            return;
+        }
+        std::env::set_var("EVERETT_BIN", "/opt/everett/bin/everett");
+        std::env::set_var("EVERETT_NOTIFY_COMMAND", "/opt/notify");
+        let env = child_env(&HashMap::new());
+        assert_eq!(env.get("EVERETT_BIN").map(|v| v.to_str().unwrap()), Some("/opt/everett/bin/everett"));
+        assert!(!env.contains_key("EVERETT_NOTIFY_COMMAND"));
+        std::env::remove_var("EVERETT_BIN");
+        std::env::remove_var("EVERETT_NOTIFY_COMMAND");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_os_env_preserves_non_utf8_socket_paths() {
+        if !crate::test_support::isolated("execution::tests::inherited_os_env_preserves_non_utf8_socket_paths") {
+            return;
+        }
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let value = std::ffi::OsString::from_vec(b"/tmp/ssh-\xff.sock".to_vec());
+        std::env::set_var("SSH_AUTH_SOCK", &value);
+        let env = inherited_os_env();
+        assert_eq!(env.get("SSH_AUTH_SOCK").map(|v| v.as_os_str().as_bytes()), Some(value.as_os_str().as_bytes()));
+        std::env::remove_var("SSH_AUTH_SOCK");
+    }
+
+    #[test]
+    fn notify_command_drop_reports_profile_migration_once() {
+        if std::env::var_os("EVERETT_NOTIFY_DROP_CHILD").is_some() {
+            std::env::set_var("EVERETT_NOTIFY_COMMAND", "/opt/notify");
+            let _ = child_env(&HashMap::new());
+            let _ = child_env(&HashMap::new());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "execution::tests::notify_command_drop_reports_profile_migration_once", "--nocapture"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("EVERETT_NOTIFY_DROP_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches("set notify_command in the Everett profile").count(), 1, "{stderr}");
     }
 
     #[test]

@@ -94,7 +94,7 @@ pub fn processes() -> HashMap<i32, Proc> {
     let Ok(output) = Command::new("ps")
         .args(["-axww", "-o", "pid=,ppid=,etime=,args="])
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .output()
     else {
         return out;
@@ -130,7 +130,7 @@ pub fn proc_cwd(pid: i32) -> Option<String> {
     let out = Command::new("lsof")
         .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout)

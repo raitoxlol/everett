@@ -217,7 +217,7 @@ pub fn listing() -> Result<Value> {
 fn run(mut command: Command, input: Vec<u8>, cap: usize) -> Result<Vec<u8>> {
     command
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

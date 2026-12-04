@@ -239,7 +239,7 @@ pub fn ps_commands() -> String {
     let Ok(mut child) = Command::new("ps")
         .args(["-axo", "command"])
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -430,7 +430,7 @@ pub fn parent_args(pid: i32) -> Option<(i32, String)> {
     let out = Command::new("ps")
         .args(["-o", "ppid=,args=", "-p", &pid.to_string()])
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .output()
         .ok()?;
     if !out.status.success() {

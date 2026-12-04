@@ -247,7 +247,7 @@ fn open_browser(url: &str) {
     if let Err(err) = Command::new("open")
         .arg(url)
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .status()
     {
         eprintln!("could not open a browser: {err}; open {url} manually.");

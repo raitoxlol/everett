@@ -782,7 +782,7 @@ fn open_browser(pending: &Pending) -> Result<()> {
     command
         .arg(&pending.verification_uri_complete)
         .env_clear()
-        .envs(crate::execution::inherited_env())
+        .envs(crate::execution::inherited_os_env())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -795,6 +795,8 @@ fn open_browser(pending: &Pending) -> Result<()> {
         "XDG_SESSION_TYPE",
         "DESKTOP_SESSION",
         "BROWSER",
+        "XDG_DATA_DIRS",
+        "XDG_CONFIG_DIRS",
     ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

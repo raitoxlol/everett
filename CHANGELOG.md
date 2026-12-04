@@ -13,7 +13,7 @@
 
 ### Security
 
-- Stop passing credential-bearing `EVERETT_*` environment variables to spawned harnesses and helper tools; only explicitly allowlisted operational settings are inherited.
+- Stop passing credential-bearing `EVERETT_*` environment variables to spawned harnesses and helper tools; only explicitly allowlisted operational settings are inherited. `EVERETT_NOTIFY_COMMAND` is not inherited by spawned agents; move it to the profile `notify_command` setting for nested Everett notifications.
 
 ## 2.6.0 (2026-12-04)
 
