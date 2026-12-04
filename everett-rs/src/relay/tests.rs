@@ -2570,6 +2570,41 @@ fn receiver_defers_after_attachment_transition(reason: &str, change: fn(&receive
 }
 
 #[test]
+fn receiver_retries_after_ambiguous_claude_inbox_owner_is_resolved() {
+    if !crate::test_support::isolated("relay::tests::receiver_retries_after_ambiguous_claude_inbox_owner_is_resolved") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    let projects = home.path().join(".claude/projects");
+    let transcript = json!({"sessionId": HEALTHY_WAKE_SESSION, "cwd": home.path()});
+    for project in ["original", "duplicate"] {
+        let dir = projects.join(project);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("transcript.jsonl"), format!("{transcript}\n")).unwrap();
+    }
+
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let ambiguous: receiver_wake::Job = read(&path).unwrap();
+
+    fs::remove_file(projects.join("duplicate/transcript.jsonl")).unwrap();
+    assert_eq!(inbox::pending_for(inbox::Recipient::new(HEALTHY_WAKE_SESSION, "claude"), None).len(), 1);
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let retried: receiver_wake::Job = read(&path).unwrap();
+
+    assert!(
+        matches!(retried.state, receiver_wake::State::PromptSent { .. }),
+        "verified row stayed pending: first={:?}, second={:?}", ambiguous.state, retried.state,
+    );
+    assert!(matches!(ambiguous.state, receiver_wake::State::Deferred { ref reason, .. }
+        if reason == RECEIVER_WAKE_UNVERIFIED_RECIPIENT), "{ambiguous:?}");
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
+}
+
+#[test]
 fn receiver_defers_missing_queue_without_losing_its_wake() {
     if !crate::test_support::isolated("relay::tests::receiver_defers_missing_queue_without_losing_its_wake") {
         return;

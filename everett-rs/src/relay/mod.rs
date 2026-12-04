@@ -2243,6 +2243,7 @@ const RECEIVER_WAKE_BATCH_LIMIT: usize = 32;
 const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
 const RECEIVER_WAKE_NOT_PENDING: &str = "verified inbox row was already consumed or its digest changed";
 const RECEIVER_WAKE_MISSING_QUEUE: &str = "verified inbox queue is missing";
+const RECEIVER_WAKE_UNVERIFIED_RECIPIENT: &str = "verified inbox row has an ambiguous or unverified recipient";
 const RECEIVER_WAKE_AUTH_CHANGED: &str = "receiver identity or wake policy changed before attachment";
 const RECEIVER_WAKE_READ_BUDGET_EXHAUSTED: &str = "inbox verification budget exhausted";
 const RECEIVER_WAKE_UNSTABLE_INBOX: &str = "could not verify a stable inbox revision";
@@ -2308,6 +2309,7 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
 
     let mut inbox_checks = ReceiverInboxVerification::new(&jobs, drain.inbox_cursor.as_deref());
     let mut sender_trust = HashMap::new();
+    let mut unambiguous_owners = HashMap::new();
     let mut remaining_lookups = RECEIVER_WAKE_LOOKUP_LIMIT;
     for job in &jobs {
         if remaining_lookups == 0 || inbox_checks.reads == RECEIVER_WAKE_BATCH_LIMIT {
@@ -2355,7 +2357,8 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
             continue;
         }
         if waiting_index.is_some()
-            && !matches!(pending, Ok(ReceiverInboxStatus::NotPending | ReceiverInboxStatus::MissingQueue))
+            && !matches!(pending, Ok(ReceiverInboxStatus::NotPending
+                | ReceiverInboxStatus::MissingQueue | ReceiverInboxStatus::UnverifiedRecipient))
         {
             remaining_lookups -= 1;
             let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
@@ -2421,6 +2424,14 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                     .read_uncached(job, RECEIVER_WAKE_BATCH_LIMIT, revision.clone())
                     .ok_or_else(|| ValidationFailure::Deferred(RECEIVER_WAKE_READ_BUDGET_EXHAUSTED.into()))?;
                 final_read.require_pending()?;
+                // Check transcript ownership after the potentially blocking Claude
+                // and trust checks. Later attempts reuse it for this session.
+                let session_id = imported.session_id.as_str();
+                if !*unambiguous_owners.entry(session_id).or_insert_with(|| {
+                    inbox::Recipient::new(session_id, "claude").bound_owner_is_unambiguous()
+                }) {
+                    return Err(ValidationFailure::Deferred(RECEIVER_WAKE_UNVERIFIED_RECIPIENT.into()));
+                }
                 let revision = revision
                     .ok_or_else(|| ValidationFailure::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into()))?;
                 if !authorization.is_current(&receiver_root) {
@@ -2562,6 +2573,7 @@ enum ReceiverInboxStatus {
     Pending,
     NotPending,
     MissingQueue,
+    UnverifiedRecipient,
 }
 
 enum ReceiverInboxRead {
@@ -2580,6 +2592,9 @@ impl ReceiverInboxRead {
             }
             Self::Complete(Ok(ReceiverInboxStatus::MissingQueue)) => {
                 Err(ValidationFailure::Deferred(RECEIVER_WAKE_MISSING_QUEUE.into()))
+            }
+            Self::Complete(Ok(ReceiverInboxStatus::UnverifiedRecipient)) => {
+                Err(ValidationFailure::Deferred(RECEIVER_WAKE_UNVERIFIED_RECIPIENT.into()))
             }
             Self::Complete(Err(error)) => Err(ValidationFailure::Deferred(error.message)),
             Self::UnstableRevision => Err(ValidationFailure::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into())),
@@ -2673,6 +2688,9 @@ impl<'a> ReceiverInboxVerification<'a> {
             Ok(ReceiverInboxStatus::MissingQueue) => {
                 crate::receiver_wake::defer(root, local_id, RECEIVER_WAKE_MISSING_QUEUE, now)?;
             }
+            Ok(ReceiverInboxStatus::UnverifiedRecipient) => {
+                crate::receiver_wake::defer(root, local_id, RECEIVER_WAKE_UNVERIFIED_RECIPIENT, now)?;
+            }
             Err(error) => crate::receiver_wake::defer(root, local_id, &error.message, now)?,
         }
         Ok(false)
@@ -2711,31 +2729,34 @@ fn read_receiver_inbox(
 }
 
 fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInboxStatus> {
-    use ReceiverInboxStatus::{MissingQueue, NotPending, Pending};
+    use ReceiverInboxStatus::{MissingQueue, NotPending, Pending, UnverifiedRecipient};
 
-    let recipient = inbox::Recipient::new(&job.imported.session_id, &job.imported.harness);
-    let snapshot = inbox::read_pending_snapshot(recipient);
+    let imported = &job.imported;
+    let snapshot = inbox::read_inbox_snapshot(&imported.session_id);
     #[cfg(test)]
     tests::observe_receiver_inbox_read(job);
-    Ok(match snapshot? {
-        inbox::PendingInbox::Present(messages) => {
-            if messages.iter().any(|message| {
-                message.get("id").and_then(Value::as_str) == Some(&job.imported.local_id)
-                    && message.get("relay_digest").and_then(Value::as_str) == Some(&job.imported.digest)
-            }) {
-                Pending
-            } else {
-                NotPending
-            }
+    let snapshot = snapshot?;
+    if snapshot.acknowledged.contains(&imported.local_id) {
+        return Ok(NotPending);
+    }
+    let Some(messages) = snapshot.messages else {
+        return Ok(MissingQueue);
+    };
+    let at = session::now();
+    let mut matching_digest = false;
+    for message in messages.iter().filter(|message| {
+        message.get("id").and_then(Value::as_str) == Some(&imported.local_id)
+    }) {
+        let digest_matches = message.get("relay_digest").and_then(Value::as_str) == Some(&imported.digest);
+        matching_digest |= digest_matches;
+        if message.get("to").and_then(Value::as_str) == Some(&imported.session_id)
+            && message.get("to_harness").and_then(Value::as_str) == Some(&imported.harness)
+            && inbox::row_is_current(message, at)
+        {
+            return Ok(if digest_matches { Pending } else { NotPending });
         }
-        inbox::PendingInbox::Missing { acknowledged } => {
-            if acknowledged.contains(&job.imported.local_id) {
-                NotPending
-            } else {
-                MissingQueue
-            }
-        }
-    })
+    }
+    Ok(if matching_digest { UnverifiedRecipient } else { NotPending })
 }
 
 fn local_message_id(envelope: &Envelope) -> String {

@@ -306,6 +306,10 @@ impl<'a> Recipient<'a> {
         self.installation(true).map(|_| ())
     }
 
+    pub(crate) fn bound_owner_is_unambiguous(self) -> bool {
+        crate::adapters::inbox_owner_count(self.harness, self.id).is_ok_and(|count| count <= 1)
+    }
+
     pub(crate) fn matching(self) -> impl Fn(&Map<String, Value>) -> bool + 'a {
         let owner = OnceCell::new();
         let bound_unambiguous = OnceCell::new();
@@ -328,9 +332,7 @@ impl<'a> Recipient<'a> {
                 }
                 Some(harness) if !self.harness.is_empty() => {
                     harness.as_str() == Some(self.harness)
-                        && *bound_unambiguous.get_or_init(|| {
-                            crate::adapters::inbox_owner_count(self.harness, self.id).is_ok_and(|count| count <= 1)
-                        })
+                        && *bound_unambiguous.get_or_init(|| self.bound_owner_is_unambiguous())
                 }
                 Some(harness) => owner().as_ref().ok().and_then(|h| h.as_deref())
                     .is_some_and(|owner| harness.as_str() == Some(owner)),
@@ -609,30 +611,26 @@ thread_local! {
 }
 
 pub(crate) fn read_pending_for(recipient: Recipient<'_>) -> Result<Vec<Map<String, Value>>> {
-    match read_pending_snapshot(recipient)? {
-        PendingInbox::Present(messages) => Ok(messages),
-        PendingInbox::Missing { .. } => Ok(Vec::new()),
-    }
-}
-
-pub(crate) enum PendingInbox {
-    Present(Vec<Map<String, Value>>),
-    Missing { acknowledged: HashSet<String> },
-}
-
-pub(crate) fn read_pending_snapshot(recipient: Recipient<'_>) -> Result<PendingInbox> {
-    let session_id = recipient.id;
     let at = now();
+    let snapshot = read_inbox_snapshot(recipient.id)?;
+    Ok(eligible_pending(
+        snapshot.messages.unwrap_or_default(), snapshot.acknowledged, at, recipient.matching(),
+    ))
+}
+
+pub(crate) struct InboxSnapshot {
+    pub(crate) messages: Option<Vec<Map<String, Value>>>,
+    pub(crate) acknowledged: HashSet<String>,
+}
+
+pub(crate) fn read_inbox_snapshot(session_id: &str) -> Result<InboxSnapshot> {
     let messages = read_inbox_if_present(session_id, false)?;
-    let seen = read_done_ids(session_id)?;
+    let acknowledged = read_done_ids(session_id)?;
     #[cfg(test)]
     if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
         after_read(session_id);
     }
-    Ok(match messages {
-        Some(messages) => PendingInbox::Present(eligible_pending(messages, seen, at, recipient.matching())),
-        None => PendingInbox::Missing { acknowledged: seen },
-    })
+    Ok(InboxSnapshot { messages, acknowledged })
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -662,6 +660,11 @@ pub(crate) fn snapshot_ids(recipient: Recipient<'_>, snapshot: &Path) -> Result<
     Ok(items.into_iter().map(|item| json!({"id":item["id"],"to":recipient.id})).collect())
 }
 
+pub(crate) fn row_is_current(item: &Map<String, Value>, at: f64) -> bool {
+    let ts = item.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+    at - ts < TTL
+}
+
 fn eligible_pending(
     messages: Vec<Map<String, Value>>,
     mut seen: HashSet<String>,
@@ -672,8 +675,7 @@ fn eligible_pending(
         .filter(addressed)
         .filter(|m| {
             let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            valid_id(id) && at - ts < TTL && seen.insert(id.to_owned())
+            valid_id(id) && row_is_current(m, at) && seen.insert(id.to_owned())
         })
         .collect()
 }
