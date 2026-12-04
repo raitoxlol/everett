@@ -78,6 +78,62 @@ fn repair_removes_other_spellings_of_codex_home() {
     assert_eq!(fs::read(backup).unwrap(), conflicting.as_bytes());
 }
 
+// The Windows qualification job supplies a native loopback SMB share.
+#[test]
+fn smb_settings_updates_report_manual_install_without_staging() {
+    let Some(share) = std::env::var_os("EVERETT_TEST_SMB_SHARE") else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for (installer, name, original) in [
+        (
+            "install-hooks",
+            "hooks.json",
+            b"{\"hooks\": {}}\r\n".as_slice(),
+        ),
+        (
+            "install-mcp",
+            "config.toml",
+            b"model = 'custom'\r\n".as_slice(),
+        ),
+    ] {
+        let profile = tempfile::tempdir_in(Path::new(&share)).unwrap();
+        let live = profile.path().join(name);
+        fs::write(&live, original).unwrap();
+        let result = everett(home.path(), profile.path())
+            .args([installer, "--codex", "--apply"])
+            .output()
+            .unwrap();
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let entries = fs::read_dir(profile.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        let contents_changed = fs::read(&live).unwrap() != original;
+        if result.status.success()
+            || !output.contains("apply the printed settings manually")
+            || entries != [name]
+            || contents_changed
+        {
+            failures.push(format!(
+                "{installer}: {output:?}, entries {entries:?}, contents changed: {contents_changed}"
+            ));
+        }
+        let preview = everett(home.path(), profile.path())
+            .args([installer, "--codex"])
+            .output()
+            .unwrap();
+        assert!(preview.status.success(), "{preview:?}");
+        assert!(String::from_utf8_lossy(&preview.stdout).contains(name));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 fn build_native_codex_stub(directory: &Path) -> PathBuf {
     let source = directory.join("codex-stub.rs");
     let executable = directory.join("codex.exe");

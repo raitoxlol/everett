@@ -14,6 +14,9 @@ pub(super) struct Directory(File);
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static SYNC_FAILURE_AT: std::cell::Cell<Option<PathBuf>> = const {
+        std::cell::Cell::new(None)
+    };
     pub(super) static SYNC_FAILURE_AFTER: std::cell::Cell<Option<usize>> = const {
         std::cell::Cell::new(None)
     };
@@ -21,6 +24,12 @@ thread_local! {
 
 impl Directory {
     pub(super) fn open_or_create(path: &Path) -> io::Result<Self> {
+        let directory = Self::open_or_mkdir(path)?;
+        directory.sync_ancestors()?;
+        Ok(directory)
+    }
+
+    fn open_or_mkdir(path: &Path) -> io::Result<Self> {
         // Resolve existing aliases as part of the open. Work below the returned
         // handle, even if an ancestor is renamed or replaced later.
         match open(path, DIRECTORY, Mode::empty()) {
@@ -31,10 +40,10 @@ impl Directory {
         let (Some(parent), Some(name)) = (path.parent(), path.components().next_back()) else {
             return Err(Errno::NOENT.into());
         };
-        let parent = Self::open_or_create(parent)?;
+        let parent = Self::open_or_mkdir(parent)?;
         let name = name.as_os_str();
         match mkdirat(&parent.0, name, Mode::from_raw_mode(0o777)) {
-            Ok(()) => parent.sync()?,
+            Ok(()) => {}
             Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
@@ -52,7 +61,7 @@ impl Directory {
         }
         // If the handle-to-path API is unavailable, verify that the resolved
         // name still identifies the same directory. Keep using the first handle.
-        if let Ok(path) = self.handle_path() {
+        if let Ok(path) = Self::handle_path(&self.0) {
             return Ok(path);
         }
         let path = requested.canonicalize()?;
@@ -65,11 +74,11 @@ impl Directory {
         Ok(path)
     }
 
-    fn handle_path(&self) -> io::Result<PathBuf> {
+    fn handle_path(_directory: &File) -> io::Result<PathBuf> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
-            std::fs::read_link(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+            std::fs::read_link(format!("/proc/self/fd/{}", _directory.as_raw_fd()))
         }
         #[cfg(target_vendor = "apple")]
         {
@@ -78,8 +87,9 @@ impl Directory {
 
             let mut buffer = [0; libc::MAXPATHLEN as usize];
             // F_GETPATH writes a NUL-terminated path into a MAXPATHLEN buffer.
-            let result =
-                unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+            let result = unsafe {
+                libc::fcntl(_directory.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr())
+            };
             if result < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -125,7 +135,37 @@ impl Directory {
         }) {
             return Err(Errno::IO.into());
         }
-        self.0.sync_all()
+        Self::sync_directory(&self.0)
+    }
+
+    pub(super) fn sync_ancestors(&self) -> io::Result<()> {
+        // A previous process may have created these entries and stopped before
+        // syncing them. Flush the opened profile's ancestry on every attempt.
+        let mut child = self.0.try_clone()?;
+        loop {
+            let parent = File::from(openat(&child, "..", DIRECTORY, Mode::empty())?);
+            if self.same_file(&child, &parent)? {
+                return Ok(());
+            }
+            Self::sync_directory(&parent)?;
+            child = parent;
+        }
+    }
+
+    fn sync_directory(directory: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if SYNC_FAILURE_AT.with(|target| {
+            let path = target.take();
+            if path.is_some() && Self::handle_path(directory).ok() == path {
+                true
+            } else {
+                target.set(path);
+                false
+            }
+        }) {
+            return Err(Errno::IO.into());
+        }
+        directory.sync_all()
     }
 
     pub(super) fn lock(&mut self) -> io::Result<()> {
@@ -205,7 +245,7 @@ impl Directory {
         }
     }
 
-    pub(super) fn retract(&self, file: &File, staging: &str, live: &str) -> io::Result<()> {
+    pub(super) fn retract(&self, file: &File, live: &str, recovery: &str) -> io::Result<bool> {
         let staged = fstat(file)?;
         let owns = |name| match statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(entry) => Ok(entry.st_dev == staged.st_dev && entry.st_ino == staged.st_ino),
@@ -213,21 +253,15 @@ impl Directory {
             Err(error) => Err(io::Error::from(error)),
         };
         if !owns(live)? {
-            return Ok(());
+            return Ok(false);
         }
-        // Move aside the actual live entry before deciding whether to remove it.
-        // A writer that raced the identity check keeps its file, even if restoring
-        // the original name would overwrite another writer's publication.
-        self.rename(file, live, staging)?;
-        if owns(staging)? {
-            unlinkat(&self.0, staging, AtFlags::empty())?;
-        } else if let Err(error) = self.rename(file, staging, live) {
-            self.sync()?;
-            return Err(io::Error::other(format!(
-                "concurrent settings retained at {staging}: {error}"
-            )));
-        }
-        self.sync()
+        // Keep the retracted inode reachable for writers that opened it
+        // after publication. If the move caught a competing rename, restore
+        // that entry only when its live name is free.
+        self.rename(file, live, recovery)?;
+        let restored_competitor =
+            matches!(owns(recovery), Ok(false)) && self.rename(file, recovery, live).is_ok();
+        Ok(!restored_competitor)
     }
 
     pub(super) fn discard(&self, _file: &File, name: &str) {

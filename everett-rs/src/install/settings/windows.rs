@@ -7,7 +7,7 @@ use std::os::windows::{
     fs::{MetadataExt, OpenOptionsExt},
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::null_mut;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -17,19 +17,23 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NTCREATEFILE_CREATE_DISPOSITION,
 };
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE,
-    UNICODE_STRING,
+    RtlNtStatusToDosError, ERROR_CALL_NOT_IMPLEMENTED, ERROR_EFS_NOT_ALLOWED_IN_TRANSACTION,
+    ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_RM_NOT_ACTIVE,
+    ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CommitTransaction, CreateFileTransactedW, CreateTransaction, FileDispositionInfo,
-    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, MoveFileTransactedW,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, MoveFileTransactedW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING, SYNCHRONIZE,
+    TRANSACTION_DO_NOT_PROMOTE, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_TRANSACTIONS;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const SHARE_ALL: FILE_SHARE_MODE = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -37,6 +41,7 @@ const SHARE_ALL: FILE_SHARE_MODE = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHA
 pub(super) struct Directory {
     lock: Option<File>,
     file: File,
+    requested_unc: bool,
 }
 
 impl Directory {
@@ -70,7 +75,11 @@ impl Directory {
                 "expected a directory without a reparse point",
             ));
         }
-        Ok(Self { lock: None, file })
+        Ok(Self {
+            lock: None,
+            file,
+            requested_unc: is_unc(path),
+        })
     }
 
     pub(super) fn path(&self, _requested: &Path) -> io::Result<PathBuf> {
@@ -230,6 +239,38 @@ impl Directory {
         )
     }
 
+    pub(super) fn require_transactions(&self, path: &Path) -> io::Result<()> {
+        // A share may be hosted on NTFS. Check both names because Windows
+        // can resolve a loopback share to its local backing directory.
+        if self.requested_unc || is_unc(path) {
+            return Err(manual_update(
+                "the settings directory is on a network share",
+            ));
+        }
+        let mut flags = 0;
+        // Only the filesystem flags are requested. The directory handle and
+        // output pointer are valid through the call.
+        win_result(unsafe {
+            GetVolumeInformationByHandleW(
+                self.file.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        })
+        .map_err(|error| manual_update(format!("cannot query the settings volume ({error})")))?;
+        if flags & FILE_SUPPORTS_TRANSACTIONS == 0 {
+            return Err(manual_update(
+                "the settings volume does not support transactions",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn replace(
         &self,
         staged: &mut File,
@@ -318,8 +359,19 @@ impl Directory {
         })
     }
 
-    pub(super) fn retract(&self, file: &File, _staging: &str, live: &str) -> io::Result<()> {
-        self.remove_owned(file, live)
+    pub(super) fn retract(&self, file: &File, live: &str, recovery: &str) -> io::Result<bool> {
+        let current = match self.read(live) {
+            Ok(current) => current,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !self.same_file(file, &current)? {
+            return Ok(false);
+        }
+        // Move the staged file through its original write-through handle.
+        // A writer may already have opened it under the live name.
+        self.rename(file, live, recovery)?;
+        Ok(true)
     }
 
     pub(super) fn discard(&self, file: &File, name: &str) {
@@ -359,10 +411,22 @@ struct Transaction(OwnedHandle);
 
 impl Transaction {
     fn new() -> io::Result<Self> {
-        // All optional attributes and the description use their default values.
-        let handle = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null_mut()) };
+        // KTM aborts an unprepared transaction after this interval. Synchronous
+        // filesystem calls and a commit already in progress have their own timing.
+        const PREPARE_TIMEOUT_MS: u32 = 10_000;
+        let handle = unsafe {
+            CreateTransaction(
+                null_mut(),
+                null_mut(),
+                TRANSACTION_DO_NOT_PROMOTE,
+                0,
+                0,
+                PREPARE_TIMEOUT_MS,
+                null_mut(),
+            )
+        };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            return Err(transaction_error(io::Error::last_os_error()));
         }
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
@@ -385,7 +449,7 @@ impl Transaction {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            return Err(transaction_error(io::Error::last_os_error()));
         }
         Ok(unsafe { File::from_raw_handle(handle) })
     }
@@ -404,11 +468,44 @@ impl Transaction {
                 self.0.as_raw_handle(),
             )
         })
+        .map_err(transaction_error)
     }
 
     fn commit(self) -> io::Result<()> {
         // Synchronous commit completes before the transaction handle is closed.
-        win_result(unsafe { CommitTransaction(self.0.as_raw_handle()) })
+        win_result(unsafe { CommitTransaction(self.0.as_raw_handle()) }).map_err(transaction_error)
+    }
+}
+
+fn is_unc(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
+fn manual_update(reason: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{reason}. Windows settings updates require Transactional NTFS. \
+             Rerun the installer in preview mode and apply the printed settings manually"
+        ),
+    )
+}
+
+fn transaction_error(error: io::Error) -> io::Error {
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(
+            ERROR_CALL_NOT_IMPLEMENTED
+            | ERROR_EFS_NOT_ALLOWED_IN_TRANSACTION
+            | ERROR_INVALID_FUNCTION
+            | ERROR_NOT_SUPPORTED
+            | ERROR_RM_NOT_ACTIVE
+            | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE,
+        ) => manual_update(error),
+        _ => error,
     }
 }
 

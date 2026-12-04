@@ -54,6 +54,21 @@ jobs:
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
       - name: Check Windows Codex profile installation and resume
         run: cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --test windows_codex_profile
+      - name: Check Windows settings on a native SMB share
+        shell: pwsh
+        run: |
+          $share = 'everett-settings-' + [guid]::NewGuid().ToString('N')
+          $path = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP $share)
+          $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          try {
+            New-SmbShare -Name $share -Path $path.FullName -FullAccess $account -ErrorAction Stop
+            $env:EVERETT_TEST_SMB_SHARE = "\\localhost\$share"
+            Get-Item -LiteralPath $env:EVERETT_TEST_SMB_SHARE -ErrorAction Stop
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --test windows_codex_profile smb_settings_updates_report_manual_install_without_staging -- --exact --nocapture
+            if ($LASTEXITCODE -ne 0) { throw 'Windows SMB settings check failed' }
+          } finally {
+            Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue
+          }
       - name: Package the executable
         run: python scripts/package-windows.py everett-rs/target/x86_64-pc-windows-msvc/release/everett.exe dist
       - uses: actions/setup-node@v4

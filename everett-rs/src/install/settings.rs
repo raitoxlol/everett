@@ -11,6 +11,13 @@ mod platform;
 
 use platform::Directory;
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 pub(super) struct SettingsFile {
     directory: Directory,
     name: &'static str,
@@ -83,6 +90,8 @@ impl SettingsFile {
         if !original.metadata()?.is_file() {
             return Err(io::Error::other("pending backup must be a regular file"));
         }
+        #[cfg(windows)]
+        self.directory.require_transactions(&self.path)?;
         match self.directory.rename(&original, &self.pending, self.name) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -147,6 +156,10 @@ impl SettingsFile {
         } else {
             None
         };
+        #[cfg(windows)]
+        if original.is_some() {
+            self.directory.require_transactions(&self.path)?;
+        }
         let name = format!(".everett-{}.swap", uuid::Uuid::new_v4());
         let mut staged = self
             .stage(&name, text.as_bytes(), self.permissions.as_ref())
@@ -161,6 +174,10 @@ impl SettingsFile {
             }
         };
 
+        #[cfg(all(test, unix))]
+        if let Some(after_publish) = AFTER_PUBLISH.take() {
+            after_publish();
+        }
         #[cfg(unix)]
         if let Some(original) = &original {
             self.finish_exchange(&staged, &name, original)?;
@@ -168,13 +185,12 @@ impl SettingsFile {
         let finished = self.sync_publication(&staged);
         if let Err(error) = self.verify_profile() {
             if original.is_none() {
-                self.directory
-                    .retract(&staged, &name, self.name)
-                    .map_err(|rollback| {
-                        io::Error::other(format!(
-                            "{error}; cannot retract new settings ({rollback})"
-                        ))
-                    })?;
+                let name = self.recovery_name();
+                let recovery = self
+                    .directory
+                    .retract(&staged, self.name, &name)
+                    .map(|retained| retained.then(|| self.recovery_path(&name)));
+                return Err(self.report_rollback(error, recovery));
             }
             return Err(error);
         }
@@ -254,53 +270,85 @@ impl SettingsFile {
             self.check_snapshot(&mut displaced)
         })();
         if let Err(error) = checked {
-            // Only try to restore while our staged file is still live. An
-            // exchange retains both entries even if a third writer races it.
-            if matches!(
-                self.directory
-                    .read(self.name)
-                    .and_then(|live| self.directory.same_file(staged, &live)),
-                Ok(true)
-            ) {
-                self.directory.replace(staged, name, self.name)?;
-            }
-            if matches!(
-                self.directory
-                    .read(name)
-                    .and_then(|file| self.directory.same_file(staged, &file)),
-                Ok(true)
-            ) {
-                self.directory.discard(staged, name);
-                self.directory.sync()?;
-                return Err(error);
-            }
-            let recovery = self.retain_displaced(staged, name)?;
-            self.directory.sync()?;
-            return Err(io::Error::other(format!(
-                "{error}; exchanged settings retained at {}",
-                recovery.display()
-            )));
+            let recovery = (|| {
+                // Restore only while our candidate is still live. If a third
+                // writer races the exchange, both entries remain reachable.
+                if matches!(
+                    self.directory
+                        .read(self.name)
+                        .and_then(|live| self.directory.same_file(staged, &live)),
+                    Ok(true)
+                ) {
+                    self.directory
+                        .replace(staged, name, self.name)
+                        .map_err(|rollback| {
+                            io::Error::other(format!(
+                                "cannot restore exchanged settings from {}: {rollback}",
+                                self.recovery_path(name).display()
+                            ))
+                        })?;
+                }
+                // Either inode may have been edited while it was live.
+                self.retain_displaced(staged, name).map(Some)
+            })();
+            return Err(self.report_rollback(error, recovery));
         }
         // Keep the old inode reachable for writers that still hold it open.
         self.retain_displaced(staged, name)?;
         Ok(())
     }
 
-    fn retain_displaced(&self, file: &File, name: &str) -> io::Result<PathBuf> {
-        let recovery = format!(
+    fn report_rollback(
+        &self,
+        error: io::Error,
+        recovery: io::Result<Option<PathBuf>>,
+    ) -> io::Error {
+        let message = match recovery {
+            Ok(Some(path)) => format!("{error}; settings retained at {}", path.display()),
+            Ok(None) => error.to_string(),
+            Err(rollback) => format!("{error}; settings rollback failed ({rollback})"),
+        };
+        #[cfg(unix)]
+        if let Err(sync) = self
+            .directory
+            .sync()
+            .and_then(|()| self.directory.sync_ancestors())
+        {
+            return io::Error::other(format!("{message}; cannot sync settings rollback ({sync})"));
+        }
+        io::Error::other(message)
+    }
+
+    fn recovery_name(&self) -> String {
+        format!(
             ".everett-{}.displaced-{}",
             self.name,
             uuid::Uuid::new_v4().simple()
-        );
+        )
+    }
+
+    fn recovery_path(&self, name: &str) -> PathBuf {
+        let profile = self
+            .path
+            .parent()
+            .expect("settings have a profile directory");
+        self.directory
+            .path(profile)
+            .unwrap_or_else(|_| profile.to_owned())
+            .join(name)
+    }
+
+    fn retain_displaced(&self, file: &File, name: &str) -> io::Result<PathBuf> {
+        let recovery = self.recovery_name();
         self.directory
             .rename(file, name, &recovery)
             .map_err(|error| {
                 io::Error::other(format!(
                     "could not move {} to {recovery}: {error}",
-                    self.path.with_file_name(name).display()
+                    self.recovery_path(name).display()
                 ))
             })?;
-        Ok(self.path.with_file_name(recovery))
+        Ok(self.recovery_path(&recovery))
     }
 
     fn check_snapshot(&self, file: &mut File) -> io::Result<()> {
@@ -409,6 +457,33 @@ mod tests {
         assert_eq!(actual, "competing settings");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_retraction_keeps_the_published_file_reachable() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = SettingsFile::open(directory.path(), "hooks.json").unwrap();
+        let staged = settings.stage("candidate", b"installer", None).unwrap();
+        let live = directory.path().join(settings.name);
+        settings
+            .directory
+            .rename(&staged, "candidate", settings.name)
+            .unwrap();
+        let mut writer = fs::OpenOptions::new().append(true).open(&live).unwrap();
+        writer.write_all(b" and user edits").unwrap();
+
+        let name = settings.recovery_name();
+        assert!(settings
+            .directory
+            .retract(&staged, settings.name, &name)
+            .unwrap());
+        writer.write_all(b" after rollback").unwrap();
+        assert!(!live.exists());
+        assert_eq!(
+            fs::read(settings.recovery_path(&name)).unwrap(),
+            b"installer and user edits after rollback"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn noop_install_retries_a_failed_publication_sync() {
@@ -451,21 +526,186 @@ mod tests {
             }
             return;
         }
+        run_codex_install_test(PROFILE, TEST);
+    }
+
+    #[cfg(unix)]
+    fn run_codex_install_test(profile_env: &str, test: &str) {
         let profile = tempfile::tempdir().unwrap();
+        let result = run_codex_install_child(profile_env, test, profile.path());
+        assert!(result.status.success(), "{}", child_output(&result));
+    }
+
+    #[cfg(unix)]
+    fn run_codex_install_child(
+        profile_env: &str,
+        test: &str,
+        profile: &Path,
+    ) -> std::process::Output {
         let test_exe = std::env::current_exe().unwrap();
         let bin = tempfile::tempdir_in(test_exe.parent().unwrap()).unwrap();
         let everett = bin.path().join("everett");
         // MCP status validates the launcher's executable name.
         fs::hard_link(test_exe, &everett).unwrap();
-        let result = std::process::Command::new(everett)
-            .args(["--exact", TEST])
-            .env(PROFILE, profile.path())
-            .env("CODEX_HOME", profile.path())
-            .env("HOME", profile.path())
-            .env("EVERETT_HOME", profile.path())
+        std::process::Command::new(everett)
+            .args(["--exact", test, "--nocapture"])
+            .env(profile_env, profile)
+            .env("CODEX_HOME", profile)
+            .env("HOME", profile)
+            .env("EVERETT_HOME", profile)
             .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn child_output(result: &std::process::Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        )
+    }
+
+    #[cfg(unix)]
+    type Install = fn() -> Result<String, String>;
+
+    #[cfg(unix)]
+    const CODEX_INSTALLERS: [(&str, &str, Install); 2] = [
+        ("hooks.json", r#"{"hooks":{}}"#, || {
+            crate::install::apply("codex", None)
+        }),
+        ("config.toml", "model = 'custom'\n", || {
+            crate::install::apply_mcp("codex", false)
+        }),
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_retains_edits_to_first_install() {
+        rollback_retains_published_edits(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_retains_edits_to_update() {
+        rollback_retains_published_edits(true);
+    }
+
+    #[cfg(unix)]
+    fn rollback_retains_published_edits(update: bool) {
+        const PROFILE: &str = "EVERETT_TEST_ROLLBACK_PROFILE";
+        let Some(profile) = std::env::var_os(PROFILE) else {
+            let test = if update {
+                "install::settings::tests::rollback_retains_edits_to_update"
+            } else {
+                "install::settings::tests::rollback_retains_edits_to_first_install"
+            };
+            let root = tempfile::tempdir().unwrap();
+            let failures: Vec<_> = CODEX_INSTALLERS
+                .iter()
+                .map(|(name, _, _)| run_codex_install_child(PROFILE, test, &root.path().join(name)))
+                .filter(|result| !result.status.success())
+                .map(|result| child_output(&result))
+                .collect();
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            return;
+        };
+        let profile = PathBuf::from(profile);
+        let (name, original, install) = CODEX_INSTALLERS
+            .into_iter()
+            .find(|(name, _, _)| profile.file_name().unwrap() == *name)
             .unwrap();
-        assert!(result.status.success(), "{result:?}");
+        fs::create_dir(&profile).unwrap();
+        let profile = profile.canonicalize().unwrap();
+        let moved = profile.with_file_name(format!("{name}-moved"));
+        let live = profile.join(name);
+        let old = update.then(|| {
+            fs::write(&live, original).unwrap();
+            fs::OpenOptions::new().write(true).open(&live).unwrap()
+        });
+        let writer = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let open_writer = writer.clone();
+        let source = profile.clone();
+        let destination = moved.clone();
+        AFTER_PUBLISH.set(Some(Box::new(move || {
+            if let Some(mut old) = old {
+                old.write_all(b"user changed the original").unwrap();
+            } else {
+                fs::rename(&source, &destination).unwrap();
+                fs::create_dir(&source).unwrap();
+                fs::write(source.join(name), "competing profile").unwrap();
+            }
+            let published = if update { source } else { destination }.join(name);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(published)
+                .unwrap();
+            file.write_all(b"user changed the published file").unwrap();
+            open_writer.replace(Some(file));
+        })));
+        let error = install().unwrap_err();
+        writer
+            .take()
+            .unwrap()
+            .write_all(b" after rollback")
+            .unwrap();
+        if update {
+            assert!(fs::read_to_string(live)
+                .unwrap()
+                .starts_with("user changed the original"));
+        } else {
+            assert!(!moved.join(name).exists());
+            assert_eq!(fs::read_to_string(live).unwrap(), "competing profile");
+        }
+        let recovered_in = if update { &profile } else { &moved };
+        let retained = fs::read_dir(recovered_in)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                fs::read(path)
+                    .is_ok_and(|bytes| bytes == b"user changed the published file after rollback")
+            })
+            .unwrap_or_else(|| panic!("{name}: published edits became unreachable, {error}"));
+        assert!(
+            error.contains(retained.to_str().unwrap()),
+            "{name}: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_syncs_parent_of_already_created_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap().join("outer");
+        fs::create_dir(&parent).unwrap();
+        let mut skipped = Vec::new();
+        for (name, _, _) in CODEX_INSTALLERS {
+            let profile = parent.join(name);
+            platform::SYNC_FAILURE_AT.set(Some(parent.clone()));
+            let error = SettingsFile::open(&profile, name).err().unwrap();
+            assert!(error.contains("Input/output error"), "{name}: {error}");
+            assert!(profile.is_dir());
+            // A fresh attempt sees a complete directory tree. The next
+            // simulated failure at its parent still has to reach the caller.
+            platform::SYNC_FAILURE_AT.set(Some(parent.clone()));
+            let retry = SettingsFile::open(&profile, name);
+            if retry.is_ok() {
+                skipped.push(name);
+                platform::SYNC_FAILURE_AT.set(None);
+            }
+            drop(retry);
+            assert!(SettingsFile::open(&profile, name).is_ok());
+            platform::SYNC_FAILURE_AT.set(Some(parent.parent().unwrap().to_owned()));
+            if SettingsFile::open(&profile, name).is_ok() {
+                skipped.push(name);
+                platform::SYNC_FAILURE_AT.set(None);
+            }
+        }
+        assert!(
+            skipped.is_empty(),
+            "retry omitted the parent sync for {skipped:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -480,15 +720,18 @@ mod tests {
             fs::create_dir(&profile).unwrap();
             fs::write(profile.join("hooks.json"), "new profile").unwrap();
         });
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("profile directory changed"));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("profile directory changed"), "{error}");
         assert_eq!(
             fs::read_to_string(profile.join("hooks.json")).unwrap(),
             "new profile"
         );
-        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+        assert!(!moved.join("hooks.json").exists());
+        let mut entries = fs::read_dir(moved).unwrap();
+        let recovery = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        assert!(error.contains(recovery.to_str().unwrap()), "{error}");
+        assert_eq!(fs::read_to_string(recovery).unwrap(), "install");
     }
 
     #[test]
