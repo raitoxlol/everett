@@ -1,10 +1,10 @@
-//! Owner-local control over agent sessions: list, start, send, read and stop.
+//! Owner-local control over agent sessions: capabilities, list, start, send and read.
 //!
 //! T3 Code threads are driven through the `t3` CLI (`t3 thread list|start|send|show`).
 //! Other harnesses reuse Everett's existing headless spawn and read their own
 //! transcript files. Every action refuses remote-derived callers, because sending
 //! or starting promotes text to an owner prompt and reading discloses transcripts.
-//! `stop` is reported per harness; no harness exposes a safe stop to Everett yet.
+//! The capability matrix is the honest answer for operations Everett cannot perform.
 
 use serde_json::{json, Map, Value};
 
@@ -89,8 +89,7 @@ pub struct StartRequest<'a> {
     pub project: &'a str,
     pub cwd: &'a str,
     pub title: &'a str,
-    pub provider: &'a str,
-    pub model: &'a str,
+    pub selection: &'a crate::capability::Selection,
     pub worktree: &'a str,
     pub branch: &'a str,
     pub wait: bool,
@@ -108,19 +107,26 @@ pub(crate) fn start_for(req: &StartRequest, caller: crate::inbox::Recipient<'_>)
     if req.text.trim().is_empty() {
         return Err(EverettError::new(2, "text must not be empty."));
     }
+    let selection = req.selection;
     if req.harness == "t3" || (req.harness.is_empty() && !req.project.is_empty()) {
+        crate::capability::validate_t3(selection).map_err(|error| error.everett())?;
         let project = if req.project.is_empty() { req.cwd } else { req.project };
         if project.is_empty() {
             return Err(EverettError::new(2, "A T3 start needs project (a T3 project id or a path inside it)."));
         }
-        if !req.provider.is_empty() && req.model.is_empty() {
-            return Err(EverettError::new(2, "provider requires model."));
-        }
+        let empty = String::new();
+        let provider = selection.provider.as_ref().unwrap_or(&empty);
+        let model = selection.model.as_ref().unwrap_or(&empty);
         let mut args: Vec<&str> = vec!["thread", "start", "--json"];
-        for (flag, value) in [("--title", req.title), ("--provider", req.provider), ("--model", req.model),
+        let mut applied = Vec::new();
+        for (flag, value) in [("--title", req.title), ("--provider", provider), ("--model", model),
                               ("--worktree", req.worktree), ("--branch", req.branch)] {
             if !value.is_empty() {
                 args.extend([flag, value]);
+                if matches!(flag, "--provider" | "--model") {
+                    applied.push(json!(flag));
+                    applied.push(json!(value));
+                }
             }
         }
         if req.wait {
@@ -128,16 +134,21 @@ pub(crate) fn start_for(req: &StartRequest, caller: crate::inbox::Recipient<'_>)
         }
         args.extend([project, req.text]);
         let result = t3_json(&args, clamp_timeout(req.timeout, req.wait)?, Some((t3_cli::Dispatch::Start, req.wait)))?;
-        return Ok(json!({"via": "t3", "started": true, "waited": req.wait, "result": result}));
+        return Ok(json!({"via": "t3", "started": true, "waited": req.wait, "result": result,
+            "selection": {"requested": selection.requested_json(), "applied": applied,
+                          "effective": null, "effective_source": "unobserved"}}));
     }
     if req.harness.is_empty() {
-        return Err(EverettError::new(2, "start needs harness (claude, codex, omp, pi, hermes, grok, devin or t3) or a T3 project."));
+        return Err(EverettError::new(2, "start needs harness (claude, codex, omp, pi, hermes, grok, devin, muse or t3) or a T3 project."));
     }
+    let validated = crate::capability::validate(req.harness, selection).map_err(|error| error.everett())?;
     let cwd = if req.cwd.is_empty() { "." } else { req.cwd };
     let timeout = clamp_timeout(req.timeout, true)?;
-    let r = crate::send::spawn_for_recipient(req.harness, req.text, cwd, timeout, Some(&env), caller)?;
+    let r = crate::send::spawn_for_recipient_selection(req.harness, req.text, cwd, timeout, Some(&env), caller, selection)?;
     Ok(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
-              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}))
+              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply,
+              "selection": {"requested": selection.requested_json(), "applied": validated.argv,
+                            "effective": null, "effective_source": "unobserved"}}))
 }
 
 /// The hop count a delivery from `caller` carries; errors at the hop limit.
@@ -208,19 +219,9 @@ pub(crate) fn read_for(thread: &str, session: Option<&Session>, messages: usize,
     }))
 }
 
-/// Explicit per-harness answer; Everett never kills a user's interactive session.
-pub fn stop(thread: &str, session: Option<&Session>) -> Result<Value> {
-    let target = if !thread.is_empty() || session.and_then(crate::adapters::t3code::thread_id).is_some() {
-        "t3"
-    } else {
-        session.map(|s| s.harness.as_str()).unwrap_or("")
-    };
-    let reason = match target {
-        "t3" => "The t3 CLI exposes no interrupt. Stop the turn from T3 Code itself.",
-        "" => "stop needs session or thread.",
-        _ => "Everett starts headless runs synchronously and does not own interactive sessions, so it has no process it may stop. Stop it in its own terminal or app.",
-    };
-    Err(EverettError::new(4, format!("stop is not supported for {}: {reason}", if target.is_empty() { "this target" } else { target })))
+pub fn capabilities(harness: &str) -> Result<Value> {
+    crate::capability::capabilities_json(if harness.is_empty() { None } else { Some(harness) })
+        .map_err(|error| error.everett())
 }
 
 pub fn as_map(v: Value) -> Map<String, Value> {

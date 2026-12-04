@@ -128,7 +128,7 @@ fn t3_failure_and_bad_arguments_are_errors() {
 }
 
 #[test]
-fn read_returns_any_harness_transcript_tail_and_stop_is_explicit() {
+fn read_returns_any_harness_transcript_tail_and_stop_is_removed() {
     let fx = fixture();
     let t3 = fake_t3(&fx, 0);
     let cwd = fx.home().to_string_lossy().into_owned();
@@ -146,10 +146,8 @@ fn read_returns_any_harness_transcript_tail_and_stop_is_explicit() {
     assert!(!fx.home().join("t3-argv").exists(), "a non-T3 read must not call t3");
 
     let r = call(&fx, &t3, json!({"action":"stop","session":CLAUDE}));
-    assert_eq!(r["isError"], true, "{r}");
-    assert!(r.to_string().contains("not supported for claude"), "{r}");
-    let r = call(&fx, &t3, json!({"action":"stop","thread":THREAD}));
-    assert!(r.to_string().contains("not supported for t3"), "{r}");
+    assert!(r.get("error").is_some() || r["isError"] == true, "{r}");
+    assert!(r.to_string().contains("must be one of"), "{r}");
 }
 
 #[test]
@@ -207,7 +205,7 @@ fn remote_derived_caller_is_refused_for_every_action() {
     let t3 = fake_t3(&fx, 0);
     common::claude_inbox_owner(&fx.home(), "caller");
     fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
-    for action in ["threads", "read", "stop", "start", "send", "wake"] {
+    for action in ["threads", "read", "capabilities", "start", "send", "wake"] {
         let r = call(&fx, &t3, json!({"action": action, "thread": THREAD, "project":"/work/p", "text":"must not dispatch"}));
         assert_eq!(r["isError"], true, "{action}: {r}");
         assert!(r.to_string().contains("Remote-derived"), "{action}: {r}");

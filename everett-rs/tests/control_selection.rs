@@ -1,0 +1,382 @@
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use common::{fixture, mcp_calls, mcp_exchange, tool_json};
+use serde_json::{json, Value};
+
+fn fake_harness(fx: &common::Fixture, name: &str) -> PathBuf {
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/{name}-argv\"\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n"
+    );
+    let path = bin.join(name);
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn call(fx: &common::Fixture, path: &Path, args: Value) -> Value {
+    let path = format!("{}:/usr/bin:/bin", path.display());
+    mcp_calls(
+        fx,
+        &[],
+        &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", args)],
+    )
+    .remove(0)
+}
+
+fn argv(fx: &common::Fixture, harness: &str) -> Vec<String> {
+    fs::read_to_string(fx.home().join(format!("{harness}-argv")))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn positions(argv: &[String], needle: &str) -> Vec<usize> {
+    argv.iter().enumerate().filter_map(|(i, arg)| (arg == needle).then_some(i)).collect()
+}
+
+fn assert_pair_in_order(argv: &[String], flag: &str, value: &str) {
+    let flag_pos = positions(argv, flag);
+    assert_eq!(flag_pos.len(), 1, "{flag} exactly once in {argv:?}");
+    assert_eq!(
+        argv.get(flag_pos[0] + 1).map(String::as_str),
+        Some(value),
+        "{flag} value in {argv:?}"
+    );
+}
+
+fn control_error(result: &Value) -> Value {
+    assert_eq!(result["isError"], true, "{result}");
+    tool_json(result)
+}
+
+#[test]
+fn headless_start_applies_verified_model_and_effort_flags() {
+    for (harness, model, effort, flag, effort_args) in [
+        (
+            "claude",
+            "sonnet",
+            "high",
+            "--model",
+            vec!["--effort", "high"],
+        ),
+        (
+            "codex",
+            "gpt-6.2-sol",
+            "xhigh",
+            "-m",
+            vec!["-c", "model_reasoning_effort=xhigh"],
+        ),
+        (
+            "grok",
+            "grok-4",
+            "low",
+            "--model",
+            vec!["--reasoning-effort", "low"],
+        ),
+    ] {
+        let fx = fixture();
+        let bin = fake_harness(&fx, harness);
+        let cwd = fx.home().to_string_lossy().to_string();
+        let result = call(
+            &fx,
+            &bin,
+            json!({
+                "action": "start", "harness": harness, "cwd": cwd, "text": "prove argv",
+                "model": model, "effort": effort,
+            }),
+        );
+        assert_eq!(result["isError"], false, "{harness}: {result}");
+        let receipt = tool_json(&result);
+        assert_eq!(
+            receipt["selection"]["requested"],
+            json!({"model": model, "effort": effort}),
+            "{harness}: {receipt}"
+        );
+        assert_eq!(
+            receipt["selection"]["effective"],
+            Value::Null,
+            "{harness}: {receipt}"
+        );
+        assert_eq!(
+            receipt["selection"]["effective_source"], "unobserved",
+            "{harness}: {receipt}"
+        );
+        let applied = receipt["selection"]["applied"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{harness}: no applied argv in {receipt}"));
+        let applied: Vec<String> = applied
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        assert_pair_in_order(&applied, flag, model);
+        for pair in effort_args.chunks(2) {
+            assert_pair_in_order(&applied, pair[0], pair[1]);
+        }
+
+        let argv = argv(&fx, harness);
+        assert_pair_in_order(&argv, flag, model);
+        for pair in effort_args.chunks(2) {
+            assert_pair_in_order(&argv, pair[0], pair[1]);
+        }
+    }
+}
+
+#[test]
+fn invalid_headless_selection_fails_before_any_spawn_side_effect() {
+    let cases = [
+        (
+            "claude",
+            json!({"provider": "anthropic"}),
+            "unsupported_selection",
+            "provider",
+        ),
+        (
+            "devin",
+            json!({"effort": "high"}),
+            "unsupported_selection",
+            "effort",
+        ),
+        (
+            "claude",
+            json!({"effort": "minimal"}),
+            "unsupported_selection",
+            "minimal",
+        ),
+        (
+            "claude",
+            json!({"effort": "ludicrous"}),
+            "invalid_request",
+            "ludicrous",
+        ),
+        (
+            "claude",
+            json!({"model": "--print"}),
+            "invalid_request",
+            "model",
+        ),
+    ];
+    for (harness, selection, code, needle) in cases {
+        let fx = fixture();
+        let bin = fake_harness(&fx, harness);
+        let cwd = fx.home().to_string_lossy().to_string();
+        let mut args =
+            json!({"action": "start", "harness": harness, "cwd": cwd, "text": "must not run"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(selection.as_object().unwrap().clone());
+        let result = call(&fx, &bin, args);
+        let error = control_error(&result);
+        assert_eq!(error["code"], code, "{harness} {needle}: {error}");
+        assert_eq!(error["harness"], harness, "{harness} {needle}: {error}");
+        assert_eq!(error["op"], "create", "{harness} {needle}: {error}");
+        assert!(
+            error["message"].as_str().unwrap_or("").contains(needle),
+            "{harness} {needle}: {error}"
+        );
+        assert!(
+            !fx.home().join(format!("{harness}-argv")).exists(),
+            "{harness} {needle}: CLI ran"
+        );
+        assert!(
+            !fx.home().join(".everett/spawned.jsonl").exists(),
+            "{harness} {needle}: spawn recorded"
+        );
+    }
+}
+
+#[test]
+fn stop_is_not_an_action_and_control_wake_is_t3_only() {
+    let fx = fixture();
+    let bin = fake_harness(&fx, "claude");
+    let session = "0f2c7f4e-1111-4a3b-9c1d-123456789abc";
+    let cwd = fx.home().to_string_lossy().to_string();
+    fx.write(
+        &format!(".claude/projects/p/{session}.jsonl"),
+        &common::jsonl(&[json!({
+            "type": "user", "sessionId": session, "cwd": cwd,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "message": {"role": "user", "content": "existing work"}
+        })]),
+    );
+
+    let stopped = call(&fx, &bin, json!({"action": "stop", "session": session}));
+    assert!(
+        stopped.get("error").is_some() || stopped["isError"] == true,
+        "{stopped}"
+    );
+
+    let woken = call(&fx, &bin, json!({"action": "wake", "session": session}));
+    let error = control_error(&woken);
+    assert_eq!(error["code"], "unsupported_operation", "{error}");
+    assert_eq!(error["op"], "wake", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mode=inbox"),
+        "{error}"
+    );
+    assert!(
+        !fx.home().join("claude-argv").exists(),
+        "wake resumed Claude"
+    );
+    assert!(
+        !fx.home()
+            .join(format!(".everett/inbox/{session}.jsonl"))
+            .exists(),
+        "wake queued inbox content"
+    );
+}
+
+#[test]
+fn control_schema_exposes_capabilities_effort_and_muse_but_not_stop() {
+    let fx = fixture();
+    let responses = mcp_exchange(
+        &fx,
+        &[],
+        &[("EVERETT_SESSION_ID", "caller")],
+        &[("tools/list".to_string(), json!({}))],
+    );
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    let control = tools
+        .iter()
+        .find(|tool| tool["name"] == "everett_control")
+        .unwrap();
+    let props = &control["inputSchema"]["properties"];
+    let actions: Vec<_> = props["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(actions.contains(&"capabilities"), "{control}");
+    assert!(!actions.contains(&"stop"), "{control}");
+    assert!(props.get("effort").is_some(), "{control}");
+    let harnesses: Vec<_> = props["harness"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for harness in [
+        "t3", "claude", "codex", "omp", "pi", "hermes", "grok", "devin", "muse",
+    ] {
+        assert!(harnesses.contains(&harness), "missing {harness}: {control}");
+    }
+}
+
+#[test]
+fn capabilities_covers_every_spawnable_harness_t3_and_muse_hooks() {
+    let fx = fixture();
+    let bin = fx.home().join("bin");
+    let result = call(&fx, &bin, json!({"action": "capabilities"}));
+    assert_eq!(result["isError"], false, "{result}");
+    let matrix = tool_json(&result);
+    let rows = matrix["harnesses"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no harness rows: {matrix}"));
+    let names: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["harness"].as_str())
+        .collect();
+    assert_eq!(rows.len(), everett::harness::SPAWNABLE.len() + 1, "{matrix}");
+    assert!(names.contains(&"t3"), "missing t3: {matrix}");
+    for harness in everett::harness::SPAWNABLE {
+        assert!(names.contains(harness), "missing {harness}: {matrix}");
+    }
+    let muse = rows.iter().find(|row| row["harness"] == "muse").unwrap();
+    assert_eq!(muse["hooked"], true, "{muse}");
+    assert!(everett::send::inbox_hooked("muse"), "the inbox delivery receipt hook bit must agree");
+    for row in rows {
+        for op in [
+            "create", "resume", "steer", "cancel", "wake", "inbox", "read",
+        ] {
+            assert!(row["ops"][op]["state"].is_string(), "missing {op}: {row}");
+        }
+    }
+
+    let filtered = call(
+        &fx,
+        &bin,
+        json!({"action": "capabilities", "harness": "muse"}),
+    );
+    let filtered = tool_json(&filtered);
+    assert_eq!(
+        filtered["harnesses"].as_array().unwrap().len(),
+        1,
+        "{filtered}"
+    );
+    assert_eq!(filtered["harnesses"][0]["harness"], "muse", "{filtered}");
+}
+
+#[test]
+fn committed_capability_doc_matches_the_spec() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let committed = fs::read_to_string(root.join("docs/capabilities.md")).unwrap();
+    assert_eq!(committed, everett::capability::markdown());
+}
+
+fn fake_t3(fx: &common::Fixture) -> String {
+    let path = fx.home().join("fake-t3");
+    let thread = "thread-123";
+    let start = json!({"threadId":thread,"projectId":"project-1","runId":"run-1"});
+    fs::write(
+        &path,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/t3-argv\"\nprintf '%s\\n' '{start}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn call_t3(fx: &common::Fixture, t3: &str, args: Value) -> Value {
+    mcp_calls(
+        fx,
+        &[],
+        &[("EVERETT_T3_BIN", t3), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", args)],
+    )
+    .remove(0)
+}
+
+#[test]
+fn t3_start_passes_only_provider_and_model_and_rejects_effort_before_dispatch() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx);
+    let result = call_t3(
+        &fx,
+        &t3,
+        json!({"action":"start","project":"/work/p","text":"build","provider":"codex","model":"gpt"}),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["selection"]["requested"], json!({"provider":"codex","model":"gpt"}), "{receipt}");
+    assert_eq!(receipt["selection"]["applied"], json!(["--provider","codex","--model","gpt"]), "{receipt}");
+    assert_eq!(receipt["selection"]["effective"], Value::Null, "{receipt}");
+    assert_eq!(receipt["selection"]["effective_source"], "unobserved", "{receipt}");
+    let argv = fs::read_to_string(fx.home().join("t3-argv")).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+    assert_pair_in_order(&argv, "--provider", "codex");
+    assert_pair_in_order(&argv, "--model", "gpt");
+    assert!(!argv.iter().any(|arg| arg.contains("effort")), "{argv:?}");
+
+    let fx = fixture();
+    let t3 = fake_t3(&fx);
+    let result = call_t3(
+        &fx,
+        &t3,
+        json!({"action":"start","project":"/work/p","text":"build","effort":"high"}),
+    );
+    let error = control_error(&result);
+    assert_eq!(error["code"], "unsupported_selection", "{error}");
+    assert_eq!(error["harness"], "t3", "{error}");
+    assert!(!fx.home().join("t3-argv").exists(), "effort reached the t3 CLI");
+}

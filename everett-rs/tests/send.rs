@@ -854,12 +854,12 @@ fn spawn_commands() {
 }
 
 #[test]
-fn muse_resume_command() {
+fn muse_resume_is_typed_unsupported() {
     let s = Session::new("muse", "m-1", "/work/muse", "", "", 0.0);
-    assert_eq!(
-        command_for(&s, "go").unwrap(),
-        ["muse", "exec", "--session-id", "m-1", "--allow-workspace-switch", "go"]
-    );
+    let err = command_for(&s, "go").unwrap_err();
+    let typed: serde_json::Value = serde_json::from_str(&err.message).unwrap();
+    assert_eq!(typed["code"], "unsupported_operation");
+    assert_eq!(typed["op"], "resume");
 }
 
 fn bin_env(bin: &Path) -> ChildEnv {

@@ -84,14 +84,11 @@ pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
             ])
         }
         "grok" => Ok(vec!["grok".into(), "--resume".into(), session.id.clone(), "-p".into(), text.into()]),
-        "muse" => Ok(vec![
-            "muse".into(),
-            "exec".into(),
-            "--session-id".into(),
-            session.id.clone(),
-            "--allow-workspace-switch".into(),
-            text.into(),
-        ]),
+        "muse" => Err(crate::capability::ControlError::unsupported_operation(
+            "muse",
+            crate::capability::Op::Resume,
+            "muse exec --session-id only assigns a session id; muse resume is interactive and accepts no prompt",
+        ).everett()),
         "devin" => Ok(vec!["devin".into(), "--resume".into(), session.id.clone(), "--print".into(), text.into()]),
         other => Err(EverettError::new(2, format!("Unsupported harness: {}", other))),
     }
@@ -526,6 +523,18 @@ pub(crate) fn spawn_for_recipient(
     env: Option<&ChildEnv>,
     caller: Recipient<'_>,
 ) -> Result<SpawnResult> {
+    spawn_for_recipient_selection(harness, text, cwd, timeout, env, caller, &crate::capability::Selection::default())
+}
+
+pub(crate) fn spawn_for_recipient_selection(
+    harness: &str,
+    text: &str,
+    cwd: &str,
+    timeout: f64,
+    env: Option<&ChildEnv>,
+    caller: Recipient<'_>,
+    selection: &crate::capability::Selection,
+) -> Result<SpawnResult> {
     require_local_prompt_for(caller)?;
     if !Path::new(cwd).is_dir() {
         return Err(EverettError::new(2, format!("Directory does not exist: {}", cwd)));
@@ -541,7 +550,7 @@ pub(crate) fn spawn_for_recipient(
     let out_file = std::env::temp_dir()
         .join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple()))
         .to_string_lossy().to_string();
-    let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
+    let prepared = HeadlessCommand::new_with_selection(harness, text, &session_id, &out_file, selection)?;
     require_harness(harness, env)?;
     let command = prepared.argv.clone();
     let started = now();
@@ -590,7 +599,9 @@ pub(crate) fn spawn_for_recipient(
 
 
 pub const MODES: &[&str] = &["ping", "auto", "resume", "inbox"];
-pub const INBOX_HARNESSES: &[&str] = &["claude", "codex", "grok", "omp"];
+pub fn inbox_hooked(harness: &str) -> bool {
+    crate::capability::spec(harness).map(|spec| spec.hooked).unwrap_or(false)
+}
 
 /// A harness process is attached to this session right now (its TUI is open or it is mid-run).
 pub fn attached(session: &Session, ps_out: Option<&str>) -> bool {
@@ -1062,7 +1073,7 @@ pub(crate) fn send_inbox_with_options(
     result.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
     result.insert("reply_inbox".into(), json!(sender));
     result.insert("reply".into(), Value::Null);
-    result.insert("hooked".into(), json!(INBOX_HARNESSES.contains(&session.harness.as_str())));
+    result.insert("hooked".into(), json!(inbox_hooked(&session.harness)));
     result.insert("wake".into(), json!(false));
     if let Some(webhook) = webhook {
         result.insert("webhook".into(), webhook);
