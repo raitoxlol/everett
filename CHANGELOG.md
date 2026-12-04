@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- Native gateway start receipts now distinguish `caller_requested` (the explicit caller fields, with omissions as null), `configured` (the owner-approved selection Everett dispatched), and attested `effective` execution metadata with `effective_source`. `requested` remains for one release as a deprecated alias of `configured`; migrate receipt readers to `caller_requested` and `configured`. Receipts written by earlier gateway versions remain readable but are not promoted to attested execution. New request-ID fingerprints include raw optional-field presence, so exact retries must use the same omission or explicit-value shape.
+- Gateway `everett_whoami` now reports a deterministic per-connection tool `catalog` fingerprint and sorted tool names. Hosted readiness diagnostics compare the client's cached catalog with it and report missing or extra tools so operators know when to refresh the connector catalog.
+
+### Fixed
+
+- Unauthorized native-start project, model, or effort selections are rejected before journaling or dispatch with the permitted project aliases and model/effort pairs in the denial.
+
 ## 2.6.0 (2026-12-04)
 
 This release focuses on reliability. Everett recovers pending messages after a crash, avoids duplicate deliveries during retries, and does a better job of finding the right agent session. Windows x64 support is available in beta.

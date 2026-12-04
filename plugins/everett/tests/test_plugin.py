@@ -23,6 +23,22 @@ def module(name):
 builder, readiness = module('build'), module('check')
 RESOURCE = 'https://example.test/mcp/owner'
 APP = 'asdk_app_' + 'a' * 32
+CATALOG_VECTOR_VERSION = '3f510aea86d50a90'
+CATALOG_VECTOR = {'tools': [{
+    'name': 'everett_start',
+    'description': 'Start α run\nwith "quotes"',
+    'inputSchema': {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['request_id', 'text'],
+        'properties': {
+            'request_id': {'type': 'string', 'minLength': 32, 'maxLength': 128},
+            'text': {'type': 'string', 'minLength': 1, 'maxLength': 16000},
+            'effort': {'type': 'string', 'enum': ['low', 'high'], 'default': 'low'},
+        },
+    },
+    'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True},
+}]}
 
 
 class HostedReadiness(unittest.TestCase):
@@ -32,6 +48,8 @@ class HostedReadiness(unittest.TestCase):
                        'gateway_resource': RESOURCE, 'gateway_auth': {'mode': 'oauth'},
                        'session_id': 'chat-disposable', 'capabilities': {'native_session_start': True}}
         self.catalog = {'tools': [{'name': name} for name in readiness.BASE_TOOLS | {'everett_start'}]}
+        self.whoami['catalog'] = {'version': readiness.catalog_version(copy.deepcopy(self.catalog)),
+                                  'tools': sorted(row['name'] for row in self.catalog['tools'])}
 
     def run_check(self, **kwargs):
         return readiness.check(self.whoami, self.catalog, RESOURCE, **kwargs)
@@ -45,10 +63,41 @@ class HostedReadiness(unittest.TestCase):
         self.assertTrue(self.run_check()['destination_directory_registered'])
 
     def test_live_stale_catalog_failure_and_refresh(self):
+        index, start = next((index, row) for index, row in enumerate(self.catalog['tools']) if row['name'] == 'everett_start')
         self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
         self.assertIn('native_start_client_catalog_stale', self.run_check()['errors'])
-        self.catalog['tools'].append({'name': 'everett_start'})
+        self.catalog['tools'].insert(index, start)
         self.assertTrue(self.run_check()['checks_passed'])
+
+    def test_catalog_fingerprint_cross_language_vector(self):
+        self.assertEqual(readiness.catalog_version(copy.deepcopy(CATALOG_VECTOR)), CATALOG_VECTOR_VERSION)
+
+    def test_catalog_version_detects_schema_drift_with_unchanged_names(self):
+        self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
+        start = next(tool for tool in self.catalog['tools'] if tool['name'] == 'everett_start')
+        start['inputSchema'] = {'type': 'object', 'properties': {'effort': {'type': 'string', 'enum': ['low']}}}
+        result = self.run_check()
+        self.assertIn('client_catalog_version_mismatch', result['errors'])
+        self.assertNotIn('client_catalog_missing_tools', result['errors'])
+        self.assertNotIn('client_catalog_extra_tools', result['errors'])
+
+    def test_catalog_diff_reports_missing_extra_names_and_refresh_step(self):
+        self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
+        self.catalog['tools'].append({'name': 'everett_stale_removed_tool'})
+        result = self.run_check()
+        self.assertIn('client_catalog_missing_tools', result['errors'])
+        self.assertIn('client_catalog_extra_tools', result['errors'])
+        self.assertEqual(result['client_catalog_missing_tools'], ['everett_start'])
+        self.assertEqual(result['client_catalog_extra_tools'], ['everett_stale_removed_tool'])
+        self.assertIn('refresh', result['client_catalog_refresh'].lower())
+        self.assertIn('tool', result['client_catalog_refresh'].lower())
+
+    def test_missing_whoami_catalog_keeps_legacy_stale_start_diagnostic(self):
+        del self.whoami['catalog']
+        self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
+        result = self.run_check()
+        self.assertIn('native_start_client_catalog_stale', result['errors'])
+        self.assertNotIn('client_catalog_missing_tools', result['errors'])
 
     def test_event_pickup_requires_the_registered_inbox_selectors(self):
         inbox = next(tool for tool in self.catalog['tools'] if tool['name'] == 'everett_inbox')
@@ -69,6 +118,8 @@ class HostedReadiness(unittest.TestCase):
             inbox['inputSchema'] = {'type': 'object', 'properties': {
                 'message_id': {'type': 'string'}, 'identity_handle': {'type': 'string'},
             }}
+            self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
+            whoami.write_text(json.dumps(self.whoami))
             tools.write_text(json.dumps(self.catalog))
             refreshed = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
@@ -93,12 +144,16 @@ class HostedReadiness(unittest.TestCase):
         start['inputSchema'] = {'properties': {'project': {'type': 'string', 'enum': ['default', 'teresis']}}}
         self.catalog['tools'].append({'name': 'everett_start_status', 'inputSchema': {'properties': {
             'request_id': {'type': 'string'}, 'identity_handle': {'type': 'string'}}}})
+        self.whoami['catalog']['tools'] = sorted(row['name'] for row in self.catalog['tools'])
+        self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
         self.assertTrue(self.run_check()['checks_passed'])
         self.assertFalse(self.run_check()['native_dispatch_verified'])
 
     def test_inbox_only_requires_explicit_native_grant(self):
         self.whoami['capabilities']['native_session_start'] = False
         self.catalog['tools'] = [t for t in self.catalog['tools'] if t['name'] != 'everett_start']
+        self.whoami['catalog']['tools'] = sorted(row['name'] for row in self.catalog['tools'])
+        self.whoami['catalog']['version'] = readiness.catalog_version(copy.deepcopy(self.catalog))
         self.assertTrue(self.run_check()['checks_passed'])
         self.assertIn('native_start_not_granted', self.run_check(require_native_start=True)['errors'])
 
@@ -121,6 +176,15 @@ class HostedReadiness(unittest.TestCase):
         self.assertFalse(readiness.check([], self.catalog, RESOURCE)['checks_passed'])
         self.assertFalse(readiness.check({'structuredContent': self.whoami, 'isError': True}, self.catalog, RESOURCE)['checks_passed'])
         self.assertIn('invalid_tool_catalog', readiness.check(self.whoami, {'tools': [None]}, RESOURCE)['errors'])
+
+
+class SkillGuidance(unittest.TestCase):
+    def test_receipt_guidance_distinguishes_caller_configured_and_effective(self):
+        text = (ROOT / 'skills' / 'everett' / 'SKILL.md').read_text()
+        self.assertIn('caller_requested', text)
+        self.assertIn('configured', text)
+        self.assertIn('effective_source', text)
+        self.assertNotIn('Verify `effective` against `requested`', text)
 
 
 class PluginArtifact(unittest.TestCase):

@@ -541,6 +541,80 @@ fn require_text(args: &Map<String, Value>, key: &str, max: usize) -> Result<(), 
     }
 }
 
+
+// Catalog fingerprints use canonical JSON: sorted object keys, no whitespace, UTF-8 strings, array order preserved; hash with SHA-256 and keep the first 16 hex characters.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            serde_json::to_string(value).expect("scalar JSON")
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical_json).collect::<Vec<_>>().join(",")
+        ),
+        Value::Object(entries) => {
+            let mut entries = entries.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(a, _)| *a);
+            let body = entries
+                .into_iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).expect("object key JSON"),
+                        canonical_json(value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+    }
+}
+
+fn includes_result_type(ctx: &RequestContext<RoleServer>) -> bool {
+    ctx.protocol_version()
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
+}
+
+fn connection_tools(binding: &Binding, agent: Option<&OAuthAgent>) -> Result<Vec<Tool>, String> {
+    if let Some(path) = binding.owner_agent_permissions() {
+        let grant = permissions::Grant::load(path)?;
+        return crate::mcp::tools()
+            .iter()
+            .filter(|tool| tool["name"].as_str().is_some_and(|name| grant.permits(name)))
+            .map(|tool| {
+                serde_json::from_value(tool.clone())
+                    .map_err(|_| "cannot encode Everett tool".into())
+            })
+            .collect();
+    }
+    let mut tools = binding.tools();
+    if binding.conversation_identity {
+        let grant = conversation::grant(binding)?;
+        tools.retain(|tool| grant.as_ref().is_none_or(|grant| grant.permits(&tool.name)));
+    }
+    if let Some(policy) = binding.native_start.as_ref().filter(|p| p.permits(agent)) {
+        tools.push(native_start::tool(policy));
+        tools.push(native_start::status_tool());
+    }
+    Ok(tools)
+}
+
+fn tool_catalog(tools: &[Tool], include_result_type: bool) -> Result<Value, String> {
+    let mut list = serde_json::to_value(ListToolsResult::with_all_items(tools.to_vec()))
+        .map_err(|_| "cannot encode gateway tool catalog")?;
+    if !include_result_type {
+        if let Some(object) = list.as_object_mut() {
+            object.remove("resultType");
+        }
+    }
+    let digest = hex::encode(Sha256::digest(canonical_json(&list).as_bytes()));
+    let mut names = tools.iter().map(|tool| tool.name.to_string()).collect::<Vec<_>>();
+    names.sort();
+    Ok(json!({"version":digest[..16],"tools":names}))
+}
+
 // Cap frames before the SDK buffers an untrusted or broken peer's entire line.
 struct BoundedRead<R> {
     inner: R,
@@ -622,6 +696,7 @@ impl Gateway {
         binding: &Binding,
         path: &Path,
         request: CallToolRequestParams,
+        include_result_type: bool,
     ) -> Result<CallToolResult, String> {
         if !permissions::Grant::load(path)?.permits(&request.name) {
             return Err("tool is not granted to this connection".into());
@@ -639,6 +714,7 @@ impl Gateway {
             }
         }
         let mut child = command.spawn().map_err(|_| BACKEND_ERROR)?;
+        let whoami = request.name == "everett_whoami";
         let call = worker::Call::OwnerAgent {
             name: request.name.into_owned(),
             arguments: request.arguments.unwrap_or_default(),
@@ -651,7 +727,17 @@ impl Gateway {
             result
         });
         match timeout(Duration::from_secs_f64(binding.timeout), task).await {
-            Ok(Ok(Ok(data))) => serde_json::from_value(data).map_err(|_| BACKEND_ERROR.into()),
+            Ok(Ok(Ok(data))) => {
+                let mut result: CallToolResult = serde_json::from_value(data).map_err(|_| BACKEND_ERROR)?;
+                if whoami && result.is_error != Some(true) {
+                    if let Some(content) = result.structured_content.as_mut().filter(|content| content.is_object()) {
+                        let tools = connection_tools(binding, None)?;
+                        content["catalog"] = tool_catalog(&tools, include_result_type)?;
+                        result.content = vec![ContentBlock::text(content.to_string())];
+                    }
+                }
+                Ok(result)
+            }
             Ok(Ok(Err(error))) => Err(format!("{error}. The tool may have run; check its state before retrying.")),
             Ok(Err(_)) => Err("Worker ended with an unconfirmed outcome; check state before retrying.".into()),
             Err(_) => {
@@ -673,6 +759,7 @@ impl Gateway {
         name: &str,
         mut arguments: Map<String, Value>,
         conversation_handle: Option<&str>,
+        include_result_type: bool,
     ) -> Result<Value, String> {
         if binding.conversation_identity {
             conversation::authorize_tool(binding, name)?;
@@ -865,6 +952,8 @@ impl Gateway {
                     data["native_start_scope"] = policy.scope_info();
                 }
             }
+            let tools = connection_tools(binding, agent)?;
+            data["catalog"] = tool_catalog(&tools, include_result_type)?;
             data["gateway_runtime"] = crate::build_info::value();
             data["authorized_destinations"] = json!(binding.destinations);
             let directory_granted = !binding.conversation_identity
@@ -957,25 +1046,8 @@ impl ServerHandler for Gateway {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let (binding, agent) = self.bound(&ctx).map_err(|e| ErrorData::invalid_request(e, None))?;
-        if let Some(path) = binding.owner_agent_permissions() {
-            let grant = permissions::Grant::load(path).map_err(|e| ErrorData::invalid_request(e, None))?;
-            let tools = crate::mcp::tools().iter().filter(|tool| {
-                tool["name"].as_str().is_some_and(|name| grant.permits(name))
-            }).map(|tool| {
-                serde_json::from_value(tool.clone())
-                    .map_err(|_| ErrorData::internal_error("cannot encode Everett tool", None))
-            }).collect::<Result<Vec<Tool>, _>>()?;
-            return Ok(ListToolsResult::with_all_items(tools));
-        }
-        let mut tools = binding.tools();
-        if binding.conversation_identity {
-            let grant = conversation::grant(&binding).map_err(|e| ErrorData::invalid_request(e, None))?;
-            tools.retain(|tool| grant.as_ref().is_none_or(|grant| grant.permits(&tool.name)));
-        }
-        if let Some(policy) = binding.native_start.as_ref().filter(|p| p.permits(agent.as_ref())) {
-            tools.push(native_start::tool(policy));
-            tools.push(native_start::status_tool());
-        }
+        let tools = connection_tools(&binding, agent.as_ref())
+            .map_err(|e| ErrorData::invalid_request(e, None))?;
         Ok(ListToolsResult::with_all_items(tools))
     }
     async fn call_tool(
@@ -986,12 +1058,12 @@ impl ServerHandler for Gateway {
         let mut result = match self.bound(&ctx) {
             Ok((binding, agent)) => {
                 let outcome = if let Some(path) = binding.owner_agent_permissions() {
-                    self.call_owner_agent(&binding, path, request).await
+                    self.call_owner_agent(&binding, path, request, includes_result_type(&ctx)).await
                 } else {
                     let handle = ctx.extensions.get::<axum::http::request::Parts>()
                         .and_then(|parts| parts.headers.get(conversation::HANDLE_HEADER))
                         .and_then(|value| value.to_str().ok());
-                    self.call(&binding, agent.as_ref(), &request.name, request.arguments.unwrap_or_default(), handle)
+                    self.call(&binding, agent.as_ref(), &request.name, request.arguments.unwrap_or_default(), handle, includes_result_type(&ctx))
                         .await
                         .map(|data| {
                             let unconfirmed = request.name == "everett_start" && data["dispatch_confirmed"] != true;
@@ -1595,6 +1667,27 @@ mod tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn catalog_fingerprint_cross_language_vector() {
+        let tools_list = json!({"tools":[{
+            "name":"everett_start",
+            "description":"Start α run\nwith \"quotes\"",
+            "inputSchema":{
+                "type":"object",
+                "additionalProperties":false,
+                "required":["request_id","text"],
+                "properties":{
+                    "request_id":{"type":"string","minLength":32,"maxLength":128},
+                    "text":{"type":"string","minLength":1,"maxLength":16000},
+                    "effort":{"type":"string","enum":["low","high"],"default":"low"}
+                }
+            },
+            "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}
+        }]});
+        let digest = hex::encode(Sha256::digest(canonical_json(&tools_list).as_bytes()));
+        assert_eq!(&digest[..16], "3f510aea86d50a90");
     }
 
     #[test]

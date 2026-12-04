@@ -323,6 +323,88 @@ fn denied(response: &Value) {
     assert!(response.get("error").is_some() || response["result"]["isError"] == true, "{response}");
 }
 
+fn denial_text(response: &Value) -> String {
+    denied(response);
+    response["result"]["content"].as_array().into_iter().flatten()
+        .filter_map(|block| block["text"].as_str())
+        .chain(response["error"]["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => serde_json::to_string(value).unwrap(),
+        Value::Array(items) => format!("[{}]", items.iter().map(canonical_json).collect::<Vec<_>>().join(",")),
+        Value::Object(entries) => {
+            let mut entries = entries.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(a, _)| *a);
+            let body = entries.into_iter()
+                .map(|(key, value)| format!("{}:{}", serde_json::to_string(key).unwrap(), canonical_json(value)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+    }
+}
+
+fn catalog_fingerprint(tools_list_result: &Value) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(canonical_json(tools_list_result).as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
+fn legacy_policy_fingerprint(policy: Value, text: &str) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&(policy, text)).unwrap());
+    hex::encode(digest)
+}
+
+fn legacy_cli_policy_fingerprint(text: &str) -> String {
+    legacy_policy_fingerprint(json!({
+        "owner_account":"github:alice",
+        "client_id":"https://chatgpt.com/oauth/client.json",
+        "command":std::env::current_exe().unwrap(),
+        "project_id":"fixed-project",
+        "provider":"fixed-provider",
+        "model":"fixed-model"
+    }), text)
+}
+
+fn legacy_model_policy_fingerprint(endpoint: &str, text: &str) -> String {
+    let grant = |project_id, provider, runtime: Option<&str>| {
+        let mut value = json!({"project_id":project_id,"provider":provider});
+        if let Some(runtime) = runtime { value["runtime_mode"] = json!(runtime); }
+        value
+    };
+    let policy = json!({
+        "owner_account":"github:alice",
+        "client_id":"https://chatgpt.com/oauth/client.json",
+        "command":std::env::current_exe().unwrap(),
+        "project_id":"fixed-project",
+        "provider":"fixed-provider",
+        "model":"gpt-6.2-sol",
+        "effort":"xhigh",
+        "runtime_mode":"full-access",
+        "mcp_endpoint":endpoint,
+        "allowed_selections":[{"model":"gpt-6.1-sol","effort":"high"}],
+        "approved_projects":{
+            "everett-fixture":grant("fixed-project","fixed-provider",None),
+            "same-project-auto":grant("fixed-project","fixed-provider",Some("auto")),
+            "teresis-fixture":grant("second-project","second-provider",Some("auto"))
+        }
+    });
+    legacy_policy_fingerprint(policy, text)
+}
+
+fn assert_catalog_matches(whoami: &Value, tools_list_result: &Value) {
+    let mut names = tools_list_result["tools"].as_array().unwrap().iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(whoami["catalog"]["tools"], json!(names), "{whoami}");
+    assert_eq!(whoami["catalog"]["version"], catalog_fingerprint(tools_list_result), "{whoami}");
+}
+
 struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
@@ -537,12 +619,15 @@ fn owner_native_start_is_explicit_isolated_and_durable() {
     issuer.grant(&access('e'),"agent-no-account",json!({}));
     let cfg = native_config(&issuer.url);
     let port = c.spawn_http(c.oauth_command(&cfg));
+    let mut catalogs = std::collections::HashMap::new();
     for token in ['a','c','d','e'] {
         let listed = oauth_rpc(port,token,"tools/list",json!({}));
         let present = listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"]=="everett_start");
         assert_eq!(present,token=='a',"{listed}");
         assert_eq!(listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"]=="everett_start_status"),token=='a');
+        catalogs.insert(token, listed["result"].clone());
     }
+    println!("TOOLS_LIST_BYTES_NATIVE_START={}", serde_json::to_vec(&catalogs[&'a']).unwrap().len());
     let identity = native_identity(port,"native-start-registration-key-12345");
     let args = json!({"identity_handle":identity["identity_handle"],"request_id":"native-start-request-id-1234567890","text":"Synthetic request --model never-a-flag"});
     let info=success(&native_call(port,'a',"everett_whoami",json!({"identity_handle":identity["identity_handle"]})));
@@ -551,6 +636,11 @@ fn owner_native_start_is_explicit_isolated_and_durable() {
     assert!(success(&native_call(port,'a',"everett_whoami",json!({}))).get("native_start_scope").is_none());
     assert_eq!(info["gateway_resource"],RESOURCE);
     assert_eq!(info["gateway_runtime"]["version"],env!("CARGO_PKG_VERSION"));
+    assert_catalog_matches(&info, &catalogs[&'a']);
+    let ungranted_info = success(&native_call(port,'c',"everett_whoami",json!({})));
+    assert_catalog_matches(&ungranted_info, &catalogs[&'c']);
+    assert_ne!(ungranted_info["catalog"]["version"], info["catalog"]["version"]);
+    assert!(ungranted_info["catalog"]["tools"].as_array().unwrap().iter().all(|name| name != "everett_start"));
     for token in ['c','d','e'] {
         denied(&native_call(port,token,"everett_start",args.clone()));
         denied(&native_call(port,token,"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":args["request_id"]})));
@@ -573,6 +663,12 @@ fn owner_native_start_is_explicit_isolated_and_durable() {
     assert_eq!(receipt["receipt_mode"], "legacy");
     assert!(receipt.get("configured_runtime_mode").is_none());
     assert!(receipt.get("effective_runtime_mode").is_none());
+    let legacy_configured = json!({"project_id":"fixed-project","provider":"fixed-provider","model":"fixed-model","effort":null,"runtime_mode":null});
+    assert_eq!(receipt["caller_requested"], json!({"project":null,"model":null,"effort":null}));
+    assert_eq!(receipt["configured"], legacy_configured);
+    assert_eq!(receipt["requested"], legacy_configured);
+    assert!(receipt["effective"].is_null());
+    assert_eq!(receipt["effective_source"], "unobserved");
     let legacy_status = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":args["request_id"]})));
     assert_eq!(legacy_status["reconciliation"]["diagnostic"], "legacy_dispatch_only");
     assert_eq!(success(&native_call(port,'a',"everett_start",args.clone())),receipt);
@@ -587,11 +683,17 @@ fn owner_native_start_is_explicit_isolated_and_durable() {
     denied(&native_call(disabled_server,'b',"everett_start",args.clone()));
     assert_eq!(success(&native_call(disabled_server,'b',"everett_whoami",json!({"identity_handle":identity["identity_handle"]})))["capabilities"]["native_session_start"],false);
     let mut old_receipt = receipt.clone();
-    for field in ["configured_provider","effective_provider","receipt_mode","requested","effective"] {
+    for field in ["configured_provider","effective_provider","receipt_mode","requested","effective","caller_requested","configured","effective_source"] {
         old_receipt.as_object_mut().unwrap().remove(field);
     }
     let con = rusqlite::Connection::open(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
-    con.execute("UPDATE starts SET result=?1",[old_receipt.to_string()]).unwrap();
+    let origin_fingerprint = legacy_cli_policy_fingerprint(args["text"].as_str().unwrap());
+    con.execute("UPDATE starts SET result=?1,fingerprint=?2",rusqlite::params![old_receipt.to_string(),origin_fingerprint]).unwrap();
+    let old_status = success(&native_call(restarted,'b',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":args["request_id"]})));
+    assert_eq!(old_status["receipt"]["thread_id"], receipt["thread_id"]);
+    assert_eq!(old_status["reconciliation"]["diagnostic"], "legacy_dispatch_only");
+    assert!(old_status["receipt"]["effective"].is_null());
+    assert_ne!(old_status["receipt"]["effective"], legacy_configured);
     let replay = success(&native_call(restarted,'b',"everett_start",args.clone()));
     assert_eq!(replay["thread_id"],receipt["thread_id"]);
     assert!(replay["effective"].is_null());
@@ -1781,12 +1883,22 @@ fn owner_agent_permission_journey() {
     let native = everett::mcp::tools().iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>();
     assert_eq!(names(&catalog), native);
     let call = |id, name, arguments| run(id, "tools/call", json!({"name":name,"arguments":arguments}));
-    assert_eq!(success(&call(3, "everett_whoami", json!({})))["session_id"], "dot-one");
+    let raw_whoami = call(3, "everett_whoami", json!({}));
+    let whoami = success(&raw_whoami);
+    let text_copy: Value = serde_json::from_str(raw_whoami["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_copy["catalog"], whoami["catalog"], "text clients must see the same catalog");
+    assert_eq!(whoami["session_id"], "dot-one");
+    assert_catalog_matches(&whoami, &catalog["result"]);
+    let full_catalog_version = whoami["catalog"]["version"].clone();
     success(&call(4, "everett_card", json!({"what":"Synthetic task","state":"Testing","next":"Report"})));
     success(&call(5, "everett_ls", json!({})));
     assert_eq!(show(&["--allow", "everett_whoami"]), json!(["everett_whoami"]));
-    assert_eq!(names(&run(6, "tools/list", json!({}))), vec![json!("everett_whoami")]);
-    denied(&call(7, "everett_card", json!({"what":"Denied","state":"Denied","next":"Denied"})));
+    let narrowed_catalog = run(6, "tools/list", json!({}));
+    assert_eq!(names(&narrowed_catalog), vec![json!("everett_whoami")]);
+    let narrowed_whoami = success(&call(7, "everett_whoami", json!({})));
+    assert_catalog_matches(&narrowed_whoami, &narrowed_catalog["result"]);
+    assert_ne!(narrowed_whoami["catalog"]["version"], full_catalog_version);
+    denied(&call(8, "everett_card", json!({"what":"Denied","state":"Denied","next":"Denied"})));
     assert_eq!(show(&["--deny-all"]), json!([]));
     assert!(names(&run(8, "tools/list", json!({}))).is_empty());
     denied(&call(9, "everett_whoami", json!({})));
@@ -2172,7 +2284,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     cfg["native_start"]["model"] = json!("gpt-6.2-sol");
     cfg["native_start"]["effort"] = json!("xhigh");
     cfg["native_start"]["runtime_mode"] = json!("full-access");
-    cfg["native_start"]["mcp_endpoint"] = json!(endpoint);
+    cfg["native_start"]["mcp_endpoint"] = json!(endpoint.clone());
     cfg["native_start"]["allowed_selections"] = json!([{"model":"gpt-6.1-sol","effort":"high"}]);
     cfg["native_start"]["approved_projects"] = json!({
         "everett-fixture":{"project_id":"fixed-project","provider":"fixed-provider"},
@@ -2206,16 +2318,26 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(info["native_start_scope"]["projects"]["default"]["runtime_mode"], "full-access");
     assert_eq!(info["native_start_scope"]["projects"]["teresis-fixture"]["runtime_mode"], "auto");
     assert_eq!(info["native_start_scope"]["projects"]["same-project-auto"]["runtime_mode"], "auto");
+    assert_catalog_matches(&info, &catalog["result"]);
     for invalid in [json!("unapproved"),json!("second-project"),Value::Null,json!(4)] {
         let mut bad = args.clone(); bad["project"] = invalid;
-        denied(&call(bad));
+        let rejection = call(bad);
+        let message = denial_text(&rejection);
+        for permitted in ["default", "everett-fixture", "same-project-auto", "teresis-fixture"] {
+            assert!(message.contains(permitted), "project rejection omits {permitted}: {message}");
+        }
     }
     for (field, value) in [("model",json!("other-model")),("effort",json!("high")),("effort",Value::Null),("effort",json!(8))] {
         let mut invalid = args.clone();
         invalid[field] = value;
-        denied(&call(invalid));
+        let rejection = call(invalid);
+        let message = denial_text(&rejection);
+        for permitted in ["gpt-6.2-sol", "xhigh", "gpt-6.1-sol", "high"] {
+            assert!(message.contains(permitted), "selection rejection omits {permitted}: {message}");
+        }
     }
     assert!(launches.lock().unwrap().is_empty());
+    assert!(!c.home.join(".everett/gateway-starts.sqlite").exists(), "unauthorized selections must be rejected before journaling");
     args["model"] = json!("gpt-6.2-sol");
     args["effort"] = json!("xhigh");
     for diagnostic in ["t3_mcp_unavailable", "t3_model_or_effort_unavailable"] {
@@ -2223,13 +2345,19 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
         assert_eq!(rejected["state"], "dispatch_not_started");
         assert_eq!(rejected["diagnostic"], diagnostic);
         assert!(rejected["effective"].is_null());
+        assert_eq!(rejected["effective_source"], "unobserved");
+        assert_eq!(rejected["caller_requested"], json!({"project":null,"model":"gpt-6.2-sol","effort":"xhigh"}));
         assert!(launches.lock().unwrap().is_empty());
     }
     assert_eq!(preflight.load(Ordering::Relaxed), 0);
     let response = success(&call(args.clone()));
     let selected = json!({"model":"gpt-6.2-sol","effort":"xhigh"});
-    assert_eq!(response["requested"], selected);
-    assert_eq!(response["effective"], selected);
+    let configured = json!({"project_id":"fixed-project","provider":"fixed-provider","model":"gpt-6.2-sol","effort":"xhigh","runtime_mode":"full-access"});
+    assert_eq!(response["caller_requested"], json!({"project":null,"model":"gpt-6.2-sol","effort":"xhigh"}));
+    assert_eq!(response["configured"], configured);
+    assert_eq!(response["requested"], configured);
+    assert_eq!(response["effective"], configured);
+    assert_eq!(response["effective_source"], "t3_native_launch");
     assert_eq!(response["dispatch_confirmed"], true);
     assert_eq!(response["effective_provider"], "fixed-provider");
     assert_eq!(response["configured_runtime_mode"], "full-access");
@@ -2238,6 +2366,30 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(success(&call(args.clone())), response);
     let status_args = json!({"identity_handle":identity["identity_handle"],"request_id":args["request_id"]});
     let status = || success(&native_call(port,'a',"everett_start_status",status_args.clone()));
+    let mut old_shape = response.clone();
+    for field in ["caller_requested", "configured", "effective_source"] {
+        old_shape.as_object_mut().unwrap().remove(field);
+    }
+    old_shape["requested"] = selected.clone();
+    old_shape["effective"] = selected.clone();
+    let journal = rusqlite::Connection::open(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let modern_fingerprint: String = journal.query_row("SELECT fingerprint FROM starts", [], |row| row.get(0)).unwrap();
+    let origin_fingerprint = legacy_model_policy_fingerprint(&endpoint, "explicit dispatch");
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![old_shape.to_string(), origin_fingerprint]).unwrap();
+    let compat = status();
+    assert_eq!(compat["receipt"]["thread_id"], response["thread_id"]);
+    assert_eq!(compat["reconciliation"]["pickup_confirmed"], false);
+    assert_eq!(compat["reconciliation"]["completion_confirmed"], false);
+    assert_eq!(compat["reconciliation"]["reply_confirmed"], false);
+    assert_eq!(success(&call(args.clone())), old_shape, "origin-shape receipts must replay unchanged");
+    let old_unconfirmed = json!({"state":"dispatch_unconfirmed","dispatch_confirmed":false,
+        "diagnostic":"interrupted_or_pending","request_id":args["request_id"],"requested":selected,
+        "effective":null,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false,
+        "recovery":"Reuse this request_id and identical text to read its receipt. Do not launch under a new ID until the owner reconciles T3; a previous dispatch may have succeeded."});
+    journal.execute("UPDATE starts SET result=?1", [old_unconfirmed.to_string()]).unwrap();
+    assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
+    assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
     let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
@@ -2284,23 +2436,29 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     args.as_object_mut().unwrap().remove("effort");
     args["request_id"] = json!("native-model-request-id-default12345");
     let defaults = success(&call(args.clone()));
-    assert_eq!(defaults["requested"], selected);
-    assert_eq!(defaults["effective"], selected);
+    assert_eq!(defaults["caller_requested"], json!({"project":null,"model":null,"effort":null}));
+    assert_eq!(defaults["configured"], configured);
+    assert_eq!(defaults["requested"], configured);
+    assert_eq!(defaults["effective"], configured);
+    assert_eq!(defaults["effective_source"], "t3_native_launch");
     let mut alternate = args.clone();
     alternate["model"] = json!("gpt-6.1-sol");
     alternate["effort"] = json!("high");
     denied(&call(alternate.clone()));
     alternate["request_id"] = json!("native-model-request-id-alternate123");
     let alternate_response = success(&call(alternate.clone()));
-    let alternate_selection = json!({"model":"gpt-6.1-sol","effort":"high"});
-    assert_eq!(alternate_response["requested"], alternate_selection);
-    assert_eq!(alternate_response["effective"], alternate_selection);
+    let alternate_configured = json!({"project_id":"fixed-project","provider":"fixed-provider","model":"gpt-6.1-sol","effort":"high","runtime_mode":"full-access"});
+    assert_eq!(alternate_response["caller_requested"], json!({"project":null,"model":"gpt-6.1-sol","effort":"high"}));
+    assert_eq!(alternate_response["configured"], alternate_configured);
+    assert_eq!(alternate_response["requested"], alternate_configured);
+    assert_eq!(alternate_response["effective"], alternate_configured);
     assert_eq!(success(&call(alternate)), alternate_response);
     args["request_id"] = json!("native-model-request-id-mismatch123");
     args["text"] = json!("wrong effective selection");
     let mismatch = native_outcome(&call(args.clone()));
     assert_eq!(mismatch["dispatch_confirmed"], false);
     assert!(mismatch["effective"].is_null());
+    assert_eq!(mismatch["effective_source"], "unobserved");
     assert_eq!(native_outcome(&call(args.clone())), mismatch);
     args["request_id"] = json!("native-model-request-id-runtime123");
     args["text"] = json!("wrong runtime mode");
@@ -2308,6 +2466,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(runtime_mismatch["dispatch_confirmed"], false);
     assert_eq!(runtime_mismatch["diagnostic"], "t3_effective_runtime_mode_mismatch");
     assert!(runtime_mismatch["effective"].is_null());
+    assert_eq!(runtime_mismatch["effective_source"], "unobserved");
     assert_eq!(native_outcome(&call(args.clone())), runtime_mismatch);
     args["request_id"] = json!("native-model-request-id-spoofed123");
     args["text"] = json!("spoofed runtime echo");
@@ -2328,13 +2487,24 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(unknown["diagnostic"], "t3_runtime_mode_attestation_unavailable");
     assert_eq!(native_outcome(&call(args)), unknown);
     assert_eq!(launches.lock().unwrap().len(), 8);
+    let uncertain_second = json!({"identity_handle":identity["identity_handle"],"request_id":"native-second-project-unconfirmed-123","text":"wrong effective selection","project":"teresis-fixture"});
+    let uncertain = native_outcome(&call(uncertain_second.clone()));
+    assert_eq!(uncertain["dispatch_confirmed"], false);
+    assert_eq!(uncertain["configured"]["project_id"], "second-project");
+    let uncertain_status = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":uncertain_second["request_id"]})));
+    assert_eq!(uncertain_status["reconciliation"]["diagnostic"], "no_accepted_run");
     let mut second = json!({"identity_handle":identity["identity_handle"],"request_id":"native-second-project-request-123456","text":"second synthetic project","project":"teresis-fixture"});
     let accepted = success(&call(second.clone()));
     assert_eq!(accepted["project_id"],"second-project");
     assert_eq!(accepted["configured_provider"],"second-provider");
     assert_eq!(accepted["configured_runtime_mode"],"auto");
     assert_eq!(accepted["effective_runtime_mode"],"auto");
-    assert_eq!(accepted["effective"],selected);
+    let second_configured = json!({"project_id":"second-project","provider":"second-provider","model":"gpt-6.2-sol","effort":"xhigh","runtime_mode":"auto"});
+    assert_eq!(accepted["caller_requested"], json!({"project":"teresis-fixture","model":null,"effort":null}));
+    assert_eq!(accepted["configured"], second_configured);
+    assert_eq!(accepted["requested"], second_configured);
+    assert_eq!(accepted["effective"], second_configured);
+    assert_eq!(accepted["effective_source"], "t3_native_launch");
     status_mode.store(1, Ordering::Relaxed);
     let observed = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":second["request_id"]})));
     assert_eq!(observed["reconciliation"]["provider_instance"],"second-provider");
@@ -2351,14 +2521,21 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(same_accepted["project_id"],"fixed-project");
     assert_eq!(same_accepted["configured_provider"],"fixed-provider");
     assert_eq!(same_accepted["configured_runtime_mode"],"auto");
+    let same_configured = json!({"project_id":"fixed-project","provider":"fixed-provider","model":"gpt-6.2-sol","effort":"xhigh","runtime_mode":"auto"});
+    assert_eq!(same_accepted["caller_requested"], json!({"project":"same-project-auto","model":null,"effort":null}));
+    assert_eq!(same_accepted["configured"], same_configured);
+    assert_eq!(same_accepted["requested"], same_configured);
+    assert_eq!(same_accepted["effective"], same_configured);
     let same_status = success(&native_call(port,'a',"everett_start_status",json!({"identity_handle":identity["identity_handle"],"request_id":same_project["request_id"]})));
     assert_eq!(same_status["reconciliation"]["pickup_confirmed"],true);
     assert_eq!(success(&call(same_project)),same_accepted);
     second["project"] = json!("everett-fixture");
     denied(&call(second));
-    assert_eq!(success(&call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"everett-fixture"}))),response);
-    assert_eq!(launches.lock().unwrap().len(),10);
-    assert_eq!(launches.lock().unwrap()[8]["modelSelection"]["instanceId"],"second-provider");
-    assert_eq!(launches.lock().unwrap()[8]["runtimeMode"],"auto");
+    let changed_raw = call(json!({"identity_handle":identity["identity_handle"],"request_id":"native-model-request-id-123456789","text":"explicit dispatch","project":"default","model":"gpt-6.2-sol","effort":"xhigh"}));
+    let conflict = denial_text(&changed_raw);
+    assert!(conflict.contains("request_id belongs to a different native start request"), "{conflict}");
+    assert_eq!(launches.lock().unwrap().len(),11);
+    assert_eq!(launches.lock().unwrap()[9]["modelSelection"]["instanceId"],"second-provider");
     assert_eq!(launches.lock().unwrap()[9]["runtimeMode"],"auto");
+    assert_eq!(launches.lock().unwrap()[10]["runtimeMode"],"auto");
 }
