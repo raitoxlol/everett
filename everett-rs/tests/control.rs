@@ -146,8 +146,10 @@ fn read_returns_any_harness_transcript_tail_and_stop_is_removed() {
     assert!(!fx.home().join("t3-argv").exists(), "a non-T3 read must not call t3");
 
     let r = call(&fx, &t3, json!({"action":"stop","session":CLAUDE}));
-    assert!(r.get("error").is_some() || r["isError"] == true, "{r}");
-    assert!(r.to_string().contains("must be one of"), "{r}");
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["code"], "unsupported_operation", "{r}");
+    assert_eq!(r["structuredContent"]["op"], "cancel", "{r}");
+    assert!(r["structuredContent"]["message"].as_str().unwrap_or("").contains("action=capabilities"), "{r}");
 }
 
 #[test]

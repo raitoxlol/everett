@@ -469,6 +469,60 @@ fn invalid_control_start_does_not_write_mcp_log() {
     );
 }
 
+
+fn write_muse_session(fx: &common::Fixture) {
+    let data = fx.home().join(".local/share/muse");
+    let log_dir = data.join("sessions/2026/12/04/m-1");
+    fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("session.jsonl");
+    fs::write(
+        &log,
+        "{\"payload_type\":\"runtime.user_intent.accepted\",\"payload\":{\"model_messages\":[{\"content\":[{\"kind\":\"text\",\"text\":\"muse task\"}]}]}}\n",
+    )
+    .unwrap();
+    let con = rusqlite::Connection::open(data.join("session-index.db")).unwrap();
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    con.execute_batch(
+        "CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY, session_stream_id TEXT, session_dir TEXT,
+            session_log_path TEXT, layout TEXT, workspace_root TEXT, workspace_key TEXT,
+            provider_id TEXT, model_id TEXT, git_branch TEXT, title TEXT,
+            first_user_prompt TEXT, created_at_us INTEGER, updated_at_us INTEGER);",
+    )
+    .unwrap();
+    con.execute(
+        "INSERT INTO sessions (session_id, session_stream_id, session_dir, session_log_path,
+            layout, workspace_root, title, first_user_prompt, created_at_us, updated_at_us)
+         VALUES ('m-1','s-1',?1,?2,'v1',?3,'Muse task','muse task',?4,?4)",
+        rusqlite::params![
+            log_dir.to_string_lossy().to_string(),
+            log.to_string_lossy().to_string(),
+            fx.home().to_string_lossy().to_string(),
+            now_us - 60_000_000
+        ],
+    )
+    .unwrap();
+}
+
+fn write_claude_session(fx: &common::Fixture, id: &str) {
+    let cwd = fx.home().to_string_lossy().into_owned();
+    fx.write(
+        &format!(".claude/projects/p/{id}.jsonl"),
+        &common::jsonl(&[json!({"type":"user","sessionId":id,"cwd":cwd,
+            "timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"claude task"}})]),
+    );
+    let quiet = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+    fs::File::options()
+        .write(true)
+        .open(fx.home().join(format!(".claude/projects/p/{id}.jsonl")))
+        .unwrap()
+        .set_modified(quiet)
+        .unwrap();
+}
+
 #[test]
 fn capabilities_report_effective_t3_launcher_separately_from_adapter_support() {
     let fx = fixture();
@@ -517,6 +571,62 @@ fn wake_cells_are_scoped_to_control_and_send_entry_points() {
     assert_eq!(row("t3")["ops"]["wake"]["entry_points"]["everett_control action=wake"]["state"], "supported");
 }
 
+#[test]
+fn muse_ping_failure_is_typed_control_error_on_the_wire() {
+    let fx = fixture();
+    write_muse_session(&fx);
+    let result = mcp_calls(
+        &fx,
+        &[],
+        &[("EVERETT_SESSION_ID", "caller")],
+        &[("everett_send", json!({"to":"m-1","text":"continue","mode":"ping","timeout":1}))],
+    )
+    .remove(0);
+    assert_eq!(result["isError"], true, "{result}");
+    let typed = &result["structuredContent"];
+    assert_eq!(typed["code"], "unsupported_operation", "{result}");
+    assert_eq!(typed["harness"], "muse", "{result}");
+    assert_eq!(typed["op"], "resume", "{result}");
+    assert!(typed["message"].as_str().unwrap_or("").contains("muse exec --session-id"), "{result}");
+}
+
+#[test]
+fn broadcast_reports_sequential_partial_delivery_and_typed_target_failures() {
+    let fx = fixture();
+    write_muse_session(&fx);
+    write_claude_session(&fx, "c-1");
+    let bin = fake_harness(&fx, "claude");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let result = mcp_calls(
+        &fx,
+        &[],
+        &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_broadcast", json!({"targets":["m-1","c-1"],"text":"continue","timeout":1}))],
+    )
+    .remove(0);
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["delivery"], "sequential", "{receipt}");
+    assert_eq!(receipt["partial_delivery_possible"], true, "{receipt}");
+    assert_eq!(receipt["sent"], 1, "{receipt}");
+    assert_eq!(receipt["failed"], 1, "{receipt}");
+    let failure = receipt["results"].as_array().unwrap().iter().find(|r| r["target"] == "m-1").unwrap();
+    assert_eq!(failure["code"], "unsupported_operation", "{failure}");
+    assert_eq!(failure["harness"], "muse", "{failure}");
+    assert!(!failure["error"].as_str().unwrap_or("").starts_with('{'), "{failure}");
+    assert_eq!(failure["control_error"]["op"], "resume", "{failure}");
+}
+
+#[test]
+fn broadcast_description_documents_sequential_partial_delivery() {
+    let fx = fixture();
+    let responses = mcp_exchange(&fx, &[], &[], &[("tools/list".to_string(), json!({}))]);
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    let broadcast = tools.iter().find(|tool| tool["name"] == "everett_broadcast").unwrap();
+    let description = broadcast["description"].as_str().unwrap_or("");
+    assert!(description.contains("sequential"), "{description}");
+    assert!(description.contains("does not roll back"), "{description}");
+}
 
 fn fake_t3(fx: &common::Fixture) -> String {
     let path = fx.home().join("fake-t3");

@@ -305,7 +305,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_broadcast",
-                "description": "Send the same request to several explicit session targets at once (max 16). Each target goes through the normal everett_send path, so routing rules, caller identity, hop limits, and per-target errors are unchanged; results are reported per target and one failure does not stop the rest. For a routed single send use everett_send instead.",
+                "description": "Send the same request to several explicit session targets at once (max 16), sequentially. Each target goes through the normal everett_send path, so routing rules, caller identity, hop limits, and per-target errors are unchanged; results are reported per target, one failure does not stop the rest, and a later failure does not roll back earlier deliveries. For a routed single send use everett_send instead.",
                 "inputSchema": {"type": "object", "properties": {
                     "text": {"type": "string", "description": "The request, sent verbatim to every target.", "maxLength": 65536},
                     "targets": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string", "maxLength": 256}, "description": "Exact session ids, T3 thread ids, titles, cards, or peer/harness/session targets — same values everett_send accepts for `to`."},
@@ -752,12 +752,14 @@ fn tool_control(
             }
         }
         "wake" => {
-            if !is_t3 {
-                let harness = session.as_ref().map(|s| s.harness.as_str()).unwrap_or("unknown");
+            let harness = session.as_ref().map(|s| s.harness.as_str()).unwrap_or("unknown");
+            let control_harness = if is_t3 { "t3" } else { harness };
+            let wake_support = crate::capability::control_wake_support(control_harness);
+            if wake_support.state() != "supported" {
                 return Err(ToolFailure::Tool(crate::capability::ControlError::unsupported_operation(
                     harness,
                     crate::capability::Op::Wake,
-                    "wake is only a T3 thread nudge; use everett_send mode=inbox to queue explicitly, or send to resume",
+                    wake_support.reason().unwrap_or("wake is only a T3 thread nudge"),
                 ).everett()));
             }
             let timeout = control::clamp_timeout(timeout, wait).map_err(ToolFailure::Tool)?;
@@ -2027,6 +2029,10 @@ fn tool_broadcast(
                     ("error".into(), json!(e.message())),
                 ]);
                 if let Ok(Value::Object(typed)) = serde_json::from_str::<Value>(&e.message()) {
+                    if let Some(message) = typed.get("message").and_then(Value::as_str) {
+                        entry.insert("error".into(), json!(message));
+                    }
+                    entry.insert("control_error".into(), Value::Object(typed.clone()));
                     for (k, v) in typed {
                         entry.insert(k, v);
                     }
@@ -2221,6 +2227,13 @@ fn verify_native_account() -> crate::error::Result<Value> {
     // Detect logout or replacement while verification was in flight.
     credential.validate_relay_binding()?;
     Ok(account)
+}
+
+fn error_data(message: &str) -> Map<String, Value> {
+    match serde_json::from_str::<Value>(message) {
+        Ok(Value::Object(typed)) => typed,
+        _ => Map::from_iter([("error".into(), json!(message))]),
+    }
 }
 
 fn typed_error_data(error: crate::capability::ControlError) -> Map<String, Value> {
@@ -2502,17 +2515,11 @@ fn call_tool(
                 }
                 (data, false)
             }
-            Err(ToolFailure::Tool(e)) => {
-                let data = match serde_json::from_str::<Value>(&e.message) {
-                    Ok(Value::Object(typed)) => typed,
-                    _ => Map::from_iter([("error".into(), json!(e.message))]),
-                };
-                (data, true)
-            }
+            Err(ToolFailure::Tool(e)) => (error_data(&e.message), true),
             Err(ToolFailure::Ping(failure)) => {
-                let data = failure.recovery_receipt().unwrap_or_else(|| {
-                    Map::from_iter([("error".into(), json!(failure.error.message))])
-                });
+                let data = failure
+                    .recovery_receipt()
+                    .unwrap_or_else(|| error_data(&failure.error.message));
                 (data, true)
             }
             Err(ToolFailure::Params(m)) => {
@@ -2525,6 +2532,13 @@ fn call_tool(
     done.insert("ms".into(), json!(((now() - started) * 1000.0) as i64));
     log("result", done);
     Ok(tool_result(data, is_error))
+}
+
+fn is_control_error(data: &Map<String, Value>) -> bool {
+    data.get("code").and_then(Value::as_str).is_some()
+        && data.get("harness").and_then(Value::as_str).is_some()
+        && data.get("op").and_then(Value::as_str).is_some()
+        && data.get("message").and_then(Value::as_str).is_some()
 }
 
 fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
@@ -2541,7 +2555,9 @@ fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("content".into(), json!([{"type": "text", "text": text}]));
     out.insert("isError".into(), json!(is_error));
-    out.insert("structuredContent".into(), Value::Object(data));
+    if !is_error || data.contains_key("message_id") || is_control_error(&data) {
+        out.insert("structuredContent".into(), Value::Object(data));
+    }
     out
 }
 
