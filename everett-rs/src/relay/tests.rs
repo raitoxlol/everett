@@ -5800,7 +5800,7 @@ fn round_eleven_unreadable_inbox_keeps_the_accepted_stage() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     let outcome = rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap();
-    assert!(inbox::read_inbox("recipient", false).is_err());
+    assert!(inbox::read_inbox("recipient", false).unwrap().is_empty());
     assert!(client.responses.is_empty(), "the backend accepted the staged row");
     assert!(stage.exists(), "publication retired the only ciphertext with an unreadable inbox");
     assert_eq!(outcome, StageOutcome::Deferred);
@@ -5818,6 +5818,8 @@ fn round_eleven_unreadable_inbox_keeps_the_accepted_stage() {
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
     assert!(stage.exists(), "a matching row before corruption cannot settle publication");
+    assert_eq!(inbox::pending("recipient", None).len(), 1);
+    assert_eq!(fs::read(&target).unwrap(), with_corruption);
     crate::storage::save(&target, &rows).unwrap();
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
@@ -5955,15 +5957,78 @@ fn round_twelve_pickup_preserves_unreadable_inbox_and_ack() {
     inbox::claim_pending("recipient", &[&id]).unwrap();
     let target = inbox::path("recipient").unwrap();
     let done = inbox::done_path("recipient");
+    let fresh = inbox::post("recipient", "fresh local row", "", "message", "", 0, "", "", None).unwrap();
+    let fresh_id = fresh["id"].as_str().unwrap();
     let original = fs::read(&target).unwrap();
-    let acknowledgements = fs::read(&done).unwrap();
-    let mut corrupt = original.clone();
-    corrupt.extend_from_slice(b"\"\xff\"\n");
+    let mut corrupt = b"\"\xff\"\n".to_vec();
+    corrupt.extend_from_slice(&original);
     crate::storage::save(&target, &corrupt).unwrap();
-    assert_eq!(crate::hooks_common::hook_main("pi_inbox", &["recipient".into()]), 0);
-    assert_eq!((fs::read(&target).unwrap(), fs::read(&done).unwrap()), (corrupt, acknowledgements));
+
+    let picked_up = inbox::take("recipient");
+    assert!(picked_up.contains("fresh local row"), "{picked_up:?}");
+    assert_eq!(fs::read(&target).unwrap(), corrupt);
+    assert_eq!(fs::read_to_string(&done).unwrap(), format!("{id}\n{fresh_id}\n"));
+    assert!(inbox::post("recipient", "another row", "", "message", "", 0, "", "", None).is_err());
+    assert_eq!(fs::read(&target).unwrap(), corrupt);
+
     crate::storage::save(&target, &original).unwrap();
-    assert!(inbox::take("recipient").is_empty(), "repair must preserve the claim");
+    assert!(inbox::take("recipient").is_empty(), "repair must preserve both claims");
+}
+
+#[test]
+fn round_thirteen_relay_aliases_reuse_the_claimed_row() {
+    if !crate::test_support::isolated("relay::tests::round_thirteen_relay_aliases_reuse_the_claimed_row") {
+        return;
+    }
+    std::env::remove_var("EVERETT_AUTH_RELAY_ALIASES");
+    let (_home, recipient, stage, envelope) = publication_fixture();
+    let origin_a = crate::cloudflare_auth::PUBLIC_RELAY;
+    let origin_b = crate::cloudflare_auth::PUBLIC_ISSUER;
+    let attestation = read_staged(&stage).unwrap().attestation();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client_a = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    client_a.origin = origin_a.into();
+    write(&stage, &Staged::new(&envelope, &attestation, origin_a)).unwrap();
+    assert_eq!(rt.block_on(publish_fixture(&mut client_a, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    let original = inbox::read("recipient").pop().unwrap();
+    assert_eq!(original["relay_origin"], origin_a);
+    let id = original["id"].as_str().unwrap();
+    inbox::claim_pending("recipient", &[id]).unwrap();
+    assert!(rt.block_on(reconcile(
+        &mut client_a, &recipient, &mut RejectedCache::new(), &mut ReconcileCache::default(),
+    )).unwrap());
+    assert_eq!(client_a.calls[1].1["state"], "claimed");
+
+    let retry_through_aliases = |expected: &serde_json::Map<String, Value>| {
+        for origin in [origin_b, origin_a] {
+            let mut retry = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+            retry.origin = origin.into();
+            write(&stage, &Staged::new(&envelope, &attestation, origin)).unwrap();
+            assert_eq!(
+                rt.block_on(publish_fixture(&mut retry, &recipient, &stage)).unwrap(),
+                StageOutcome::Settled,
+            );
+            assert!(!stage.exists());
+            assert_eq!(inbox::read("recipient"), std::slice::from_ref(expected));
+            assert!(inbox::pending("recipient", None).is_empty());
+        }
+    };
+    retry_through_aliases(&original);
+    assert_eq!(id, origin_message_id(origin_b, &local_message_id(&envelope)));
+
+    // Exercise a pre-upgrade ID hashed with the exact alias URL as well.
+    let old_id = origin_message_id(origin_a, &local_message_id(&envelope));
+    assert_ne!(id, old_id);
+    let mut old_row = original;
+    old_row["id"] = json!(old_id);
+    let target = inbox::path("recipient").unwrap();
+    let line = serde_json::to_string(&old_row).unwrap() + "\n";
+    crate::storage::save(&target, line.as_bytes()).unwrap();
+    inbox::mark_done("recipient", &[&old_id]);
+    retry_through_aliases(&old_row);
 }
 
 #[test]
@@ -6115,4 +6180,31 @@ fn round_twelve_publication_reuses_validation_until_inbox_changes() {
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
     assert_eq!(inbox::pending("recipient", None).len(), 17);
+
+    let original = fs::read(&path).unwrap();
+    let before = fs::metadata(&path).unwrap();
+    let modified = before.modified().unwrap();
+    let mut file = fs::File::options().write(true).open(&path).unwrap();
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(last_row as u64)).unwrap();
+    file.write_all(&[0xff]).unwrap();
+    file.sync_all().unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+    drop(file);
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!(metadata.modified().unwrap(), modified);
+    assert_eq!(metadata.len(), original.len() as u64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!((metadata.dev(), metadata.ino()), (before.dev(), before.ino()));
+        assert_ne!((metadata.ctime(), metadata.ctime_nsec()), (before.ctime(), before.ctime_nsec()));
+    }
+    let mut corrupt = original;
+    corrupt[last_row] = 0xff;
+    write(&stage, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
+    assert!(stage.exists());
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
 }

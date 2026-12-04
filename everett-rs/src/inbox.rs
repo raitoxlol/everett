@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -552,6 +552,7 @@ fn post_inner(
     check_deadline(deadline)?;
     let line = serde_json::to_string(&message).unwrap() + "\n";
     let mut file = open_inbox_append(&target)?;
+    verify_inbox_utf8(&file, to, deadline)?;
     append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
 }
@@ -682,45 +683,94 @@ thread_local! {
 }
 
 pub(crate) fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
-    Ok(read_inbox_if_present(session_id, strict)?.unwrap_or_default())
+    Ok(read_inbox_if_present(session_id, strict)?.map_or_else(Vec::new, |inbox| inbox.rows))
 }
 
-fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
-    read_inbox_at(&path(session_id)?, session_id, strict)
+struct InboxRead {
+    rows: Vec<Map<String, Value>>,
+    invalid_utf8: Option<EverettError>,
+}
+
+fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<InboxRead>> {
+    inspect_inbox_at(&path(session_id)?, session_id, strict)
 }
 
 fn read_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
-    let raw = match read_queue_bytes(source) {
-        Ok(raw) => raw,
+    Ok(inspect_inbox_at(source, session_id, strict)?.map(|inbox| inbox.rows))
+}
+
+fn inspect_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option<InboxRead>> {
+    let mut file = match crate::storage::open_regular_read(source) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(inbox_read_error(session_id, error)),
     };
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|error| inbox_read_error(session_id, error))?;
     #[cfg(test)]
     JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
-    let mut out = Vec::new();
+    let mut inbox = InboxRead {
+        rows: Vec::new(),
+        invalid_utf8: None,
+    };
     for (index, bytes) in raw.split_inclusive(|&byte| byte == b'\n').enumerate() {
-        if let Some(row) = parse_inbox_row(bytes, session_id, strict.then_some(index + 1))? {
-            out.push(row);
+        match decode_inbox_line(bytes) {
+            Ok(Some(line)) => {
+                if let Some(row) = parse_inbox_row(line, session_id, strict.then_some(index + 1))? {
+                    inbox.rows.push(row);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let error = invalid_utf8_error(session_id, index + 1, error);
+                if strict {
+                    return Err(error);
+                }
+                inbox.invalid_utf8.get_or_insert(error);
+            }
         }
     }
-    Ok(Some(out))
+    Ok(Some(inbox))
 }
 
 fn inbox_read_error(session_id: &str, error: impl std::fmt::Display) -> EverettError {
     EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))
 }
 
+fn invalid_utf8_error(session_id: &str, line: usize, error: std::str::Utf8Error) -> EverettError {
+    inbox_read_error(session_id, format!("invalid UTF-8 on line {line}: {error}"))
+}
+
+fn decode_inbox_line(bytes: &[u8]) -> std::result::Result<Option<&str>, std::str::Utf8Error> {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => Ok(Some(line)),
+        // A short append can stop inside the last character of an unfinished row.
+        Err(error) if error.error_len().is_none() && !bytes.ends_with(b"\n") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_inbox_utf8(file: &fs::File, session_id: &str, deadline: Option<Instant>) -> Result<()> {
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    for line_number in 1.. {
+        check_deadline(deadline)?;
+        if reader.read_until(b'\n', &mut bytes)
+            .map_err(|error| inbox_read_error(session_id, error))? == 0
+        {
+            break;
+        }
+        decode_inbox_line(&bytes).map_err(|error| invalid_utf8_error(session_id, line_number, error))?;
+        bytes.clear();
+    }
+    Ok(())
+}
+
 fn parse_inbox_row(
-    bytes: &[u8],
+    line: &str,
     session_id: &str,
     strict_line_number: Option<usize>,
 ) -> Result<Option<Map<String, Value>>> {
-    let line = match std::str::from_utf8(bytes) {
-        Ok(line) => line,
-        // A short append can stop inside the last character of an unfinished row.
-        Err(error) if error.error_len().is_none() && !bytes.ends_with(b"\n") => return Ok(None),
-        Err(error) => return Err(inbox_read_error(session_id, error)),
-    };
     if let Ok(Value::Object(row)) = serde_json::from_str(line) {
         if ["id", "text"].iter().all(|key| {
             row.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
@@ -785,7 +835,7 @@ pub(crate) fn read_inbox_snapshot(session_id: &str, strict: bool) -> Result<Inbo
     if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
         after_read(session_id);
     }
-    Ok(InboxSnapshot { messages, acknowledged })
+    Ok(InboxSnapshot { messages: messages.map(|inbox| inbox.rows), acknowledged })
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -886,7 +936,13 @@ pub(crate) fn select_pending<'a>(
     let lock = lock_file(&target)?;
     let (harness, installation) = state_owner(recipient)?;
     let bound = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
-    let rows = read_inbox_at(&target, recipient.id, false)?.unwrap_or_default();
+    let inbox = inspect_inbox_at(&target, recipient.id, false).inspect_err(|error| {
+        eprintln!("everett: {}: {}", target.display(), error.message);
+    })?;
+    if let Some(error) = inbox.as_ref().and_then(|inbox| inbox.invalid_utf8.as_ref()) {
+        eprintln!("everett: {}: {}", target.display(), error.message);
+    }
+    let rows = inbox.map_or_else(Vec::new, |inbox| inbox.rows);
     let acknowledgments = read_acknowledgments(&done_path(recipient.id))?;
     let seen = acknowledgments.split_whitespace().map(str::to_owned).collect();
     let items = eligible_pending(rows, seen, now(), bound.matching())
@@ -935,7 +991,7 @@ pub(crate) fn read_acknowledgments(path: &Path) -> Result<String> {
                     repair(path);
                 }
             });
-            Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}")))
+            Err(EverettError::new(2, format!("cannot read inbox acknowledgements at {}: {error}", path.display())))
         }
     }
 }
@@ -1913,7 +1969,7 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
         record_hops_for(selection.recipient(), max_hops);
     }
     if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
-        compact(session_id, &target, messages);
+        compact(session_id, &target, messages.rows);
     }
     reap_stale(now());
     text

@@ -111,10 +111,10 @@ pub(crate) fn same_relay(pinned: &str, current: &str) -> bool {
         return true;
     }
     let aliases = relay_aliases();
-    aliases.contains(&pinned) && aliases.contains(&current)
+    canonical_relay_origin(&pinned, &aliases) == canonical_relay_origin(&current, &aliases)
 }
 
-fn relay_aliases() -> Vec<String> {
+pub(crate) fn relay_aliases() -> Vec<String> {
     let configured = crate::config::get("auth.relay_aliases", Some("EVERETT_AUTH_RELAY_ALIASES"), "");
     let raw = if configured.is_empty() {
         format!("{PUBLIC_ISSUER},{PUBLIC_RELAY}")
@@ -133,7 +133,17 @@ fn relay_aliases() -> Vec<String> {
             }
         }
     }
+    aliases.sort_unstable();
     aliases
+}
+
+/// Choose the same representative for every normalized origin in the configured group.
+pub(crate) fn canonical_relay_origin<'a>(origin: &'a str, aliases: &'a [String]) -> &'a str {
+    if aliases.iter().any(|alias| alias == origin) {
+        &aliases[0]
+    } else {
+        origin
+    }
 }
 
 fn canonical_identity(value: &str) -> &str {

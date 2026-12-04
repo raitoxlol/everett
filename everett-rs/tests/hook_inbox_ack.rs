@@ -169,6 +169,37 @@ fn claude_hook_preserves_queue_and_acknowledgments_when_ack_read_fails() {
 }
 
 #[test]
+fn pi_hook_reports_inbox_read_errors() {
+    let fx = fixture();
+    let queue = fx.write(".everett/inbox/worker.jsonl", "");
+    let hook = || fx.run_stdin(&["hook", "pi_inbox", "worker"], "", &[]);
+
+    fs::remove_file(&queue).unwrap();
+    fs::create_dir(&queue).unwrap();
+    let out = hook();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(stderr.contains("cannot read inbox for worker"), "{stderr}");
+    assert!(stderr.contains(&*queue.to_string_lossy()), "{stderr}");
+
+    fs::remove_dir(&queue).unwrap();
+    let mut bytes = b"\"\xff\"\n".to_vec();
+    bytes.extend(jsonl(&[json!({
+        "id": "request", "kind": "message", "from": "caller", "to": "worker",
+        "text": "Check the build", "ts": everett::session::now()
+    })]).as_bytes());
+    fs::write(&queue, &bytes).unwrap();
+    let out = hook();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(fx.stdout(&out).contains("Check the build"), "{out:?}");
+    assert!(stderr.contains("invalid UTF-8 on line 1"), "{stderr}");
+    assert!(stderr.contains(&*queue.to_string_lossy()), "{stderr}");
+    assert_eq!(fs::read(&queue).unwrap(), bytes);
+    assert!(hook().stdout.is_empty());
+}
+
+#[test]
 fn claude_hook_compaction_keeps_inbox_files_private() {
     use std::os::unix::fs::PermissionsExt;
 

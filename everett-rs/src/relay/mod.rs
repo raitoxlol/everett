@@ -2185,7 +2185,7 @@ fn import_at_origin(
                 return Ok(ImportCheck::Ready(installation));
             }
             let external = envelope.owner != envelope.recipient_owner || external_untrusted;
-            let mut extra_value = json!({"id":local_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
+            let mut extra_value = json!({"id":legacy_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
             if let Some(origin) = origin {
                 extra_value["relay_origin"] = json!(origin);
             }
@@ -3188,7 +3188,7 @@ enum StagedFile {
     Bare(Box<Envelope>),
 }
 
-fn origin_message_id(origin: &str, unscoped_id: &str) -> String {
+pub(crate) fn origin_message_id(origin: &str, unscoped_id: &str) -> String {
     let digest = Sha256::digest(json!([origin, unscoped_id]).to_string());
     format!("relay-{digest:x}")
 }

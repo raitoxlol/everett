@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::cloudflare_auth::{canonical_relay_origin, relay_aliases};
+use crate::relay::origin_message_id;
+
 use super::{
-    append_inbox_line, inbox_read_error, inbox_write_error, open_inbox_append, parse_inbox_row,
-    repair_inbox_tail,
+    append_inbox_line, decode_inbox_line, inbox_read_error, inbox_write_error, invalid_utf8_error,
+    open_inbox_append, parse_inbox_row, repair_inbox_tail,
 };
 use crate::error::{EverettError, Result};
 use crate::storage::FileVersion;
@@ -24,6 +27,7 @@ struct ValidatedInbox {
     path: PathBuf,
     version: FileVersion,
     rows: RowIndex,
+    aliases: Vec<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -33,15 +37,19 @@ struct RowIdentity {
 }
 
 impl RowIdentity {
-    fn of(row: &Map<String, Value>) -> Self {
+    fn of(row: &Map<String, Value>, aliases: &[String]) -> Self {
         Self {
             content: Sha256::digest(
                 json!([row.get("relay_digest"), row.get("to"), row.get("text")]).to_string(),
             )
             .into(),
-            origin: row
-                .get("relay_origin")
-                .map(|origin| Sha256::digest(origin.to_string()).into()),
+            origin: row.get("relay_origin").map(|origin| match origin.as_str() {
+                Some(origin) => {
+                    Sha256::digest(json!(canonical_relay_origin(origin, aliases)).to_string())
+                        .into()
+                }
+                None => Sha256::digest(origin.to_string()).into(),
+            }),
         }
     }
 
@@ -56,19 +64,26 @@ impl RowIdentity {
 struct RowIndex(HashMap<String, Vec<RowIdentity>>);
 
 impl RowIndex {
-    fn read(file: &fs::File, session_id: &str) -> Result<Self> {
+    fn read(file: &fs::File, session_id: &str, aliases: &[String]) -> Result<Self> {
         let mut rows = Self::default();
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
-        while reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| inbox_read_error(session_id, error))?
-            != 0
-        {
+        for line_number in 1.. {
+            if reader
+                .read_until(b'\n', &mut bytes)
+                .map_err(|error| inbox_read_error(session_id, error))?
+                == 0
+            {
+                break;
+            }
             #[cfg(test)]
             super::PUBLICATION_ROWS_PARSED.set(super::PUBLICATION_ROWS_PARSED.get() + 1);
-            if let Some(row) = parse_inbox_row(&bytes, session_id, None)? {
-                rows.insert(inbox_row_id(&row), RowIdentity::of(&row));
+            let line = decode_inbox_line(&bytes)
+                .map_err(|error| invalid_utf8_error(session_id, line_number, error))?;
+            if let Some(line) = line {
+                if let Some(row) = parse_inbox_row(line, session_id, None)? {
+                    rows.insert(inbox_row_id(&row), RowIdentity::of(&row, aliases));
+                }
             }
             bytes.clear();
         }
@@ -84,18 +99,20 @@ impl RowIndex {
 
     fn matched<'a>(
         &self,
-        id: &'a str,
+        scoped_ids: impl IntoIterator<Item = &'a str>,
         legacy_id: Option<&'a str>,
         incoming: &RowIdentity,
     ) -> Result<Option<&'a str>> {
-        if let Some(saved) = self.0.get(id) {
-            if saved
-                .iter()
-                .all(|row| !row.foreign_to(incoming) && row.content == incoming.content)
-            {
-                return Ok(Some(id));
+        for id in scoped_ids {
+            if let Some(saved) = self.0.get(id) {
+                if saved
+                    .iter()
+                    .all(|row| !row.foreign_to(incoming) && row.content == incoming.content)
+                {
+                    return Ok(Some(id));
+                }
+                return Err(conflicting_id());
             }
-            return Err(conflicting_id());
         }
         if let Some(legacy_id) = legacy_id {
             if let Some(saved) = self.0.get(legacy_id) {
@@ -134,7 +151,27 @@ pub(super) fn publish(
     mut message: Map<String, Value>,
     legacy_id: Option<&str>,
 ) -> Result<Map<String, Value>> {
-    let row = RowIdentity::of(&message);
+    let aliases = relay_aliases();
+    let mut alternate_ids = Vec::new();
+    if let Some((origin, legacy_id)) = message
+        .get("relay_origin")
+        .and_then(Value::as_str)
+        .zip(legacy_id)
+    {
+        let canonical = canonical_relay_origin(origin, &aliases);
+        if aliases.iter().any(|alias| alias == origin) {
+            // Reuse IDs and acknowledgements written before alias canonicalization.
+            alternate_ids.extend(
+                aliases
+                    .iter()
+                    .filter(|alias| alias.as_str() != canonical)
+                    .map(|alias| origin_message_id(alias, legacy_id)),
+            );
+        }
+        let id = origin_message_id(canonical, legacy_id);
+        message.insert("id".into(), json!(id));
+    }
+    let row = RowIdentity::of(&message, &aliases);
     let id = inbox_row_id(&message);
     #[cfg(windows)]
     match target.symlink_metadata() {
@@ -144,7 +181,7 @@ pub(super) fn publish(
             crate::storage::save_durable(target, line.as_bytes())?;
             let mut rows = RowIndex::default();
             rows.insert(id, row);
-            remember(target, FileVersion::read(target).ok(), rows);
+            remember(target, FileVersion::read(target).ok(), rows, aliases);
             return Ok(message);
         }
         Err(error) => return Err(inbox_write_error(target, error)),
@@ -156,12 +193,12 @@ pub(super) fn publish(
         let index = inboxes.iter().position(|entry| entry.path == target)?;
         inboxes
             .remove(index)
-            .filter(|entry| Some(entry.version) == before)
+            .filter(|entry| Some(entry.version) == before && entry.aliases == aliases)
     });
     let mut rows = if let Some(cached) = cached {
         cached.rows
     } else {
-        RowIndex::read(&file, session_id)?
+        RowIndex::read(&file, session_id, &aliases)?
     };
     if before.is_some() && FileVersion::from_file(&file).ok() != before {
         return Err(inbox_write_error(
@@ -169,7 +206,8 @@ pub(super) fn publish(
             io::Error::other("inbox changed during validation"),
         ));
     }
-    if let Some(matched) = rows.matched(id, legacy_id, &row)? {
+    let scoped_ids = std::iter::once(id).chain(alternate_ids.iter().map(String::as_str));
+    if let Some(matched) = rows.matched(scoped_ids, legacy_id, &row)? {
         repair_inbox_tail(&mut file).map_err(|error| inbox_write_error(target, error))?;
         message.insert("id".into(), json!(matched));
     } else {
@@ -199,12 +237,12 @@ pub(super) fn publish(
                 io::Error::other("inbox changed during publication"),
             ));
         }
-        remember(target, Some(published), rows);
+        remember(target, Some(published), rows, aliases);
     }
     Ok(message)
 }
 
-fn remember(target: &Path, version: Option<FileVersion>, rows: RowIndex) {
+fn remember(target: &Path, version: Option<FileVersion>, rows: RowIndex, aliases: Vec<String>) {
     if let Some(version) = version {
         VALIDATED_INBOXES.with_borrow_mut(|inboxes| {
             inboxes.retain(|entry| entry.path != target);
@@ -212,6 +250,7 @@ fn remember(target: &Path, version: Option<FileVersion>, rows: RowIndex) {
                 path: target.to_owned(),
                 version,
                 rows,
+                aliases,
             });
             inboxes.truncate(CACHED_INBOXES);
         });
