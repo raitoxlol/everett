@@ -9,6 +9,7 @@ use crate::error::{EverettError, Result};
 
 const POLICY_FILE: &str = "receiver-wake.json";
 const JOBS_DIR: &str = "receiver-wake/jobs";
+const ATTEMPT_ROLLED_BACK: i32 = 6;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -310,7 +311,7 @@ pub fn begin_attempt(root: &Path, local_id: &str, now: i64) -> Result<bool> {
         if let Err(restore_error) = write(&path, &job) {
             return Err(bad(format!("{sync_error}; could not restore deferred wake: {restore_error}")));
         }
-        return Err(sync_error);
+        return Err(EverettError::new(ATTEMPT_ROLLED_BACK, sync_error.message));
     }
     Ok(true)
 }
@@ -362,8 +363,14 @@ pub(crate) fn attempt<P>(
             return Ok(Some(AttemptOutcome::Skipped(reason)));
         }
     };
-    if !begin_attempt(root, local_id, now)? {
-        return Ok(None);
+    match begin_attempt(root, local_id, now) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        // The original deferred record is already durable. Keep draining other jobs.
+        Err(error) if error.code == ATTEMPT_ROLLED_BACK => {
+            return Ok(Some(AttemptOutcome::Deferred(error.message)));
+        }
+        Err(error) => return Err(error),
     }
     let outcome = attach(prepared, local_id);
     match &outcome {
@@ -421,6 +428,11 @@ fn save_job(path: &Path, job: &Job) -> Result<()> {
 thread_local! {
     static FAIL_LEDGER_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_LEDGER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_ledger_sync() {
+    FAIL_LEDGER_SYNC.set(true);
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
@@ -567,17 +579,18 @@ mod tests {
         assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
         let original = read(&path).unwrap();
 
-        FAIL_LEDGER_SYNC.set(true);
-        let error = attempt(
+        fail_next_ledger_sync();
+        let outcome = attempt(
             temp.path(),
             &imported.local_id,
             || 11,
             || Ok(()),
             |(), _| panic!("connector must not run after failed directory sync"),
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert!(error.message.contains("injected ledger directory sync failure"), "{error}");
+        assert!(matches!(outcome, Some(AttemptOutcome::Deferred(ref reason))
+            if reason.contains("injected ledger directory sync failure")), "{outcome:?}");
         let restarted = pending(temp.path(), 12).unwrap();
         let stored = read(&path).unwrap();
         assert_eq!(stored, original);

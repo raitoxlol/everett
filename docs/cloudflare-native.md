@@ -104,14 +104,19 @@ replies and SSH inboxes cannot enable wake. Import and durable inbox write happe
 An active, missing or blocked Claude session remains deferred until message expiry.
 A restart can retry a wake interrupted during validation, including the sender trust lookup.
 If the directory sync fails after the attempt rename, the relay tries to restore the
-previous deferred state under the ledger lock. A confirmed connector launch failure
-also returns the wake to deferred when the ledger write succeeds. A crash or storage
-failure can leave the attempt record visible and delivery uncertain.
-Recovery suppresses automatic retry of those attempts. It also suppresses a retry if
-the connector ran and the relay could not confirm delivery.
+previous deferred state under the ledger lock. After a successful rollback, the relay
+continues the drain and can retry that wake later. A confirmed connector launch failure
+or an explicit Claude report that the prompt was not sent returns the wake to deferred
+when the ledger write succeeds.
+If the relay exits after recording the attempt, either before launch or while the connector
+runs, recovery marks the remaining attempt uncertain and suppresses automatic retry.
+The relay also suppresses a retry if the connector ran and reported ambiguous delivery
+or exited without a receipt.
 
 The relay checks the origin that answered the final sender lookup, then rechecks Claude's
 state and PID liveness before verifying the pending inbox row and local authorization.
+The wake ledger omits the import origin. After a lasting relay switch that preserves the
+owner and device IDs, an older deferred wake uses the new relay for its sender lookup.
 It compares the inbox and authorization revisions again after recording the attempt.
 Claude, the inbox, and local authorization can change independently between their last
 checks and attachment. The relay checks PID liveness again at attachment, and those

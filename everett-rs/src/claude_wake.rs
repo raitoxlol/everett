@@ -35,6 +35,7 @@ pub const ATTACH_TIMEOUT: f64 = 30.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WakeOutcome {
     PromptSent { client_pid: u32, target_pid: u32 },
+    PromptNotSent { detail: String },
     NotAttached { detail: String },
     Failed { detail: String },
     TimedOut { client_pid: u32, target_pid: u32 },
@@ -426,10 +427,16 @@ fn attach_with(checked: CheckedWake<'_>, runner: &dyn WakeRunner) -> WakeOutcome
                 target_pid: prepared.target_pid,
             }
         }
+        Ok(result)
+            if result.client_pid != prepared.target_pid
+                && result.output.contains("Your prompt was not sent") =>
+        {
+            WakeOutcome::PromptNotSent {
+                detail: "Claude reported that the prompt was not sent.".into(),
+            }
+        }
         Ok(result) => {
-            let detail = if result.output.contains("Your prompt was not sent") {
-                "Claude reported that the prompt was not sent."
-            } else if result.client_pid == prepared.target_pid {
+            let detail = if result.client_pid == prepared.target_pid {
                 "Claude attach resolved to the background session PID; refusing to terminate that process."
             } else {
                 "Claude did not emit the expected background-session receipt."
@@ -1028,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_receipt_and_timeout_are_distinct_and_do_not_claim_sent() {
+    fn explicit_delivery_denial_and_timeout_are_distinct() {
         let cwd = std::env::current_dir().unwrap();
         let id = "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea";
         let prepared = PreparedWake {
@@ -1060,7 +1067,7 @@ mod tests {
         };
         assert!(matches!(
             wake_with(&prepared, "m0123456789", &failed),
-            WakeOutcome::Failed { .. }
+            WakeOutcome::PromptNotSent { .. }
         ));
         let timeout = FakeRunner {
             agents: base,

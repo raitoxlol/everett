@@ -2248,7 +2248,9 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                     WakeOutcome::PromptSent { client_pid, target_pid } => {
                         AttemptOutcome::PromptSent { client_pid, target_pid }
                     }
-                    WakeOutcome::NotAttached { detail } => AttemptOutcome::Deferred(detail),
+                    WakeOutcome::NotAttached { detail } | WakeOutcome::PromptNotSent { detail } => {
+                        AttemptOutcome::Deferred(detail)
+                    }
                     WakeOutcome::Cancelled { .. } => AttemptOutcome::Cancelled,
                     WakeOutcome::TimedOut { .. } => AttemptOutcome::Uncertain(
                         "Claude attach timed out after it may have received the nudge".into(),

@@ -1982,6 +1982,69 @@ fn round19_receiver_retries_after_failed_connector_exec() {
 }
 
 #[test]
+fn receiver_retries_when_claude_confirms_prompt_was_not_sent() {
+    if !crate::test_support::isolated("relay::tests::receiver_retries_when_claude_confirms_prompt_was_not_sent") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    let claude = home.path().join("claude");
+    let script = fs::read_to_string(&claude).unwrap()
+        .replace("Sent your prompt to the background session (%s)", "Your prompt was not sent to it: connection closed (%s)");
+    fs::write(claude, script).unwrap();
+
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let failed: receiver_wake::Job = read(&path).unwrap();
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let retried: receiver_wake::Job = read(&path).unwrap();
+
+    assert!(
+        matches!(retried.state, receiver_wake::State::PromptSent { .. }),
+        "healthy second drain did not retry: first={:?}, second={:?}", failed.state, retried.state,
+    );
+    assert!(matches!(failed.state, receiver_wake::State::Deferred { ref reason, .. }
+        if reason == "Claude reported that the prompt was not sent."), "{:?}", failed.state);
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 2);
+}
+
+#[test]
+fn receiver_continues_draining_after_attempt_sync_rollback() {
+    if !crate::test_support::isolated("relay::tests::receiver_continues_draining_after_attempt_sync_rollback") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(1, 1, &[]);
+    let first = receiver_wake::pending(&root(), milliseconds()).unwrap().remove(0);
+    assert_eq!(first.imported.session_id, BLOCKED_WAKE_SESSION);
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    post_receiver_wake_inbox(&first.imported);
+    fake_receiver_claude(home.path(), &[BLOCKED_WAKE_SESSION, HEALTHY_WAKE_SESSION]);
+    AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
+        assert_eq!(job.imported.session_id, BLOCKED_WAKE_SESSION);
+        receiver_wake::fail_next_ledger_sync();
+        AFTER_RECEIVER_INBOX_READ.set(None);
+    }));
+
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+
+    let jobs_dir = root().join("receiver-wake/jobs");
+    let first_path = jobs_dir.join(format!("{}.json", first.imported.local_id));
+    assert_eq!(read::<receiver_wake::Job>(&first_path).unwrap(), first);
+    let healthy: receiver_wake::Job = read(&jobs_dir.join(format!("{healthy_id}.json"))).unwrap();
+    assert!(matches!(healthy.state, receiver_wake::State::PromptSent { .. }), "{healthy:?}");
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
+
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let retried: receiver_wake::Job = read(&first_path).unwrap();
+    assert!(matches!(retried.state, receiver_wake::State::PromptSent { .. }), "{retried:?}");
+}
+
+#[test]
 fn round19_receiver_suppresses_retry_after_connector_runs_without_receipt() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_suppresses_retry_after_connector_runs_without_receipt") {
         return;
@@ -1990,7 +2053,7 @@ fn round19_receiver_suppresses_retry_after_connector_runs_without_receipt() {
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
     let claude = home.path().join("claude");
     let script = fs::read_to_string(&claude).unwrap()
-        .replace("Sent your prompt to the background session", "No confirmation for the session");
+        .replace("Sent your prompt to the background session (%s)", "Your prompt may not have reached it: connection closed (%s)");
     fs::write(claude, script).unwrap();
 
     drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
