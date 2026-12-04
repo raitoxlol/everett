@@ -43,9 +43,9 @@ fn t3_threads_start_send_and_read_use_the_t3_cli() {
     assert_eq!(argv(&fx), ["thread", "list", "--json", "--project", "/work/p"]);
 
     let r = tool_json(&call(&fx, &t3, json!({"action":"start","project":"/work/p","text":"build it",
-        "title":"T","provider":"codex","model":"gpt","worktree":"main","branch":"b","wait":true})));
+        "title":"T","worktree":"main","branch":"b","wait":true})));
     assert_eq!((r["via"].clone(), r["started"].clone(), r["result"]["threadId"].clone()), (json!("t3"), json!(true), json!(THREAD)), "{r}");
-    assert_eq!(argv(&fx), ["thread", "start", "--json", "--title", "T", "--provider", "codex", "--model", "gpt",
+    assert_eq!(argv(&fx), ["thread", "start", "--json", "--title", "T",
         "--worktree", "main", "--branch", "b", "--wait", "/work/p", "build it"]);
 
     let r = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"next step"})));
