@@ -892,6 +892,39 @@ fn claude_spawn_preassigns_id_and_records_it() {
 }
 
 #[test]
+fn headless_spawn_never_passes_everett_credentials_to_the_harness() {
+    let h = lib_home();
+    let bin = h.path().join("bin");
+    fake_bin(&bin, "claude", "env | sort > \"$HOME/harness-env\"; echo OK");
+    let secrets = [
+        ("EVERETT_GATEWAY_TOKEN", "parent-gateway-token"),
+        ("EVERETT_OAUTH_INTROSPECTION_SECRET", "parent-introspection-secret"),
+        ("EVERETT_GATEWAY_IDENTITY_ADMIN_TOKEN", "parent-admin-token"),
+        ("EVERETT_FOO_SECRET", "parent-foo-secret"),
+    ];
+    for (name, value) in secrets {
+        std::env::set_var(name, value);
+    }
+    std::env::set_var("EVERETT_HOPS", "2");
+    let env = bin_env(&bin);
+    for (name, _) in secrets {
+        std::env::remove_var(name);
+    }
+    std::env::remove_var("EVERETT_HOPS");
+
+    let result = spawn("claude", "reply OK", &h.path().to_string_lossy(), 20.0, Some(&env)).unwrap();
+    assert_eq!(result.reply, "OK");
+    let dumped = std::fs::read_to_string(h.path().join("harness-env")).unwrap();
+    for (name, value) in secrets {
+        assert!(!dumped.lines().any(|line| line.starts_with(&format!("{name}="))), "{name} reached the harness");
+        assert!(!dumped.contains(value), "{name} value reached the harness");
+    }
+    assert!(dumped.lines().any(|line| line == format!("EVERETT_HOME={}", h.path().display())), "{dumped}");
+    assert!(dumped.lines().any(|line| line == "EVERETT_HOPS=2"), "{dumped}");
+    assert!(dumped.lines().any(|line| line == "EVERETT_SEND=1"), "{dumped}");
+}
+
+#[test]
 fn codex_spawn_reads_last_message_and_session_id() {
     let h = lib_home();
     let bin = h.path().join("bin");

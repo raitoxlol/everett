@@ -9,7 +9,9 @@ use crate::error::{EverettError, Result};
 /// Harness CLIs (Claude Code, Codex, Hermes, ...) authenticate from their own config
 /// files, so provider credentials (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 /// `TYPESAFE_API_KEY`, ...) are deliberately absent: Everett must never hand one
-/// vendor's key to another vendor's CLI. `EVERETT_*` rides along by prefix below.
+/// vendor's key to another vendor's CLI. Everett's own credential-bearing settings
+/// (`EVERETT_GATEWAY_TOKEN`, OAuth secrets, T3 MCP tokens, ...) are likewise absent:
+/// only the explicit operational allowlist below reaches a child.
 const PASS_ENV: &[&str] = &[
     "PATH",
     #[cfg(windows)]
@@ -62,19 +64,82 @@ const PASS_ENV: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+/// Everett operational settings a spawned harness or nested Everett helper legitimately needs.
+/// Credentials, test hooks, scheduler internals, event payloads, and server-only settings are
+/// deliberately absent even when their names do not contain TOKEN, SECRET, KEY, or PASSWORD.
+const EVERETT_PASS_ENV: &[&str] = &[
+    // Everett profile location; nested Everett commands must use the same store.
+    "EVERETT_HOME",
+    // Marks Everett-generated delivery so hooks and forwarding rules match the caller's context.
+    "EVERETT_SEND",
+    // Carries the forwarding hop count across sessions.
+    "EVERETT_HOPS",
+    // Preserves the owner's forwarding hop limit.
+    "EVERETT_HOP_LIMIT",
+    // Identifies the calling session to Everett MCP and CLI helpers.
+    "EVERETT_SESSION_ID",
+    // Identifies the calling harness for session-bound validation.
+    "EVERETT_HARNESS_NAME",
+    // Preserves the owner's default harness selection.
+    "EVERETT_HARNESS",
+    // Keeps gateway workers in backend mode without exposing any gateway credential.
+    "EVERETT_GATEWAY_WORKER",
+    // Keeps exact destination enforcement enabled in gateway-scoped children.
+    "EVERETT_GATEWAY_EXACT_IDS",
+    // Preserves the Hermes profile that launched the caller.
+    "EVERETT_HERMES_PROFILE",
+    // Preserves the owner's opt-in to cross-profile Hermes access.
+    "EVERETT_HERMES_CROSS_PROFILE",
+    // Pins a Hermes session to its database generation for safe inbox pickup.
+    "EVERETT_HERMES_INSTALLATION",
+    // Preserves queue-only inbox enforcement for Hermes MCP children.
+    "EVERETT_HERMES_QUEUE_ONLY_INBOX",
+    // Selects the non-secret authentication provider mode for nested relay operations.
+    "EVERETT_AUTH_PROVIDER",
+    // Keeps nested relay operations on the same non-secret authentication issuer.
+    "EVERETT_AUTH_ISSUER",
+    // Keeps nested relay operations on the same non-secret authentication base URL.
+    "EVERETT_AUTH_BASE_URL",
+    // Preserves the owner's non-secret relay origin alias grouping.
+    "EVERETT_AUTH_RELAY_ALIASES",
+    // Keeps vault writes in the owner's configured notes location.
+    "EVERETT_VAULT",
+    // Keeps the vault subdirectory override with the selected vault.
+    "EVERETT_VAULT_DIR",
+    // Keeps memory reads and writes on the selected memory database, including `off`.
+    "EVERETT_MEMORY_DB",
+    // Preserves owner-configured extra skill roots.
+    "EVERETT_SKILL_DIRS",
+    // Preserves the owner's routing backend choice.
+    "EVERETT_ROUTER",
+    // Preserves a non-secret Jev endpoint override for tests and proxies.
+    "EVERETT_JEV_URL",
+    // Preserves the owner's relay transport selection.
+    "EVERETT_RELAY_TRANSPORT",
+    // Lets children find the same T3 CLI override.
+    "EVERETT_T3_BIN",
+    // Preserves the owner's notification mode; notification commands themselves are not inherited.
+    "EVERETT_NOTIFY",
+    // Preserves the owner's escalation interval for event notifications.
+    "EVERETT_ESCALATE_MINUTES",
+    // Preserves the owner's selected memory-merge harness.
+    "EVERETT_MERGE_LLM",
+];
+
 fn passes_to_child(name: &str) -> bool {
-    PASS_ENV.contains(&name) || name.starts_with("EVERETT_")
+    PASS_ENV.contains(&name) || EVERETT_PASS_ENV.contains(&name)
 }
 
 pub type ChildEnv = HashMap<String, OsString>;
 
 fn inherited_os_env() -> ChildEnv {
+    let owner_agent = std::env::var_os("EVERETT_GATEWAY_OWNER_AGENT").is_some();
     let vars = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
     #[cfg(windows)]
     let vars = vars.map(|(name, value)| (name.to_ascii_uppercase(), value));
     let mut env: ChildEnv = vars.filter(|(name, _)| passes_to_child(name)).collect();
-    if env.remove("EVERETT_GATEWAY_OWNER_AGENT").is_some() {
+    if owner_agent {
         for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
             env.remove(key);
         }
@@ -183,22 +248,48 @@ mod tests {
     }
 
     #[test]
+    fn everett_allowlist_never_contains_credential_names() {
+        for name in EVERETT_PASS_ENV {
+            assert!(name.starts_with("EVERETT_"), "{name} is not an Everett variable");
+            for marker in ["TOKEN", "SECRET", "KEY", "PASSWORD"] {
+                assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
+            }
+        }
+    }
+
+    #[test]
     fn spawned_child_gets_the_allowlist_and_never_a_provider_key() {
         if !crate::test_support::isolated("execution::tests::spawned_child_gets_the_allowlist_and_never_a_provider_key") {
             return;
         }
-        let secrets = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TYPESAFE_API_KEY", "AWS_SECRET_ACCESS_KEY"];
+        let secrets = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "TYPESAFE_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "EVERETT_GATEWAY_TOKEN",
+            "EVERETT_OAUTH_INTROSPECTION_SECRET",
+            "EVERETT_GATEWAY_IDENTITY_ADMIN_TOKEN",
+            "EVERETT_FOO_SECRET",
+        ];
         for name in secrets {
             std::env::set_var(name, "sk-parent-only");
         }
         std::env::set_var("UNRELATED_PARENT_VAR", "leaked");
+        std::env::set_var("EVERETT_HOME", "/tmp/everett-child-home");
+        std::env::set_var("EVERETT_HOPS", "2");
         let env = child_env(&HashMap::new());
         scrub(&secrets);
         std::env::remove_var("UNRELATED_PARENT_VAR");
+        std::env::remove_var("EVERETT_HOME");
+        std::env::remove_var("EVERETT_HOPS");
 
         let command = vec!["/bin/sh".into(), "-c".into(),
-            "for k in OPENAI_API_KEY ANTHROPIC_API_KEY TYPESAFE_API_KEY AWS_SECRET_ACCESS_KEY UNRELATED_PARENT_VAR; do \
-             eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done; echo \"PATH=$PATH\"; echo \"EVERETT_SEND=$EVERETT_SEND\""
+            "for k in OPENAI_API_KEY ANTHROPIC_API_KEY TYPESAFE_API_KEY AWS_SECRET_ACCESS_KEY \
+             EVERETT_GATEWAY_TOKEN EVERETT_OAUTH_INTROSPECTION_SECRET EVERETT_GATEWAY_IDENTITY_ADMIN_TOKEN \
+             EVERETT_FOO_SECRET UNRELATED_PARENT_VAR; do \
+             eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done; echo \"PATH=$PATH\"; echo \"EVERETT_SEND=$EVERETT_SEND\"; \
+             echo \"EVERETT_HOME=$EVERETT_HOME\"; echo \"EVERETT_HOPS=$EVERETT_HOPS\""
                 .into()];
         let output = crate::proc::run_capture_os(&command, None, &env, 10.0).unwrap();
         assert_eq!(output.code, 0, "{}", output.stderr);
@@ -208,11 +299,38 @@ mod tests {
             match name {
                 "PATH" => assert!(!value.is_empty(), "PATH must survive"),
                 "EVERETT_SEND" => assert_eq!(value, "1"),
+                "EVERETT_HOME" => assert_eq!(value, "/tmp/everett-child-home"),
+                "EVERETT_HOPS" => assert_eq!(value, "2"),
                 _ => assert_eq!(value, "unset", "{name} must not reach the child"),
             }
             checked += 1;
         }
-        assert_eq!(checked, 7, "every probe line must be observed");
+        assert_eq!(checked, 13, "every probe line must be observed");
+    }
+
+    #[test]
+    fn gateway_owner_agent_still_strips_session_binding_markers() {
+        if !crate::test_support::isolated("execution::tests::gateway_owner_agent_still_strips_session_binding_markers") {
+            return;
+        }
+        for (name, value) in [
+            ("EVERETT_GATEWAY_OWNER_AGENT", "1"),
+            ("EVERETT_SESSION_ID", "owner-session"),
+            ("EVERETT_HARNESS_NAME", "claude"),
+            ("EVERETT_GATEWAY_WORKER", "1"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let env = inherited_env();
+        for name in [
+            "EVERETT_GATEWAY_OWNER_AGENT",
+            "EVERETT_SESSION_ID",
+            "EVERETT_HARNESS_NAME",
+            "EVERETT_GATEWAY_WORKER",
+        ] {
+            assert!(!env.contains_key(name), "{name} must not reach an owner-agent child");
+            std::env::remove_var(name);
+        }
     }
 
     #[test]
