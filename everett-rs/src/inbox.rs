@@ -543,7 +543,7 @@ fn post_inner(
     } else {
         lock_file(&target)?
     };
-    if durable && sync_matching_relay_row(&target, &message)? {
+    if durable && sync_matching_relay_row(&target, to.id, &message)? {
         return Ok(message);
     }
     #[cfg(windows)]
@@ -578,31 +578,39 @@ fn sync_post(file: &fs::File, path: &Path) -> Result<()> {
 
 /// The caller holds the session lock. Confirm publication and flush through the
 /// same handle because a previous append may have returned a durability error.
-fn sync_matching_relay_row(target: &Path, message: &Map<String, Value>) -> Result<bool> {
+fn sync_matching_relay_row(
+    target: &Path,
+    session_id: &str,
+    message: &Map<String, Value>,
+) -> Result<bool> {
     let mut file = match crate::storage::open_regular_update(target) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(inbox_write_error(target, error)),
     };
     let mut matched = false;
-    for line in BufReader::new(&mut file).split(b'\n') {
-        let line = line.map_err(|error| inbox_write_error(target, error))?;
-        let Ok(row) = serde_json::from_slice::<Map<String, Value>>(&line) else {
-            continue;
-        };
-        if row.get("id") != message.get("id")
-            || row.get("text").and_then(Value::as_str).is_none_or(str::is_empty)
+    {
+        let mut reader = BufReader::new(&mut file);
+        let mut bytes = Vec::new();
+        while reader.read_until(b'\n', &mut bytes)
+            .map_err(|error| inbox_read_error(session_id, error))? != 0
         {
-            continue;
+            // An error anywhere in the inbox would also prevent recipient pickup.
+            let row = parse_inbox_row(&bytes, session_id, None)?;
+            bytes.clear();
+            let Some(row) = row.filter(|row| row.get("id") == message.get("id")) else {
+                continue;
+            };
+            if row.get("relay_digest") != message.get("relay_digest")
+                || row.get("to") != message.get("to")
+                || row.get("text") != message.get("text")
+                || row.get("relay_origin").zip(message.get("relay_origin"))
+                    .is_some_and(|(published, incoming)| published != incoming)
+            {
+                return Err(EverettError::new(2, "duplicate relay message id has different content or origin"));
+            }
+            matched = true;
         }
-        if row.get("relay_digest") != message.get("relay_digest")
-            || row.get("to") != message.get("to")
-            || row.get("text") != message.get("text")
-        {
-            return Err(EverettError::new(2, "duplicate relay message id has different content"));
-        }
-        matched = true;
-        break;
     }
     if matched {
         repair_inbox_tail(&mut file).map_err(|error| inbox_write_error(target, error))?;
@@ -743,27 +751,45 @@ fn read_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option
     let raw = match read_queue_bytes(source) {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
+        Err(error) => return Err(inbox_read_error(session_id, error)),
     };
     #[cfg(test)]
     JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
     let mut out = Vec::new();
-    for (index, line) in raw.split(|&byte| byte == b'\n').enumerate() {
-        match serde_json::from_slice::<Value>(line) {
-            Ok(Value::Object(item)) if ["id", "text"].iter()
-                .all(|key| item.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())) => {
-                out.push(item);
-            }
-            _ if strict && !std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) => {
-                return Err(EverettError::new(
-                    2,
-                    format!("cannot read inbox for {session_id}: malformed record on line {}", index + 1),
-                ));
-            }
-            _ => {}
+    for (index, bytes) in raw.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        if let Some(row) = parse_inbox_row(bytes, session_id, strict.then_some(index + 1))? {
+            out.push(row);
         }
     }
     Ok(Some(out))
+}
+
+fn inbox_read_error(session_id: &str, error: impl std::fmt::Display) -> EverettError {
+    EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))
+}
+
+fn parse_inbox_row(
+    bytes: &[u8],
+    session_id: &str,
+    strict_line_number: Option<usize>,
+) -> Result<Option<Map<String, Value>>> {
+    let line = match std::str::from_utf8(bytes) {
+        Ok(line) => line,
+        // A short append can stop inside the last character of an unfinished row.
+        Err(error) if error.error_len().is_none() && !bytes.ends_with(b"\n") => return Ok(None),
+        Err(error) => return Err(inbox_read_error(session_id, error)),
+    };
+    if let Ok(Value::Object(row)) = serde_json::from_str(line) {
+        if ["id", "text"].iter().all(|key| {
+            row.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+        }) {
+            return Ok(Some(row));
+        }
+    }
+    if let Some(index) = strict_line_number.filter(|_| !line.trim().is_empty()) {
+        return Err(inbox_read_error(session_id, format!("malformed record on line {index}")));
+    }
+    Ok(None)
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {

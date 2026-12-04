@@ -90,6 +90,21 @@ stored deployment. Other older outgoing records remain available as local
 receipts, with automatic and explicit replay disabled. Before sending again
 with a new idempotency key, check whether the original was delivered.
 
+Newly published inbox rows carry the supplying origin. Pickup observations and
+explicit relay replies use that origin, even when the same account and device
+can also sign in to another relay. Return to the supplying relay to finish
+those operations. Older inbox rows without an origin remain locally readable
+and claimable. They cannot produce hosted pickup observations or explicit
+relay replies because their original deployment is unknown.
+
+If the inbox cannot be read, for example because it contains invalid UTF-8,
+the daemon keeps the encrypted stage and retries after the inbox is repaired.
+A cross-owner delivery can commit on the sender before the recipient commit
+finishes. The daemon retains the stage on an ambiguous expiry response from
+an older relay. A relay with cross-owner expiry recovery checks the sender's
+durable state before completing the recipient commit or confirming expiry
+without delivery.
+
 ## Optional receiver-side Claude wake
 
 Wake is off by default. To allow a narrowly scoped Mac-to-NUC wake, create

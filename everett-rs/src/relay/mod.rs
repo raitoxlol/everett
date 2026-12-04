@@ -555,10 +555,18 @@ async fn client(owner: &str) -> Result<RelayClient> {
     if stored.owner != owner {
         return Err(bad("signed-in owner changed; restart the relay"));
     }
-    let agent = stored.agent_id.clone();
     #[cfg(test)]
     tests::before_native_client_binding();
     let origin = stored.relay_origin()?;
+    verified_client(stored, origin).await
+}
+
+async fn verified_client(
+    stored: crate::cloudflare_auth::Credential,
+    origin: String,
+) -> Result<RelayClient> {
+    let owner = stored.owner.clone();
+    let agent = stored.agent_id.clone();
     let mut client = RelayClient::native(stored, origin);
     let identity = client.call("relay:whoami", json!({})).await?;
     if identity["owner"] != owner || identity["deviceId"] != agent {
@@ -1598,15 +1606,25 @@ pub(crate) fn retain_reply(
     sender: inbox::Recipient<'_>,
     hops: i64,
 ) -> Result<Map<String, Value>> {
-    let owner = relay_account()?.owner;
-    let keys = verified_keys(&owner)?;
-    if original.get("relay_owner").and_then(Value::as_str) != Some(owner.as_str())
-        || original.get("relay_recipient_device").and_then(Value::as_str) != Some(keys.device.device_id.as_str())
+    let credential = native_credential()?;
+    let origin = credential.relay_origin()?;
+    let published_origin = original.get("relay_origin").and_then(Value::as_str)
+        .ok_or_else(|| bad("message has no verified relay origin"))?;
+    if published_origin != origin {
+        return Err(bad("message belongs to another relay origin"));
+    }
+    if original.get("relay_owner").and_then(Value::as_str) != Some(&credential.owner)
+        || original.get("relay_recipient_device").and_then(Value::as_str) != Some(&credential.agent_id)
     {
         return Err(bad("message belongs to another signed-in account"));
     }
-    let sender_device = original.get("relay_device")
-        .and_then(Value::as_str)
+    let owner = credential.owner.as_str();
+    let keys = keys(owner)?;
+    if keys.device.device_id != credential.agent_id {
+        return Err(bad("agent changed"));
+    }
+    let sender_device = original["relay_device"]
+        .as_str()
         .ok_or_else(|| bad("missing sender device"))?;
     let sender_owner = original.get("relay_sender_owner")
         .and_then(Value::as_str)
@@ -1615,11 +1633,11 @@ pub(crate) fn retain_reply(
     if sender_owner != owner {
         crate::access::check_outgoing_cross_org()?;
     }
-    let sender_attestation = original.get("relay_sender_device").filter(|device| {
-        sender_owner != owner && grant_id.is_some() && device.is_object()
-    });
-    let (name, direct_pin) = if let Some(bundle) = sender_attestation {
-        let device: Device = serde_json::from_value(bundle.clone())
+    let attested = sender_owner != owner
+        && grant_id.is_some()
+        && original.get("relay_sender_device").is_some_and(Value::is_object);
+    let (name, pin) = if attested {
+        let device: Device = serde_json::from_value(original["relay_sender_device"].clone())
             .map_err(bad)?;
         device.verify()?;
         if device.owner != sender_owner || device.device_id != sender_device {
@@ -1632,16 +1650,18 @@ pub(crate) fn retain_reply(
             .to_string();
         (
             label,
-            Some(Paired {
+            Paired {
                 device,
-                deployment: deployment()?,
+                deployment: origin.clone(),
                 grant_id: grant_id.map(str::to_string),
-            }),
+            },
         )
     } else {
-        let (name, _) = trusted(sender_device, sender_owner, grant_id)?;
-        (name, None)
+        trusted(sender_device, sender_owner, grant_id)?
     };
+    if pin.deployment != origin {
+        return Err(bad("relay origin changed during sender verification"));
+    }
     if grant_id.is_some() && hops > CROSS_OWNER_MAX_HOPS {
         return Err(EverettError::new(
             7,
@@ -1680,16 +1700,13 @@ pub(crate) fn retain_reply(
     };
     let reply_key = format!(
         "reply-{:x}",
-        Sha256::digest(json!([parent.owner, mid]).to_string())
+        Sha256::digest(json!([origin, parent.owner, mid]).to_string())
     );
     let sender_installation = sender.installation(true)?;
-    let (path, outgoing) = match direct_pin {
-        Some(pin) => prepare_for(&name, pin, true, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
-        None => prepare(&name, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
-    };
     let mid = mid.to_string();
     runtime(async move {
-        let mut client = client(&owner).await?;
+        let mut client = verified_client(credential, origin).await?;
+        let (path, outgoing) = prepare_for(&name, pin, attested, &reply_key, &payload, &keys, Some(parent), sender_installation)?;
         post(&mut client, &path, &outgoing).await?;
         observe_reply(&mut client, &keys, &path).await?;
         Ok(serde_json::from_value(json!({"mode":"relay-reply","message_id":outgoing.envelope.message_id,"reply_to":mid,"state":"queued","pickup":"live relay"})).unwrap())
@@ -2136,6 +2153,9 @@ fn import_at_origin(
             }
             let external = envelope.owner != envelope.recipient_owner || external_untrusted;
             let mut extra_value = json!({"id":local_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
+            if let Some(origin) = origin {
+                extra_value["relay_origin"] = json!(origin);
+            }
             if attested {
                 if let Some(binding) = &attestation.inbox {
                     extra_value["relay_inbox_address"] = json!(binding.address);
@@ -2401,9 +2421,10 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                 | ReceiverInboxStatus::MissingQueue | ReceiverInboxStatus::UnverifiedRecipient))
         {
             remaining_lookups -= 1;
-            let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
-            sender_trust.insert(sender, is_trusted);
-            if !is_trusted {
+            let trust = trusted(sender, &imported.sender_owner, None);
+            sender_trust.insert(sender, trust.is_ok());
+            if let Err(error) = trust {
+                crate::receiver_wake::defer(&receiver_root, local_id, &error.message, now)?;
                 continue;
             }
         }
@@ -2842,6 +2863,7 @@ const RECONCILE_CACHE_CAP: usize = 4096;
 /// Each map keeps its admitted entries at capacity and reads overflow files normally.
 #[derive(Default)]
 struct ReconcileCache {
+    inbox_origin: String,
     inboxes: HashMap<PathBuf, InboxVersion>,
     outgoing: HashMap<PathBuf, SettledOutgoing>,
 }
@@ -2876,6 +2898,10 @@ async fn reconcile(
     rejected: &mut RejectedCache,
     cache: &mut ReconcileCache,
 ) -> Result<bool> {
+    if cache.inbox_origin != client.origin() {
+        cache.inboxes.clear();
+        cache.inbox_origin = client.origin().to_string();
+    }
     let mut busy = false;
     let inboxes = crate::paths::glob(&inbox::inbox_dir(), "*.jsonl");
     cache.inboxes.retain(|path, _| inboxes.binary_search(path).is_ok());
@@ -2913,6 +2939,7 @@ async fn reconcile(
             if message.get("relay_owner").and_then(Value::as_str) != Some(keys.device.owner.as_str())
                 || message.get("relay_recipient_device").and_then(Value::as_str)
                     != Some(keys.device.device_id.as_str())
+                || message.get("relay_origin").and_then(Value::as_str) != Some(client.origin())
                 || !done.contains(mid)
             {
                 continue;
@@ -2929,6 +2956,7 @@ async fn reconcile(
                     json!([
                         keys.device.owner,
                         keys.device.device_id,
+                        client.origin(),
                         sender_owner,
                         remote_mid
                     ])
@@ -3166,19 +3194,19 @@ async fn check_own_identity(client: &mut RelayClient, keys: &Keys) -> Result<boo
     }
 }
 
-enum StagePublication {
-    Published,
-    Inactive,
+#[derive(Debug, PartialEq, Eq)]
+enum StageOutcome {
+    Settled,
     Deferred,
     Dormant(DormantHermes),
 }
 
-fn stage_outcome(result: Result<()>) -> StagePublication {
+fn stage_outcome(result: Result<()>) -> StageOutcome {
     match result {
-        Ok(()) => StagePublication::Inactive,
+        Ok(()) => StageOutcome::Settled,
         Err(error) => {
             eprintln!("everett relay: staged row deferred: {}", error.message);
-            StagePublication::Deferred
+            StageOutcome::Deferred
         }
     }
 }
@@ -3188,9 +3216,9 @@ async fn publish_staged(
     keys: &Keys,
     path: &Path,
     staged: &Staged,
-) -> Result<StagePublication> {
+) -> Result<StageOutcome> {
     if staged.relay_origin.as_deref() != Some(client.origin()) {
-        return Ok(StagePublication::Deferred);
+        return Ok(StageOutcome::Deferred);
     }
     let envelope = &staged.envelope;
     let attestation = staged.attestation();
@@ -3205,13 +3233,13 @@ async fn publish_staged(
     let source = IngressSource::Staged(installation);
     match import_at_origin(keys, envelope, &attestation, validation_at, false, Some(client.origin()), source) {
         Ok(ImportCheck::Ready(_)) => {}
-        Ok(ImportCheck::Dormant(reason)) => return Ok(StagePublication::Dormant(reason)),
+        Ok(ImportCheck::Dormant(reason)) => return Ok(StageOutcome::Dormant(reason)),
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
             if !matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
                 return Ok(stage_outcome(crate::storage::retire(path)));
             }
-            return Ok(StagePublication::Deferred);
+            return Ok(StageOutcome::Deferred);
         }
     }
     if let Err(error) = signed_observation(
@@ -3225,45 +3253,47 @@ async fn publish_staged(
     {
         if denied(&error.error)
             && check_own_identity(client, keys).await?
-            && definitive_row_rejection(&error)
+            && definitive_row_rejection(&error, envelope.owner != envelope.recipient_owner)
         {
             return Ok(stage_outcome(crate::storage::retire(path)));
         }
-        return Ok(StagePublication::Deferred);
+        return Ok(StageOutcome::Deferred);
     }
     match finish_staged(keys, path, staged) {
         Err(error) => {
             eprintln!("everett relay: staged publication deferred: {}", error.message);
-            Ok(StagePublication::Deferred)
+            Ok(StageOutcome::Deferred)
         }
         Ok(result) => Ok(result),
     }
 }
 
-fn definitive_row_rejection(error: &RelayRequestError) -> bool {
-    // An unavailable device may belong to either party. The identity check only proves sign-in.
-    matches!(
-        error.rejection.as_ref().map(|(status, code)| (*status, code.as_str())),
-        Some((
-            403,
-            "message_not_for_agent" | "message_expired" | "inbox_not_allowed"
-                | "device_key_changed" | "invalid_parent_lineage",
-        ))
-    )
+fn definitive_row_rejection(error: &RelayRequestError, cross_owner: bool) -> bool {
+    let Some((403, code)) = &error.rejection else {
+        return false;
+    };
+    match code.as_str() {
+        // Older backends could report recipient expiry after committing on the sender.
+        "message_expired" => !cross_owner,
+        "delivery_never_committed" => cross_owner,
+        // An unavailable device may belong to either party. Sign-in alone does not settle the row.
+        "message_not_for_agent" | "inbox_not_allowed" | "device_key_changed" | "invalid_parent_lineage" => true,
+        _ => false,
+    }
 }
 
 fn denied(error: &EverettError) -> bool {
     error.message.starts_with("Cloudflare relay denied")
 }
 
-fn finish_staged(keys: &Keys, path: &Path, staged: &Staged) -> Result<StagePublication> {
+fn finish_staged(keys: &Keys, path: &Path, staged: &Staged) -> Result<StageOutcome> {
     let envelope = &staged.envelope;
     let source = IngressSource::Staged(staged.installation.as_ref());
     match import_at_origin(keys, envelope, &staged.attestation(), envelope.created_at, true, staged.relay_origin.as_deref(), source)? {
-        ImportCheck::Dormant(reason) => Ok(StagePublication::Dormant(reason)),
+        ImportCheck::Dormant(reason) => Ok(StageOutcome::Dormant(reason)),
         ImportCheck::Ready(_) => {
             crate::storage::retire(path)?;
-            Ok(StagePublication::Published)
+            Ok(StageOutcome::Settled)
         }
     }
 }
@@ -3397,10 +3427,9 @@ async fn receive(
                             continue;
                         }
                         match publish_staged(client, keys, &path, &staged).await? {
-                            StagePublication::Published => busy = true,
-                            StagePublication::Inactive => {}
-                            StagePublication::Deferred => *retry = true,
-                            StagePublication::Dormant(reason) => dormant.park(path, reason, None),
+                            StageOutcome::Settled => busy = true,
+                            StageOutcome::Deferred => *retry = true,
+                            StageOutcome::Dormant(reason) => dormant.park(path, reason, None),
                         }
                     }
                 }
@@ -3479,10 +3508,9 @@ async fn receive(
                 continue;
             }
             match publish_staged(client, keys, &path, &staged).await? {
-                StagePublication::Published => busy = true,
-                StagePublication::Inactive => {}
-                StagePublication::Deferred => *retry = true,
-                StagePublication::Dormant(reason) => dormant.park(path, reason, None),
+                StageOutcome::Settled => busy = true,
+                StageOutcome::Deferred => *retry = true,
+                StageOutcome::Dormant(reason) => dormant.park(path, reason, None),
             }
         }
         if page.is_done {

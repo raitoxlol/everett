@@ -67,6 +67,12 @@ jobs:
           relay::tests::staged_retry_repairs_a_short_inbox_append_before_retirement
           relay::tests::staged_publication_checks_the_intended_inbox
           relay::tests::receiver_missing_inboxes_leave_room_for_later_ready_wakes
+          relay::tests::round_eleven_unreadable_inbox_keeps_the_accepted_stage
+          relay::tests::round_eleven_claims_stay_on_the_publishing_origin
+          relay::tests::round_eleven_reply_cannot_write_a_retry_on_another_origin
+          relay::tests::round_eleven_cross_owner_expiry_keeps_uncertain_ciphertext
+          relay::tests::round_eleven_policy_exclusions_do_not_spend_the_wake_budget
+          relay::tests::round_eleven_failed_sender_checks_rotate_the_wake_budget
           relay::tests::unbound_legacy_stage_files_are_retained_without_observing
           relay::tests::per_agent_key_paths_and_exact_idempotent_ciphertext_retry
           relay::tests::generated_thread_retries_reject_unsafe_records_before_mutation

@@ -994,6 +994,61 @@ describe('Cross-org named inbox and grant allowlist', () => {
     expect(resolved.session).toBe(ok[0].value.session);
   });
 
+  it('finishes partial cross-owner delivery after expiry and proves untouched delivery expired', async () => {
+    const alice = await agent(org(), 'alice', 'admin', 1);
+    const bob = await agent(org(), 'bob', 'admin', 5);
+    const address = 'claude@wmm.10462';
+    await call(bob.p, 'registerInbox', { address, harness: 'claude', session: 'inbox-b' });
+    const grant = await call(bob.p, 'grantInbox', {
+      address, senderOwner: namespace(alice.p), senderDeviceId: alice.p.agentId,
+    });
+
+    const partial = envelope(alice, bob, { grantId: grant.grantId });
+    const untouched = envelope(alice, bob, { grantId: grant.grantId });
+    for (const message of [partial, untouched]) {
+      await call(alice.p, 'enqueue', { envelope: message });
+    }
+    await runInDurableObject(bob.stub, (_, state) => {
+      state.storage.sql.exec(`CREATE TRIGGER fixture_fail_recipient_delivery
+        BEFORE UPDATE OF state ON attempts WHEN NEW.state = 'delivered'
+        BEGIN SELECT RAISE(ABORT, 'fixture recipient write failed'); END`);
+    });
+    await expect(call(bob.p, 'observe', observe(bob, partial))).rejects.toThrow();
+    expect(await call(alice.p, 'status', { fromDevice: alice.p.agentId, messageId: partial.messageId }))
+      .toMatchObject({ state: 'delivered' });
+
+    await runInDurableObject(bob.stub, (_, state) => {
+      state.storage.sql.exec('DROP TRIGGER fixture_fail_recipient_delivery');
+      state.storage.sql.exec('UPDATE attempts SET expires_at=1');
+      state.storage.sql.exec('UPDATE messages SET expires_at=1');
+    });
+    await runDurableObjectAlarm(bob.stub);
+    const recipientState = (id: string) => runInDurableObject(bob.stub, (_, state) =>
+      state.storage.sql.exec<{ state: string }>('SELECT state FROM attempts WHERE message_id=?', id).one().state);
+    expect(await recipientState(partial.messageId)).toBe('expired');
+
+    // Recipient expiry alone is ambiguous while the sender still considers the attempt live.
+    await expect(call(bob.p, 'observe', observe(bob, untouched))).rejects.toThrow('message_expired');
+    const senderStatus = (id: string) => call(alice.p, 'status', {
+      fromDevice: alice.p.agentId, messageId: id,
+    });
+    expect(await senderStatus(untouched.messageId)).toMatchObject({ state: 'queued' });
+    await runInDurableObject(alice.stub, (_, state) => {
+      state.storage.sql.exec('UPDATE attempts SET expires_at=1');
+    });
+
+    await call(bob.p, 'observe', observe(bob, partial));
+    expect(await recipientState(partial.messageId)).toBe('delivered');
+    await call(bob.p, 'observe', observe(bob, partial, 'claimed'));
+    expect(await recipientState(partial.messageId)).toBe('claimed');
+    expect(await senderStatus(partial.messageId)).toMatchObject({ state: 'claimed' });
+    await expect(call(bob.p, 'observe', observe(bob, untouched))).rejects.toThrow('delivery_never_committed');
+    expect(await recipientState(untouched.messageId)).toBe('expired');
+    const senderState = await runInDurableObject(alice.stub, (_, state) =>
+      state.storage.sql.exec<{ state: string }>('SELECT state FROM attempts WHERE message_id=?', untouched.messageId).one().state);
+    expect(senderState).toBe('expired');
+  });
+
   it('recovers cross-org retries past the 5-minute createdAt skew window after sender reservation', async () => {
     const alice = await agent(org(), 'alice', 'admin', 1);
     const bob = await agent(org(), 'bob', 'admin', 5);

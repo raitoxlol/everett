@@ -1665,6 +1665,7 @@ fn reconciliation_caps_inbox_history_without_evicting_cached_inboxes() {
         "relay_sender_owner": sender.device.owner,
         "relay_recipient_device": receiver.device.device_id,
         "relay_message_id": "remote-id",
+        "relay_origin": FIXTURE_ORIGIN,
     });
     crate::storage::save(&path, row.to_string().as_bytes()).unwrap();
     crate::storage::save(&inbox::path("excess-empty").unwrap(), b"").unwrap();
@@ -1712,7 +1713,7 @@ fn reconciliation_retries_claims_and_detects_inbox_replacements() {
     let row = |remote_id| json!({
         "id": "local-id", "text": "fixture", "relay_owner": receiver.device.owner,
         "relay_sender_owner": sender.device.owner, "relay_recipient_device": receiver.device.device_id,
-        "relay_message_id": remote_id,
+        "relay_message_id": remote_id, "relay_origin": FIXTURE_ORIGIN,
     });
     let first = row("remote-a").to_string();
     crate::storage::save(&path, first.as_bytes()).unwrap();
@@ -2444,6 +2445,33 @@ fn receiver_missing_inboxes_leave_room_for_later_ready_wakes() {
     if !crate::test_support::isolated("relay::tests::receiver_missing_inboxes_leave_room_for_later_ready_wakes") {
         return;
     }
+    check_wake_batch(OlderWakeJobs::MissingInbox);
+}
+
+#[test]
+fn round_eleven_policy_exclusions_do_not_spend_the_wake_budget() {
+    if !crate::test_support::isolated("relay::tests::round_eleven_policy_exclusions_do_not_spend_the_wake_budget") {
+        return;
+    }
+    check_wake_batch(OlderWakeJobs::Excluded);
+}
+
+#[test]
+fn round_eleven_failed_sender_checks_rotate_the_wake_budget() {
+    if !crate::test_support::isolated("relay::tests::round_eleven_failed_sender_checks_rotate_the_wake_budget") {
+        return;
+    }
+    check_wake_batch(OlderWakeJobs::UnverifiedSender);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OlderWakeJobs {
+    MissingInbox,
+    Excluded,
+    UnverifiedSender,
+}
+
+fn check_wake_batch(older_jobs: OlderWakeJobs) {
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("HOME", home.path());
     std::env::set_var("EVERETT_HOME", home.path());
@@ -2455,19 +2483,21 @@ fn receiver_missing_inboxes_leave_room_for_later_ready_wakes() {
     let missing = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
     let ready = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
     let cwd = fs::canonicalize(home.path()).unwrap().to_string_lossy().into_owned();
+    let older_sender = if older_jobs == OlderWakeJobs::UnverifiedSender { "unknown-agent" } else { &sender.device.device_id };
+    let mut rules = vec![
+        json!({"session_id":ready,"cwd":cwd,"sender_device_id":sender.device.device_id}),
+        json!({"session_id":missing,"cwd":cwd,"sender_device_id":older_sender}),
+    ];
     write(&root().join("receiver-wake.json"), &json!({
-        "version":1, "enabled":true, "allow":[
-            {"session_id":missing,"cwd":cwd,"sender_device_id":sender.device.device_id},
-            {"session_id":ready,"cwd":cwd,"sender_device_id":sender.device.device_id},
-        ]
+        "version":1, "enabled":true, "allow":&rules,
     })).unwrap();
     let digest = "a".repeat(64);
     let first_check = milliseconds() - 1000;
     for index in 0..=32 {
         let local_id = format!("relay-{index:064x}");
         let session_id = if index == 32 { ready } else { missing };
-        receiver_wake::schedule(&root(), receiver_wake::Imported {
-            local_id,
+        assert!(receiver_wake::schedule(&root(), receiver_wake::Imported {
+            local_id: local_id.clone(),
             digest: digest.clone(),
             relay_message_id: format!("fixture-{index}"),
             reply_to: None,
@@ -2478,7 +2508,7 @@ fn receiver_missing_inboxes_leave_room_for_later_ready_wakes() {
             owner: recipient.device.owner.clone(),
             sender_owner: sender.device.owner.clone(),
             recipient_owner: recipient.device.owner.clone(),
-            sender_device_id: sender.device.device_id.clone(),
+            sender_device_id: if index == 32 { sender.device.device_id.clone() } else { older_sender.into() },
             recipient_device_id: recipient.device.device_id.clone(),
             grant_id: None,
             session_id: session_id.into(),
@@ -2487,17 +2517,26 @@ fn receiver_missing_inboxes_leave_room_for_later_ready_wakes() {
             expires_at: first_check + TTL,
             hops: 1,
             external: false,
-        }, first_check).unwrap();
+        }, first_check).unwrap());
+        if index == 32 || older_jobs == OlderWakeJobs::UnverifiedSender {
+            let extra = serde_json::from_value(json!({"id":local_id,"relay_digest":digest})).unwrap();
+            inbox::post(session_id, "wake fixture", "", "message", "", 1, "claude", "", Some(extra)).unwrap();
+        }
     }
-    inbox::post(ready, "wake fixture", "", "message", "", 1, "claude", "",
-        Some(serde_json::from_value(json!({"id":format!("relay-{:064x}", 32),"relay_digest":digest})).unwrap()),
-    ).unwrap();
 
+    if older_jobs == OlderWakeJobs::Excluded {
+        rules.pop();
+        write(&root().join("receiver-wake.json"), &json!({
+            "version":1, "enabled":true, "allow":rules,
+        })).unwrap();
+    }
     let mut drain = ReceiverWakeDrain::default();
     drain_receiver_wakes(&recipient, &mut drain).unwrap();
-    drain_receiver_wakes(&recipient, &mut drain).unwrap();
+    if older_jobs != OlderWakeJobs::Excluded {
+        drain_receiver_wakes(&recipient, &mut drain).unwrap();
+    }
     let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
-    assert_eq!(jobs.len(), 33, "missing inboxes must stay deferred");
+    assert_eq!(jobs.len(), 33, "older jobs must stay deferred");
     let job = jobs.iter().find(|job| job.imported.session_id == ready).unwrap();
     assert!(matches!(job.state, receiver_wake::State::Deferred { checked_at, .. } if checked_at > first_check),
         "the ready job never reached sender verification and attach preparation");
@@ -5356,7 +5395,7 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
         false,
     )
     .unwrap();
-    import_inner(&bob, &envelope, &attestation, now, true).unwrap();
+    import_at_origin(&bob, &envelope, &attestation, now, true, Some(FIXTURE_ORIGIN)).unwrap();
     assert_eq!(inbox::read("inbox-b").len(), 1);
 
     // Turning off external sends also blocks cross-org replies and background reconcile retries.
@@ -5711,4 +5750,181 @@ fn hermes_relay_reply_keeps_request_installation_and_protects_idempotency() {
     std::env::set_var("HERMES_HOME", &b);
     let error = agent_status_for(&outgoing.envelope.message_id, recipient).unwrap_err();
     assert!(error.message.contains("another session or delivery generation"), "{error}");
+}
+
+fn publication_fixture() -> (tempfile::TempDir, Keys, PathBuf, Envelope) {
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (sender, recipient) = cross_org_devices();
+    activate(home.path(), &recipient, ([3; 32], [4; 32]), vec![]);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let envelope = cross_org_envelope(&sender, &recipient, "recipient", &grant());
+    let stage = stage_path(&ingress, FIXTURE_ORIGIN, &envelope);
+    let attestation = Attestation {
+        inbox: Some(InboxBinding {
+            address: "claude@nuc.10461".into(),
+            harness: "claude".into(),
+            session: "recipient".into(),
+        }),
+        sender_device: Some(sender.device),
+    };
+    write(&stage, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
+    (home, recipient, stage, envelope)
+}
+
+#[test]
+fn round_eleven_unreadable_inbox_keeps_the_accepted_stage() {
+    if !crate::test_support::isolated("relay::tests::round_eleven_unreadable_inbox_keeps_the_accepted_stage") {
+        return;
+    }
+    let (_home, recipient, stage, _) = publication_fixture();
+    let target = inbox::path("recipient").unwrap();
+    crate::storage::private_dir(target.parent().unwrap()).unwrap();
+    let corrupt = b"\"\xff\"\n";
+    crate::storage::save(&target, corrupt).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    let outcome = rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap();
+    assert!(inbox::read_inbox("recipient", false).is_err());
+    assert!(client.responses.is_empty(), "the backend accepted the staged row");
+    assert!(stage.exists(), "publication retired the only ciphertext with an unreadable inbox");
+    assert_eq!(outcome, StageOutcome::Deferred);
+    assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+    fs::remove_file(&target).unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    let staged = read_staged(&stage).unwrap();
+    rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap();
+    let rows = fs::read(&target).unwrap();
+    let mut with_corruption = rows.clone();
+    with_corruption.extend_from_slice(corrupt);
+    crate::storage::save(&target, &with_corruption).unwrap();
+    write(&stage, &staged).unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
+    assert!(stage.exists(), "a matching row before corruption cannot settle publication");
+    crate::storage::save(&target, &rows).unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    assert!(!stage.exists());
+    assert_eq!(inbox::pending("recipient", None).len(), 1);
+}
+
+#[test]
+fn round_eleven_claims_stay_on_the_publishing_origin() {
+    if !crate::test_support::isolated("relay::tests::round_eleven_claims_stay_on_the_publishing_origin") {
+        return;
+    }
+    let (_home, recipient, stage, envelope) = publication_fixture();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client_a = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    rt.block_on(publish_fixture(&mut client_a, &recipient, &stage)).unwrap();
+    let mid = local_message_id(&envelope);
+    inbox::claim_pending("recipient", &[&mid]).unwrap();
+
+    let mut client_b = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    client_b.origin = "https://other-relay.example".into();
+    let mut cache = ReconcileCache::default();
+    let mut rejected = RejectedCache::new();
+    assert!(!rt.block_on(reconcile(&mut client_b, &recipient, &mut rejected, &mut cache)).unwrap(),
+        "relay B received a claim for relay A's inbox");
+    assert!(client_b.calls.is_empty());
+    assert!(rt.block_on(reconcile(&mut client_a, &recipient, &mut rejected, &mut cache)).unwrap());
+    assert_eq!(client_a.calls.len(), 2);
+    assert_eq!(client_a.calls[1].1["state"], "claimed");
+    assert_eq!(client_a.calls[1].1["messageId"], envelope.message_id);
+
+    let target = inbox::path("recipient").unwrap();
+    let mut legacy = inbox::read("recipient").pop().unwrap();
+    assert_eq!(legacy.remove("relay_origin"), Some(json!(FIXTURE_ORIGIN)));
+    crate::storage::save(&target, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(!rt.block_on(reconcile(&mut client_b, &recipient, &mut rejected, &mut cache)).unwrap());
+    assert!(!rt.block_on(reconcile(&mut client_a, &recipient, &mut rejected, &mut cache)).unwrap());
+    assert!(client_b.calls.is_empty());
+    assert_eq!(client_a.calls.len(), 2);
+}
+
+#[test]
+fn round_eleven_reply_cannot_write_a_retry_on_another_origin() {
+    if !crate::test_support::isolated("relay::tests::round_eleven_reply_cannot_write_a_retry_on_another_origin") {
+        return;
+    }
+    let (_home, recipient, stage, envelope) = publication_fixture();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap();
+    let original = inbox::read("recipient").pop().unwrap();
+    let who = serde_json::from_value(json!({"sender":"recipient","from_harness":"claude","from_card":""})).unwrap();
+
+    let mut legacy = original.clone();
+    legacy.remove("relay_origin");
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        ("relay:enqueue", Err("Cloudflare relay denied: invalid_parent_lineage")),
+    ].into();
+    std::env::set_var("EVERETT_AUTH_BASE_URL", "https://other-relay.example");
+    let reply = || retain_reply(&original, "Reply from the recipient", &who, 2);
+    assert!(reply().is_err());
+    assert!(NATIVE_CALLS.lock().unwrap().is_empty(), "relay B received a reply to relay A's inbox");
+    let receipts = || crate::paths::glob(&root().join("outgoing"), "*.json");
+    assert!(receipts().is_empty(), "a rejected reply on B reserved the retry key");
+
+    std::env::remove_var("EVERETT_AUTH_BASE_URL");
+    assert!(retain_reply(&legacy, "Reply from the recipient", &who, 2).is_err());
+    assert!(receipts().is_empty(), "legacy inbox rows have no verified origin to reserve a retry");
+    *NATIVE_SCRIPT.lock().unwrap() = vec![
+        ("relay:enqueue", Ok(json!({"state":"queued"}))),
+        ("relay:observe", Ok(json!({}))),
+    ].into();
+    assert_eq!(reply().unwrap()["mode"], "relay-reply");
+    let paths = receipts();
+    assert_eq!(paths.len(), 1);
+    let receipt: Outgoing = read(&paths[0]).unwrap();
+    assert_eq!(receipt.bound_origin(), Some(FIXTURE_ORIGIN));
+    assert_eq!(receipt.envelope.parent.unwrap().message_id, envelope.message_id);
+}
+
+#[test]
+fn round_eleven_cross_owner_expiry_keeps_uncertain_ciphertext() {
+    if !crate::test_support::isolated("relay::tests::round_eleven_cross_owner_expiry_keeps_uncertain_ciphertext") {
+        return;
+    }
+    let (_home, recipient, stage, envelope) = publication_fixture();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let attestation = read_staged(&stage).unwrap().attestation();
+    // The sender's observation commits, but the recipient's commit fails.
+    let mut lost = TestClient::fake(vec![("relay:observe", Err("recipient write failed"))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut lost, &recipient, &stage)).unwrap(), StageOutcome::Deferred);
+    assert!(stage.exists());
+    let mut expiry = TestClient::fake(vec![
+        ("relay:observe", Err("Cloudflare relay denied: message_expired")),
+        ("relay:whoami", Ok(json!({"owner":recipient.device.owner,"deviceId":recipient.device.device_id}))),
+    ]);
+    expiry.observation_rejection = Some((403, "message_expired"));
+    assert_eq!(rt.block_on(publish_fixture(&mut expiry, &recipient, &stage)).unwrap(), StageOutcome::Deferred,
+        "a legacy expiry response cannot prove the sender did not commit delivery");
+    assert!(stage.exists());
+    assert!(inbox::read("recipient").is_empty());
+
+    let mut completed = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(rt.block_on(publish_fixture(&mut completed, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    assert!(!stage.exists());
+    assert_eq!(inbox::pending("recipient", None)[0]["relay_message_id"], envelope.message_id);
+
+    let (sender, _) = cross_org_devices();
+    let undelivered = cross_org_envelope(&sender, &recipient, "recipient", &grant());
+    let other = stage_path(stage.parent().unwrap(), FIXTURE_ORIGIN, &undelivered);
+    write(&other, &Staged::new(&undelivered, &attestation, FIXTURE_ORIGIN)).unwrap();
+    let mut refused = TestClient::fake(vec![
+        ("relay:observe", Err("Cloudflare relay denied: delivery_never_committed")),
+        ("relay:whoami", Ok(json!({"owner":recipient.device.owner,"deviceId":recipient.device.device_id}))),
+    ]);
+    refused.observation_rejection = Some((403, "delivery_never_committed"));
+    assert_eq!(rt.block_on(publish_fixture(&mut refused, &recipient, &other)).unwrap(), StageOutcome::Settled);
+    assert!(!other.exists());
+    assert_eq!(inbox::pending("recipient", None).len(), 1);
 }
