@@ -605,24 +605,25 @@ pub(super) struct TestClient {
     calls: Vec<(String, Value)>,
     before_response: Option<fn(&str)>,
     on_request: Option<Box<TestRelayRequest>>,
+    observation_rejection: Option<(u16, &'static str)>,
 }
 
 type TestRelayRequest = dyn FnMut(&str, &Value) + Send;
 
 impl TestClient {
     fn fake(responses: Vec<(&'static str, std::result::Result<Value, &'static str>)>) -> Self {
-        Self { native: None, responses: responses.into(), calls: vec![], before_response: None, on_request: None }
+        Self { native: None, responses: responses.into(), calls: vec![], before_response: None, on_request: None, observation_rejection: None }
     }
 
     pub fn native(stored: crate::cloudflare_auth::Credential) -> Self {
         Self { native: Some(stored), ..Self::fake(vec![]) }
     }
 
-    pub async fn call(&mut self, name: &str, value: Value) -> Result<Value> {
+    pub async fn call(&mut self, name: &str, value: Value) -> std::result::Result<Value, RelayRequestError> {
         self.call_with_origin(name, value).await.map(|(result, _)| result)
     }
 
-    pub async fn call_with_origin(&mut self, name: &str, value: Value) -> Result<(Value, String)> {
+    pub async fn call_with_origin(&mut self, name: &str, value: Value) -> std::result::Result<(Value, String), RelayRequestError> {
         if let Some(stored) = &self.native {
             let origin = stored.relay_origin()?;
             if name == "relay:whoami" {
@@ -638,7 +639,7 @@ impl TestClient {
                 calls.push(device.into());
                 drop(calls);
                 if recheck && NATIVE_DENY_DEVICE_RECHECK.lock().unwrap().contains(&device) {
-                    return Err(EverettError::new(1, "Cloudflare relay denied device (HTTP 403)"));
+                    return Err(EverettError::new(1, "Cloudflare relay denied device (HTTP 403)").into());
                 }
                 if recheck {
                     let on_recheck = ON_NATIVE_DEVICE_RECHECK.lock().unwrap().take();
@@ -669,7 +670,7 @@ impl TestClient {
                 .unwrap_or_else(|| panic!("unexpected native fixture request: {name}"));
             assert_eq!(name, expected);
             NATIVE_CALLS.lock().unwrap().push((name.to_string(), value));
-            return result.map(|result| (result, origin)).map_err(|e| EverettError::new(1, e));
+            return result.map(|result| (result, origin)).map_err(|e| EverettError::new(1, e).into());
         }
         if let Some(callback) = self.before_response.take() {
             callback(name);
@@ -680,7 +681,14 @@ impl TestClient {
         let (expected, result) = self.responses.pop_front().expect("unexpected relay request");
         assert_eq!(name, expected);
         self.calls.push((name.to_string(), value));
-        result.map(|result| (result, String::new())).map_err(|e| EverettError::new(1, e))
+        result.map(|result| (result, String::new())).map_err(|e| RelayRequestError {
+            error: EverettError::new(1, e),
+            rejection: if name == "relay:observe" {
+                self.observation_rejection.map(|(status, code)| (status, code.into()))
+            } else {
+                None
+            },
+        })
     }
 }
 
@@ -1754,7 +1762,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     let transcript = home.path().join(".codex/sessions/2026/10/12/x.jsonl");
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     fs::write(transcript, include_str!("../../tests/fixtures/codex.jsonl")).unwrap();
-    let incoming = |key| {
+    let incoming = |key, created_at| {
         a.seal(
             &b.device,
             key,
@@ -1770,27 +1778,28 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
                 external_untrusted: false,
                 recipient_generation: None,
             },
-            milliseconds(),
+            created_at,
             TTL,
             None,
             None,
         )
         .unwrap()
     };
-    let denied_row = incoming("deny");
-    let allowed_row = incoming("allow");
+    let denied_row = incoming("deny", milliseconds());
+    let allowed_row = incoming("allow", milliseconds());
     let denied_path = root().join("ingress/deny.json");
     let allowed_path = root().join("ingress/allow.json");
     write(&denied_path, &denied_row).unwrap();
     write(&allowed_path, &allowed_row).unwrap();
     let mut client = TestClient::fake(vec![
-        ("relay:observe", Err("Cloudflare relay denied: revoked sender")),
+        ("relay:observe", Err("Cloudflare relay denied: changed sender key")),
         (
             "relay:whoami",
             Ok(json!({"owner":b.device.owner,"deviceId":b.device.device_id})),
         ),
         ("relay:observe", Ok(json!({}))),
     ]);
+    client.observation_rejection = Some((403, "device_key_changed"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default())
@@ -1823,12 +1832,31 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
             ("relay:observe", Err("Cloudflare relay denied: revoked grant")),
             ("relay:whoami", own_response),
         ]);
+        client.observation_rejection = Some((403, "inbox_not_allowed"));
         let outcome = rt.block_on(publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default()));
         assert_eq!(outcome.is_err(), terminal);
         assert!(
             denied_path.exists(),
             "uncertainty/own revocation must not delete the sole ciphertext inside publisher"
         );
+    }
+    for rejection in [
+        (400, "invalid_signature"),
+        (401, "invalid_token"),
+        (403, "device_unavailable"),
+        (403, "unrecognized_error"),
+    ] {
+        let mut client = TestClient::fake(vec![
+            ("relay:observe", Err("Cloudflare relay denied: uncertain delivery")),
+            ("relay:whoami", Ok(json!({"owner":b.device.owner,"deviceId":b.device.device_id}))),
+        ]);
+        client.observation_rejection = Some(rejection);
+        assert_eq!(
+            rt.block_on(publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default())).unwrap(),
+            StageOutcome::Deferred,
+            "{rejection:?}",
+        );
+        assert!(denied_path.exists());
     }
     let mut transient = TestClient::fake(vec![
         ("relay:observe", Err("network")),
@@ -1838,12 +1866,25 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     let mut dormant = DormantIngress::default();
     let mut deferred = false;
     assert!(!rt.block_on(receive(
-        &mut transient, &b, ingress, &mut RejectedCache::new(), &mut deferred, &mut dormant,
+        &mut transient, &b, ingress, &mut RejectedCache::new(), &mut deferred, true, &mut dormant,
     )).unwrap(), "failed publication must not count as relay activity");
     assert!(denied_path.exists() && has_stage(&b, ingress, &dormant));
+    let future = incoming("future", milliseconds() + 600_000);
+    let future_path = root().join("ingress/future.json");
+    write(&future_path, &future).unwrap();
+    let mut skewed = TestClient::fake(vec![
+        ("relay:observe", Err("Cloudflare relay denied: stale observation")),
+        ("relay:whoami", Ok(json!({"owner":b.device.owner,"deviceId":b.device.device_id}))),
+    ]);
+    skewed.observation_rejection = Some((400, "stale_observation"));
+    assert_eq!(
+        rt.block_on(publish_staged(&mut skewed, &b, &future_path, &StagedFile::Bare(Box::new(future.clone())), &future, &Attestation::default())).unwrap(),
+        StageOutcome::Deferred,
+    );
+    assert!(skewed.responses.is_empty() && future_path.exists());
     // Failure publishing to the inbox after the backend deleted the row must
     // retain encrypted staging. An invalid inbox path is deterministic offline.
-    let blocked = incoming("blocked");
+    let blocked = incoming("blocked", milliseconds());
     let blocked_path = root().join("ingress/blocked.json");
     write(&blocked_path, &blocked).unwrap();
     fs::remove_file(inbox::path("x-1").unwrap()).unwrap();
@@ -2288,6 +2329,12 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     let inbox_path = inbox::path(session_id).unwrap();
     let saved_inbox = inbox_path.with_extension("saved");
     fs::rename(&inbox_path, &saved_inbox).unwrap();
+    drain_receiver_wakes(&b).unwrap();
+    assert_eq!(
+        receiver_wake::pending(&root(), milliseconds()).unwrap().len(),
+        1,
+        "a missing inbox file permanently skipped the queued wake",
+    );
     fs::create_dir(&inbox_path).unwrap();
     drain_receiver_wakes(&b).unwrap();
     assert_eq!(
@@ -2297,6 +2344,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     );
     fs::remove_dir(&inbox_path).unwrap();
     fs::rename(&saved_inbox, &inbox_path).unwrap();
+    assert!(receiver_inbox_pending(&jobs[0]).unwrap());
 
     let mut attaches = 0;
     let result = receiver_wake::attempt(
@@ -4826,6 +4874,18 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
     assert!(inbox::read("inbox-a").is_empty());
     write(&receipt, &matching).unwrap();
     write(&reply_path, &StagedFile::Row(Staged::new(&reply_envelope, &attestation))).unwrap();
+
+    let saved_receipt = home_a.path().join("original-receipt.saved");
+    fs::rename(&receipt, &saved_receipt).unwrap();
+    assert_eq!(
+        rt.block_on(publish_staged(&mut client, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+        StageOutcome::Deferred,
+        "a missing original receipt must defer the accepted reply",
+    );
+    assert!(reply_path.exists());
+    assert!(inbox::read("inbox-a").is_empty());
+    fs::rename(&saved_receipt, &receipt).unwrap();
+
     #[cfg(unix)]
     {
         let mut first = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
@@ -5024,6 +5084,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
         ("relay:observe", Err("Cloudflare relay denied: revoked grant")),
         ("relay:whoami", Ok(json!({"owner":bob.device.owner,"deviceId":bob.device.device_id}))),
     ]);
+    client.observation_rejection = Some((403, "inbox_not_allowed"));
     let (recovered, attestation) = read_staged(&staged_path).unwrap();
     rt.block_on(publish_staged(&mut client, &bob, &staged_path, &recovered, &attestation)).unwrap();
     assert!(!staged_path.exists());

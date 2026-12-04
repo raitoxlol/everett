@@ -38,6 +38,24 @@ pub struct Credential {
     expires_at: u64,
 }
 
+#[derive(Debug)]
+pub(crate) struct RelayRequestError {
+    pub(crate) error: EverettError,
+    pub(crate) rejection: Option<(u16, String)>,
+}
+
+impl From<EverettError> for RelayRequestError {
+    fn from(error: EverettError) -> Self {
+        Self { error, rejection: None }
+    }
+}
+
+impl From<RelayRequestError> for EverettError {
+    fn from(error: RelayRequestError) -> Self {
+        error.error
+    }
+}
+
 impl Credential {
     pub(crate) fn expired(&self) -> bool {
         self.expires_at <= (session::now() * 1000.0) as u64
@@ -1017,11 +1035,11 @@ impl Credential {
         Ok(request)
     }
 
-    pub(crate) fn relay_request(&self, name: &str, value: &Value) -> Result<Value> {
-        self.relay_request_with_origin(name, value).map(|(result, _)| result)
-    }
-
-    pub(crate) fn relay_request_with_origin(&self, name: &str, value: &Value) -> Result<(Value, String)> {
+    pub(crate) fn relay_request_with_origin(
+        &self,
+        name: &str,
+        value: &Value,
+    ) -> std::result::Result<(Value, String), RelayRequestError> {
         let operation = match name {
             "relay:whoami" => "whoami", "relay:register" => "register", "relay:device" => "device",
             "relay:devices" => "devices", "relay:credentials" => "credentials", "relay:memberships" => "memberships",
@@ -1034,7 +1052,7 @@ impl Credential {
             "relay:revokeInboxGrant" => "revokeInboxGrant", "relay:resolveInbox" => "resolveInbox",
             "relay:threadCreate" => "threadCreate", "relay:threadShow" => "threadShow",
             "relay:threadSend" => "threadSend", "relay:threadRead" => "threadRead",
-            _ => return Err(fail(2, "this operation is not supported by the Cloudflare relay; SSH publication and cross-owner grants are unavailable")),
+            _ => return Err(fail(2, "this operation is not supported by the Cloudflare relay; SSH publication and cross-owner grants are unavailable").into()),
         };
         self.validate_relay_binding()?;
         let issuer = self.relay_origin()?;
@@ -1047,30 +1065,33 @@ impl Credential {
         )?;
         if status != 200 {
             if (400..500).contains(&status) && status != 429 {
-                if body.get("error").and_then(Value::as_str) == Some("device_unavailable") {
-                    return Err(fail(1, &format!("Cloudflare relay denied {operation} (HTTP {status}, device_unavailable): a device has no active registered key bundle. Verify the account and device registration; this is separate from account sign-in.")));
-                }
-                let detail = if matches!(
-                    operation,
-                    "registerInbox"
-                        | "grantInbox"
-                        | "revokeInboxGrant"
-                        | "resolveInbox"
-                        | "threadCreate"
-                        | "threadShow"
-                        | "threadSend"
-                        | "threadRead"
-                ) {
-                    body.get("error")
-                        .and_then(Value::as_str)
-                        .map(|code| format!(", {code}"))
-                        .unwrap_or_default()
+                let code = body.get("error").and_then(Value::as_str);
+                let message = if code == Some("device_unavailable") {
+                    format!("Cloudflare relay denied {operation} (HTTP {status}, device_unavailable): a device has no active registered key bundle. Verify the account and device registration; this is separate from account sign-in.")
                 } else {
-                    String::new()
+                    let detail = if matches!(
+                        operation,
+                        "registerInbox"
+                            | "grantInbox"
+                            | "revokeInboxGrant"
+                            | "resolveInbox"
+                            | "threadCreate"
+                            | "threadShow"
+                            | "threadSend"
+                            | "threadRead"
+                    ) {
+                        code.map(|code| format!(", {code}")).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!("Cloudflare relay denied {operation} (HTTP {status}{detail}); check approval, current keys, message expiry and peer pins")
                 };
-                return Err(fail(1, &format!("Cloudflare relay denied {operation} (HTTP {status}{detail}); check approval, current keys, message expiry and peer pins")));
+                return Err(RelayRequestError {
+                    error: EverettError::new(1, message),
+                    rejection: code.map(|code| (status, code.to_owned())),
+                });
             }
-            return Err(fail(6, &format!("Cloudflare relay {operation} unavailable (HTTP {status}); delivery is unconfirmed; retry with the same idempotency key")));
+            return Err(fail(6, &format!("Cloudflare relay {operation} unavailable (HTTP {status}); delivery is unconfirmed; retry with the same idempotency key")).into());
         }
         let result = body.get("result").cloned().ok_or_else(|| {
             fail(

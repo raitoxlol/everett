@@ -28,6 +28,7 @@ use std::{
 };
 
 use crate::adapters::hermes::Installation;
+use crate::cloudflare_auth::RelayRequestError;
 use crate::error::{EverettError, Result};
 use crate::{inbox, peer, send, session};
 use crypto::{Device, Envelope, Keys, Parent};
@@ -540,11 +541,11 @@ async fn client(owner: &str) -> Result<RelayClient> {
 }
 
 async fn mutation(client: &mut RelayClient, name: &str, value: Value) -> Result<Value> {
-    client.call(name, value).await
+    client.call(name, value).await.map_err(Into::into)
 }
 
 async fn query(client: &mut RelayClient, name: &str, value: Value) -> Result<Value> {
-    client.call(name, value).await
+    client.call(name, value).await.map_err(Into::into)
 }
 
 /// The presentation directory is bounded. Existence, key pinning, and
@@ -1249,7 +1250,7 @@ pub fn rename_device(name: &str) -> Result<Value> {
         return Err(bad("device name must contain 1-100 printable characters"));
     }
     let stored = native_credential()?;
-    stored.relay_request("relay:renameDevice", &json!({"name":name.trim()}))
+    stored.relay_request("relay:renameDevice", &json!({"name":name.trim()})).map_err(Into::into)
 }
 
 pub fn add(
@@ -1663,6 +1664,15 @@ pub(crate) fn retain_reply(
 }
 
 fn find_outgoing(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
+    lookup_outgoing(owner, mid)?.ok_or_else(|| bad("no outgoing message for this account"))
+}
+
+fn reply_receipt(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
+    lookup_outgoing(owner, mid)?
+        .ok_or_else(|| EverettError::new(6, "relay: original outgoing receipt is unavailable"))
+}
+
+fn lookup_outgoing(owner: &str, mid: &str) -> Result<Option<(PathBuf, Outgoing)>> {
     valid(mid)?;
     let paths = queue::json_paths(&root().join("outgoing")).map_err(|error| {
         EverettError::new(6, format!("relay: cannot list local receipts: {error}"))
@@ -1674,13 +1684,13 @@ fn find_outgoing(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
             continue;
         };
         if out.envelope.owner == owner && out.envelope.message_id == mid {
-            return Ok((path, out));
+            return Ok(Some((path, out)));
         }
     }
     if incomplete {
         return Err(EverettError::new(6, "relay: outgoing message not found among readable receipts; one or more local receipts could not be read"));
     }
-    Err(bad("no outgoing message for this account"))
+    Ok(None)
 }
 
 pub fn status(name: &str, mid: &str) -> Result<Value> {
@@ -1804,9 +1814,9 @@ pub(crate) fn agent_status_for(mid: &str, caller: inbox::Recipient<'_>) -> Resul
     status(&outgoing.peer, mid)
 }
 
-fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str, received_at: i64) -> Result<()> {
+fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str) -> Result<()> {
     let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-    let (path, mut out) = find_outgoing(owner, mid)?;
+    let (path, mut out) = reply_receipt(owner, mid)?;
     if out.envelope.from_device != envelope.to_device
         || out.envelope.to_device != envelope.from_device
         || out.envelope.recipient_owner != envelope.owner
@@ -1818,7 +1828,7 @@ fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str, received_at
     }
     if out.state != State::Replied {
         out.state = State::Replied;
-        out.replied_at = Some(received_at);
+        out.replied_at = Some(milliseconds());
         write(&path, &out)?;
     } else {
         // A prior receipt rename can be visible even if its directory sync failed.
@@ -1928,7 +1938,8 @@ fn import_ingress(
             &envelope.from_device,
             &envelope.owner,
             envelope.grant_id.as_deref(),
-        )?
+        )
+        .map_err(|error| EverettError::new(6, error.message))?
         .1
         .device
     };
@@ -1969,7 +1980,7 @@ fn import_ingress(
                 })?;
             }
             let reply_installation = if !reply_to.is_empty() {
-                let (_, out) = find_outgoing(&keys.device.owner, &reply_to)?;
+                let (_, out) = reply_receipt(&keys.device.owner, &reply_to)?;
                 if out.envelope.from_device != keys.device.device_id
                     || out.envelope.to_device != envelope.from_device
                     || out.envelope.recipient_owner != envelope.owner
@@ -2152,7 +2163,7 @@ fn import_ingress(
                 ));
             }
             if !reply_to.is_empty() {
-                observe_reply_import(&keys.device.owner, envelope, &reply_to, now)?;
+                observe_reply_import(&keys.device.owner, envelope, &reply_to)?;
             }
         }
     }
@@ -2778,7 +2789,7 @@ async fn signed_observation(
     sender_owner: &str,
     mid: &str,
     state: &str,
-) -> Result<()> {
+) -> std::result::Result<(), RelayRequestError> {
     let now = milliseconds();
     let bytes = json!([
         "everett-observe-v2",
@@ -2790,7 +2801,7 @@ async fn signed_observation(
         now
     ])
     .to_string();
-    mutation(client, "relay:observe", json!({"deviceId":keys.device.device_id,"senderOwner":sender_owner,"messageId":mid,"state":state,"at":now,"signature":keys.sign(bytes.as_bytes())})).await?;
+    client.call("relay:observe", json!({"deviceId":keys.device.device_id,"senderOwner":sender_owner,"messageId":mid,"state":state,"at":now,"signature":keys.sign(bytes.as_bytes())})).await?;
     Ok(())
 }
 
@@ -2899,7 +2910,7 @@ async fn reconcile(
                     signed_observation(client, keys, sender_owner, remote_mid, "claimed").await
                 {
                     settled = false;
-                    if denied(&error) {
+                    if denied(&error.error) {
                         check_own_identity(client, keys).await?;
                     }
                     continue;
@@ -3148,9 +3159,13 @@ async fn publish_staged(
     envelope: &Envelope,
     attestation: &Attestation,
 ) -> Result<StagePublication> {
-    // Authorize the encrypted ingress before publishing plaintext. A committed
-    // observation can recover after TTL, so authenticate at a time inside it.
-    let validation_at = milliseconds().min(envelope.expires_at.saturating_sub(1));
+    // The private durable ingress inbox is not visible to hooks/MCP until this mutation
+    // reauthorizes BOTH agents, membership, current key bundles, grant and TTL.
+    // A prior committed delivery can recover after envelope TTL: the authoritative
+    // observation rejects an expired QUEUED attempt but permits already delivered data.
+    // We still authenticate every bound field before asking that authorization barrier.
+    // Verify the signed lifetime without relying on the current local clock.
+    let validation_at = envelope.created_at;
     let installation = staged.installation();
     let source = IngressSource::Staged(installation.as_ref());
     match import_ingress(keys, envelope, attestation, validation_at, false, source) {
@@ -3158,40 +3173,48 @@ async fn publish_staged(
         Ok(ImportCheck::Dormant(reason)) => return Ok(StagePublication::Dormant(reason)),
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
-            if !matches!(error.code, INBOX_UNAVAILABLE | 6) {
+            if !matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
                 return Ok(stage_outcome(crate::storage::retire(path)));
             }
             return Ok(StagePublication::Deferred);
         }
     }
-    let authorization = signed_observation(
+    if let Err(error) = signed_observation(
         client,
         keys,
         &envelope.owner,
         &envelope.message_id,
         "delivered",
     )
-    .await;
-    if let Err(error) = &authorization {
-        if denied(error) {
-            // A sender rotation/revocation or grant revocation must not shut down
-            // unrelated chats. Independently verify OUR authoritative identity.
-            if check_own_identity(client, keys).await? {
-                return Ok(stage_outcome(crate::storage::retire(path)));
-            }
-            return Ok(StagePublication::Deferred);
+    .await
+    {
+        if denied(&error.error)
+            && check_own_identity(client, keys).await?
+            && definitive_row_rejection(&error)
+        {
+            return Ok(stage_outcome(crate::storage::retire(path)));
         }
-        // A transient mutation failure can have committed. Retain this encrypted
-        // stage, but continue handling independently authorized envelopes.
         return Ok(StagePublication::Deferred);
     }
-    match finish_staged(keys, path, staged, envelope, attestation, authorization) {
+    match finish_staged(keys, path, staged, envelope, attestation, Ok(())) {
         Err(error) => {
             eprintln!("everett relay: staged publication deferred: {}", error.message);
             Ok(StagePublication::Deferred)
         }
         Ok(result) => Ok(result),
     }
+}
+
+fn definitive_row_rejection(error: &RelayRequestError) -> bool {
+    // An unavailable device may belong to either party. The identity check only proves sign-in.
+    matches!(
+        error.rejection.as_ref().map(|(status, code)| (*status, code.as_str())),
+        Some((
+            403,
+            "message_not_for_agent" | "message_expired" | "inbox_not_allowed"
+                | "device_key_changed" | "invalid_parent_lineage",
+        ))
+    )
 }
 
 fn denied(error: &EverettError) -> bool {
@@ -3297,6 +3320,16 @@ impl DormantIngress {
     }
 }
 
+#[cfg(test)]
+fn has_stage(keys: &Keys, ingress: &Path, dormant: &DormantIngress) -> bool {
+    crate::paths::glob(ingress, "*.json").iter().any(|path| {
+        !dormant.entries.contains_key(path) && read_staged(path).is_ok_and(|(_, envelope, _)| {
+            envelope.recipient_owner == keys.device.owner
+                && envelope.to_device == keys.device.device_id
+        })
+    })
+}
+
 async fn receive(
     client: &mut RelayClient,
     keys: &Keys,
@@ -3397,7 +3430,7 @@ async fn receive(
                 }
                 Err(error) => {
                     // Temporary inbox and network failures can recover without a new hint.
-                    if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) && !denied(&error) {
+                    if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
                         *retry = true;
                         eprintln!("everett relay: inbox row deferred: {}", error.message);
                     } else if rejected.insert(local_message_id(&envelope), envelope.expires_at, page.server_now) {
@@ -3606,21 +3639,11 @@ pub fn run() -> Result<Value> {
     let _lease = receiver::Lease::start(&root(), &owner, &keys.device.device_id)?;
     let ingress = root().join("ingress");
     crate::storage::private_dir(&ingress)?;
-    let outcome = tokio::runtime::Runtime::new().map_err(bad)?.block_on(async {
+    // A credential can change independently of the device. The next daemon reauthorizes its stages.
+    tokio::runtime::Runtime::new().map_err(bad)?.block_on(async {
         let client = client(&owner).await?;
         run_native(client, &keys, &ingress, &register).await
-    });
-    if outcome.as_ref().err().is_some_and(denied) {
-        for path in crate::paths::glob(&ingress, "*.json") {
-            if let Ok((_, envelope, _)) = read_staged(&path) {
-                if envelope.recipient_owner == owner && envelope.to_device == keys.device.device_id
-                {
-                    crate::storage::retire(&path)?;
-                }
-            }
-        }
-    }
-    outcome
+    })
 }
 
 #[cfg(test)]
