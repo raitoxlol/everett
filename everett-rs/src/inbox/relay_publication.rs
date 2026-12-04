@@ -80,10 +80,8 @@ impl RowIndex {
             super::PUBLICATION_ROWS_PARSED.set(super::PUBLICATION_ROWS_PARSED.get() + 1);
             let line = decode_inbox_line(&bytes)
                 .map_err(|error| invalid_utf8_error(session_id, line_number, error))?;
-            if let Some(line) = line {
-                if let Some(row) = parse_inbox_row(line, session_id, None)? {
-                    rows.insert(inbox_row_id(&row), RowIdentity::of(&row, aliases));
-                }
+            if let Some(row) = line.and_then(parse_inbox_row) {
+                rows.insert(inbox_row_id(&row), RowIdentity::of(&row, aliases));
             }
             bytes.clear();
         }
@@ -158,17 +156,17 @@ pub(super) fn publish(
         .and_then(Value::as_str)
         .zip(legacy_id)
     {
-        let canonical = canonical_relay_origin(origin, &aliases);
         if aliases.iter().any(|alias| alias == origin) {
-            // Reuse IDs and acknowledgements written before alias canonicalization.
+            // Reuse rows and acknowledgements written through another current alias.
             alternate_ids.extend(
                 aliases
                     .iter()
-                    .filter(|alias| alias.as_str() != canonical)
+                    .filter(|alias| alias.as_str() != origin)
                     .map(|alias| origin_message_id(alias, legacy_id)),
             );
         }
-        let id = origin_message_id(canonical, legacy_id);
+        // The supplying origin keeps the ID stable across alias edits.
+        let id = origin_message_id(origin, legacy_id);
         message.insert("id".into(), json!(id));
     }
     let row = RowIdentity::of(&message, &aliases);
@@ -198,7 +196,8 @@ pub(super) fn publish(
     let mut rows = if let Some(cached) = cached {
         cached.rows
     } else {
-        RowIndex::read(&file, session_id, &aliases)?
+        RowIndex::read(&file, session_id, &aliases)
+            .map_err(|error| EverettError::new(error.code, format!("{}: {error}", target.display())))?
     };
     if before.is_some() && FileVersion::from_file(&file).ok() != before {
         return Err(inbox_write_error(

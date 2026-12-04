@@ -552,7 +552,8 @@ fn post_inner(
     check_deadline(deadline)?;
     let line = serde_json::to_string(&message).unwrap() + "\n";
     let mut file = open_inbox_append(&target)?;
-    verify_inbox_utf8(&file, to, deadline)?;
+    verify_inbox_utf8(&file, to, deadline)
+        .map_err(|error| EverettError::new(error.code, format!("{}: {error}", target.display())))?;
     append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
 }
@@ -688,7 +689,7 @@ pub(crate) fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<Strin
 
 struct InboxRead {
     rows: Vec<Map<String, Value>>,
-    invalid_utf8: Option<EverettError>,
+    corrupt_row: Option<EverettError>,
 }
 
 fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<InboxRead>> {
@@ -711,24 +712,30 @@ fn inspect_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Opt
     JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
     let mut inbox = InboxRead {
         rows: Vec::new(),
-        invalid_utf8: None,
+        corrupt_row: None,
     };
     for (index, bytes) in raw.split_inclusive(|&byte| byte == b'\n').enumerate() {
-        match decode_inbox_line(bytes) {
-            Ok(Some(line)) => {
-                if let Some(row) = parse_inbox_row(line, session_id, strict.then_some(index + 1))? {
+        let line_number = index + 1;
+        let error = match decode_inbox_line(bytes) {
+            Ok(Some(line)) => match parse_inbox_row(line) {
+                Some(row) => {
                     inbox.rows.push(row);
+                    continue;
                 }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let error = invalid_utf8_error(session_id, index + 1, error);
-                if strict {
-                    return Err(error);
-                }
-                inbox.invalid_utf8.get_or_insert(error);
-            }
+                // Tolerant reads may ignore an incomplete final append.
+                None if line.trim().is_empty() || (!strict && !bytes.ends_with(b"\n")) => continue,
+                None => inbox_read_error(
+                    session_id,
+                    format!("malformed record on line {line_number}"),
+                ),
+            },
+            Ok(None) => continue,
+            Err(error) => invalid_utf8_error(session_id, line_number, error),
+        };
+        if strict {
+            return Err(error);
         }
+        inbox.corrupt_row.get_or_insert(error);
     }
     Ok(Some(inbox))
 }
@@ -766,22 +773,18 @@ fn verify_inbox_utf8(file: &fs::File, session_id: &str, deadline: Option<Instant
     Ok(())
 }
 
-fn parse_inbox_row(
-    line: &str,
-    session_id: &str,
-    strict_line_number: Option<usize>,
-) -> Result<Option<Map<String, Value>>> {
-    if let Ok(Value::Object(row)) = serde_json::from_str(line) {
-        if ["id", "text"].iter().all(|key| {
-            row.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
-        }) {
-            return Ok(Some(row));
-        }
-    }
-    if let Some(index) = strict_line_number.filter(|_| !line.trim().is_empty()) {
-        return Err(inbox_read_error(session_id, format!("malformed record on line {index}")));
-    }
-    Ok(None)
+fn parse_inbox_row(line: &str) -> Option<Map<String, Value>> {
+    let Value::Object(row) = serde_json::from_str(line).ok()? else {
+        return None;
+    };
+    ["id", "text"]
+        .iter()
+        .all(|key| {
+            row.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+        })
+        .then_some(row)
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {
@@ -939,7 +942,7 @@ pub(crate) fn select_pending<'a>(
     let inbox = inspect_inbox_at(&target, recipient.id, false).inspect_err(|error| {
         eprintln!("everett: {}: {}", target.display(), error.message);
     })?;
-    if let Some(error) = inbox.as_ref().and_then(|inbox| inbox.invalid_utf8.as_ref()) {
+    if let Some(error) = inbox.as_ref().and_then(|inbox| inbox.corrupt_row.as_ref()) {
         eprintln!("everett: {}: {}", target.display(), error.message);
     }
     let rows = inbox.map_or_else(Vec::new, |inbox| inbox.rows);

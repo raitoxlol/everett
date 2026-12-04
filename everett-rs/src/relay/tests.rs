@@ -5968,7 +5968,9 @@ fn round_twelve_pickup_preserves_unreadable_inbox_and_ack() {
     assert!(picked_up.contains("fresh local row"), "{picked_up:?}");
     assert_eq!(fs::read(&target).unwrap(), corrupt);
     assert_eq!(fs::read_to_string(&done).unwrap(), format!("{id}\n{fresh_id}\n"));
-    assert!(inbox::post("recipient", "another row", "", "message", "", 0, "", "", None).is_err());
+    let error = inbox::post("recipient", "another row", "", "message", "", 0, "", "", None).unwrap_err();
+    assert!(error.message.contains(&*target.to_string_lossy()), "{error}");
+    assert!(error.message.contains("invalid UTF-8 on line 1"), "{error}");
     assert_eq!(fs::read(&target).unwrap(), corrupt);
 
     crate::storage::save(&target, &original).unwrap();
@@ -6017,10 +6019,10 @@ fn round_thirteen_relay_aliases_reuse_the_claimed_row() {
         }
     };
     retry_through_aliases(&original);
-    assert_eq!(id, origin_message_id(origin_b, &local_message_id(&envelope)));
+    assert_eq!(id, origin_message_id(origin_a, &local_message_id(&envelope)));
 
-    // Exercise a pre-upgrade ID hashed with the exact alias URL as well.
-    let old_id = origin_message_id(origin_a, &local_message_id(&envelope));
+    // Exercise an existing ID hashed with the other alias URL as well.
+    let old_id = origin_message_id(origin_b, &local_message_id(&envelope));
     assert_ne!(id, old_id);
     let mut old_row = original;
     old_row["id"] = json!(old_id);
@@ -6029,6 +6031,34 @@ fn round_thirteen_relay_aliases_reuse_the_claimed_row() {
     crate::storage::save(&target, line.as_bytes()).unwrap();
     inbox::mark_done("recipient", &[&old_id]);
     retry_through_aliases(&old_row);
+}
+
+#[test]
+fn round_fourteen_alias_removal_preserves_the_same_origin_claim() {
+    if !crate::test_support::isolated("relay::tests::round_fourteen_alias_removal_preserves_the_same_origin_claim") {
+        return;
+    }
+    std::env::remove_var("EVERETT_AUTH_RELAY_ALIASES");
+    let (_home, recipient, stage, envelope) = publication_fixture();
+    let origin = crate::cloudflare_auth::PUBLIC_RELAY;
+    let attestation = read_staged(&stage).unwrap().attestation();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    client.origin = origin.into();
+    write(&stage, &Staged::new(&envelope, &attestation, origin)).unwrap();
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    let original = inbox::read("recipient");
+    inbox::claim_pending("recipient", &[original[0]["id"].as_str().unwrap()]).unwrap();
+
+    std::env::set_var("EVERETT_AUTH_RELAY_ALIASES", "https://private.example");
+    write(&stage, &Staged::new(&envelope, &attestation, origin)).unwrap();
+    assert_eq!(rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(), StageOutcome::Settled);
+    assert!(!stage.exists());
+    assert!(inbox::pending("recipient", None).is_empty(), "retry became pending again after the alias edit");
+    assert_eq!(inbox::read("recipient"), original);
 }
 
 #[test]

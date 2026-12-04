@@ -91,7 +91,8 @@ receipts, with automatic and explicit replay disabled. Before sending again
 with a new idempotency key, check whether the original was delivered.
 
 New inbox rows record the supplying origin and include it in the local ID hash.
-An exact retry can reuse an older matching row and its existing acknowledgement.
+A retry can reuse a matching row and its acknowledgement, including a row
+written through a currently configured alias of the same relay.
 Pickup observations and explicit relay replies use the supplying origin, even when the same account and device
 can also sign in to another relay. Return to the supplying relay to finish
 those operations. Older inbox rows without an origin remain locally readable
@@ -100,9 +101,16 @@ relay replies because their original deployment is unknown. When you return to
 the supplying relay, the same caller, parent and reply text reuse the saved
 encrypted reply even if the session card changed.
 
-If the inbox cannot be read, for example because it contains invalid UTF-8,
-pickup preserves the inbox and its acknowledgements. The daemon keeps the
-encrypted stage and retries after the inbox is repaired.
+If a complete inbox row is corrupt, hook pickup reports the queue path and
+line number, delivers valid rows, and records their acknowledgements without
+compacting the queue. Invalid UTF-8 also blocks sends and replies to that
+inbox. The daemon keeps any encrypted stage awaiting local publication.
+
+To repair the inbox, pause writes and pickup for that session. Back up the
+reported `.jsonl` file, then remove only the reported corrupt line. Keep the
+session's `.done` file so previously delivered messages stay acknowledged.
+Resume pickup and retry the failed send or reply. The daemon retries its
+retained stage automatically.
 A cross-owner delivery can commit on the sender before the recipient commit
 finishes. The daemon retains the stage on an ambiguous expiry response from
 an older relay. Once the recipient expires, it uses a dedicated RPC to check
