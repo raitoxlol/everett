@@ -47,8 +47,8 @@ For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
 `transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
-thread. Hermes, external agents, attached sessions without a supported wake
-transport, and remote transports have no immediate ping path. They fail without queueing.
+thread. External agents, Hermes chat-platform sessions, attached sessions
+without a supported wake transport, and remote transports fail without queueing.
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
 being alive does not prove it can receive a prompt. Legacy queue delivery requires
 an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
@@ -214,9 +214,13 @@ receipt. Ask the sender to resend if the row has expired, has a current-format
 or unrecognized binding, or exists only as an unbound relay request.
 
 Hermes delivery and replies also require the database generation. Local sends
-bind the request to the generation observed with the selected session. Use
-`--mode inbox` for Hermes delivery. The Hermes CLI cannot enforce that generation
-when it opens a session, so Everett refuses headless ping and automated resume. If
+bind the request to the generation observed with the selected session. For an
+idle interactive Hermes session, default ping and explicit `auto` or `resume`
+use a headless Hermes CLI. Everett checks the selected generation again after
+the idle wait, just before starting the CLI. A change between that check and
+when Hermes opens the database can still affect headless delivery. Use
+`--mode inbox` to keep the request bound to the selected generation through
+pickup. It also works for chat-platform and attached Hermes sessions. If
 verification detects a replacement before enqueueing, the send fails. A database
 move or a restore of the same database carries its generation. To treat a restored
 copy as a new installation, stop Hermes for that profile and run
@@ -230,9 +234,12 @@ Everett compares the Hermes stamp and epoch in the physical database with the
 generation SQLite reads through an active write-ahead log. Delivery stops if
 they disagree. Close Hermes and its database connections before restoring a
 consistent backup. Copies made before rotation retain their old generation.
-Rotate again if an older backup should start with a fresh inbox. The same
-direct-terminal command initializes a generation for older Hermes databases
-that have `state_meta` and no generation stamp.
+Rotate again if an older backup should start with a fresh inbox. Older Hermes
+databases can appear in listings before they have a stamp. All Everett send
+modes require a verifiable generation. For an older database with `state_meta`
+and no generation stamp, stop Hermes for that profile first. Run
+`everett inbox --session SESSION_ID --rotate-installation` from a direct
+terminal with the intended `HERMES_HOME`, then restart Hermes.
 
 Subscriptions, relay lineage, and hop memory follow the receiving session,
 harness, and Hermes generation where applicable. Resubscribe from the intended
@@ -250,12 +257,27 @@ current rows. The next lineage check places the legacy record in its original
 scope.
 
 If the original row was pruned or your backup predates generation binding,
-retire that Hermes session and start a fresh conversation with a new session ID.
-Keep the retired session's inbox, acknowledgements, and relay lineage in place.
-Update any route or subscription that points to the retired ID. If it had a relay
-address, withdraw it and register the address for the new session. Ask senders
-to resend still-needed requests there. Keep the new conversation separate from
-the retired one so its outbound requests cannot forward the unverified lineage.
+start a fresh conversation with a new session ID. Keep the retired session's
+inbox, acknowledgements, and relay lineage in place. Update any route or
+subscription that points to the retired ID.
+
+If the retired session has a relay address, keep it and its grants active while
+you make the transition.
+
+1. Ask senders to pause sends to the old address. Collect its queued and parked
+   mail while the old address is active. Use the original verified Hermes
+   generation so the relay listener can publish its bound stages, then pick up
+   the messages from the old inbox. Check sender receipts for requests still
+   outstanding.
+2. Register a different relay address for the new session. Issue new grants
+   for each cross-account sender device and give those senders the new
+   address. Ask them to resend still-needed requests there, including any
+   old requests you could not recover.
+3. Remove the old address last, after accounting for its outstanding mail and
+   replies. Removal revokes its grants, so the relay withholds queued
+   cross-account requests and can deny publication of locally parked stages.
+
+See [registering and granting relay addresses](agent-relay.md#cross-account-addressed-inboxes).
 `--rebind` applies only to pending rows. Rotating the installation leaves the
 legacy lineage and outbound hold in place for the retired ID.
 

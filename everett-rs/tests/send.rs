@@ -1666,6 +1666,14 @@ fn direct_terminal_can_initialize_older_hermes_state() {
     ).unwrap();
     let blocked = installation_cli(&f, &a, "same", &["inbox", "--recipient-installation"]);
     assert_eq!(blocked.status.code(), Some(4), "{blocked:?}");
+    for mode in ["ping", "auto", "resume", "inbox"] {
+        let send = f.run_stdin(&["send", "--to", "same", "--mode", mode, "hello"], "",
+            &[("HERMES_HOME", a.to_str().unwrap())]);
+        assert_eq!(send.status.code(), Some(4), "{send:?}");
+        let error = String::from_utf8_lossy(&send.stderr);
+        assert!(error.contains("stop Hermes for that profile first"), "{error}");
+        assert!(error.contains("everett inbox --session same --rotate-installation"), "{error}");
+    }
     let mut command = common::fixture_command(&f.home());
     command.args(["inbox", "--session", "same", "--rotate-installation"]).env("HERMES_HOME", &a);
     let mut tty = expectrl::Session::spawn(command).unwrap();
@@ -1674,6 +1682,9 @@ fn direct_terminal_can_initialize_older_hermes_state() {
     tty.expect(expectrl::Eof).unwrap();
     let ready = installation_cli(&f, &a, "same", &["inbox", "--recipient-installation"]);
     assert!(ready.status.success(), "{ready:?}");
+    let queued = f.run_stdin(&["send", "--to", "same", "--mode", "inbox", "hello"], "",
+        &[("HERMES_HOME", a.to_str().unwrap())]);
+    assert!(queued.status.success(), "{queued:?}");
 }
 
 #[test]

@@ -3975,7 +3975,13 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
     assert!(!rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap(),
         "a missing stage owner must not count as relay activity");
     assert!(!deferred && !has_stage(&bob, &ingress, &dormant));
-    assert!(bound_path.exists() && !dormant.reconsider(milliseconds()));
+    let tick = tokio::time::Instant::now();
+    let delay = Duration::from_secs;
+    crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("parked generation miss scanned other harnesses")));
+    });
+    assert!(bound_path.exists() && !dormant.reconsider(milliseconds(), tick));
+    assert!(crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| hook.borrow_mut().take().is_some()));
 
     fixture_hermes_db(&profile, "recipient");
     assert!(matches!(
@@ -3989,11 +3995,12 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
     assert!(!deferred, "dormant envelopes must not trigger backend retries");
     assert!(path.exists() && bound_path.exists(), "retain the staged ciphertext");
     assert!(!has_stage(&bob, &ingress, &dormant));
-    assert!(!dormant.reconsider(milliseconds()), "a replacement generation cannot resume delivery");
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(5)), "a replacement generation cannot resume delivery");
 
     fs::remove_dir_all(&profile).unwrap();
     fs::rename(&original, &profile).unwrap();
-    assert!(dormant.reconsider(milliseconds()));
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(14)), "a second miss doubles the interval");
+    assert!(dormant.reconsider(milliseconds(), tick + delay(15)));
     assert!(has_stage(&bob, &ingress, &dormant));
     let mut client = TestClient::fake(vec![
         ("relay:observe", Ok(json!({}))),
@@ -4056,11 +4063,12 @@ fn listener_parks_a_bound_hermes_stage_until_wal_verification_recovers() {
         import_ingress(&bob, &envelope, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
         ImportCheck::Dormant(DormantHermes::Waiting { .. })
     ));
-    assert!(!dormant.reconsider(milliseconds()));
+    let tick = tokio::time::Instant::now();
+    assert!(!dormant.reconsider(milliseconds(), tick));
 
     wal.execute("DELETE FROM state_meta WHERE key='everett_delivery_epoch'", []).unwrap();
     wal.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
-    assert!(dormant.reconsider(milliseconds()));
+    assert!(dormant.reconsider(milliseconds(), tick + Duration::from_secs(5)));
     assert!(has_stage(&bob, &ingress, &dormant));
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({}))), ("relay:pending", Ok(page))]);
     assert!(rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());

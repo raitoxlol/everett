@@ -85,6 +85,28 @@ pub fn databases() -> Vec<(String, PathBuf)> {
     }
 }
 
+/// Resolve the database addressed by Hermes's explicit `-p` flag in the child.
+pub(crate) fn resume_database(
+    profile: &str,
+    cwd: &Path,
+    env: &crate::execution::ChildEnv,
+) -> PathBuf {
+    let home = env.get("HOME").or_else(|| env.get("USERPROFILE")).map(Path::new)
+        .unwrap_or_else(|| Path::new("."));
+    let configured = match env.get("HERMES_HOME").map(|value| {
+        value.to_str().map_or(value.as_os_str(), |value| std::ffi::OsStr::new(value.trim()))
+    }).filter(|value| !value.is_empty()) {
+        Some(value) => {
+            let path = Path::new(value);
+            path.strip_prefix("~").map_or_else(|_| cwd.join(path), |relative| home.join(relative))
+        }
+        None => home.join(".hermes"),
+    };
+    let root = named_profile_root(&configured).unwrap_or(&configured);
+    let profile = profile.trim().to_ascii_lowercase();
+    if profile == "default" { root.join("state.db") } else { root.join("profiles").join(profile).join("state.db") }
+}
+
 fn all_databases() -> Vec<(String, PathBuf)> {
     databases_at(&profile_home(&home()))
 }

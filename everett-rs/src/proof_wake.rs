@@ -169,9 +169,10 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
                 if !target.cwd.is_empty() {
                     process.current_dir(&target.cwd);
                 }
-                process.args(&argv[1..]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                process.args(&argv[1..]).env_clear().envs(&env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 #[cfg(unix)]
                 process.process_group(0);
+                send::verify_hermes_resume(target, &env)?;
                 let child = process.spawn().map_err(|error| EverettError::new(4, format!("cannot start resume: {error}")))?;
                 (json!({"state":"resume_started", "client_pid":child.id(), "command":argv}), Some(ResumeDispatch(child)))
             }

@@ -70,7 +70,7 @@ pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
                     ),
                 ));
             }
-            let profile = if session.profile.is_empty() { "default" } else { &session.profile };
+            let profile = hermes_resume_profile(session);
             Ok(vec![
                 "hermes".into(),
                 "-p".into(),
@@ -185,10 +185,6 @@ pub(crate) fn resume_command(
             &child
         }
     };
-    if session.harness == "hermes" {
-        return Err(EverettError::new(4,
-            "Hermes headless resume cannot enforce the selected database generation. Use --mode inbox."));
-    }
     let mut command = command_for(session, text)?;
     let invalid_cwd = || EverettError::new(2, "Resume requires the existing working directory recorded for this session.");
     let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
@@ -204,7 +200,24 @@ pub(crate) fn resume_command(
     if !cwd.is_dir() {
         return Err(invalid_cwd());
     }
+    verify_hermes_resume(session, env)?;
     Ok(command)
+}
+
+fn hermes_resume_profile(session: &Session) -> &str {
+    if session.profile.is_empty() { "default" } else { &session.profile }
+}
+
+pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<()> {
+    if session.harness != "hermes" {
+        return Ok(());
+    }
+    let recipient = selected_inbox_recipient(session)?;
+    let database = hermes::resume_database(hermes_resume_profile(session), Path::new(&session.cwd), env);
+    recipient.verify_current_at(&database).map_err(|error| EverettError::new(4, format!(
+        "{} Select the current session again or use --mode inbox for generation-bound delivery.",
+        error.message,
+    )))
 }
 
 type Runner = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
@@ -289,6 +302,9 @@ fn send_with_for(
     if let Some(home) = &session.codex_home {
         child.insert("CODEX_HOME".into(), home.as_os_str().to_owned());
     }
+    // Hermes opens the database itself. Check again after waiting, as close to
+    // launching it as possible.
+    verify_hermes_resume(session, &child)?;
     let result = runner(&command, Some(&session.cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", session.harness, e)))?;
     if result.timed_out {
@@ -578,12 +594,15 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
         PingTransport::InboxOnly
     } else if session.source == "t3code" {
         PingTransport::T3
-    } else if session.harness == "hermes" {
+    } else if session.harness == "hermes"
+        && (session.hermes_installation.is_none()
+            || (!session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str())))
+    {
         PingTransport::InboxOnly
     } else if crate::omp_wake::available(session) {
         PingTransport::OmpExtension
     } else if attached(session, ps_out) {
-        PingTransport::Attached
+        if session.harness == "hermes" { PingTransport::InboxOnly } else { PingTransport::Attached }
     } else {
         PingTransport::Headless
     }
@@ -675,6 +694,9 @@ pub(crate) fn delivery_for(
     }
     guard_delivery_for(mode, false, caller)?;
     let remote_derived = inbox::relay_context_for(caller)?.is_some();
+    if session.harness == "hermes" {
+        selected_inbox_recipient(session)?;
+    }
     let transport = ping_transport(session, ps_out);
     if transport == PingTransport::T3 && matches!(mode, "ping" | "auto")
         && !remote_derived
@@ -939,13 +961,21 @@ pub(crate) struct InboxOptions<'a> {
     pub t3_binding: Option<&'a inbox::t3_dispatch::Binding>,
 }
 
-pub(crate) fn local_inbox_target(session: &Session) -> Result<Recipient<'_>> {
-    let recipient = Recipient::new(&session.id, &session.harness).pinned(session.hermes_installation.as_ref());
+fn selected_inbox_recipient(session: &Session) -> Result<Recipient<'_>> {
     if session.harness == "hermes" && session.hermes_installation.is_none() {
+        let id = crate::proc::shlex_quote(&session.id);
         return Err(EverettError::new(4, format!(
-            "Cannot verify the Hermes installation selected for inbox {:?}.", session.id
+            "Cannot verify the Hermes installation selected for inbox {:?}. \
+             If this is an older, unstamped database, stop Hermes for that profile first, \
+             then run `everett inbox --session {id} --rotate-installation` in a direct terminal \
+             with the intended HERMES_HOME.", session.id
         )));
     }
+    Ok(Recipient::new(&session.id, &session.harness).pinned(session.hermes_installation.as_ref()))
+}
+
+pub(crate) fn local_inbox_target(session: &Session) -> Result<Recipient<'_>> {
+    let recipient = selected_inbox_recipient(session)?;
     recipient.verified_owner(false)?;
     Ok(recipient)
 }
@@ -1215,8 +1245,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn hermes_headless_send_requires_a_generation_enforcing_transport() {
-        if !crate::test_support::isolated("send::tests::hermes_headless_send_requires_a_generation_enforcing_transport") {
+    fn hermes_headless_send_rechecks_the_selected_generation_after_waiting() {
+        if !crate::test_support::isolated("send::tests::hermes_headless_send_rechecks_the_selected_generation_after_waiting") {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -1229,7 +1259,7 @@ mod tests {
         let active = profile.join("state.db");
         let binary = home.path().join("hermes");
         let started = home.path().join("started");
-        std::fs::write(&binary, format!("#!/bin/sh\nprintf 'replacement' > {}\n", crate::proc::shlex_quote(&started.to_string_lossy()))).unwrap();
+        std::fs::write(&binary, format!("#!/bin/sh\nprintf 'started' > {}\nprintf 'Hermes reply\\n'\n", crate::proc::shlex_quote(&started.to_string_lossy()))).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("PATH", home.path());
         let replacement = home.path().join("replacement.db");
@@ -1240,8 +1270,21 @@ mod tests {
         assert!(selected.hermes_installation.is_some());
         selected.last_active -= 120.0;
         selected.cwd = home.path().canonicalize().unwrap().to_string_lossy().into_owned();
-        std::fs::rename(replacement, active).unwrap();
+        assert_eq!(send(&selected, "for the original", 3.0, 0.0, None).unwrap().reply, "Hermes reply");
+        assert_eq!(ping_as(&selected, "for the original", 3.0, None, None).unwrap()["reply"], "Hermes reply");
+        std::fs::remove_file(&started).unwrap();
+
+        // The idle check invokes ps. Replace the database there so the first
+        // verification succeeds but launching the child would reach the wrong store.
+        let ps = home.path().join("ps");
+        std::fs::write(&ps, format!(
+            "#!/bin/sh\n/bin/mv {} {}\n",
+            crate::proc::shlex_quote(&replacement.to_string_lossy()),
+            crate::proc::shlex_quote(&active.to_string_lossy()),
+        )).unwrap();
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
         let resume = send(&selected, "for the original", 3.0, 0.0, None);
+        assert!(!replacement.exists(), "the idle check did not replace the database");
         let ping = ping_as(&selected, "for the original", 3.0, None, None);
         assert!(!started.exists(), "Everett launched Hermes after its database was replaced");
         assert!(resume.err().unwrap().message.contains("--mode inbox"));

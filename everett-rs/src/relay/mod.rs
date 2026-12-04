@@ -3122,6 +3122,7 @@ fn finish_staged(
 #[derive(Default)]
 struct DormantIngress {
     entries: HashMap<PathBuf, (DormantHermes, Option<PendingDormantEnvelope>)>,
+    generation_retry: Option<(tokio::time::Instant, Duration)>,
 }
 
 struct PendingDormantEnvelope {
@@ -3144,23 +3145,41 @@ impl DormantIngress {
             .is_some_and(|pending| pending.signature == envelope.signature)
     }
 
-    fn reconsider(&mut self, now: i64) -> bool {
+    fn reconsider(&mut self, now: i64, tick: tokio::time::Instant) -> bool {
+        self.entries.retain(|_, (_, pending)| {
+            pending.as_ref().is_none_or(|pending| pending.expires_at > now)
+        });
+        if self.generation_retry.is_some_and(|(at, _)| tick < at) {
+            return false;
+        }
+
         let mut ready = false;
-        let mut current = HashMap::new();
-        self.entries.retain(|_, (reason, pending)| {
-            if pending.as_ref().is_some_and(|pending| pending.expires_at <= now) {
+        let mut waiting = false;
+        let mut candidates = HashMap::new();
+        let mut verified = HashMap::new();
+        self.entries.retain(|_, (reason, _)| {
+            let DormantHermes::Waiting { session, generation } = reason else { return true };
+            // Scan only Hermes while its generation is absent. Check all owner
+            // sources once per session when a matching generation returns.
+            let candidate = candidates.entry(session.clone()).or_insert_with(|| {
+                crate::adapters::hermes::inbox_profile(session).ok().flatten()
+                    .and_then(|profile| profile.existing_installation())
+            });
+            if candidate.as_ref().is_some_and(|candidate| generation.matches(session, candidate))
+                && verified.entry(session.clone()).or_insert_with(|| verified_hermes_generation(session))
+                    .as_ref().is_some_and(|current| generation.matches(session, current))
+            {
+                ready = true;
                 return false;
             }
-            if let DormantHermes::Waiting { session, generation } = reason {
-                let installation = current.entry(session.clone()).or_insert_with(|| {
-                    verified_hermes_generation(session)
-                });
-                if installation.as_ref().is_some_and(|installation| generation.matches(session, installation)) {
-                    ready = true;
-                    return false;
-                }
-            }
+            waiting = true;
             true
+        });
+        self.generation_retry = waiting.then(|| {
+            let delay = self.generation_retry.map_or(Duration::from_secs(5), |(_, delay)| {
+                (delay * 2).min(Duration::from_secs(300))
+            });
+            (tick + delay, delay)
         });
         ready
     }
@@ -3365,7 +3384,7 @@ async fn run_native(
                 }
             } else { None };
             let now = tokio::time::Instant::now();
-            if dormant.reconsider(milliseconds()) {
+            if dormant.reconsider(milliseconds(), now) {
                 retry_at = Some(now);
             }
             let retry_due = retry_at.is_some_and(|at| now >= at);

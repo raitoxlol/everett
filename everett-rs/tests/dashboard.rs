@@ -336,16 +336,25 @@ echo delivered
 }
 
 #[test]
-fn authored_card_omits_ping_for_headless_sessions_the_provider_cannot_resume() {
-    let _home = common::lib_home();
+fn authored_card_copies_inbox_command_for_hermes_chat() {
+    let home = common::lib_home();
+    let profile = home.dir.path().join(".hermes");
+    std::fs::create_dir(&profile).unwrap();
+    let db = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, last_activity_at REAL);
+         CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO state_meta VALUES ('db_file_generation', '1234567890ab4cde8f1234567890abcd');",
+    ).unwrap();
+    db.execute("INSERT INTO sessions VALUES ('telegram-session', 'telegram', ?1, ?1)", [everett::session::now()]).unwrap();
     let card = current_author_card("hermes", "telegram-session");
-    let mut session = Session::new("hermes", &card.session, "", "", "", 0.0);
-    session.source = "telegram".into();
-    let sessions = [session];
+    let sessions = everett::adapters::hermes::scan(24.0);
+    assert_eq!(sessions.len(), 1);
     let page = everett::dashboard::render_with_authors(
         &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
     );
-    assert!(page.contains("Session: telegram-session"));
+    assert!(page.contains("everett send &quot;Your message&quot; --to local:hermes/telegram-session --mode inbox"));
+    assert!(page.contains("Copy inbox command"));
     assert!(!page.contains("Copy ping command"));
 }
 

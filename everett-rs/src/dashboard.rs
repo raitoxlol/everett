@@ -271,7 +271,7 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         let Ok(session) = registry::find_cli_target(&target, send_sessions) else {
             return unavailable.into();
         };
-        let inbox = crate::adapters::external::is_external(&session.harness);
+        let inbox = crate::send::ping_transport(&session, None) == crate::send::PingTransport::InboxOnly;
         let mode = if inbox { "inbox" } else { "ping" };
         let identity = crate::host::caller_identity();
         let caller = crate::inbox::Recipient::caller(&identity);
