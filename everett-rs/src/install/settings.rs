@@ -329,18 +329,33 @@ impl SettingsFile {
     }
 
     fn recovery_location(&self, name: &str) -> String {
-        let entry = self.directory.verify_file(name);
         let profile = self
             .path
             .parent()
             .expect("settings have a profile directory");
-        let verified = self.directory.path(profile).ok().filter(|path| {
-            path.is_absolute() && self.directory.verify_path(path).is_ok()
-        });
-        let Some(path) = verified else {
-            return format!("{name} in the moved profile directory");
+        let unverified = |path: &Path, error: io::Error| {
+            let moved = match self.directory.identifies_path(path) {
+                Ok(identifies) => !identifies,
+                Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+            };
+            if moved {
+                format!("{name} in the moved profile directory")
+            } else {
+                format!(
+                    "{name} in {} (cannot verify the profile directory: {error})",
+                    path.display()
+                )
+            }
         };
-        match entry {
+        let path = match self.directory.path(profile) {
+            Ok(path) if path.is_absolute() => path,
+            Ok(_) => return unverified(profile, io::Error::other("expected an absolute path")),
+            Err(error) => return unverified(profile, error),
+        };
+        if let Err(error) = self.directory.verify_path(&path) {
+            return unverified(&path, error);
+        }
+        match self.directory.verify_file(name) {
             Ok(()) => path.join(name).display().to_string(),
             Err(error) => format!(
                 "{name} in {} (cannot verify the recovery file: {error})",
@@ -653,6 +668,29 @@ mod tests {
             error.contains(recovery.canonicalize().unwrap().to_str().unwrap()),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_reports_the_profile_path_after_read_permission_is_lost() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().canonicalize().unwrap();
+        let settings = SettingsFile::open(&profile, "hooks.json").unwrap();
+        let recovery = settings.recovery_name();
+        fs::write(profile.join(&recovery), "retained edits").unwrap();
+        fs::set_permissions(&profile, Permissions::from_mode(0o300)).unwrap();
+        let location = settings.recovery_location(&recovery);
+        fs::set_permissions(&profile, Permissions::from_mode(0o700)).unwrap();
+
+        assert!(location.contains(profile.to_str().unwrap()), "{location}");
+        let error = io::Error::from_raw_os_error(libc::EACCES).to_string();
+        assert!(location.contains(&error), "{location}");
+        assert!(!location.contains("moved"), "{location}");
     }
 
     #[cfg(unix)]

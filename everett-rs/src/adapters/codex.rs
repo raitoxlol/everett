@@ -153,7 +153,12 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
 }
 
 pub fn scan(since_hours: f64) -> Vec<Session> {
-    let Ok(root) = resolve_profile(&data_home()) else {
+    let home = data_home();
+    #[cfg(windows)]
+    let root = crate::windows_profile::discovery_path(&home);
+    #[cfg(not(windows))]
+    let root = resolve_profile(&home);
+    let Ok(root) = root else {
         return Vec::new();
     };
     let names = thread_names_in(&root);

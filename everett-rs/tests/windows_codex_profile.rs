@@ -80,6 +80,36 @@ fn repair_removes_other_spellings_of_codex_home() {
     assert_eq!(fs::read(backup).unwrap(), conflicting.as_bytes());
 }
 
+#[test]
+fn discovery_uses_the_readable_local_profile_when_normalization_is_denied() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = std::path::absolute(profile.path()).unwrap();
+    windows_profile::DENY_NORMALIZATION.set(true);
+    assert_eq!(
+        windows_profile::resolve(&path).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(windows_profile::discovery_path(&path).unwrap(), path);
+    assert!(windows_profile::discovery_path(&path.join("missing")).is_err());
+}
+
+#[test]
+fn unc_comparison_ignores_prefix_and_case_but_distinguishes_aliases() {
+    let configured = Path::new(r"\\fixture\Share\Prøfile");
+    assert!(windows_profile::same_unc_path(
+        configured,
+        Path::new(r"\\?\UNC\FIXTURE\SHARE\PRØFILE")
+    ));
+    for different in [
+        r"\\fixture\other\Prøfile",
+        r"\\fixture\Share\alias",
+        r"\\?\UNC\fixture\Share\alias\..\Prøfile",
+        r"Z:\Share\Prøfile",
+    ] {
+        assert!(!windows_profile::same_unc_path(configured, Path::new(different)));
+    }
+}
+
 // The Windows qualification job supplies a native loopback SMB share.
 #[test]
 fn smb_settings_updates_report_manual_install_without_staging() {
@@ -163,18 +193,35 @@ fn smb_settings_updates_report_manual_install_without_staging() {
             );
             assert_eq!(fs::read(printed_home.join(name)).unwrap(), original);
             fs::write(&live, format!("{}\n{preview}", String::from_utf8_lossy(original))).unwrap();
-            let doctor = everett(home.path(), profile.path())
-                .arg("doctor")
-                .output()
+            let unc_name = printed_home
+                .to_str()
+                .unwrap()
+                .strip_prefix(r"\\")
                 .unwrap();
-            let output = String::from_utf8(doctor.stdout).unwrap();
-            if let Some(check) = output.lines().find(|line| {
-                line.starts_with("[ok  ]   codex") && line.contains("tools over stdio")
-            }) {
-                println!("SMB preview and doctor: {check}");
-            } else {
-                failures.push(format!("doctor rejected the SMB preview:\n{output}"));
+            let alternate = PathBuf::from(format!(r"\\?\UNC\{}", unc_name.to_uppercase()));
+            for selected in [profile.path(), &alternate] {
+                let doctor = everett(home.path(), selected)
+                    .arg("doctor")
+                    .output()
+                    .unwrap();
+                let output = String::from_utf8(doctor.stdout).unwrap();
+                if let Some(check) = output.lines().find(|line| {
+                    line.starts_with("[ok  ]   codex") && line.contains("tools over stdio")
+                }) {
+                    println!("SMB preview and doctor for {selected:?}: {check}");
+                } else {
+                    failures.push(format!(
+                        "doctor rejected the SMB preview for {selected:?}:\n{output}"
+                    ));
+                }
             }
+
+            windows_profile::DENY_NORMALIZATION.set(true);
+            let discovered = windows_profile::discovery_path(profile.path());
+            let resolved = windows_profile::resolve(profile.path());
+            windows_profile::DENY_NORMALIZATION.set(false);
+            assert_eq!(discovered.unwrap(), printed_home);
+            assert_eq!(resolved.unwrap(), printed_home);
 
             let sessions = profile.path().join("sessions/2026/12/04");
             fs::create_dir_all(&sessions).unwrap();
@@ -207,6 +254,18 @@ fn smb_settings_updates_report_manual_install_without_staging() {
             let route: Value = serde_json::from_slice(&routing.stdout).unwrap();
             assert_eq!(route["decision"], "SESSION", "{route}");
             assert_eq!(route["session"]["id"], id);
+            let resume_home = format!(
+                "$selectedHome = '{}'",
+                printed_home.to_str().unwrap().replace('\'', "''")
+            );
+            assert!(
+                route["command"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.trim() == resume_home),
+                "{route}"
+            );
             println!("SMB session listing and routing found {id}");
         }
     }

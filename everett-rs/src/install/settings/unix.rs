@@ -114,9 +114,13 @@ impl Directory {
         }
     }
 
-    pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+    pub(super) fn identifies_path(&self, path: &Path) -> io::Result<bool> {
         let named = File::from(open(path, DIRECTORY | OFlags::NOFOLLOW, Mode::empty())?);
-        if self.same_file(&self.0, &named)? && self.path(path)? == path {
+        self.same_file(&self.0, &named)
+    }
+
+    pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+        if self.identifies_path(path)? && self.path(path)? == path {
             return Ok(());
         }
         Err(io::Error::other(

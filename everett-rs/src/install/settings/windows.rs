@@ -91,9 +91,13 @@ impl Directory {
         windows_profile::path_for_handle(requested, &self.file, self.network)
     }
 
-    pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+    pub(super) fn identifies_path(&self, path: &Path) -> io::Result<bool> {
         let named = windows_profile::open_metadata(path)?;
-        if self.same_file(&self.file, &named)? && self.path(path)? == path {
+        self.same_file(&self.file, &named)
+    }
+
+    pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+        if self.identifies_path(path)? && self.path(path)? == path {
             return Ok(());
         }
         Err(io::Error::other(

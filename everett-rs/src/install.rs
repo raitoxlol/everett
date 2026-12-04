@@ -715,7 +715,14 @@ fn mcp_entry_status(
             .and_then(Value::as_str)
             .map(Path::new);
         // A configured alias can point at the selected directory today and be retargeted later.
-        if configured_home != Some(selected_home) {
+        let matches = configured_home.is_some_and(|configured| {
+            #[cfg(windows)]
+            if crate::windows_profile::same_unc_path(configured, selected_home) {
+                return true;
+            }
+            configured == selected_home
+        });
+        if !matches {
             return ("stale".into(), "registration does not forward the selected CODEX_HOME".into());
         }
         if cfg!(windows) && env.is_some_and(|env| env.keys().any(|key| {
