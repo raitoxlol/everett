@@ -2127,7 +2127,11 @@ mod claim_tests {
         }
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("EVERETT_HOME", home.path());
+        std::env::set_var("HOME", home.path());
         let session = "worker";
+        let transcript = home.path().join(".claude/projects/p/worker.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(transcript, r#"{"sessionId":"worker","type":"ai-title","aiTitle":"Worker"}"#).unwrap();
         let delivered = post(session, "Already delivered", HUMAN, "message", "", 0, "", "", None).unwrap();
         let waiting = post(session, "Still waiting", HUMAN, "message", "", 0, "", "", None).unwrap();
         let delivered_id = delivered["id"].as_str().unwrap();
@@ -2166,7 +2170,11 @@ mod claim_tests {
         }
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("EVERETT_HOME", home.path());
+        std::env::set_var("HOME", home.path());
         let session = "worker";
+        let transcript = home.path().join(".claude/projects/p/worker.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(transcript, r#"{"sessionId":"worker","type":"ai-title","aiTitle":"Worker"}"#).unwrap();
         let queued = post(session, "Check the build", HUMAN, "message", "", 0, "", "", None).unwrap();
         let id = queued["id"].as_str().unwrap();
         let queue = path(session).unwrap();
@@ -2182,19 +2190,19 @@ mod claim_tests {
         assert_eq!(pending(session, None)[0]["id"], id);
         fs::rename(&queue, &backup).unwrap();
         fs::create_dir(&queue).unwrap();
-        let error = claim_pending(session, &[id]).unwrap_err();
+        let error = claim_pending(Recipient::new(session, "claude"), &[id]).unwrap_err();
         assert!(error.message.contains("cannot read inbox for worker"), "{error}");
         assert!(!done.exists());
         fs::remove_dir(&queue).unwrap();
         fs::rename(&backup, &queue).unwrap();
 
         fs::create_dir(&done).unwrap();
-        let error = claim_pending(session, &[id]).unwrap_err();
+        let error = claim_pending(Recipient::new(session, "claude"), &[id]).unwrap_err();
         assert!(error.message.contains("cannot read inbox acknowledgements"), "{error}");
         fs::remove_dir(&done).unwrap();
 
-        assert_eq!(claim_pending(session, &[id]).unwrap(), HashSet::from([id.to_owned()]));
-        assert!(claim_pending(session, &[id]).unwrap().is_empty());
+        assert_eq!(claim_pending(Recipient::new(session, "claude"), &[id]).unwrap(), HashSet::from([id.to_owned()]));
+        assert!(claim_pending(Recipient::new(session, "claude"), &[id]).unwrap().is_empty());
     }
 }
 

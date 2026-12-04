@@ -1502,6 +1502,7 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
                     reply_to: String::new(),
                     hops: 1,
                     external_untrusted: false,
+                    recipient_generation: None,
                 },
                 now,
                 TTL,
@@ -1512,7 +1513,7 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
         import_inner(&receiver, &envelope, &Attestation::default(), now, true).unwrap();
         local_message_id(&envelope)
     });
-    inbox::mark_done(claimed_session, &[&claimed_id]);
+    claim_receiver_wake_inbox(claimed_session, &[&claimed_id]);
     let done = inbox::inbox_dir().join(format!("{claimed_session}.done"));
     let queue = inbox::path(pending_session).unwrap();
     let files = [done, queue].map(|path| {
@@ -1615,8 +1616,8 @@ fn receiver_wake_batch(
         };
         assert!(receiver_wake::schedule(&root(), imported, checked_at).unwrap());
     }
-    inbox::post(
-        HEALTHY_WAKE_SESSION, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+    inbox::post_to(
+        inbox::Recipient::new(HEALTHY_WAKE_SESSION, "claude"), "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
         Some(serde_json::from_value(json!({"id":healthy_id, "relay_digest":digest})).unwrap()),
     )
     .unwrap();
@@ -1637,9 +1638,14 @@ fn receiver_wake_reason(local_id: &str) -> String {
     }
 }
 
+fn claim_receiver_wake_inbox(session_id: &str, ids: &[&str]) {
+    let claimed = inbox::claim_pending(inbox::Recipient::new(session_id, "claude"), ids).unwrap();
+    assert_eq!(claimed.len(), ids.len());
+}
+
 fn post_receiver_wake_inbox(imported: &receiver_wake::Imported) {
-    inbox::post(
-        &imported.session_id,
+    inbox::post_to(
+        inbox::Recipient::new(&imported.session_id, "claude"),
         "Verified fixture body",
         "sender-session",
         "message",
@@ -1758,7 +1764,8 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
     fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
     let consumed_ids: Vec<_> = (0..64).map(|index| format!("relay-{index:064x}")).collect();
     let consumed_ids: Vec<_> = consumed_ids.iter().map(String::as_str).collect();
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &consumed_ids);
+    let done = inbox::path(BLOCKED_WAKE_SESSION).unwrap().with_extension("done");
+    crate::storage::save(&done, format!("{}\n", consumed_ids.join("\n")).as_bytes()).unwrap();
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), consumed_ids.len());
 
     let mut drain = ReceiverWakeDrain::default();
@@ -1803,8 +1810,8 @@ fn receiver_wake_after_five_acknowledgements(
         .iter()
         .map(|job| {
             let imported = &job.imported;
-            inbox::post(
-                BLOCKED_WAKE_SESSION,
+            inbox::post_to(
+                inbox::Recipient::new(BLOCKED_WAKE_SESSION, "claude"),
                 "Verified fixture body",
                 "sender-session",
                 "message",
@@ -1822,7 +1829,7 @@ fn receiver_wake_after_five_acknowledgements(
         })
         .collect();
     let ids: Vec<_> = acknowledged_ids.iter().map(String::as_str).collect();
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &ids);
+    claim_receiver_wake_inbox(BLOCKED_WAKE_SESSION, &ids);
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), 5);
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
     (home, receiver, healthy_id, acknowledged_ids)
@@ -1872,7 +1879,7 @@ fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
     AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
         if job.imported.session_id == HEALTHY_WAKE_SESSION {
             AFTER_RECEIVER_INBOX_READ.set(None);
-            inbox::mark_done(HEALTHY_WAKE_SESSION, &[&job.imported.local_id]);
+            claim_receiver_wake_inbox(HEALTHY_WAKE_SESSION, &[&job.imported.local_id]);
         }
     }));
 
@@ -2576,7 +2583,7 @@ fn receiver_defers_missing_queue_without_losing_its_wake() {
     acknowledged.local_id.clone_from(&acknowledged_id);
     post_receiver_wake_inbox(&acknowledged);
     receiver_wake::schedule(&root(), acknowledged, now - 10).unwrap();
-    inbox::mark_done(HEALTHY_WAKE_SESSION, &[&acknowledged_id]);
+    claim_receiver_wake_inbox(HEALTHY_WAKE_SESSION, &[&acknowledged_id]);
     let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
     let backup = queue.with_extension("backup");
     fs::rename(&queue, &backup).unwrap();
@@ -2696,7 +2703,7 @@ fn receiver_final_validation_defers_when_acknowledgement_changes_during_read() {
         if session_id == HEALTHY_WAKE_SESSION && NATIVE_DEVICE_CALLS.lock().unwrap().len() == 2 {
             inbox::AFTER_READ_PENDING_ACKS.set(None);
             let healthy_id = format!("relay-{:064x}", 5);
-            inbox::mark_done(session_id, &[&healthy_id]);
+            claim_receiver_wake_inbox(session_id, &[&healthy_id]);
         }
     }));
     let mut drain = ReceiverWakeDrain::default();
@@ -2782,12 +2789,12 @@ fn receiver_inbox_cleanup_advances_past_untrusted_pending_jobs() {
     let consumed_id = format!("relay-{:064x}", 32);
     for job in jobs.iter().filter(|job| job.imported.session_id == BLOCKED_WAKE_SESSION) {
         let imported = &job.imported;
-        inbox::post(
-            BLOCKED_WAKE_SESSION, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+        inbox::post_to(
+            inbox::Recipient::new(BLOCKED_WAKE_SESSION, "claude"), "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
             Some(serde_json::from_value(json!({"id":imported.local_id,"relay_digest":imported.digest})).unwrap()),
         ).unwrap();
     }
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &[&consumed_id]);
+    claim_receiver_wake_inbox(BLOCKED_WAKE_SESSION, &[&consumed_id]);
     // Keep the acknowledged job behind the scheduler batch by check time.
     receiver_wake::defer(&root(), &consumed_id, "recently checked", milliseconds() + 1_000).unwrap();
 
@@ -2816,7 +2823,7 @@ fn receiver_inbox_cleanup_reaches_acknowledged_wake_after_allow_rule_restored() 
     let mut policy = receiver_wake::load_policy(&root()).unwrap();
     let restored_rule = policy.allow.remove(1);
     write(&policy_path, &policy).unwrap();
-    inbox::mark_done(HEALTHY_WAKE_SESSION, &[&consumed_id]);
+    claim_receiver_wake_inbox(HEALTHY_WAKE_SESSION, &[&consumed_id]);
     assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&consumed_id));
 
     // Both batches start older than any retries. The acknowledged wake is the oldest.
@@ -2890,8 +2897,8 @@ fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
     let before = receiver_wake::pending(&root(), milliseconds()).unwrap();
     for job in &before[..2] {
         let imported = &job.imported;
-        inbox::post(
-            &imported.session_id, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+        inbox::post_to(
+            inbox::Recipient::new(&imported.session_id, "claude"), "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
             Some(serde_json::from_value(json!({"id":imported.local_id,"relay_digest":imported.digest})).unwrap()),
         )
         .unwrap();

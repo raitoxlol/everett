@@ -17,11 +17,11 @@ fn inbox_reads_report_unreadable_acknowledgements_and_can_be_retried() {
 fn inbox_reads_skip_invalid_utf8_rows() {
     let ts = everett::session::now();
     let row = |id, text| json!({
-        "id": id, "kind": "message", "from": "caller", "to": "worker", "text": text, "ts": ts
+        "id": id, "kind": "message", "from": "caller", "to": "worker", "to_harness": "claude", "text": text, "ts": ts
     });
     let mut queue_body = jsonl(&[row("broken", "~"), row("request", "Check the build")]).into_bytes();
     *queue_body.iter_mut().find(|byte| **byte == b'~').unwrap() = 0xff;
-    let worker = [("EVERETT_SESSION_ID", "worker")];
+    let worker = [("EVERETT_SESSION_ID", "worker"), ("EVERETT_HARNESS_NAME", "claude")];
 
     for use_mcp in [false, true] {
         let fx = fixture();

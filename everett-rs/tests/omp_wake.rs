@@ -190,8 +190,8 @@ fn wake_candidates_exclude_external_remote_consumed_expired_and_nudged_ids() {
 fn wake_pending_retries_after_acknowledgments_are_readable() {
     let f = cli_fixture();
     f.write(&format!(".everett/inbox/{SID}.jsonl"), &jsonl(&[
-        json!({"id":"mclaimed","to":SID,"text":"Already delivered","ts":now()}),
-        json!({"id":"mpending","to":SID,"text":"Still waiting","ts":now()}),
+        json!({"id":"mclaimed","to":SID,"to_harness":"omp","text":"Already delivered","ts":now()}),
+        json!({"id":"mpending","to":SID,"to_harness":"omp","text":"Still waiting","ts":now()}),
     ]));
     let done = f.write(&format!(".everett/inbox/{SID}.done"), "mclaimed\n");
     let backup = done.with_extension("backup");
