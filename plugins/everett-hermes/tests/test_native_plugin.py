@@ -613,7 +613,12 @@ class NativePluginUnitTests(unittest.TestCase):
                 auto_path = cards_dir / f"{sid_auto}.md"
                 initial = auto_path.read_text(encoding="utf-8")
                 self.assertTrue(initial.startswith(EVERETT_MOD.AUTO_CARD_MARKER + "\n"))
-                self.assertEqual(EVERETT_MOD.card_status(sid_auto, home=root), "auto")
+                self.assertTrue(initial.endswith(
+                    "Next: Resume session if more work is needed.<!--everett:next=template-->\n"
+                ))
+                source, summary = EVERETT_MOD.read_card_summary(sid_auto, home=root)
+                self.assertEqual(source, "auto")
+                self.assertTrue(summary.endswith("Next: Resume session if more work is needed."))
 
                 # S4: Create-only prevents any TOCTOU overwrite of a concurrently created agent card.
                 self.assertFalse(EVERETT_MOD.write_fallback_auto_card(sid_auto, cwd=str(root), platform="tui", state="Later"))
@@ -622,6 +627,22 @@ class NativePluginUnitTests(unittest.TestCase):
                 self.assertEqual(EVERETT_MOD.card_status(sid_agent, home=root), "agent")
                 self.assertFalse(EVERETT_MOD.write_fallback_auto_card(sid_agent, cwd=str(root), platform="cli"))
                 self.assertEqual(agent_card.read_text(encoding="utf-8"), agent_text)
+
+    def test_summary_hides_generated_next_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            card = root / ".everett" / "cards" / "generated.md"
+            card.parent.mkdir(parents=True)
+            for marker in ("assistant", "assistant-complete", "assistant-clipped", "template"):
+                with self.subTest(marker=marker):
+                    card.write_text(
+                        f"<!-- everett:auto -->\nWhat: Work\nNext: Continue …<!--everett:next={marker}-->\n",
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(
+                        EVERETT_MOD.read_card_summary("generated", home=root),
+                        ("auto", "What: Work\nNext: Continue …"),
+                    )
 
     def test_live_wake_excludes_peer_and_relay_records_and_survives_turn_end(self):
         with tempfile.TemporaryDirectory() as tmp:

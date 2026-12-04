@@ -21,7 +21,7 @@ Read this before working in Everett so another agent can pick up the same state.
 - `README.md` — user-facing commands and data sources.
 - `everett-rs/src/main.rs`, `cli.rs` — command dispatch.
 - `everett-rs/src/cards.rs` — per-session summaries shown by the router and listing.
-- `everett-rs/src/route.rs` — local BM25 and Jev routing, resume commands.
+- `everett-rs/src/route.rs` — local lexical and Jev routing, resume commands.
 - `everett-rs/src/config.rs` — `~/.everett/config.toml` and env overrides.
 - `everett-rs/src/install.rs`, `doctor.rs` — hook/MCP install (migrates retired Python registrations) and health check.
 - `everett-rs/src/trunk.rs`, `core.rs` — vault session view; shared core learn/merge/context.

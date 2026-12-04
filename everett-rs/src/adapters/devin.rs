@@ -6,7 +6,7 @@ use rusqlite::{types::Value as SqlValue, Connection, OpenFlags};
 use serde_json::{Map, Value};
 
 use crate::paths;
-use crate::session::{clean, home, is_injected, now, warn, Session};
+use crate::session::{home, is_injected, now, warn, IndexedText, Session};
 use crate::timefmt::{epoch_from_any, epoch_from_iso, iso_from_epoch};
 
 #[cfg(target_os = "macos")]
@@ -152,14 +152,14 @@ fn node_text(obj: &Map<String, Value>) -> String {
 
 /// First and last user texts in message_nodes; the schema shifts between CLI builds,
 /// so columns are probed.
-fn users(con: &Connection, cols: &HashSet<String>, session_id: &str) -> (String, String) {
+fn users(con: &Connection, cols: &HashSet<String>, session_id: &str) -> (IndexedText, IndexedText) {
     let sid = ["session_id", "session"].iter().find(|c| cols.contains(**c));
     let body = ["chat_message", "message", "content", "data"].iter().find(|c| cols.contains(**c));
     let order = ["node_id", "created_at", "id"].iter().find(|c| cols.contains(**c));
     let (Some(sid), Some(body), Some(order)) = (sid, body, order) else {
-        return (String::new(), String::new());
+        return (IndexedText::default(), IndexedText::default());
     };
-    let nearest = |desc: bool| -> String {
+    let nearest = |desc: bool| -> IndexedText {
         let sql = format!(
             "SELECT {} AS body FROM message_nodes WHERE {} = ?1 ORDER BY {} {} LIMIT 1000",
             body,
@@ -168,10 +168,10 @@ fn users(con: &Connection, cols: &HashSet<String>, session_id: &str) -> (String,
             if desc { "DESC" } else { "ASC" }
         );
         let Ok(mut stmt) = con.prepare(&sql) else {
-            return String::new();
+            return IndexedText::default();
         };
         let Ok(rows) = stmt.query_map([session_id], |r| r.get::<_, SqlValue>(0)) else {
-            return String::new();
+            return IndexedText::default();
         };
         for r in rows.flatten() {
             let raw = sql_text(&r);
@@ -184,11 +184,11 @@ fn users(con: &Connection, cols: &HashSet<String>, session_id: &str) -> (String,
             if is_user(&obj) {
                 let text = node_text(&obj);
                 if !text.is_empty() && !is_injected(&text) {
-                    return clean(&text, 200);
+                    return IndexedText::request(&text);
                 }
             }
         }
-        String::new()
+        IndexedText::default()
     };
     (nearest(false), nearest(true))
 }
@@ -260,7 +260,7 @@ pub fn read_db(path: &Path, since_hours: f64) -> Result<(Vec<Session>, bool), St
             continue;
         }
         let id = row.get("id").map(sql_text).unwrap_or_default();
-        let (first, last) = if have_nodes { users(&con, &node_cols, &id) } else { (String::new(), String::new()) };
+        let (first, last) = if have_nodes { users(&con, &node_cols, &id) } else { Default::default() };
         let transcript = path.parent().unwrap_or(path).join("transcripts").join(format!("{}.json", id));
         let mut cwd = String::new();
         for key in ["working_directory", "cwd"] {
@@ -288,9 +288,8 @@ pub fn read_db(path: &Path, since_hours: f64) -> Result<(Vec<Session>, bool), St
                 .unwrap_or_default(),
             last_ts,
         );
-        s.title = row.get("title").map(|v| clean(&sql_text(v), 120)).unwrap_or_default();
-        s.first_user = first;
-        s.last_user = last;
+        s.set_title(&row.get("title").map(sql_text).unwrap_or_default());
+        s.set_requests(first, last);
         s.source = "cli".to_string();
         out.push(s);
     }
@@ -331,7 +330,7 @@ pub fn read_transcript(path: &Path) -> Option<Session> {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())?;
     let steps = obj.get("steps")?.as_array()?;
-    let mut users: Vec<String> = Vec::new();
+    let mut users = Vec::new();
     let mut stamps: Vec<f64> = Vec::new();
     for step in steps {
         let Some(step) = step.as_object() else { continue };
@@ -348,7 +347,7 @@ pub fn read_transcript(path: &Path) -> Option<Session> {
         if is_user(step) {
             let text = node_text(step);
             if !text.is_empty() && !is_injected(&text) {
-                users.push(clean(&text, 200));
+                users.push(IndexedText::request(&text));
             }
         }
     }
@@ -377,13 +376,8 @@ pub fn read_transcript(path: &Path) -> Option<Session> {
         &if started.is_finite() { iso_from_epoch(started) } else { String::new() },
         last_ts,
     );
-    s.title = obj
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(|t| clean(t, 120))
-        .unwrap_or_default();
-    s.first_user = users.first().cloned().unwrap_or_default();
-    s.last_user = users.last().cloned().unwrap_or_default();
+    s.set_title(obj.get("title").and_then(Value::as_str).unwrap_or_default());
+    s.set_requests(users.first().cloned().unwrap_or_default(), users.pop().unwrap_or_default());
     s.source = "cli".to_string();
     Some(s)
 }
@@ -414,16 +408,19 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
                 let Some(s) = read_transcript(&path) else { continue };
                 if let Some(known) = by_id.get_mut(&s.id) {
                     if known.first_user.is_empty() {
-                        known.first_user = s.first_user.clone();
+                        known.first_user.clone_from(&s.first_user);
+                        known.indexed_first_user.clone_from(&s.indexed_first_user);
                     }
                     if known.last_user.is_empty() {
-                        known.last_user = s.last_user.clone();
+                        known.last_user.clone_from(&s.last_user);
+                        known.indexed_last_user.clone_from(&s.indexed_last_user);
                     }
                     if known.cwd.is_empty() {
                         known.cwd = s.cwd.clone();
                     }
                     if known.title.is_empty() {
                         known.title = s.title.clone();
+                        known.indexed_title.clone_from(&s.indexed_title);
                     }
                     if known.started.is_empty() {
                         known.started = s.started.clone();

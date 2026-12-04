@@ -47,6 +47,10 @@ WELL_KNOWN_BINARY_PATHS: tuple[str, ...] = (
 )
 
 AUTO_CARD_MARKER = "<!-- everett:auto -->"
+ASSISTANT_NEXT_MARKER = "<!--everett:next=assistant-->"
+COMPLETE_NEXT_MARKER = "<!--everett:next=assistant-complete-->"
+CLIPPED_NEXT_MARKER = "<!--everett:next=assistant-clipped-->"
+TEMPLATE_NEXT_MARKER = "<!--everett:next=template-->"
 
 _FOREIGN_IDENTITY_ENV = (
     "EVERETT_SESSION_ID",
@@ -1408,6 +1412,11 @@ def read_card_summary(session_id: str, home: Path | None = None) -> tuple[str, s
     if not lines:
         return "none", ""
     if lines[0].strip() == AUTO_CARD_MARKER:
+        if lines[-1].startswith("Next: "):
+            for marker in (ASSISTANT_NEXT_MARKER, COMPLETE_NEXT_MARKER, CLIPPED_NEXT_MARKER, TEMPLATE_NEXT_MARKER):
+                if lines[-1].endswith(marker):
+                    lines[-1] = lines[-1].removesuffix(marker)
+                    break
         return "auto", "\n".join(lines[1:]).strip()[:1000]
     return "agent", raw.strip()[:1000]
 
@@ -1443,7 +1452,7 @@ def write_fallback_auto_card(
     surface = platform.strip() or "hermes"
     what = f"Hermes ({surface}) session in {project}" if project else f"Hermes ({surface}) session"
     clean_state = " ".join((state or "Session ended").split())[:140]
-    body = f"{AUTO_CARD_MARKER}\nWhat: {what}\nState: {clean_state}\nNext: Resume session if more work is needed.\n"
+    body = f"{AUTO_CARD_MARKER}\nWhat: {what}\nState: {clean_state}\nNext: Resume session if more work is needed.{TEMPLATE_NEXT_MARKER}\n"
 
     # Exclusive create guarantees an existing or concurrently written agent card always wins.
     try:

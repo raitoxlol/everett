@@ -197,7 +197,7 @@ everett onboard --yes --schedule-merge      # also schedule nightly `everett tru
 ```
 
 **Smarter routing (optional).** Jev ([typesafe.ai](https://typesafe.ai)) picks the right session
-when many are running; without it, routing uses local BM25 matching without network calls.
+when many are running; without it, routing matches session terms locally without network calls.
 Harness resumes and LLM memory merges use their model providers. The onboarding step offers
 "paste a key" or "skip" -- if a key is already found
 (`TYPESAFE_API_KEY` or `~/.everett/config.toml`), it shows "Jev key found ✓
@@ -606,8 +606,49 @@ Everett knows what each session is doing, not just what it was about.
 
 Everett has two routers with the same output:
 
-- **local** (default without a key): BM25 lexical scoring of the request against each session's card, title, first and last request, and project name, weighted by recency. It needs no network. A clear lead gives `SESSION`, a tie gives `ASK`, and no overlap gives `NEW`.
-- **jev** (default when a key is set): the [Jev](https://typesafe.ai) System One model makes a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
+- **local** (default without a key) matches request terms against each session's card, title, first and last request, and project name. A clear lead gives `SESSION`. If the highest-scoring session falls below 20% query coverage but another qualifies, the router gives `ASK` and suggests the strongest qualifying session. With a searchable request and no qualifying session, it gives `NEW`.
+- **jev** (default when a key is set) uses the [Jev](https://typesafe.ai) System One model to make a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
+
+The local router groups submitted spellings of a canonical term for scoring,
+rarity, and coverage. It normalizes and case folds the full query and each full
+source before obtaining canonical terms and their original text spans. Exact
+matching compares complete lowercase spellings within the original display
+limit. The original spans connect those spellings to canonical terms, even if
+normalization moves a token boundary. Fields with the same distinct canonical
+terms share one source.
+
+A source is focused when it has at least as many distinct visible query matches
+as context terms in its full text. Context excludes canonical query terms and
+any canonical terms whose original spans overlap a matched spelling in that
+source, including spellings that map to zero query terms. A term gets its normal
+weight when it matches a focused source or a source with at least two distinct
+visible query matches. A single match without demonstrated focus gets 75% of
+normal weight. Two focused sources corroborate a shared match when each
+shows a complete context term absent from the other's full text.
+Corroboration raises the term to 150% of its normal weight, once per session.
+
+A title that matches the distinct terms in the start of its opening request
+shares the opening's source. Whole-word excerpts can repeat or reorder terms.
+Automatic cards use the underlying request, title, or project evidence for
+What and State. The local router uses the assistant excerpt in Next for
+matching and coordinator detection. It uses the part of that excerpt that
+survives whole-card cleanup and the character display limit. Markup that
+crosses the excerpt boundary makes the excerpt ineligible as evidence.
+Generated cards record whether Next came from the assistant or a template
+and whether the assistant text hit the word limit. Older automatic cards
+infer word clipping from the generator's ellipsis. The legacy Hermes fallback
+phrase stays display-only. A word-limited Next supplies visible exact matches.
+Focus and corroboration require a complete source identity. A character
+cutoff retains the full cleaned excerpt for comparison. For a fixed query and
+source relationship, adding matching terms preserves existing support.
+
+Jev uses the displayed card, title, and requests for coordinator filtering and
+role tags.
+
+Coverage counts each canonical query term once. The router totals integer weights at
+each document frequency before applying rarity, so equal support at every
+frequency yields an exact tie. Recency orders ties. Confidence comes from
+coverage and the score gap, so a tie gives `ASK`.
 
 Session project names use the repository behind T3 and Claude worktrees, not the
 worktree folder's name; other working folders use their own name. Home directories

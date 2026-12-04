@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::paths;
-use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, Session};
+use crate::session::{file_mtime, home, is_injected, read_edges, recent_files, request_ends, Session};
 
 fn user_text(d: &Map<String, Value>) -> String {
     if d.get("type").and_then(|v| v.as_str()) != Some("message") {
@@ -29,7 +29,7 @@ fn user_text(d: &Map<String, Value>) -> String {
     if is_injected(&text) {
         return String::new();
     }
-    clean(&text, 200)
+    text
 }
 
 /// Parse Pi's JSONL session format, also used by OMP.
@@ -43,11 +43,7 @@ pub fn parse(path: &Path, harness: &str) -> Option<Session> {
         .filter(|t| !t.is_empty())
         .or_else(|| sess.get("title").and_then(|v| v.as_str()))
         .unwrap_or("");
-    let users: Vec<String> = head.iter().map(user_text).filter(|t| !t.is_empty()).collect();
-    let mut last: Vec<String> = tail.iter().map(user_text).filter(|t| !t.is_empty()).collect();
-    if last.is_empty() {
-        last = users.clone();
-    }
+    let (first, last) = request_ends(&head, &tail, user_text);
     let mut s = Session::new(
         harness,
         sess.get("id").and_then(|v| v.as_str()).unwrap_or(""),
@@ -56,9 +52,8 @@ pub fn parse(path: &Path, harness: &str) -> Option<Session> {
         sess.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
         file_mtime(path),
     );
-    s.title = clean(title, 120);
-    s.first_user = users.first().cloned().unwrap_or_default();
-    s.last_user = last.last().cloned().unwrap_or_default();
+    s.set_title(title);
+    s.set_requests(first, last);
     Some(s)
 }
 

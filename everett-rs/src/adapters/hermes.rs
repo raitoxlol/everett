@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::paths;
-use crate::session::{clean, home, is_injected, now, warn, Session};
+use crate::session::{home, is_injected, now, warn, IndexedText, Session};
 use crate::timefmt::iso_from_epoch;
 
 pub const INTERACTIVE: &[&str] = &["cli", "tui", "desktop", "webui"];
@@ -139,12 +139,12 @@ fn sql_f64(v: &SqlValue) -> f64 {
     }
 }
 
-fn text(content: &SqlValue) -> String {
+fn text(content: &SqlValue) -> IndexedText {
     let s = sql_text(content);
     if s.is_empty() || is_injected(&s) {
-        return String::new();
+        return IndexedText::default();
     }
-    clean(&s, 200)
+    IndexedText::request(&s)
 }
 
 /// Last `limit` user/assistant messages of one session, oldest first.
@@ -220,36 +220,35 @@ pub fn read_db(profile: &str, path: &PathBuf, since_hours: f64) -> Result<Vec<Se
     for row in rows.flatten() {
         let id = row.get("id").map(sql_text).unwrap_or_default();
         let get_text = |k: &str| -> String { row.get(k).map(sql_text).unwrap_or_default() };
-        let mut users: Vec<String> = if have_messages {
+        let first = if have_messages {
             con.prepare("SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id LIMIT 5")
                 .and_then(|mut st| {
                     st.query_map([&id], |r| r.get::<_, SqlValue>(0))
                         .map(|rows| {
                             rows.filter_map(|r| r.ok())
                                 .map(|v| text(&v))
-                                .filter(|t| !t.is_empty())
-                                .collect::<Vec<String>>()
+                                .find(|t| !t.display.is_empty())
+                                .unwrap_or_default()
                         })
                 })
                 .unwrap_or_default()
         } else {
-            Vec::new()
+            IndexedText::default()
         };
-        users.retain(|u| !u.is_empty());
-        let last: String = if have_messages {
+        let last = if have_messages {
             con.prepare("SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 5")
                 .and_then(|mut st| {
                     st.query_map([&id], |r| r.get::<_, SqlValue>(0))
                         .map(|rows| {
                             rows.filter_map(|r| r.ok())
                                 .map(|v| text(&v))
-                                .find(|t| !t.is_empty())
+                                .find(|t| !t.display.is_empty())
                                 .unwrap_or_default()
                         })
                 })
                 .unwrap_or_default()
         } else {
-            String::new()
+            IndexedText::default()
         };
         let source = get_text("source");
         let started_at = row.get("started_at").map(sql_f64).unwrap_or(0.0);
@@ -262,9 +261,8 @@ pub fn read_db(profile: &str, path: &PathBuf, since_hours: f64) -> Result<Vec<Se
             &if started_at != 0.0 { iso_from_epoch(started_at) } else { String::new() },
             last_active,
         );
-        s.title = clean(&get_text("title"), 120);
-        s.first_user = users.first().cloned().unwrap_or_default();
-        s.last_user = last;
+        s.set_title(&get_text("title"));
+        s.set_requests(first, last);
         s.auto = AUTOMATED.contains(&source.as_str());
         let prof = get_text("profile_name");
         s.profile = if prof.is_empty() { profile.to_string() } else { prof };

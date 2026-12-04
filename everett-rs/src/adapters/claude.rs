@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::cards::card_path;
 use crate::paths;
-use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, Session};
+use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, request_ends, Session};
 
 fn content_text(d: &Map<String, Value>, types: &[&str]) -> Option<String> {
     let content = d.get("message").and_then(|m| m.get("content"))?;
@@ -54,25 +54,20 @@ pub fn parse(path: &Path) -> Option<Session> {
         .map(|s| s.to_string())
         .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
     let started = head.iter().find_map(|d| d.get("timestamp").and_then(|v| v.as_str())).unwrap_or("").to_string();
-    let users: Vec<String> = head.iter().map(|d| user_text(d, false)).filter(|t| !t.is_empty()).collect();
-    let mut last: Vec<String> = tail.iter().map(|d| user_text(d, false)).filter(|t| !t.is_empty()).collect();
-    if last.is_empty() {
-        last = users.clone();
-    }
+    let (first, last) = request_ends(&head, &tail, |d| user_text(d, true));
     let titles: Vec<&str> = rows
         .iter()
         .filter(|d| d.get("type").and_then(|v| v.as_str()) == Some("ai-title"))
         .filter_map(|d| d.get("aiTitle").and_then(|v| v.as_str()))
         .collect();
-    if users.is_empty() && last.is_empty() && titles.is_empty() && card_path(&sid).is_none_or(|p| !p.exists()) {
+    if first.display.is_empty() && last.display.is_empty() && titles.is_empty() && card_path(&sid).is_none_or(|p| !p.exists()) {
         return None;
     }
     let auto = head.iter().any(|d| d.get("entrypoint").and_then(|v| v.as_str()) == Some("sdk-cli"));
     let mut s = Session::new("claude", &sid, &cwd, &path.to_string_lossy(), &started, file_mtime(path));
-    s.first_user = users.first().cloned().unwrap_or_default();
-    s.last_user = last.last().cloned().unwrap_or_default();
+    s.set_requests(first, last);
     s.auto = auto;
-    s.title = titles.last().map(|t| clean(t, 120)).unwrap_or_default();
+    s.set_title(titles.last().copied().unwrap_or_default());
     Some(s)
 }
 

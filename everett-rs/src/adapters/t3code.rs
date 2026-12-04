@@ -8,7 +8,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::session::{clean, home, now, warn, Session};
+use crate::session::{home, now, warn, IndexedText, Session};
 use crate::timefmt::epoch_from_iso;
 
 pub const SOURCE: &str = "t3code";
@@ -108,10 +108,10 @@ fn read_prompts(con: &Connection, v2: bool, threads: Vec<&mut Thread>) -> rusqli
     let excerpt = |raw: String| {
         if v2 {
             serde_json::from_str::<Value>(&raw).ok()
-                .and_then(|row| row["text"].as_str().map(|value| clean(value, 200)))
+                .and_then(|row| row["text"].as_str().map(IndexedText::request))
                 .unwrap_or_default()
         } else {
-            clean(&raw, 200)
+            IndexedText::request(&raw)
         }
     };
     let indexed: bool = con.query_row(
@@ -132,8 +132,7 @@ fn read_prompts(con: &Connection, v2: bool, threads: Vec<&mut Thread>) -> rusqli
             if let Ok((first, last)) = stmt.query_row([&thread.id], |row| {
                 Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
             }) {
-                thread.session.first_user = excerpt(first);
-                thread.session.last_user = excerpt(last);
+                thread.session.set_requests(excerpt(first), excerpt(last));
             }
         }
         return Ok(());
@@ -152,7 +151,7 @@ fn read_prompts(con: &Connection, v2: bool, threads: Vec<&mut Thread>) -> rusqli
          SELECT thread_id, position, total, content FROM ranked WHERE position=1 OR position=total"
     ))?;
     let mut rows = stmt.query([ids])?;
-    let mut prompts = HashMap::<String, (String, String)>::new();
+    let mut prompts = HashMap::<String, (IndexedText, IndexedText)>::new();
     while let Some(row) = rows.next()? {
         let (Ok(id), Ok(position), Ok(total)) = (row.get(0), row.get::<_, i64>(1), row.get::<_, i64>(2)) else {
             continue;
@@ -168,8 +167,7 @@ fn read_prompts(con: &Connection, v2: bool, threads: Vec<&mut Thread>) -> rusqli
     }
     for thread in threads {
         if let Some((first, last)) = prompts.get(&thread.id) {
-            thread.session.first_user.clone_from(first);
-            thread.session.last_user.clone_from(last);
+            thread.session.set_requests(first.clone(), last.clone());
         }
     }
     Ok(())
@@ -303,7 +301,7 @@ fn read(con: &Connection, path: &Path, prompt_scope: Option<PromptScope<'_>>) ->
             &started,
             epoch_from_iso(&updated).unwrap_or(0.0),
         );
-        session.title = clean(&title, 120);
+        session.set_title(&title);
         session.source = SOURCE.into();
         out.active.entry(native_key)
             .or_insert(Thread {
@@ -403,7 +401,8 @@ pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
             s.source = SOURCE.into();
             s.t3_thread_id = t.t3_thread_id;
             if s.title.is_empty() {
-                s.title = t.title
+                s.title = t.title;
+                s.indexed_title = t.indexed_title;
             }
             if t.last_active >= cutoff {
                 s.last_active = s.last_active.max(t.last_active);
@@ -411,10 +410,12 @@ pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
                     s.cwd = t.cwd
                 }
                 if s.first_user.is_empty() {
-                    s.first_user = t.first_user
+                    s.first_user = t.first_user;
+                    s.indexed_first_user = t.indexed_first_user;
                 }
                 if s.last_user.is_empty() {
-                    s.last_user = t.last_user
+                    s.last_user = t.last_user;
+                    s.indexed_last_user = t.indexed_last_user;
                 }
             }
         } else if t.last_active >= cutoff {

@@ -35,13 +35,15 @@ look-back window. Agent-written and missing cards are left alone.
 | Decision | Meaning | What `send` does |
 | --- | --- | --- |
 | `SESSION` | One session clearly matches | Delivers to it |
-| `NEW` | No session matches | Nothing, unless `--spawn` |
+| `NEW` | The request appears to be new | Nothing, unless `--spawn` |
 | `ASK` | Several sessions are close | Nothing; returns `candidates` |
 
-The **local** router uses BM25 over cards, titles, requests, and project names, weighted by recency,
-with no network. T3 and Claude worktree sessions use their repository name, not the
-worktree folder's name; other working folders use their own name. Home directories
-and Codex app chat folders are not projects. Project-name boosts match consecutive
+The **local** router matches terms across cards, titles, requests, and project
+names. Rarer terms and matches corroborated by distinct, focused fields carry
+more weight. Recency orders sessions with equal scores. T3 and Claude worktree
+sessions use their repository name. Other working folders use their own name.
+Home directories and Codex app chat folders are excluded from project matching.
+Project-name boosts match consecutive
 words in order, ignoring case and punctuation (`web-mesh` matches `web mesh`, not
 `mesh web`). The **Jev** router is used when a Typesafe key is configured. See [Routing](/routing/).
 

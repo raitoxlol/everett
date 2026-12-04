@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -7,7 +7,7 @@ use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
 use crate::search_terms::{tokens, words};
-use crate::session::{now, project_match_key, Session};
+use crate::session::{now, project_match_key, IndexedText, RoutingText, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 pub const JEV_MODEL: &str = "jev-1.13.0";
@@ -73,10 +73,15 @@ const COORDINATOR_TERMS: &[&str] = &[
     "delegating to",
 ];
 
-/// True for a session whose activity is mostly talking about/steering other sessions.
-pub fn is_coordinator(session: &Session) -> bool {
-    let text = format!("{} {} {} {}", session.card, session.title, session.first_user, session.last_user)
-        .to_lowercase();
+fn routing_card(session: &Session) -> RoutingText<'_> {
+    let source = session.indexed_card.as_ref().and_then(|card| card.preserved_source(&session.card));
+    // A display-only auto card has no assistant excerpt with known provenance.
+    let fallback = if session.card_source.as_deref() == Some("auto") { "" } else { &session.card };
+    source.unwrap_or_else(|| RoutingText::displayed(fallback))
+}
+
+fn mentions_coordinating(text: &str) -> bool {
+    let text = text.to_lowercase();
     COORDINATOR_TERMS.iter().any(|term| {
         text.match_indices(term).any(|(i, _)| {
             i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()
@@ -84,12 +89,30 @@ pub fn is_coordinator(session: &Session) -> bool {
     })
 }
 
+/// Jev's role detection includes the displayed card and joined field boundaries.
+pub fn is_coordinator(session: &Session) -> bool {
+    mentions_coordinating(&format!(
+        "{} {} {} {}", session.card, session.title, session.first_user, session.last_user,
+    ))
+}
+
+fn is_local_coordinator(session: &Session) -> bool {
+    let card = routing_card(session);
+    [card.visible(), &session.title, &session.first_user, &session.last_user]
+        .into_iter()
+        .any(mentions_coordinating)
+}
+
 pub fn describe(session: &Session) -> String {
+    describe_with_role(session, is_coordinator(session))
+}
+
+fn describe_with_role(session: &Session, coordinator: bool) -> String {
     let project = {
         let p = project_match_key(session);
         if p.is_empty() { "no-project".to_string() } else { p }
     };
-    let role = if is_coordinator(session) { " role=coordinator" } else { "" };
+    let role = if coordinator { " role=coordinator" } else { "" };
     let prefix = format!("[{}] project={}{} cwd={}", session.harness, project, role, session.cwd);
     if !session.card.is_empty() {
         return format!("{} — {}", prefix, session.card);
@@ -106,6 +129,15 @@ pub fn describe(session: &Session) -> String {
 /// Candidate sessions for routing: never the caller's own session; coordinators are dropped
 /// unless the request explicitly names that coordinator's own project.
 pub fn relevant_sessions(text: &str, sessions: &[Session], caller_id: Option<&str>) -> Vec<Session> {
+    relevant_sessions_with(text, sessions, caller_id, is_coordinator)
+}
+
+fn relevant_sessions_with(
+    text: &str,
+    sessions: &[Session],
+    caller_id: Option<&str>,
+    coordinator: fn(&Session) -> bool,
+) -> Vec<Session> {
     let request = words(text);
     let without_caller: Vec<Session> = sessions
         .iter()
@@ -114,11 +146,11 @@ pub fn relevant_sessions(text: &str, sessions: &[Session], caller_id: Option<&st
         .collect();
     let mut filtered: Vec<Session> = without_caller
         .iter()
-        .filter(|s| !is_coordinator(s) || names_project(&request, s))
+        .filter(|s| !coordinator(s) || names_project(&request, s))
         .cloned()
         .collect();
     let mut pool = if filtered.is_empty() { without_caller } else { std::mem::take(&mut filtered) };
-    pool.sort_by_key(|s| (!names_project(&request, s), is_coordinator(s)));
+    pool.sort_by_key(|s| (!names_project(&request, s), coordinator(s)));
     pool
 }
 
@@ -248,84 +280,224 @@ pub fn call_jev(text: &str, crit: &Map<String, Value>, key: &str) -> Result<Map<
         })
 }
 
-fn document(session: &Session) -> String {
-    let project = project_match_key(session);
-    let headline = if !session.title.is_empty() { &session.title } else { &session.first_user };
-    format!("{} {} {} {}", session.card, headline, session.last_user, project)
-}
-
-fn bm25(
-    query: &[String],
-    doc: &[String],
-    df: &HashMap<String, usize>,
-    count: usize,
-    average_length: f64,
-) -> f64 {
-    if query.is_empty() || doc.is_empty() {
-        return 0.0;
-    }
-    let k1 = 1.2;
-    let b = 0.75;
-    let mut score = 0.0;
-    let unique: HashSet<&String> = query.iter().collect();
-    for token in unique {
-        let frequency = doc.iter().filter(|t| *t == token).count() as f64;
-        if frequency == 0.0 {
-            continue;
-        }
-        let df = *df.get(token).unwrap_or(&0) as f64;
-        let inverse = (1.0 + (count as f64 - df + 0.5) / (df + 0.5)).ln();
-        score += inverse * frequency * (k1 + 1.0)
-            / (frequency + k1 * (1.0 - b + b * doc.len() as f64 / average_length));
-    }
-    score
-}
-
 const PROJECT_BOOST: f64 = 3.0;
+const INCIDENTAL_MATCH_UNITS: usize = 3;
+const ORDINARY_MATCH_UNITS: usize = 4;
+const CORROBORATED_MATCH_UNITS: usize = 6;
+const MIN_COVERAGE: f64 = 0.2;
 
-/// [(score, option key, coverage)] best first; empty when the request has no terms and names no project.
+type SourceTerms<'a> = BTreeSet<&'a str>;
+
+// An excerpt contains the complete terms in an initial segment of its opening.
+fn title_is_opening_excerpt<'a>(title: &SourceTerms<'_>, opening: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = HashSet::new();
+    for word in opening {
+        if !title.contains(word) {
+            return false;
+        }
+        seen.insert(word);
+        if seen.len() == title.len() {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct VisibleEvidence<'query, 'source> {
+    matches: HashSet<&'query str>,
+    terms: HashSet<&'source str>,
+    matched_terms: HashSet<&'source str>,
+}
+
+struct SourceEvidence<'query, 'source> {
+    full: &'source SourceTerms<'source>,
+    matches: HashSet<&'query str>,
+    context: HashSet<&'source str>,
+    focused: bool,
+}
+
+impl SourceEvidence<'_, '_> {
+    fn corroborates(&self, other: &Self) -> bool {
+        self.context.iter().any(|word| !other.full.contains(word))
+            && other.context.iter().any(|word| !self.full.contains(word))
+    }
+}
+
+type QueryForms<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+fn document_evidence<'a>(
+    session: &Session,
+    query: &QueryForms<'a>,
+    canonical_query: &BTreeSet<&'a str>,
+) -> HashMap<&'a str, usize> {
+    let opening =
+        IndexedText::routing_source(&session.first_user, session.indexed_first_user.as_ref())
+            .words();
+    let latest =
+        IndexedText::routing_source(&session.last_user, session.indexed_last_user.as_ref()).words();
+    let title = IndexedText::routing_source(&session.title, session.indexed_title.as_ref()).words();
+    let card = routing_card(session);
+    let card_incomplete = card.incomplete;
+    let card = card.words();
+    let project_name = project_match_key(session);
+    let project = RoutingText::displayed(&project_name).words();
+
+    let opening_source = opening.canonical_terms().collect();
+    let latest_source = latest.canonical_terms().collect();
+    let title_source = title.canonical_terms().collect();
+    let card_source: SourceTerms<'_> = card.canonical_terms().collect();
+    let project_source = project.canonical_terms().collect();
+
+    let title_identity = if title_is_opening_excerpt(&title_source, opening.canonical_terms()) {
+        &opening_source
+    } else {
+        &title_source
+    };
+    let card_identity = if card_incomplete {
+        None
+    } else if session.card_source.as_deref() == Some("auto") {
+        Some([
+            title_identity,
+            &opening_source,
+            &latest_source,
+            &project_source,
+        ]
+        .into_iter()
+        .filter(|source| card_source.is_subset(source))
+        .min_by_key(|source| source.len())
+        .unwrap_or(&card_source))
+    } else {
+        Some(&card_source)
+    };
+    // A word-limited Next has no full identity. It can support exact
+    // matches, but cannot establish focus or lend context to another source.
+    let incomplete_matches: HashSet<&str> = if card_incomplete {
+        card.visible_spellings()
+            .filter_map(|(spelling, _)| query.get(spelling))
+            .flatten()
+            .copied()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    // Copies share one full source. Any copy can expose a whole term within
+    // its display limit, but clipping a copy cannot shrink the source context.
+    let mut visible_by_source = BTreeMap::<_, VisibleEvidence<'_, '_>>::new();
+    for (source, terms) in [
+        (title_identity, &title),
+        (&opening_source, &opening),
+        (&latest_source, &latest),
+        (&project_source, &project),
+    ].into_iter().chain(card_identity.map(|identity| (identity, &card))) {
+        let visible = visible_by_source.entry(source).or_default();
+        visible.terms.extend(terms.visible_terms());
+        for (spelling, source_keys) in terms.visible_spellings() {
+            if let Some(keys) = query.get(spelling) {
+                visible.matches.extend(keys);
+                visible.matched_terms.extend(source_keys);
+            }
+        }
+    }
+    let sources: Vec<_> = visible_by_source
+        .into_iter()
+        .filter(|(_, visible)| !visible.matches.is_empty())
+        .map(|(full, visible)| {
+            let is_context = |word: &str| {
+                !canonical_query.contains(word) && !visible.matched_terms.contains(word)
+            };
+            let focused = visible.matches.len() >= full.iter().filter(|word| is_context(word)).count();
+            let context = visible.terms.into_iter().filter(|word| is_context(word)).collect();
+            SourceEvidence { full, matches: visible.matches, context, focused }
+        })
+        .collect();
+
+    canonical_query
+        .iter()
+        .filter_map(|&term| {
+            let mut matching = sources
+                .iter()
+                .filter(|source| source.matches.contains(term))
+                .peekable();
+            let incomplete_match = incomplete_matches.contains(term);
+            if !incomplete_match {
+                matching.peek()?;
+            }
+            let units = if (incomplete_match && incomplete_matches.len() >= 2) || matching
+                .clone()
+                .any(|source| source.matches.len() >= 2 || source.focused)
+            {
+                ORDINARY_MATCH_UNITS
+            } else {
+                INCIDENTAL_MATCH_UNITS
+            };
+            let mut focused = matching.filter(|source| source.focused);
+            while let Some(source) = focused.next() {
+                if focused.clone().any(|other| source.corroborates(other)) {
+                    return Some((term, CORROBORATED_MATCH_UNITS));
+                }
+            }
+            Some((term, units))
+        })
+        .collect()
+}
+
+/// [(lexical/project score, option key, coverage)] best first, with recency breaking score ties.
+/// Empty when the request has no terms and names no project.
 pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, String, f64)> {
-    let query = tokens(text);
     let request = words(text);
-    if query.is_empty() && !sessions.iter().any(|s| names_project(&request, s)) {
+    let query = RoutingText::displayed(text).words();
+    let canonical_query: BTreeSet<_> = query.canonical_terms().collect();
+    if canonical_query.is_empty() && !sessions.iter().any(|s| names_project(&request, s)) {
         return Vec::new();
     }
-    let query_set: HashSet<String> = query.iter().cloned().collect();
-    let terms = query_set.len().max(1) as f64;
-    let docs: Vec<(String, Vec<String>)> = sessions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (format!("s{}", i), tokens(&document(s))))
-        .collect();
-    let mut df: HashMap<String, usize> = HashMap::new();
-    for token in &query_set {
-        df.insert(
-            token.clone(),
-            docs.iter().filter(|(_, doc)| doc.contains(token)).count(),
-        );
+    let mut query_forms = QueryForms::new();
+    for (spelling, keys) in query.visible_spellings() {
+        query_forms.entry(spelling).or_default().extend(keys);
     }
-    let average_length = (docs.iter().map(|(_, d)| d.len()).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
+    let terms = canonical_query.len().max(1) as f64;
+    let docs: Vec<_> = sessions
+        .iter()
+        .map(|session| document_evidence(session, &query_forms, &canonical_query))
+        .collect();
+    // Terms at the same document frequency share an inverse weight. Aggregate
+    // integer units before multiplying so equal support profiles tie exactly.
+    let mut terms_by_frequency = BTreeMap::<usize, Vec<&str>>::new();
+    for term in canonical_query {
+        let frequency = docs.iter().filter(|doc| doc.contains_key(term)).count();
+        if frequency > 0 {
+            terms_by_frequency.entry(frequency).or_default().push(term);
+        }
+    }
+    let count = docs.len() as f64;
+    let weighted_groups: Vec<_> = terms_by_frequency.into_iter().map(|(frequency, terms)| {
+        let frequency = frequency as f64;
+        let inverse = (1.0 + (count - frequency + 0.5) / (frequency + 0.5)).ln();
+        (terms, inverse)
+    }).collect();
     let current = at.unwrap_or_else(now);
-    let mut ranked: Vec<(f64, String, f64)> = Vec::new();
-    for (key, doc) in &docs {
-        let idx: usize = key[1..].parse().unwrap_or(0);
-        let session = &sessions[idx];
-        let mut raw_score = bm25(&query, doc, &df, docs.len(), average_length);
-        let age_hours = ((current - session.last_active) / 3600.0).max(0.0);
-        let recency = 1.0 / (1.0 + age_hours / 72.0);
-        let mut coverage = query_set.iter().filter(|t| doc.contains(*t)).count() as f64 / terms;
+    let mut ranked = Vec::with_capacity(sessions.len());
+    for (idx, (session, doc)) in sessions.iter().zip(&docs).enumerate() {
+        let mut score: f64 = weighted_groups.iter().map(|(terms, inverse)| {
+            let units: usize = terms.iter().filter_map(|term| doc.get(term)).sum();
+            inverse * (units as f64 / ORDINARY_MATCH_UNITS as f64)
+        }).sum();
+        let mut coverage = doc.len() as f64 / terms;
         if names_project(&request, session) {
-            raw_score = raw_score * PROJECT_BOOST + PROJECT_BOOST;
+            score = score * PROJECT_BOOST + PROJECT_BOOST;
             coverage = coverage.max(1.0 / terms);
         }
-        ranked.push((raw_score * recency, key.clone(), coverage));
+        let age = (current - session.last_active).max(0.0);
+        ranked.push((score, age, idx, coverage));
     }
     ranked.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1[1..].parse::<usize>().unwrap_or(0).cmp(&b.1[1..].parse::<usize>().unwrap_or(0)))
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
-    ranked
+    ranked.into_iter()
+        .map(|(score, _, idx, coverage)| (score, format!("s{idx}"), coverage))
+        .collect()
 }
 
 /// Working directory of the best lexical match, for spawning a NEW session nearby.
@@ -352,8 +524,12 @@ fn describe_candidate(session: &Session) -> String {
     format!("id={} {}", session.id, describe(session))
 }
 
+fn describe_local_candidate(session: &Session) -> String {
+    format!("id={} {}", session.id, describe_with_role(session, is_local_coordinator(session)))
+}
+
 pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id: Option<&str>) -> Map<String, Value> {
-    let sessions = relevant_sessions(text, sessions, caller_id);
+    let sessions = relevant_sessions_with(text, sessions, caller_id, is_local_coordinator);
     if sessions.is_empty() {
         let mut r = local_route_result(text, "new", 0.95);
         r.insert("decision".into(), json!("NEW"));
@@ -367,30 +543,35 @@ pub fn local_route(text: &str, sessions: &[Session], at: Option<f64>, caller_id:
         r.insert("suggested".into(), Value::Null);
         r.insert(
             "candidates".into(),
-            json!(sessions.iter().take(3).map(describe_candidate).collect::<Vec<_>>()),
+            json!(sessions.iter().take(3).map(describe_local_candidate).collect::<Vec<_>>()),
         );
         return r;
     }
-    let (best_score, best_key, coverage) = &ranked[0];
-    if *best_score <= 0.0 || *coverage < 0.2 {
+    let Some(eligible) = ranked.iter().position(|(score, _, coverage)| {
+        *score > 0.0 && *coverage >= MIN_COVERAGE
+    }) else {
         let mut r = local_route_result(text, "new", 0.72);
         r.insert("decision".into(), json!("NEW"));
         r.insert("command".into(), json!(new_command(text)));
         return r;
-    }
-    let second_score = if ranked.len() > 1 { ranked[1].0 } else { 0.0 };
-    let margin = if *best_score != 0.0 { (best_score - second_score) / best_score } else { 0.0 };
+    };
+    let (best_score, best_key, coverage) = &ranked[eligible];
+    let other_candidates = ranked[..eligible].iter().chain(&ranked[eligible + 1..]);
+    let second_score = other_candidates.clone().next().map_or(0.0, |(score, _, _)| *score);
+    // An ineligible score leader still prevents the suggested session from
+    // having a lexical lead. A zero margin caps confidence at 0.55, so ASK.
+    let margin = ((best_score - second_score) / best_score).max(0.0);
     let confidence = (0.25 + 0.3 * coverage + 0.45 * margin).min(0.99);
     let best_idx: usize = best_key[1..].parse().unwrap_or(0);
-    if confidence < MIN_CONFIDENCE {
-        let candidates: Vec<String> = ranked
-            .iter()
+    if margin == 0.0 || confidence < MIN_CONFIDENCE {
+        let candidates: Vec<String> = std::iter::once(&ranked[eligible])
+            .chain(other_candidates)
             .take(3)
-            .map(|(_, key, _)| describe_candidate(&sessions[key[1..].parse::<usize>().unwrap_or(0)]))
+            .map(|(_, key, _)| describe_local_candidate(&sessions[key[1..].parse::<usize>().unwrap_or(0)]))
             .collect();
         let mut r = local_route_result(text, "none", (confidence * 1000.0).round() / 1000.0);
         r.insert("decision".into(), json!("ASK"));
-        r.insert("suggested".into(), json!(describe_candidate(&sessions[best_idx])));
+        r.insert("suggested".into(), json!(describe_local_candidate(&sessions[best_idx])));
         r.insert("candidates".into(), json!(candidates));
         return r;
     }
@@ -453,7 +634,7 @@ fn normalize(text: &str, answer: &Map<String, Value>, options: &HashMap<String, 
 
 type JevFn = dyn Fn(&str, &Map<String, Value>, &str) -> Result<Map<String, Value>>;
 
-/// Route with Jev when a key exists (or router='jev'), otherwise the local BM25 router.
+/// Route with Jev when a key exists (or router='jev'), otherwise the local lexical router.
 pub fn route(text: &str, sessions: &[Session], router: Option<&str>, caller_id: Option<&str>) -> Result<Map<String, Value>> {
     route_with(text, sessions, router, None, &call_jev, caller_id)
 }

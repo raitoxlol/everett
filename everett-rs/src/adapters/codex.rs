@@ -7,7 +7,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::paths;
-use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, Session};
+use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, request_ends, Session};
 
 fn payload(d: &Map<String, Value>) -> Option<&Map<String, Value>> {
     if d.get("type").and_then(|v| v.as_str()) != Some("response_item") {
@@ -81,11 +81,7 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
         .iter()
         .find(|d| d.get("type").and_then(|v| v.as_str()) == Some("session_meta"))
         .and_then(|d| d.get("payload").and_then(|p| p.as_object()))?;
-    let users: Vec<String> = head.iter().map(|d| user_text(d, false)).filter(|t| !t.is_empty()).collect();
-    let mut last: Vec<String> = tail.iter().map(|d| user_text(d, false)).filter(|t| !t.is_empty()).collect();
-    if last.is_empty() {
-        last = users.clone();
-    }
+    let (first, last) = request_ends(&head, &tail, |d| user_text(d, true));
     let src = meta.get("source");
     let auto = src.and_then(|v| v.as_str()) == Some("exec")
         || src.and_then(|v| v.as_object()).map(|o| o.contains_key("subagent")).unwrap_or(false);
@@ -113,10 +109,9 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
         meta.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
         file_mtime(path),
     );
-    s.first_user = users.first().cloned().unwrap_or_default();
-    s.last_user = last.last().cloned().unwrap_or_default();
+    s.set_requests(first, last);
     s.auto = auto;
-    s.title = names.get(&sid).map(|t| clean(t, 120)).unwrap_or_default();
+    s.set_title(names.get(&sid).map(String::as_str).unwrap_or_default());
     if meta
         .get("originator")
         .and_then(|v| v.as_str())
