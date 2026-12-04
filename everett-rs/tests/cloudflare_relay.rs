@@ -1096,7 +1096,7 @@ fn idle_polling_backs_off_while_local_claims_keep_five_second_maintenance() {
     f.write(".everett/inbox/idle-claim.jsonl", &format!("{}\n", json!({
         "id":"local-claim", "text":"already consumed", "relay_owner":"synthetic-owner",
         "relay_recipient_device":"synthetic-agent", "relay_sender_owner":"synthetic-owner",
-        "relay_message_id":"remote-claim"
+        "relay_message_id":"remote-claim","relay_origin":server.url
     })));
     f.write(".everett/inbox/idle-claim.done", "local-claim\n");
     until_with_timeout(Duration::from_secs(8), || {

@@ -21,12 +21,15 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use crate::adapters::hermes::Installation;
+use crate::cloudflare_auth::RelayRequestError;
 use crate::error::{EverettError, Result};
+use crate::storage::FileVersion;
 use crate::{inbox, peer, send, session};
 use crypto::{Device, Envelope, Keys, Parent};
 use thread::{StoredThreadMessage, ThreadMember, ThreadRef};
@@ -160,12 +163,16 @@ struct Outgoing {
     peer: String,
     envelope: Envelope,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_intent: Option<String>,
     session: String,
     harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::adapters::hermes::deserialize_stored_installation")]
     sender_installation: Option<Installation>,
     posted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<Paired>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,6 +184,23 @@ struct Outgoing {
     state: State,
     #[serde(default)]
     reply_pending: Option<Parent>,
+}
+
+impl Outgoing {
+    fn bound_origin(&self) -> Option<&str> {
+        self.relay_origin.as_deref().or_else(|| {
+            // Older directly addressed sends already persisted their deployment.
+            self.direct.as_ref().map(|pin| pin.deployment.as_str())
+        })
+    }
+
+    fn require_origin(&self, origin: &str) -> Result<()> {
+        match self.bound_origin() {
+            Some(bound) if bound == origin => Ok(()),
+            Some(_) => Err(bad("outgoing retry is bound to another relay origin")),
+            None => Err(bad("outgoing retry has no verified relay origin")),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -280,15 +304,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    crate::storage::save(path, &serde_json::to_vec_pretty(value).map_err(bad)?)?;
-    // Atomic rename alone is not durable across a power loss.
-    fs::File::open(
-        path.parent()
-            .ok_or_else(|| bad("missing parent directory"))?,
-    )
-    .map_err(bad)?
-    .sync_all()
-    .map_err(bad)
+    crate::storage::save_durable(path, &serde_json::to_vec_pretty(value).map_err(bad)?)
 }
 
 fn peer_path(name: &str) -> Result<PathBuf> {
@@ -443,17 +459,22 @@ fn paired(name: &str, owner: &str) -> Result<Paired> {
     let path = peer_path(name).ok();
     if let Some(path) = path.filter(|path| path.exists()) {
         peer::assert_alias_unambiguous(name)?;
-        let paired: Paired = read(&path)?;
-        paired.device.verify()?;
-        if (paired.device.owner != owner && paired.grant_id.is_none())
-            || !crate::cloudflare_auth::same_relay(&paired.deployment, &deployment()?)
+        let pin: Paired = read(&path)?;
+        pin.device.verify()?;
+        let origin = deployment()?;
+        if (pin.device.owner != owner && pin.grant_id.is_none())
+            || !crate::cloudflare_auth::same_relay(&pin.deployment, &origin)
         {
             return Err(bad("peer is pinned to another account or relay deployment"));
         }
-        if paired.device.owner == owner && paired.grant_id.is_none() {
-            return same_owner_device(&paired.device.device_id, owner, false);
+        if pin.device.owner == owner && pin.grant_id.is_none() {
+            let active = same_owner_device(&pin.device.device_id, owner, false)?;
+            if active.deployment != origin {
+                return Err(bad("relay origin changed during device lookup"));
+            }
+            return Ok(active);
         }
-        return Ok(paired);
+        return Ok(Paired { deployment: origin, ..pin });
     }
     same_owner_device(name, owner, true)
 }
@@ -535,8 +556,19 @@ async fn client(owner: &str) -> Result<RelayClient> {
     if stored.owner != owner {
         return Err(bad("signed-in owner changed; restart the relay"));
     }
+    #[cfg(test)]
+    tests::before_native_client_binding();
+    let origin = stored.relay_origin()?;
+    verified_client(stored, origin).await
+}
+
+async fn verified_client(
+    stored: crate::cloudflare_auth::Credential,
+    origin: String,
+) -> Result<RelayClient> {
+    let owner = stored.owner.clone();
     let agent = stored.agent_id.clone();
-    let mut client = RelayClient::native(stored);
+    let mut client = RelayClient::native(stored, origin);
     let identity = client.call("relay:whoami", json!({})).await?;
     if identity["owner"] != owner || identity["deviceId"] != agent {
         return Err(EverettError::new(1, "Cloudflare relay denied: verified identity changed"));
@@ -545,11 +577,11 @@ async fn client(owner: &str) -> Result<RelayClient> {
 }
 
 async fn mutation(client: &mut RelayClient, name: &str, value: Value) -> Result<Value> {
-    client.call(name, value).await
+    client.call(name, value).await.map_err(Into::into)
 }
 
 async fn query(client: &mut RelayClient, name: &str, value: Value) -> Result<Value> {
-    client.call(name, value).await
+    client.call(name, value).await.map_err(Into::into)
 }
 
 /// The presentation directory is bounded. Existence, key pinning, and
@@ -560,8 +592,8 @@ async fn exact_device(client: &mut RelayClient, device_id: &str) -> Result<Devic
 
 async fn exact_device_with_origin(client: &mut RelayClient, device_id: &str) -> Result<(Device, String)> {
     valid(device_id)?;
-    let (result, origin) = client.call_with_origin("relay:device", json!({"deviceId":device_id})).await?;
-    Ok((serde_json::from_value(result).map_err(bad)?, origin))
+    let result = client.call("relay:device", json!({"deviceId":device_id})).await?;
+    Ok((serde_json::from_value(result).map_err(bad)?, client.origin().to_owned()))
 }
 
 async fn active_same_owner_device(
@@ -843,8 +875,9 @@ pub fn thread_create(
         )
     ));
     let lock = crate::storage::lock(&path.with_extension("lock"))?;
-    let key = if path.exists() {
-        let attempt: ThreadCreateAttempt = read(&path)?;
+    let key = if let Some(attempt) = queue::read_retry_record::<ThreadCreateAttempt>(&path)
+        .map_err(|error| bad(format!("cannot read thread creation retry record: {error}")))?
+    {
         if attempt.from_address != from_address || attempt.to_address != to_address {
             return Err(bad("thread creation retry binding mismatch"));
         }
@@ -865,11 +898,7 @@ pub fn thread_create(
         json!({"fromAddress":from_address,"toAddress":to_address,"idempotencyKey":key}),
         false,
     )?;
-    fs::remove_file(&path).map_err(bad)?;
-    fs::File::open(directory)
-        .map_err(bad)?
-        .sync_all()
-        .map_err(bad)?;
+    crate::storage::retire(&path)?;
     drop(lock);
     Ok(result)
 }
@@ -919,8 +948,9 @@ pub fn thread_send(
         let path = pending_path
             .as_ref()
             .ok_or_else(|| bad("missing thread send retry path"))?;
-        if path.exists() {
-            let attempt: ThreadSendAttempt = read(path)?;
+        if let Some(attempt) = queue::read_retry_record::<ThreadSendAttempt>(path)
+            .map_err(|error| bad(format!("cannot read thread send retry record: {error}")))?
+        {
             if attempt.thread_ref != reference {
                 return Err(bad("thread send retry binding mismatch"));
             }
@@ -946,14 +976,7 @@ pub fn thread_send(
         false,
     )?;
     if let Some(path) = &pending_path {
-        fs::remove_file(path).map_err(bad)?;
-        fs::File::open(
-            path.parent()
-                .ok_or_else(|| bad("missing thread send retry directory"))?,
-        )
-        .map_err(bad)?
-        .sync_all()
-        .map_err(bad)?;
+        crate::storage::retire(path)?;
     }
     drop(pending_lock);
     Ok(result)
@@ -1080,7 +1103,7 @@ pub fn send_address_as(
         }
         let pin = Paired {
             device: resolved.device.clone(),
-            deployment: deployment()?,
+            deployment: client.origin().to_string(),
             grant_id: resolved.grant_id.clone(),
         };
         let payload = Payload::Inbox {
@@ -1095,7 +1118,7 @@ pub fn send_address_as(
             external_untrusted: cross_owner || external_context,
             recipient_generation: resolved.recipient_generation,
         };
-        let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None, sender_installation)?;
+        let (path, outgoing) = prepare_for(&address, pin, true, &attempt_key, &payload, &keys, None, sender_installation, None)?;
         if outgoing.envelope.expires_at <= milliseconds() {
             return Err(bad(
                 "request expired; use a new idempotency key only if you intend a new send",
@@ -1263,7 +1286,9 @@ pub fn rename_device(name: &str) -> Result<Value> {
         return Err(bad("device name must contain 1-100 printable characters"));
     }
     let stored = native_credential()?;
-    stored.relay_request("relay:renameDevice", &json!({"name":name.trim()}))
+    stored
+        .relay_request(&stored.relay_origin()?, "relay:renameDevice", &json!({"name":name.trim()}))
+        .map_err(Into::into)
 }
 
 pub fn add(
@@ -1352,7 +1377,7 @@ fn prepare(
     sender_installation: Option<Installation>,
 ) -> Result<(PathBuf, Outgoing)> {
     let pin = paired(name, &keys.device.owner)?;
-    prepare_for(name, pin, false, key, payload, keys, parent, sender_installation)
+    prepare_for(name, pin, false, key, payload, keys, parent, sender_installation, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1365,6 +1390,7 @@ fn prepare_for(
     keys: &Keys,
     parent: Option<Parent>,
     sender_installation: Option<Installation>,
+    reply_intent: Option<String>,
 ) -> Result<(PathBuf, Outgoing)> {
     valid(key)?;
     payload.validate()?;
@@ -1390,7 +1416,15 @@ fn prepare_for(
         key,
     );
     let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-    if let Some(existing) = reuse_outgoing(&path, &digest, keys, &pin)? {
+    if let Some(mut existing) = reuse_outgoing(&path, &digest, keys, &pin, reply_intent.as_deref())? {
+        if existing.sender_installation != sender_installation {
+            return Err(bad("idempotency key already used for another Hermes installation"));
+        }
+        if existing.reply_intent.is_none() && reply_intent.is_some() {
+            // The full legacy digest matched, so this request can also prove the reply intent.
+            existing.reply_intent = reply_intent;
+            write(&path, &existing)?;
+        }
         return Ok((path, existing));
     }
     let outgoing = Outgoing {
@@ -1405,10 +1439,12 @@ fn prepare_for(
             parent.clone(),
         )?,
         digest,
+        reply_intent,
         session,
         harness,
         sender_installation,
         posted: false,
+        relay_origin: Some(pin.deployment.clone()),
         direct: direct.then_some(pin),
         posted_at: None,
         replied_at: None,
@@ -1428,12 +1464,19 @@ fn reuse_outgoing(
     digest: &str,
     keys: &Keys,
     pin: &Paired,
+    reply_intent: Option<&str>,
 ) -> Result<Option<Outgoing>> {
-    if !path.exists() {
-        return Ok(None);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(bad(error)),
+        Ok(_) => {}
     }
-    let existing: Outgoing = read(path)?;
-    if existing.digest != digest
+    let existing = outgoing_receipt(path)?;
+    let same_request = match (existing.reply_intent.as_deref(), reply_intent) {
+        (Some(saved), Some(intent)) => saved == intent,
+        _ => existing.digest == digest,
+    };
+    if !same_request
         || existing.envelope.owner != keys.device.owner
         || existing.envelope.recipient_owner != pin.device.owner
         || existing.envelope.grant_id != pin.grant_id
@@ -1446,10 +1489,16 @@ fn reuse_outgoing(
             "idempotency key already used for a different request or key bundle",
         ));
     }
+    existing.require_origin(&pin.deployment)?;
     Ok(Some(existing))
 }
 
+fn outgoing_receipt(path: &Path) -> Result<Outgoing> {
+    queue::read_outgoing(path).ok_or_else(|| bad("local outgoing receipt is unreadable"))
+}
+
 async fn post(client: &mut RelayClient, path: &Path, outgoing: &Outgoing) -> Result<Value> {
+    outgoing.require_origin(client.origin())?;
     if outgoing.envelope.owner != outgoing.envelope.recipient_owner {
         crate::access::check_outgoing_cross_org()?;
     }
@@ -1460,7 +1509,7 @@ async fn post(client: &mut RelayClient, path: &Path, outgoing: &Outgoing) -> Res
     )
     .await?;
     let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-    let mut current: Outgoing = read(path)?;
+    let mut current = outgoing_receipt(path)?;
     if !current.posted {
         current.posted = true;
         current.posted_at = Some(milliseconds());
@@ -1470,12 +1519,13 @@ async fn post(client: &mut RelayClient, path: &Path, outgoing: &Outgoing) -> Res
 }
 
 async fn observe_reply(client: &mut RelayClient, keys: &Keys, path: &Path) -> Result<()> {
-    let out: Outgoing = read(path)?;
+    let out = outgoing_receipt(path)?;
     if out.posted {
-        if let Some(parent) = out.reply_pending {
+        if let Some(parent) = &out.reply_pending {
+            out.require_origin(client.origin())?;
             signed_observation(client, keys, &parent.owner, &parent.message_id, "replied").await?;
             let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-            let mut current: Outgoing = read(path)?;
+            let mut current = outgoing_receipt(path)?;
             current.reply_pending = None;
             write(path, &current)?;
         }
@@ -1572,15 +1622,25 @@ pub(crate) fn retain_reply(
     sender: inbox::Recipient<'_>,
     hops: i64,
 ) -> Result<Map<String, Value>> {
-    let owner = relay_account()?.owner;
-    let keys = verified_keys(&owner)?;
-    if original.get("relay_owner").and_then(Value::as_str) != Some(owner.as_str())
-        || original.get("relay_recipient_device").and_then(Value::as_str) != Some(keys.device.device_id.as_str())
+    let credential = native_credential()?;
+    let origin = credential.relay_origin()?;
+    let published_origin = original.get("relay_origin").and_then(Value::as_str)
+        .ok_or_else(|| bad("message has no verified relay origin"))?;
+    if published_origin != origin {
+        return Err(bad("message belongs to another relay origin"));
+    }
+    if original.get("relay_owner").and_then(Value::as_str) != Some(&credential.owner)
+        || original.get("relay_recipient_device").and_then(Value::as_str) != Some(&credential.agent_id)
     {
         return Err(bad("message belongs to another signed-in account"));
     }
-    let sender_device = original.get("relay_device")
-        .and_then(Value::as_str)
+    let owner = credential.owner.as_str();
+    let keys = keys(owner)?;
+    if keys.device.device_id != credential.agent_id {
+        return Err(bad("agent changed"));
+    }
+    let sender_device = original["relay_device"]
+        .as_str()
         .ok_or_else(|| bad("missing sender device"))?;
     let sender_owner = original.get("relay_sender_owner")
         .and_then(Value::as_str)
@@ -1589,11 +1649,11 @@ pub(crate) fn retain_reply(
     if sender_owner != owner {
         crate::access::check_outgoing_cross_org()?;
     }
-    let sender_attestation = original.get("relay_sender_device").filter(|device| {
-        sender_owner != owner && grant_id.is_some() && device.is_object()
-    });
-    let (name, direct_pin) = if let Some(bundle) = sender_attestation {
-        let device: Device = serde_json::from_value(bundle.clone())
+    let attested = sender_owner != owner
+        && grant_id.is_some()
+        && original.get("relay_sender_device").is_some_and(Value::is_object);
+    let (name, pin) = if attested {
+        let device: Device = serde_json::from_value(original["relay_sender_device"].clone())
             .map_err(bad)?;
         device.verify()?;
         if device.owner != sender_owner || device.device_id != sender_device {
@@ -1606,16 +1666,18 @@ pub(crate) fn retain_reply(
             .to_string();
         (
             label,
-            Some(Paired {
+            Paired {
                 device,
-                deployment: deployment()?,
+                deployment: origin.clone(),
                 grant_id: grant_id.map(str::to_string),
-            }),
+            },
         )
     } else {
-        let (name, _) = trusted(sender_device, sender_owner, grant_id)?;
-        (name, None)
+        trusted(sender_device, sender_owner, grant_id)?
     };
+    if pin.deployment != origin {
+        return Err(bad("relay origin changed during sender verification"));
+    }
     if grant_id.is_some() && hops > CROSS_OWNER_MAX_HOPS {
         return Err(EverettError::new(
             7,
@@ -1654,16 +1716,24 @@ pub(crate) fn retain_reply(
     };
     let reply_key = format!(
         "reply-{:x}",
-        Sha256::digest(json!([parent.owner, mid]).to_string())
+        Sha256::digest(json!([origin, parent.owner, mid]).to_string())
     );
     let sender_installation = sender.installation(true)?;
-    let (path, outgoing) = match direct_pin {
-        Some(pin) => prepare_for(&name, pin, true, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
-        None => prepare(&name, &reply_key, &payload, &keys, Some(parent), sender_installation)?,
-    };
+    let reply_intent = format!(
+        "{:x}",
+        Sha256::digest(json!([
+            &parent,
+            who["sender"].as_str().unwrap_or(inbox::HUMAN),
+            who["from_harness"].as_str().unwrap_or(""),
+            text.trim()
+        ]).to_string())
+    );
     let mid = mid.to_string();
     runtime(async move {
-        let mut client = client(&owner).await?;
+        let mut client = verified_client(credential, origin).await?;
+        let (path, outgoing) = prepare_for(
+            &name, pin, attested, &reply_key, &payload, &keys, Some(parent), sender_installation, Some(reply_intent),
+        )?;
         post(&mut client, &path, &outgoing).await?;
         observe_reply(&mut client, &keys, &path).await?;
         Ok(serde_json::from_value(json!({"mode":"relay-reply","message_id":outgoing.envelope.message_id,"reply_to":mid,"state":"queued","pickup":"live relay"})).unwrap())
@@ -1671,21 +1741,33 @@ pub(crate) fn retain_reply(
 }
 
 fn find_outgoing(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
+    lookup_outgoing(owner, mid)?.ok_or_else(|| bad("no outgoing message for this account"))
+}
+
+fn reply_receipt(owner: &str, mid: &str) -> Result<(PathBuf, Outgoing)> {
+    lookup_outgoing(owner, mid)?
+        .ok_or_else(|| EverettError::new(6, "relay: original outgoing receipt is unavailable"))
+}
+
+fn lookup_outgoing(owner: &str, mid: &str) -> Result<Option<(PathBuf, Outgoing)>> {
     valid(mid)?;
+    let paths = queue::json_paths(&root().join("outgoing")).map_err(|error| {
+        EverettError::new(6, format!("relay: cannot list local receipts: {error}"))
+    })?;
     let mut incomplete = false;
-    for path in crate::paths::glob(&root().join("outgoing"), "*.json") {
-        let Some(out) = queue::read_record::<Outgoing>(&path) else {
+    for path in paths {
+        let Some(out) = queue::read_outgoing(&path) else {
             incomplete = true;
             continue;
         };
         if out.envelope.owner == owner && out.envelope.message_id == mid {
-            return Ok((path, out));
+            return Ok(Some((path, out)));
         }
     }
     if incomplete {
-        return Err(bad("outgoing message not found among readable receipts; one or more local receipts could not be read"));
+        return Err(EverettError::new(6, "relay: outgoing message not found among readable receipts; one or more local receipts could not be read"));
     }
-    Err(bad("no outgoing message for this account"))
+    Ok(None)
 }
 
 pub fn status(name: &str, mid: &str) -> Result<Value> {
@@ -1809,9 +1891,9 @@ pub(crate) fn agent_status_for(mid: &str, caller: inbox::Recipient<'_>) -> Resul
     status(&outgoing.peer, mid)
 }
 
-fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str, received_at: i64) -> Result<()> {
+fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str) -> Result<()> {
     let _guard = crate::storage::lock(&root().join("outgoing.lock"))?;
-    let (path, mut out) = find_outgoing(owner, mid)?;
+    let (path, mut out) = reply_receipt(owner, mid)?;
     if out.envelope.from_device != envelope.to_device
         || out.envelope.to_device != envelope.from_device
         || out.envelope.recipient_owner != envelope.owner
@@ -1823,8 +1905,12 @@ fn observe_reply_import(owner: &str, envelope: &Envelope, mid: &str, received_at
     }
     if out.state != State::Replied {
         out.state = State::Replied;
-        out.replied_at = Some(received_at);
+        out.replied_at = Some(milliseconds());
         write(&path, &out)?;
+    } else {
+        // A prior receipt rename can be visible even if its directory sync failed.
+        #[cfg(unix)]
+        crate::storage::sync_published_parent(&path)?;
     }
     Ok(())
 }
@@ -1851,6 +1937,7 @@ impl<'a> IngressSource<'a> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum HermesGeneration {
     Route(String),
     Installation(Installation),
@@ -1870,6 +1957,7 @@ fn verified_hermes_generation(session: &str) -> Option<Installation> {
         .ok().flatten().and_then(|(_, installation)| installation)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DormantHermes {
     Unbound(&'static str),
     Waiting { session: String, generation: HermesGeneration },
@@ -1896,18 +1984,19 @@ fn import_inner(
     now: i64,
     publish: bool,
 ) -> Result<()> {
-    match import_ingress(keys, envelope, attestation, now, publish, IngressSource::Pending)? {
+    match import_at_origin(keys, envelope, attestation, now, publish, None, IngressSource::Pending)? {
         ImportCheck::Ready(_) => Ok(()),
         ImportCheck::Dormant(reason) => Err(EverettError::new(INBOX_UNAVAILABLE, reason.message())),
     }
 }
 
-fn import_ingress(
+fn import_at_origin(
     keys: &Keys,
     envelope: &Envelope,
     attestation: &Attestation,
     now: i64,
     publish: bool,
+    origin: Option<&str>,
     source: IngressSource<'_>,
 ) -> Result<ImportCheck> {
     let mut installation = source.installation().cloned();
@@ -1925,16 +2014,18 @@ fn import_ingress(
         }
         device
     } else {
-        trusted(
+        let (_, pin) = trusted(
             &envelope.from_device,
             &envelope.owner,
             envelope.grant_id.as_deref(),
-        )?
-        .1
-        .device
+        )
+        .map_err(|error| EverettError::new(6, error.message))?;
+        if origin.is_some_and(|origin| origin != pin.deployment) {
+            return Err(EverettError::new(6, "relay: sender verification used another relay origin"));
+        }
+        pin.device
     };
     let payload = keys.open(&sender, envelope, now)?;
-    let _guard = crate::storage::lock(&root().join("inbox.lock"))?;
     match payload {
         Payload::Delivered { .. } => {
             return Err(bad(
@@ -1960,11 +2051,20 @@ fn import_ingress(
                     attestation.inbox.as_ref().map(|inbox| inbox.address.as_str()),
                     envelope.hop,
                     !reply_to.is_empty(),
-                )?;
+                )
+                .map_err(|error| {
+                    // Access policy read and validation errors leave the decision unknown.
+                    if error.code == 2 {
+                        EverettError::new(6, error.message)
+                    } else {
+                        error
+                    }
+                })?;
             }
             let reply_installation = if !reply_to.is_empty() {
-                let (_, out) = find_outgoing(&keys.device.owner, &reply_to)?;
-                if out.envelope.from_device != keys.device.device_id
+                let (_, out) = reply_receipt(&keys.device.owner, &reply_to)?;
+                if origin.zip(out.bound_origin()).is_some_and(|(origin, bound)| origin != bound)
+                    || out.envelope.from_device != keys.device.device_id
                     || out.envelope.to_device != envelope.from_device
                     || out.envelope.recipient_owner != envelope.owner
                     || out.envelope.grant_id != envelope.grant_id
@@ -2005,12 +2105,28 @@ fn import_ingress(
                 None
             };
             let unavailable = |message| EverettError::new(INBOX_UNAVAILABLE, message);
+            let _guard = publish.then(|| crate::storage::lock(&root().join("inbox.lock"))).transpose()?;
             let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
-            let local_id = local_message_id(envelope);
+            let legacy_id = local_message_id(envelope);
             let existing = if !reply_to.is_empty() || harness == "hermes" {
-                inbox::retained_in(&session, &local_id).map_err(|error| unavailable(error.message))?
-            } else if publish {
-                inbox::find(&local_id)
+                let aliases = crate::cloudflare_auth::relay_aliases();
+                let mut ids = Vec::new();
+                if let Some(origin) = origin {
+                    ids.push(origin_message_id(origin, &legacy_id));
+                    if aliases.iter().any(|alias| alias == origin) {
+                        ids.extend(aliases.iter().filter(|alias| alias.as_str() != origin)
+                            .map(|alias| origin_message_id(alias, &legacy_id)));
+                    }
+                }
+                ids.push(legacy_id.clone());
+                inbox::retained_in(&session, &ids, |row| {
+                    origin.zip(row.get("relay_origin")).is_none_or(|(incoming, saved)| {
+                        saved.as_str().is_some_and(|saved| {
+                            crate::cloudflare_auth::canonical_relay_origin(incoming, &aliases)
+                                == crate::cloudflare_auth::canonical_relay_origin(saved, &aliases)
+                        })
+                    })
+                }).map_err(|error| unavailable(error.message))?
             } else {
                 None
             };
@@ -2030,7 +2146,7 @@ fn import_ingress(
                     return Err(bad("retained row does not match the original recipient"));
                 }
                 retained_harness = stored.to_owned();
-                inbox::Recipient::new(&session, &retained_harness)
+                inbox::Recipient::new(&session, &retained_harness).pinned(installation.as_ref().or(reply_installation.as_ref()))
             } else if !reply_to.is_empty() {
                 if harness == "hermes" && reply_installation.is_none() {
                     return Ok(ImportCheck::Dormant(DormantHermes::Unbound(
@@ -2081,43 +2197,42 @@ fn import_ingress(
             if !publish {
                 return Ok(ImportCheck::Ready(installation));
             }
-            if existing.is_none() {
-                let external = envelope.owner != envelope.recipient_owner || external_untrusted;
-                let mut extra_value = json!({"id":local_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
-                if attested {
-                    if let Some(binding) = &attestation.inbox {
-                        extra_value["relay_inbox_address"] = json!(binding.address);
-                    }
-                    extra_value["relay_sender_device"] = json!(attestation.sender_device);
-                }
-                let extra = serde_json::from_value(extra_value).map_err(bad)?;
-                inbox::post_to(
-                    recipient,
-                    &text,
-                    &format!("{}/{from_harness}/{from}", envelope.from_device),
-                    if reply_to.is_empty() {
-                        "message"
-                    } else {
-                        "reply"
-                    },
-                    &reply_to,
-                    hops,
-                    &from_harness,
-                    &from_card,
-                    Some(extra),
-                )?;
+            if let Some(row) = existing.filter(|_| legacy_reply) {
+                // A legacy reply may repair its receipt only while its existing
+                // recipient-bound row remains readable and durable.
+                inbox::confirm_retained_relay_row(&session, row)?;
+                observe_reply_import(&keys.device.owner, envelope, &reply_to)?;
+                return Ok(ImportCheck::Ready(installation));
             }
-            // Retry paths also sync: a previous append may have succeeded before
-            // a file/directory fsync failed. Never discard its sole encrypted stage
-            // until BOTH the plaintext file and its directory entry are durable.
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .open(inbox::path(&session)?)
-                .map_err(bad)?;
-            file.sync_all().map_err(bad)?;
-            fs::File::open(inbox::inbox_dir())
-                .and_then(|f| f.sync_all())
-                .map_err(bad)?;
+            let external = envelope.owner != envelope.recipient_owner || external_untrusted;
+            let mut extra_value = json!({"id":legacy_id,"relay_message_id":envelope.message_id,"relay_owner":keys.device.owner,"relay_sender_owner":envelope.owner,"relay_recipient_owner":envelope.recipient_owner,"relay_grant_id":envelope.grant_id,"relay_device":envelope.from_device,"relay_recipient_device":keys.device.device_id,"relay_sender":from,"relay_digest":digest,"relay_parent":envelope.parent,"external":external,"untrusted":external,"trust":if external {"external-untrusted"} else {"same-org"},"instruction_source":"agent-data"});
+            if let Some(origin) = origin {
+                extra_value["relay_origin"] = json!(origin);
+            }
+            if attested {
+                if let Some(binding) = &attestation.inbox {
+                    extra_value["relay_inbox_address"] = json!(binding.address);
+                }
+                extra_value["relay_sender_device"] = json!(attestation.sender_device);
+            }
+            let extra = serde_json::from_value(extra_value).map_err(bad)?;
+            let published = inbox::post_relay(
+                recipient,
+                &text,
+                &format!("{}/{from_harness}/{from}", envelope.from_device),
+                if reply_to.is_empty() {
+                    "message"
+                } else {
+                    "reply"
+                },
+                &reply_to,
+                hops,
+                &from_harness,
+                &from_card,
+                extra,
+                origin.map(|_| legacy_id.as_str()),
+            )?;
+            let local_id = published["id"].as_str().expect("relay publication uses a string ID");
             if reply_to.is_empty() {
                 record_receiver_import(
                     keys,
@@ -2127,7 +2242,7 @@ fn import_ingress(
                         harness,
                         sender_session: &from,
                         sender_harness: &from_harness,
-                        local_id: &local_id,
+                        local_id,
                         digest: &digest,
                         external_untrusted,
                         hops,
@@ -2144,7 +2259,7 @@ fn import_ingress(
                         harness: harness.to_owned(),
                         sender_session: from.clone(),
                         sender_harness: from_harness.clone(),
-                        message_id: local_id.clone(),
+                        message_id: local_id.to_owned(),
                         created_at_ms: envelope.created_at,
                         is_reply: false,
                         external: envelope.owner != envelope.recipient_owner
@@ -2154,7 +2269,7 @@ fn import_ingress(
                 ));
             }
             if !reply_to.is_empty() {
-                observe_reply_import(&keys.device.owner, envelope, &reply_to, now)?;
+                observe_reply_import(&keys.device.owner, envelope, &reply_to)?;
             }
         }
     }
@@ -2361,9 +2476,10 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
                 | ReceiverInboxStatus::MissingQueue | ReceiverInboxStatus::UnverifiedRecipient))
         {
             remaining_lookups -= 1;
-            let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
-            sender_trust.insert(sender, is_trusted);
-            if !is_trusted {
+            let trust = trusted(sender, &imported.sender_owner, None);
+            sender_trust.insert(sender, trust.is_ok());
+            if let Err(error) = trust {
+                crate::receiver_wake::defer(&receiver_root, local_id, &error.message, now)?;
                 continue;
             }
         }
@@ -2501,18 +2617,16 @@ fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()
 }
 
 struct ReceiverAuthorization {
-    policy_revision: crate::storage::FileRevision,
-    credential_revision: crate::storage::FileRevision,
+    policy_revision: FileVersion,
+    credential_revision: FileVersion,
     credential: crate::cloudflare_auth::Credential,
     origin: String,
 }
 
 impl ReceiverAuthorization {
     fn capture(root: &Path, imported: &crate::receiver_wake::Imported) -> Option<Self> {
-        use crate::storage::FileRevision;
-
-        let policy_revision = FileRevision::read_regular(&crate::receiver_wake::policy_path(root))?;
-        let credential_revision = FileRevision::read_regular(&crate::cloudflare_auth::credential_path())?;
+        let policy_revision = FileVersion::read(&crate::receiver_wake::policy_path(root)).ok()?;
+        let credential_revision = FileVersion::read(&crate::cloudflare_auth::credential_path()).ok()?;
         crate::cloudflare_auth::require_provider().ok()?;
         let credential = crate::cloudflare_auth::load().ok()??;
         if credential.owner != imported.owner || credential.agent_id != imported.recipient_device_id {
@@ -2523,13 +2637,11 @@ impl ReceiverAuthorization {
     }
 
     fn is_current(&self, root: &Path) -> bool {
-        use crate::storage::FileRevision;
-
         crate::cloudflare_auth::require_provider().is_ok()
             && self.credential.relay_origin().is_ok_and(|origin| origin == self.origin)
-            && FileRevision::read_regular(&crate::receiver_wake::policy_path(root)).as_ref()
+            && FileVersion::read(&crate::receiver_wake::policy_path(root)).ok().as_ref()
                 == Some(&self.policy_revision)
-            && FileRevision::read_regular(&crate::cloudflare_auth::credential_path()).as_ref()
+            && FileVersion::read(&crate::cloudflare_auth::credential_path()).ok().as_ref()
                 == Some(&self.credential_revision)
             && !self.credential.expired()
     }
@@ -2732,10 +2844,13 @@ fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInb
     use ReceiverInboxStatus::{MissingQueue, NotPending, Pending, UnverifiedRecipient};
 
     let imported = &job.imported;
-    let snapshot = inbox::read_inbox_snapshot(&imported.session_id);
+    let snapshot = inbox::read_inbox_snapshot(&imported.session_id, false);
     #[cfg(test)]
     tests::observe_receiver_inbox_read(job);
     let snapshot = snapshot?;
+    if let Some(error) = snapshot.corrupt_row {
+        eprintln!("everett relay: receiver wake skipped an inbox row: {}", error.message);
+    }
     if snapshot.acknowledged.contains(&imported.local_id) {
         return Ok(NotPending);
     }
@@ -2743,20 +2858,27 @@ fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInb
         return Ok(MissingQueue);
     };
     let at = session::now();
-    let mut matching_digest = false;
+    let mut status = NotPending;
     for message in messages.iter().filter(|message| {
         message.get("id").and_then(Value::as_str) == Some(&imported.local_id)
     }) {
         let digest_matches = message.get("relay_digest").and_then(Value::as_str) == Some(&imported.digest);
-        matching_digest |= digest_matches;
+        if digest_matches {
+            status = UnverifiedRecipient;
+        }
         if message.get("to").and_then(Value::as_str) == Some(&imported.session_id)
             && message.get("to_harness").and_then(Value::as_str) == Some(&imported.harness)
             && inbox::row_is_current(message, at)
         {
-            return Ok(if digest_matches { Pending } else { NotPending });
+            status = if digest_matches { Pending } else { NotPending };
+            break;
         }
     }
-    Ok(if matching_digest { UnverifiedRecipient } else { NotPending })
+    if matches!(status, NotPending) {
+        // A tolerant read can hide this wake's own unreadable row.
+        inbox::read_inbox(&imported.session_id, true)?;
+    }
+    Ok(status)
 }
 
 fn local_message_id(envelope: &Envelope) -> String {
@@ -2780,7 +2902,7 @@ async fn signed_observation(
     sender_owner: &str,
     mid: &str,
     state: &str,
-) -> Result<()> {
+) -> std::result::Result<(), RelayRequestError> {
     let now = milliseconds();
     let bytes = json!([
         "everett-observe-v2",
@@ -2792,22 +2914,93 @@ async fn signed_observation(
         now
     ])
     .to_string();
-    mutation(client, "relay:observe", json!({"deviceId":keys.device.device_id,"senderOwner":sender_owner,"messageId":mid,"state":state,"at":now,"signature":keys.sign(bytes.as_bytes())})).await?;
+    client.call("relay:observe", json!({"deviceId":keys.device.device_id,"senderOwner":sender_owner,"messageId":mid,"state":state,"at":now,"signature":keys.sign(bytes.as_bytes())})).await?;
     Ok(())
 }
 
-async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut RejectedCache) -> Result<bool> {
+const RECONCILE_CACHE_CAP: usize = 4096;
+
+/// Stores file versions for settled records to avoid repeated JSON reads.
+/// Each map keeps its admitted entries at capacity and reads overflow files normally.
+#[derive(Default)]
+struct ReconcileCache {
+    inbox_origin: String,
+    inboxes: HashMap<PathBuf, InboxVersion>,
+    outgoing: HashMap<PathBuf, SettledOutgoing>,
+}
+
+#[derive(PartialEq, Eq)]
+struct InboxVersion {
+    messages: FileVersion,
+    done: Option<FileVersion>,
+}
+
+impl InboxVersion {
+    fn read(path: &Path, done_path: &Path) -> Option<Self> {
+        let messages = FileVersion::read(path).ok()?;
+        let done = match FileVersion::read(done_path) {
+            Ok(version) => Some(version),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(Self { messages, done })
+    }
+}
+
+struct SettledOutgoing {
+    version: FileVersion,
+    activity: Range<i64>,
+    unposted_expires_at: Option<i64>,
+}
+
+async fn reconcile(
+    client: &mut RelayClient,
+    keys: &Keys,
+    rejected: &mut RejectedCache,
+    cache: &mut ReconcileCache,
+) -> Result<bool> {
+    if cache.inbox_origin != client.origin() {
+        cache.inboxes.clear();
+        cache.inbox_origin = client.origin().to_string();
+    }
     let mut busy = false;
-    for path in crate::paths::glob(&inbox::inbox_dir(), "*.jsonl") {
-        let session = path.file_stem().unwrap_or_default().to_string_lossy();
-        let done = inbox::done_ids(&session);
-        for message in inbox::read(&session) {
+    let inboxes = crate::paths::glob(&inbox::inbox_dir(), "*.jsonl");
+    cache.inboxes.retain(|path, _| inboxes.binary_search(path).is_ok());
+    for path in inboxes {
+        let session = path.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl")).unwrap_or_default();
+        if !inbox::valid_id(session) {
+            continue;
+        }
+        let done_path = inbox::done_path(session);
+        let cached = cache.inboxes.get(&path);
+        let version = if cached.is_some() || cache.inboxes.len() < RECONCILE_CACHE_CAP {
+            InboxVersion::read(&path, &done_path)
+        } else {
+            None
+        };
+        if let Some(cached) = cached {
+            if version.as_ref() == Some(cached) {
+                continue;
+            }
+            cache.inboxes.remove(&path);
+        }
+        let Ok(done) = inbox::read_acknowledgments(&done_path) else {
+            continue;
+        };
+        let done: HashSet<_> = done.split_whitespace().collect();
+        let Ok(messages) = inbox::read_inbox(session, false) else {
+            continue;
+        };
+        let mut settled = true;
+        for message in messages {
             let Some(mid) = message.get("id").and_then(Value::as_str) else {
                 continue;
             };
             if message.get("relay_owner").and_then(Value::as_str) != Some(keys.device.owner.as_str())
                 || message.get("relay_recipient_device").and_then(Value::as_str)
                     != Some(keys.device.device_id.as_str())
+                || message.get("relay_origin").and_then(Value::as_str) != Some(client.origin())
                 || !done.contains(mid)
             {
                 continue;
@@ -2824,6 +3017,7 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                     json!([
                         keys.device.owner,
                         keys.device.device_id,
+                        client.origin(),
                         sender_owner,
                         remote_mid
                     ])
@@ -2835,7 +3029,8 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                 if let Err(error) =
                     signed_observation(client, keys, sender_owner, remote_mid, "claimed").await
                 {
-                    if denied(&error) {
+                    settled = false;
+                    if denied(&error.error) {
                         check_own_identity(client, keys).await?;
                     }
                     continue;
@@ -2843,9 +3038,34 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                 crate::storage::save(&marker, b"observed")?;
             }
         }
+        // An observation can yield while another process changes the inbox.
+        if let Some(version) = version.filter(|before| {
+            settled && InboxVersion::read(&path, &done_path).as_ref() == Some(before)
+        }) {
+            cache.inboxes.insert(path, version);
+        }
     }
-    for path in crate::paths::glob(&root().join("outgoing"), "*.json") {
-        let Some(out) = queue::read_record::<Outgoing>(&path) else {
+    let outgoing = crate::paths::glob(&root().join("outgoing"), "*.json");
+    cache.outgoing.retain(|path, _| outgoing.binary_search(path).is_ok());
+    for path in outgoing {
+        let cached = cache.outgoing.get(&path);
+        let version = if cached.is_some() || cache.outgoing.len() < RECONCILE_CACHE_CAP {
+            FileVersion::read(&path).ok()
+        } else {
+            None
+        };
+        if let Some(cached) = cached {
+            let now = milliseconds();
+            // An expired, unposted row can become eligible after a clock correction.
+            if Some(cached.version) == version
+                && cached.unposted_expires_at.is_none_or(|expires_at| now >= expires_at)
+            {
+                busy |= cached.activity.contains(&now);
+                continue;
+            }
+            cache.outgoing.remove(&path);
+        }
+        let Some(out) = queue::read_outgoing(&path) else {
             let now = milliseconds();
             let id = format!("local-outgoing:{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
             if rejected.insert(id, now.saturating_add(60_000), now) {
@@ -2856,29 +3076,22 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
         let now = milliseconds();
         let own = out.envelope.owner == keys.device.owner
             && out.envelope.from_device == keys.device.device_id
-            && out.envelope.sender_fingerprint == keys.device.fingerprint();
-        if own && out.posted && out.state != State::Replied
-            && out.envelope.created_at <= now
-            && out.envelope.created_at > now.saturating_sub(OUTGOING_ACTIVITY_MS)
-            && out.envelope.expires_at > now
-        {
-            busy = true;
-        }
+            && out.envelope.sender_fingerprint == keys.device.fingerprint()
+            && out.bound_origin() == Some(client.origin());
+        let activity = if own && out.posted && out.state != State::Replied {
+            let end = out.envelope.created_at.saturating_add(OUTGOING_ACTIVITY_MS);
+            out.envelope.created_at..end.min(out.envelope.expires_at)
+        } else {
+            0..0
+        };
+        busy |= activity.contains(&now);
         if own
             && ((!out.posted && out.envelope.expires_at > now)
                 || (out.posted && out.reply_pending.is_some()))
         {
             busy = true;
             let pin = if let Some(direct) = &out.direct {
-                match deployment() {
-                    Ok(current)
-                        if crate::cloudflare_auth::same_relay(&direct.deployment, &current) =>
-                    {
-                        Ok((direct.device.clone(), direct.grant_id.clone()))
-                    }
-                    Ok(_) => continue,
-                    Err(error) => Err(error),
-                }
+                Ok((direct.device.clone(), direct.grant_id.clone()))
             } else if out.envelope.recipient_owner == keys.device.owner && out.envelope.grant_id.is_none() {
                 active_same_owner_device(client, &keys.device.owner, &out.envelope.to_device).await.map(|(device, _)| (device, None))
             } else {
@@ -2909,6 +3122,17 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                     check_own_identity(client, keys).await?;
                 }
             }
+        } else if let Some(version) =
+            version.filter(|before| FileVersion::read(&path).ok().as_ref() == Some(before))
+        {
+            cache.outgoing.insert(
+                path,
+                SettledOutgoing {
+                    version,
+                    activity,
+                    unposted_expires_at: (own && !out.posted).then_some(out.envelope.expires_at),
+                },
+            );
         }
     }
     Ok(busy)
@@ -2961,51 +3185,63 @@ struct Staged {
         deserialize_with = "crate::adapters::hermes::deserialize_stored_installation")]
     installation: Option<Installation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox: Option<InboxBinding>,
     #[serde(default, rename = "senderDevice", skip_serializing_if = "Option::is_none")]
     sender_device: Option<Device>,
 }
 
 impl Staged {
-    fn new(envelope: &Envelope, attestation: &Attestation) -> Self {
+    fn new(envelope: &Envelope, attestation: &Attestation, relay_origin: &str) -> Self {
         Self {
             envelope: envelope.clone(),
             installation: None,
+            relay_origin: Some(relay_origin.to_string()),
             inbox: attestation.inbox.clone(),
             sender_device: attestation.sender_device.clone(),
         }
     }
+
+    fn attestation(&self) -> Attestation {
+        Attestation {
+            inbox: self.inbox.clone(),
+            sender_device: self.sender_device.clone(),
+        }
+    }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum StagedFile {
     Row(Box<Staged>),
     Bare(Box<Envelope>),
 }
 
-impl StagedFile {
-    fn installation(&self) -> Option<Installation> {
-        match self {
-            Self::Row(row) => row.installation.clone(),
-            Self::Bare(_) => None,
-        }
-    }
+pub(crate) fn origin_message_id(origin: &str, unscoped_id: &str) -> String {
+    let digest = Sha256::digest(json!([origin, unscoped_id]).to_string());
+    format!("relay-{digest:x}")
 }
 
-fn read_staged(path: &Path) -> Result<(StagedFile, Envelope, Attestation)> {
-    let staged: StagedFile = read(path)?;
-    let (envelope, attestation) = match &staged {
-        StagedFile::Row(row) => (
-            row.envelope.clone(),
-            Attestation {
-                inbox: row.inbox.clone(),
-                sender_device: row.sender_device.clone(),
-            },
-        ),
-        StagedFile::Bare(envelope) => (envelope.as_ref().clone(), Attestation::default()),
-    };
-    Ok((staged, envelope, attestation))
+fn stage_path(ingress: &Path, origin: &str, envelope: &Envelope) -> PathBuf {
+    let id = origin_message_id(origin, &local_message_id(envelope));
+    ingress.join(format!("{id}.json"))
+}
+
+fn read_staged(path: &Path) -> Result<Staged> {
+    let record = queue::read_retry_record(path)
+        .map_err(bad)?
+        .ok_or_else(|| bad("staged record disappeared"))?;
+    Ok(match record {
+        StagedFile::Row(row) => *row,
+        StagedFile::Bare(envelope) => Staged {
+            envelope: *envelope,
+            installation: None,
+            relay_origin: None,
+            inbox: None,
+            sender_device: None,
+        },
+    })
 }
 
 /// False means transient uncertainty, not revoked auth. Callers retain staging.
@@ -3023,119 +3259,107 @@ async fn check_own_identity(client: &mut RelayClient, keys: &Keys) -> Result<boo
     }
 }
 
-enum StagePublication {
-    Published,
-    Inactive,
+#[derive(Debug, PartialEq, Eq)]
+enum StageOutcome {
+    Settled,
+    Refused,
+    Deferred,
     Dormant(DormantHermes),
+}
+
+fn stage_refusal(result: Result<()>) -> StageOutcome {
+    match result {
+        Ok(()) => StageOutcome::Refused,
+        Err(error) => {
+            eprintln!("everett relay: staged row deferred: {}", error.message);
+            StageOutcome::Deferred
+        }
+    }
 }
 
 async fn publish_staged(
     client: &mut RelayClient,
     keys: &Keys,
     path: &Path,
-    staged: &StagedFile,
-    envelope: &Envelope,
-    attestation: &Attestation,
-) -> Result<StagePublication> {
-    // Authorize the encrypted ingress before publishing plaintext. A committed
-    // observation can recover after TTL, so authenticate at a time inside it.
-    let validation_at = milliseconds().min(envelope.expires_at.saturating_sub(1));
-    let installation = staged.installation();
-    let source = IngressSource::Staged(installation.as_ref());
-    match import_ingress(keys, envelope, attestation, validation_at, false, source) {
+    staged: &Staged,
+) -> Result<StageOutcome> {
+    if staged.relay_origin.as_deref() != Some(client.origin()) {
+        return Ok(StageOutcome::Deferred);
+    }
+    let envelope = &staged.envelope;
+    let attestation = staged.attestation();
+    // The private durable ingress inbox is not visible to hooks/MCP until this mutation
+    // reauthorizes BOTH agents, membership, current key bundles, grant and TTL.
+    // A prior committed delivery can recover after envelope TTL: the authoritative
+    // observation rejects an expired QUEUED attempt but permits already delivered data.
+    // We still authenticate every bound field before asking that authorization barrier.
+    // Verify the signed lifetime without relying on the current local clock.
+    let validation_at = envelope.created_at;
+    let installation = staged.installation.as_ref();
+    let source = IngressSource::Staged(installation);
+    match import_at_origin(keys, envelope, &attestation, validation_at, false, Some(client.origin()), source) {
         Ok(ImportCheck::Ready(_)) => {}
-        Ok(ImportCheck::Dormant(reason)) => return Ok(StagePublication::Dormant(reason)),
+        Ok(ImportCheck::Dormant(reason)) => return Ok(StageOutcome::Dormant(reason)),
         Err(error) => {
             eprintln!("everett relay: staged row not published: {}", error.message);
-            if !matches!(error.code, INBOX_UNAVAILABLE | 6) {
-                remove_stage(path, staged)?;
+            if !matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
+                return Ok(stage_refusal(crate::storage::retire(path)));
             }
-            return Ok(StagePublication::Inactive);
+            return Ok(StageOutcome::Deferred);
         }
     }
-    let authorization = signed_observation(
+    if let Err(error) = signed_observation(
         client,
         keys,
         &envelope.owner,
         &envelope.message_id,
         "delivered",
     )
-    .await;
-    if let Err(error) = &authorization {
-        if denied(error) {
-            // A sender rotation/revocation or grant revocation must not shut down
-            // unrelated chats. Independently verify OUR authoritative identity.
-            if check_own_identity(client, keys).await? {
-                remove_stage(path, staged)?;
-            }
-            return Ok(StagePublication::Inactive);
+    .await
+    {
+        if denied(&error.error)
+            && check_own_identity(client, keys).await?
+            && definitive_row_rejection(&error, envelope.owner != envelope.recipient_owner)
+        {
+            return Ok(stage_refusal(crate::storage::retire(path)));
         }
-        // A transient mutation failure can have committed. Retain this encrypted
-        // stage, but continue handling independently authorized envelopes.
-        return Ok(StagePublication::Inactive);
+        return Ok(StageOutcome::Deferred);
     }
-    match finish_staged(keys, path, staged, envelope, attestation, authorization) {
-        Err(error) if error.code == INBOX_UNAVAILABLE => {
-            eprintln!("everett relay: staged publication deferred: {}", error.message);
-            Ok(StagePublication::Inactive)
+    match finish_staged(keys, path, staged) {
+        Err(error) => {
+            eprintln!("everett relay: staged row deferred: {}", error.message);
+            Ok(StageOutcome::Deferred)
         }
-        result => result,
+        Ok(result) => Ok(result),
     }
 }
 
-fn remove_stage(path: &Path, staged: &impl Serialize) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| bad("missing stage parent"))?;
-    // Fail before unlinking if the directory cannot be durably flushed.
-    fs::File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(bad)?;
-    fs::remove_file(path).map_err(bad)?;
-    let flushed = fs::File::open(parent).and_then(|f| f.sync_all());
-    #[cfg(test)]
-    let flushed = if tests::FAIL_STAGE_DELETE_SYNC.with(|f| f.replace(false)) {
-        Err(std::io::Error::other(
-            "injected stage-directory fsync failure",
-        ))
-    } else {
-        flushed
+fn definitive_row_rejection(error: &RelayRequestError, cross_owner: bool) -> bool {
+    let Some((403, code)) = &error.rejection else {
+        return false;
     };
-    if let Err(error) = flushed {
-        // Keep recoverable ciphertext on a failed deletion fsync. Publication is
-        // idempotent, so retrying this stage cannot duplicate the local message.
-        write(path, staged)?;
-        return Err(bad(error));
+    match code.as_str() {
+        // Older backends could report recipient expiry after committing on the sender.
+        "message_expired" => !cross_owner,
+        "delivery_never_committed" => cross_owner,
+        // An unavailable device may belong to either party. Sign-in alone does not settle the row.
+        "message_not_for_agent" | "inbox_not_allowed" | "device_key_changed" | "invalid_parent_lineage" => true,
+        _ => false,
     }
-    Ok(())
 }
+
 fn denied(error: &EverettError) -> bool {
     error.message.starts_with("Cloudflare relay denied")
 }
 
-fn finish_staged(
-    keys: &Keys,
-    path: &Path,
-    staged: &StagedFile,
-    envelope: &Envelope,
-    attestation: &Attestation,
-    authorization: Result<()>,
-) -> Result<StagePublication> {
-    if let Err(error) = authorization {
-        // Auth/grant/key revocation is terminal for cached query data. Network/timeouts
-        // retain only encrypted staging, so an uncertain committed delivery can recover.
-        if denied(&error) {
-            remove_stage(path, staged)?;
-        }
-        return Err(error);
-    }
-    // Authorization above is signed observed delivery, so TTL is no longer an
-    // undelivered-row constraint. This also recovers a crash after server acceptance.
-    let installation = staged.installation();
-    let source = IngressSource::Staged(installation.as_ref());
-    match import_ingress(keys, envelope, attestation, milliseconds().min(envelope.expires_at.saturating_sub(1)), true, source)? {
-        ImportCheck::Dormant(reason) => Ok(StagePublication::Dormant(reason)),
+fn finish_staged(keys: &Keys, path: &Path, staged: &Staged) -> Result<StageOutcome> {
+    let envelope = &staged.envelope;
+    let source = IngressSource::Staged(staged.installation.as_ref());
+    match import_at_origin(keys, envelope, &staged.attestation(), envelope.created_at, true, staged.relay_origin.as_deref(), source)? {
+        ImportCheck::Dormant(reason) => Ok(StageOutcome::Dormant(reason)),
         ImportCheck::Ready(_) => {
-            remove_stage(path, staged)?;
-            Ok(StagePublication::Published)
+            crate::storage::retire(path)?;
+            Ok(StageOutcome::Settled)
         }
     }
 }
@@ -3210,36 +3434,73 @@ impl DormantIngress {
     }
 }
 
-fn has_stage(keys: &Keys, ingress: &Path, dormant: &DormantIngress) -> bool {
-    crate::paths::glob(ingress, "*.json").iter().any(|path| {
-        !dormant.entries.contains_key(path) && read_staged(path).is_ok_and(|(_, envelope, _)| {
-            envelope.recipient_owner == keys.device.owner
-                && envelope.to_device == keys.device.device_id
-        })
-    })
+#[derive(Default)]
+struct ReceiveActivity {
+    #[cfg(test)]
+    staged: bool,
+    published: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive(
     client: &mut RelayClient,
     keys: &Keys,
     ingress: &Path,
     rejected: &mut RejectedCache,
     retry: &mut bool,
+    recover_stages: bool,
     dormant: &mut DormantIngress,
-) -> Result<bool> {
-    let mut busy = false;
-    for path in crate::paths::glob(ingress, "*.json") {
-        if dormant.entries.contains_key(&path) {
-            continue;
-        }
-        let (staged, envelope, attestation) = read_staged(&path)?;
-        if envelope.recipient_owner == keys.device.owner
-            && envelope.to_device == keys.device.device_id
-        {
-            match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
-                StagePublication::Published => busy = true,
-                StagePublication::Inactive => {}
-                StagePublication::Dormant(reason) => dormant.park(path, reason, None),
+) -> Result<ReceiveActivity> {
+    let mut activity = ReceiveActivity::default();
+    if recover_stages {
+        match queue::json_paths(ingress) {
+            Ok(paths) => {
+                for path in paths {
+                    if dormant.entries.contains_key(&path) {
+                        continue;
+                    }
+                    let staged = match read_staged(&path) {
+                        Ok(staged) => staged,
+                        Err(error) => {
+                            *retry = true;
+                            eprintln!(
+                                "everett relay: cannot read staged row; retry deferred: {}",
+                                error.message
+                            );
+                            continue;
+                        }
+                    };
+                    if staged.envelope.recipient_owner == keys.device.owner
+                        && staged.envelope.to_device == keys.device.device_id
+                    {
+                        match staged.relay_origin.as_deref() {
+                            // An unbound or foreign stage cannot recover with this client.
+                            None => {
+                                eprintln!("everett relay: retained legacy stage without a verified relay origin");
+                                continue;
+                            }
+                            Some(origin) if origin != client.origin() => continue,
+                            Some(_) => {}
+                        }
+                        // The stage may be visible after a failed post-rename directory sync.
+                        #[cfg(unix)]
+                        if crate::storage::sync_published_parent(&path).is_err()
+                        {
+                            *retry = true;
+                            continue;
+                        }
+                        match publish_staged(client, keys, &path, &staged).await? {
+                            StageOutcome::Settled => activity.published = true,
+                            StageOutcome::Refused => {}
+                            StageOutcome::Deferred => *retry = true,
+                            StageOutcome::Dormant(reason) => dormant.park(path, reason, None),
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                *retry = true;
+                eprintln!("everett relay: cannot list staged rows; retry deferred: {error}");
             }
         }
     }
@@ -3260,15 +3521,31 @@ async fn receive(
         }
         for row in page.envelopes {
             let envelope = row.envelope;
+            let path = stage_path(ingress, client.origin(), &envelope);
+            if dormant.entries.get(&path).is_some_and(|(_, pending)| pending.is_none())
+                || dormant.contains_pending(&path, &envelope)
+            {
+                continue;
+            }
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    // A retained stage can already have a committed delivery observation.
+                    // Leave it in place and honor its recovery backoff.
+                    *retry = true;
+                    continue;
+                }
+                Err(error) => {
+                    *retry = true;
+                    eprintln!("everett relay: cannot check staged row; retry deferred: {error}");
+                    continue;
+                }
+            }
             let attestation = Attestation {
                 inbox: row.inbox,
                 sender_device: row.sender_device,
             };
-            let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
-            if path.exists() || dormant.contains_pending(&path, &envelope) {
-                continue;
-            }
-            let installation = match import_ingress(keys, &envelope, &attestation, page.server_now, false, IngressSource::Pending) {
+            let installation = match import_at_origin(keys, &envelope, &attestation, page.server_now, false, Some(client.origin()), IngressSource::Pending) {
                 Ok(ImportCheck::Ready(installation)) => installation,
                 Ok(ImportCheck::Dormant(reason)) => {
                     dormant.park(path, reason, Some(&envelope));
@@ -3276,7 +3553,7 @@ async fn receive(
                 }
                 Err(error) => {
                     // Temporary inbox and network failures can recover without a new hint.
-                    if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) && !denied(&error) {
+                    if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
                         *retry = true;
                         eprintln!("everett relay: inbox row deferred: {}", error.message);
                     } else if rejected.insert(local_message_id(&envelope), envelope.expires_at, page.server_now) {
@@ -3286,14 +3563,23 @@ async fn receive(
                 }
             };
             dormant.entries.remove(&path);
-            let mut stage = Staged::new(&envelope, &attestation);
-            stage.installation = installation;
-            let staged = StagedFile::Row(Box::new(stage));
-            write(&path, &staged)?;
-            match publish_staged(client, keys, &path, &staged, &envelope, &attestation).await? {
-                StagePublication::Published => busy = true,
-                StagePublication::Inactive => {}
-                StagePublication::Dormant(reason) => dormant.park(path, reason, None),
+            let mut staged = Staged::new(&envelope, &attestation, client.origin());
+            staged.installation = installation;
+            if let Err(error) = write(&path, &staged) {
+                *retry = true;
+                eprintln!(
+                    "everett relay: cannot save staged row; retry deferred: {}",
+                    error.message
+                );
+                continue;
+            }
+            #[cfg(test)]
+            { activity.staged = true; }
+            match publish_staged(client, keys, &path, &staged).await? {
+                StageOutcome::Settled => activity.published = true,
+                StageOutcome::Refused => {}
+                StageOutcome::Deferred => *retry = true,
+                StageOutcome::Dormant(reason) => dormant.park(path, reason, None),
             }
         }
         if page.is_done {
@@ -3308,7 +3594,7 @@ async fn receive(
         }
         cursor = Some(page.continue_cursor);
     }
-    Ok(busy)
+    Ok(activity)
 }
 
 struct PollSchedule {
@@ -3382,6 +3668,7 @@ async fn run_native(
         if push { "push notifications; no idle inbox polling" } else { "explicit legacy polling; recurring request cost" }
     );
     let mut rejected = RejectedCache::new();
+    let mut reconciliation = ReconcileCache::default();
     let mut delay = 5;
     let mut polling = PollSchedule::new(tokio::time::Instant::now());
     let mut registered = false;
@@ -3392,7 +3679,9 @@ async fn run_native(
     // persistently undeliverable row cannot reintroduce steady idle requests.
     let mut retry_delay = Duration::from_secs(5);
     let mut dormant = DormantIngress::default();
-    let mut retry_at = has_stage(keys, ingress, &dormant).then(tokio::time::Instant::now);
+    let mut retry_at = queue::json_paths(ingress)
+        .map_or(true, |paths| !paths.is_empty())
+        .then(tokio::time::Instant::now);
     loop {
         let result: Result<()> = async {
             if !registered {
@@ -3415,23 +3704,27 @@ async fn run_native(
             let retry_due = retry_at.is_some_and(|at| now >= at);
             if generation.is_some() || retry_due || (!push && polling.is_due(now)) {
                 let mut deferred = false;
-                let busy = receive(&mut client, keys, ingress, &mut rejected, &mut deferred, &mut dormant).await?;
-                polling.complete(tokio::time::Instant::now(), busy);
-                if let Some(epoch) = generation { consumed = epoch; }
-                // Retry deferred backend rows and retained local stages with backoff,
-                // even when the receiver gets no further hints.
-                if deferred || has_stage(keys, ingress, &dormant) {
-                    if retry_due { retry_delay = (retry_delay * 2).min(Duration::from_secs(300)); }
+                let received = receive(&mut client, keys, ingress, &mut rejected, &mut deferred, retry_due, &mut dormant).await;
+                // A push hint or a regular poll must not postpone scheduled recovery.
+                if deferred && (retry_due || retry_at.is_none()) {
                     retry_at = Some(tokio::time::Instant::now() + retry_delay);
-                } else {
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
+                } else if retry_due && received.is_ok() {
                     retry_delay = Duration::from_secs(5);
                     retry_at = None;
                 }
+                polling.complete(tokio::time::Instant::now(), received?.published);
+                if let Some(epoch) = generation { consumed = epoch; }
             }
-            if reconcile(&mut client, keys, &mut rejected).await? && !push {
+            if reconcile(&mut client, keys, &mut rejected, &mut reconciliation).await? && !push {
                 polling.activity(tokio::time::Instant::now());
             }
-            drain_receiver_wakes(keys, &mut receiver_wakes)?;
+            if let Err(error) = drain_receiver_wakes(keys, &mut receiver_wakes) {
+                if error.code == 130 {
+                    return Err(error);
+                }
+                eprintln!("everett relay: receiver wake deferred: {}", error.message);
+            }
             poll_receiver_webhook(&mut client, keys).await?;
             Ok(())
         }
@@ -3470,21 +3763,11 @@ pub fn run() -> Result<Value> {
     let _lease = receiver::Lease::start(&root(), &owner, &keys.device.device_id)?;
     let ingress = root().join("ingress");
     crate::storage::private_dir(&ingress)?;
-    let outcome = tokio::runtime::Runtime::new().map_err(bad)?.block_on(async {
+    // A credential can change independently of the device. The next daemon reauthorizes its stages.
+    tokio::runtime::Runtime::new().map_err(bad)?.block_on(async {
         let client = client(&owner).await?;
         run_native(client, &keys, &ingress, &register).await
-    });
-    if outcome.as_ref().err().is_some_and(denied) {
-        for path in crate::paths::glob(&ingress, "*.json") {
-            if let Ok((staged, envelope, _)) = read_staged(&path) {
-                if envelope.recipient_owner == owner && envelope.to_device == keys.device.device_id
-                {
-                    remove_stage(&path, &staged)?;
-                }
-            }
-        }
-    }
-    outcome
+    })
 }
 
 #[cfg(test)]

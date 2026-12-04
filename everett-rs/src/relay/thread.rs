@@ -331,12 +331,9 @@ pub fn persist_outgoing(
         .ok_or_else(|| bad("missing thread outbox directory"))?;
     crate::storage::private_dir(parent)?;
     let lock = crate::storage::lock(&path.with_extension("lock"))?;
-    let post = if path.exists() {
-        if std::fs::metadata(path).map_err(bad)?.len() > 128_000 {
-            return Err(bad("thread retry record exceeds size limit"));
-        }
-        let record: OutboxRecord =
-            serde_json::from_slice(&std::fs::read(path).map_err(bad)?).map_err(bad)?;
+    let record = super::queue::read_retry_record_with_limit::<OutboxRecord>(path, 128_000)
+        .map_err(|error| bad(format!("cannot read thread ciphertext retry record: {error}")))?;
+    let post = if let Some(record) = record {
         if record.thread_ref != *thread_ref || record.idempotency_key != idempotency_key {
             return Err(bad("thread retry record binding mismatch"));
         }
@@ -375,11 +372,7 @@ pub fn persist_outgoing(
             post: post.clone(),
         };
         let serialized = serde_json::to_vec(&record).map_err(bad)?;
-        crate::storage::save(path, &serialized)?;
-        std::fs::File::open(parent)
-            .map_err(bad)?
-            .sync_all()
-            .map_err(bad)?;
+        crate::storage::save_durable(path, &serialized)?;
         post
     };
     drop(lock);
@@ -443,6 +436,7 @@ pub fn open_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     fn member(owner: &str, id: &str, signing: u8, encryption: u8) -> (ThreadMember, Keys) {
         let keys = Keys::new(
@@ -584,10 +578,13 @@ mod tests {
         .unwrap();
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("private text"));
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        assert!(crate::storage::path_is_private(&path));
         let retry = persist_outgoing(
             &path,
             &ak,

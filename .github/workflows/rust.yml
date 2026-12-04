@@ -50,6 +50,59 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Test Windows private storage and relay durability
+        run: >-
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib --
+          --exact relay::tests::idle_reconciliation_reads_history_only_on_the_first_tick
+          relay::tests::reconciliation_retries_claims_and_detects_inbox_replacements
+          relay::tests::reconciliation_recovers_legacy_group_owned_outgoing
+          relay::tests::polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active
+          relay::tests::relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops
+          relay::tests::signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once
+          relay::tests::cross_org_address_send_and_correlated_reply_between_two_accounts
+          relay::tests::explicit_send_retry_rejects_shared_receipt_before_enqueue
+          relay::tests::thread_retry_attempts_retire_only_after_backend_success
+          relay::tests::daemon_recovers_local_publication_failures_without_restarting
+          relay::tests::recovery_retains_accepted_stage_while_recipient_transcript_is_unavailable
+          relay::tests::staged_retry_repairs_a_short_inbox_append_before_retirement
+          relay::tests::staged_publication_checks_the_intended_inbox
+          relay::tests::receiver_missing_inboxes_leave_room_for_later_ready_wakes
+          relay::tests::round_eleven_unreadable_inbox_keeps_the_accepted_stage
+          relay::tests::round_eleven_claims_stay_on_the_publishing_origin
+          relay::tests::round_eleven_reply_cannot_write_a_retry_on_another_origin
+          relay::tests::round_eleven_cross_owner_expiry_keeps_uncertain_ciphertext
+          relay::tests::round_eleven_policy_exclusions_do_not_spend_the_wake_budget
+          relay::tests::round_eleven_failed_sender_checks_rotate_the_wake_budget
+          relay::tests::round_thirteen_relay_aliases_reuse_the_claimed_row
+          relay::tests::round_fourteen_alias_removal_preserves_the_same_origin_claim
+          relay::tests::round_twelve_pickup_preserves_unreadable_inbox_and_ack
+          relay::tests::round_twelve_same_envelope_from_two_origins_has_independent_claims
+          relay::tests::round_twelve_reply_reuses_ciphertext_after_origin_and_card_changes
+          relay::tests::round_twelve_one_unreachable_sender_cannot_spend_the_drain
+          relay::tests::round_twelve_publication_reuses_validation_until_inbox_changes
+          relay::tests::unbound_legacy_stage_files_are_retained_without_observing
+          relay::tests::per_agent_key_paths_and_exact_idempotent_ciphertext_retry
+          relay::tests::generated_thread_retries_reject_unsafe_records_before_mutation
+          relay::thread::tests::private_retry_record_reuses_exact_pair_and_rejects_changed_text
+          storage::windows::tests::legacy_owner_repair_rejects_enabled_non_admin_group
+          storage::windows::tests::private_temp_file_rejects_volume_without_persistent_acls
+          storage::windows::tests::private_temp_file_rejects_unapplied_acl
+          storage::windows::tests::private_temp_file_rejects_unprotected_dacl
+      - name: Test Windows private saves and retirement over SMB
+        shell: pwsh
+        run: |
+          $name = "everett-ci-$([guid]::NewGuid().ToString('N'))"
+          $directory = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $name)
+          $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          try {
+            New-SmbShare -Name $name -Path $directory.FullName -FullAccess $account
+            $env:EVERETT_TEST_SMB_ROOT = "\\localhost\$name"
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml --lib -- --ignored --exact storage::windows::tests::private_saves_and_retirement_work_over_smb
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-SmbShare -Name $name -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+          }
       - name: Build Windows x64 release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path everett-rs/Cargo.toml
       - name: Check Windows Codex profile installation and resume

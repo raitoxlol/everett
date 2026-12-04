@@ -716,10 +716,24 @@ fn t3_retry_reuses_the_original_request_after_dispatch_failure() {
     fx.write(".everett/inbox/caller.jsonl", "{\"id\":");
     let truncated = run(&["reply", id, "Reply follows a truncated row"], "");
     assert!(truncated.status.success(), "{truncated:?}");
+    fx.write(".everett/inbox/caller.jsonl", "{\"id\":\n");
     let malformed = run(&retry, "caller");
     assert_eq!(malformed.status.code(), Some(2), "{malformed:?}");
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("malformed record on line 1"),
+        "{malformed:?}",
+    );
     assert!(!fx.home().join("t3-argv").exists());
-    fs::remove_file(fx.home().join(".everett/inbox/caller.jsonl")).unwrap();
+    let caller_inbox = fx.home().join(".everett/inbox/caller.jsonl");
+    fs::write(&caller_inbox, b"{\"id\":\"\xe2\x82").unwrap();
+    let torn_utf8 = run(&retry, "caller");
+    assert_eq!(torn_utf8.status.code(), Some(2), "{torn_utf8:?}");
+    assert!(
+        String::from_utf8_lossy(&torn_utf8.stderr).contains("malformed record on line 1"),
+        "{torn_utf8:?}",
+    );
+    assert!(!fx.home().join("t3-argv").exists());
+    fs::remove_file(caller_inbox).unwrap();
 
     let db = Connection::open(fx.home().join(".t3/userdata/statev2.sqlite")).unwrap();
     let bind = |native_id| db.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json=?1", [

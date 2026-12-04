@@ -73,6 +73,51 @@ CLI example above, a gateway binding must use an exact
 `id:DEVICE_ID/HARNESS/SESSION_ID` address, not a device name. The physical
 public-relay checks above do not verify this gateway path.
 
+### Recovery after a relay URL change
+
+Encrypted ingress and outgoing retry records retain the exact normalized origin
+that supplied the ingress or was selected for the outgoing attempt. Keep that origin configured to finish any
+in-flight work. Peer aliases still apply when resolving peers for new sends.
+An outgoing retry through a different origin fails even if the account and
+device keys match.
+
+The daemon preserves older ingress files that have no recorded origin. If the
+server still returns the envelope as pending, the daemon stages that delivery
+under the server's verified origin and can publish it normally. An accepted
+legacy stage that the server no longer returns stays on disk for recovery.
+Older outgoing records for directly addressed inboxes can retry against their
+stored deployment. Other older outgoing records remain available as local
+receipts, with automatic and explicit replay disabled. Before sending again
+with a new idempotency key, check whether the original was delivered.
+
+New inbox rows record the supplying origin and include it in the local ID hash.
+A retry can reuse a matching row and its acknowledgement, including a row
+written through a currently configured alias of the same relay.
+Pickup observations and explicit relay replies use the supplying origin, even when the same account and device
+can also sign in to another relay. Return to the supplying relay to finish
+those operations. Older inbox rows without an origin remain locally readable
+and claimable. They cannot produce hosted pickup observations or explicit
+relay replies because their original deployment is unknown. When you return to
+the supplying relay, the same caller, parent and reply text reuse the saved
+encrypted reply even if the session card changed.
+
+If a complete inbox row is corrupt, hook pickup reports the queue path and
+line number, delivers valid rows, and records their acknowledgements without
+compacting the queue. The corrupt row also blocks sends and replies to that
+inbox. The daemon keeps any encrypted stage awaiting local publication.
+
+To repair the inbox, pause writes and pickup for that session. Back up the
+reported `.jsonl` file, then remove only the reported corrupt line. Keep the
+session's `.done` file so previously delivered messages stay acknowledged.
+Resume pickup and retry the failed send or reply. The daemon retries its
+retained stage automatically.
+
+A cross-owner delivery can commit on the sender before the recipient commit
+finishes. The daemon retains the stage on an ambiguous expiry response from
+an older relay. Once the recipient expires, it uses a dedicated RPC to check
+whether the sender already committed delivery. If the sender version lacks
+that RPC, the stage stays available for retry after the sender is upgraded.
+
 ## Optional receiver-side Claude wake
 
 Wake is off by default. To allow a narrowly scoped Mac-to-NUC wake, create

@@ -2,10 +2,11 @@ use super::super::{OAuth, OAuthAgent};
 use super::*;
 use model::{Capability, Decision, Reachability, Request, Snapshot};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    os::fd::AsRawFd,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -25,6 +26,7 @@ fn prepare_connection(stream: &std::net::TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))
 }
 
+#[cfg(unix)]
 #[test]
 fn fixture_issuer_restores_blocking_on_accepted_sockets() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

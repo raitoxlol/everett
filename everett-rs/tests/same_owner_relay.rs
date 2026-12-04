@@ -25,7 +25,13 @@ struct State {
     labels_unavailable: bool,
     enqueue_unavailable: bool,
     device_queries: usize,
+    pending_queries: usize,
     pending_empty: bool,
+    accept_deliveries: bool,
+    delivery_observations: usize,
+    delivery_error: Option<(u16, &'static str)>,
+    whoami_queries: usize,
+    whoami_at_delivery_error: Option<usize>,
 }
 struct Server {
     url: String,
@@ -49,7 +55,10 @@ impl Server {
                 let mut s = shared.lock().unwrap();
                 let mut status = 200;
                 let value = match path.as_str() {
-                    "/v2/relay/whoami" => json!({"owner":OWNER,"deviceId":caller,"role":"admin"}),
+                    "/v2/relay/whoami" => {
+                        s.whoami_queries += 1;
+                        json!({"owner":OWNER,"deviceId":caller,"role":"admin"})
+                    }
                     "/v2/relay/register" => {
                         let device: Device =
                             serde_json::from_value(args["device"].clone()).unwrap();
@@ -113,6 +122,7 @@ impl Server {
                         json!({"state":"queued"})
                     }
                     "/v2/relay/pending" => {
+                        s.pending_queries += 1;
                         let envelopes: Vec<_> = s
                             .messages
                             .iter()
@@ -120,6 +130,17 @@ impl Server {
                             .map(|e| json!({"envelope":e}))
                             .collect();
                         json!({"serverNow":(everett::session::now()*1000.0) as i64,"envelopes":envelopes,"isDone":true,"continueCursor":"0"})
+                    }
+                    "/v2/relay/observe" if s.accept_deliveries && args["state"] == "delivered" => {
+                        s.delivery_observations += 1;
+                        if let Some((code, reason)) = s.delivery_error {
+                            s.whoami_at_delivery_error = Some(s.whoami_queries);
+                            status = code;
+                            json!({"error":reason})
+                        } else {
+                            s.messages.retain(|m| m.message_id != args["messageId"]);
+                            json!({})
+                        }
                     }
                     "/v2/relay/observe" | "/v2/relay/accept" => json!({}),
                     "/v2/relay/status" => json!({"state":"queued"}),
@@ -234,6 +255,172 @@ fn listen(f: &Fixture) -> Running {
             .unwrap(),
     )
 }
+
+fn wait_for_recovery(f: &Fixture, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "relay recovery timed out: {}",
+            std::fs::read_to_string(f.home().join("relay-test.stderr")).unwrap_or_default(),
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn accept_while_inbox_is_blocked(
+    server: &Server,
+    recipient: &Fixture,
+) -> (Running, std::path::PathBuf, std::path::PathBuf) {
+    let sender = fixture();
+    server.configure(&sender, "agent-max");
+    server.configure(recipient, "agent-hugo");
+    success(recipient, &["external", "add", "--id", "ext-hugo", "--harness", "grok-bot"]);
+    success(&sender, &[
+        "send", "--mode", "inbox", "accepted-recovery-marker",
+        "--to", "Hugo Box/grok-bot/ext-hugo", "--json",
+    ]);
+    server.state.lock().unwrap().accept_deliveries = true;
+    let inbox = recipient.home().join(".everett/inbox/ext-hugo.jsonl");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let daemon = listen(recipient);
+    wait_for_recovery(recipient, || {
+        let state = server.state.lock().unwrap();
+        state.delivery_observations > 0 && state.messages.is_empty()
+    });
+    let log = recipient.home().join("relay-test.stderr");
+    wait_for_recovery(recipient, || {
+        std::fs::read_to_string(&log).unwrap_or_default().contains("staged row deferred")
+    });
+    let stage = recipient.home().join(".everett/relay-cloudflare/ingress")
+        .read_dir().unwrap().next().unwrap().unwrap().path();
+    assert!(!std::fs::read_to_string(&stage).unwrap().contains("accepted-recovery-marker"));
+    (daemon, stage, inbox)
+}
+
+fn assert_recovered(recipient: &Fixture, stage: &std::path::Path, inbox: &std::path::Path) {
+    wait_for_recovery(recipient, || !stage.exists());
+    let contents = std::fs::read_to_string(inbox).unwrap();
+    assert_eq!(contents.lines().count(), 1, "{contents}");
+    assert!(contents.contains("accepted-recovery-marker"));
+}
+
+#[test]
+fn accepted_stage_survives_bearer_replacement_and_daemon_restart() {
+    let server = Server::new();
+    let recipient = fixture();
+    let (mut daemon, stage, inbox) = accept_while_inbox_is_blocked(&server, &recipient);
+    let original = std::fs::read(&stage).unwrap();
+    let credential = recipient.home().join(".everett/cloudflare-auth.json");
+    let mut current: Value = serde_json::from_slice(&std::fs::read(&credential).unwrap()).unwrap();
+    current["token"] = json!(format!("evt_{}", "c".repeat(64)));
+    std::fs::write(&credential, current.to_string()).unwrap();
+    wait_for_recovery(&recipient, || daemon.0.try_wait().unwrap().is_some());
+    let log = std::fs::read_to_string(recipient.home().join("relay-test.stderr")).unwrap();
+    assert!(log.contains("signed-in identity changed; restart the relay"), "{log}");
+    assert!(stage.exists(), "bearer replacement discarded the only accepted copy");
+    assert_eq!(std::fs::read(&stage).unwrap(), original);
+    std::fs::remove_dir(&inbox).unwrap();
+    let _restarted = listen(&recipient);
+    assert_recovered(&recipient, &stage, &inbox);
+}
+
+#[test]
+fn accepted_stage_survives_stale_observation_with_valid_identity() {
+    let server = Server::new();
+    let recipient = fixture();
+    let (_daemon, stage, inbox) = accept_while_inbox_is_blocked(&server, &recipient);
+    let original = std::fs::read(&stage).unwrap();
+    let polls = {
+        let mut state = server.state.lock().unwrap();
+        state.delivery_error = Some((400, "stale_observation"));
+        state.pending_queries
+    };
+    std::fs::remove_dir(&inbox).unwrap();
+    wait_for_recovery(&recipient, || {
+        let state = server.state.lock().unwrap();
+        state.pending_queries > polls
+            && state.whoami_at_delivery_error.is_some_and(|count| state.whoami_queries > count)
+    });
+    assert!(stage.exists(), "HTTP 400 stale_observation discarded an accepted stage");
+    assert_eq!(std::fs::read(&stage).unwrap(), original);
+    assert!(!inbox.exists());
+    server.state.lock().unwrap().delivery_error = None;
+    assert_recovered(&recipient, &stage, &inbox);
+}
+#[test]
+fn accepted_stage_recovers_only_on_its_supplying_relay() {
+    let original = Server::new();
+    let other = Server::new();
+    let recipient = fixture();
+    let (daemon, stage, inbox) = accept_while_inbox_is_blocked(&original, &recipient);
+    drop(daemon);
+    let encrypted = std::fs::read(&stage).unwrap();
+
+    other.configure(&recipient, "agent-hugo");
+    {
+        let mut state = other.state.lock().unwrap();
+        state.devices = original.state.lock().unwrap().devices.clone();
+        state.accept_deliveries = true;
+        state.delivery_error = Some((403, "message_not_for_agent"));
+    }
+    std::fs::remove_dir(&inbox).unwrap();
+    let wrong_relay = listen(&recipient);
+    wait_for_recovery(&recipient, || other.state.lock().unwrap().pending_queries > 0);
+    drop(wrong_relay);
+    assert!(stage.exists(), "relay change discarded the accepted copy");
+    assert_eq!(std::fs::read(&stage).unwrap(), encrypted);
+    assert_eq!(other.state.lock().unwrap().delivery_observations, 0);
+    assert!(!inbox.exists());
+
+    original.configure(&recipient, "agent-hugo");
+    let _restarted = listen(&recipient);
+    assert_recovered(&recipient, &stage, &inbox);
+}
+
+#[test]
+fn daemon_and_explicit_retries_are_bound_to_the_original_relay() {
+    let original = Server::new();
+    let other = Server::new();
+    let sender = fixture();
+    let recipient = fixture();
+    original.configure(&sender, "agent-max");
+    original.configure(&recipient, "agent-hugo");
+    original.state.lock().unwrap().enqueue_unavailable = true;
+    let args = [
+        "send", "--mode", "inbox", "offline relay binding fixture",
+        "--to", "id:agent-hugo/grok-bot/ext-hugo",
+        "--idempotency-key", "bound-retry-fixture", "--json",
+    ];
+    assert!(!run(&sender, &args).status.success());
+    let queue = sender.home().join(".everett/relay-cloudflare/outgoing");
+    let receipt = queue.read_dir().unwrap().next().unwrap().unwrap().path();
+    let saved = std::fs::read(&receipt).unwrap();
+    let expected: Value = serde_json::from_slice(&saved).unwrap();
+
+    other.configure(&sender, "agent-max");
+    other.state.lock().unwrap().devices = original.state.lock().unwrap().devices.clone();
+    let wrong_relay = listen(&sender);
+    // The second poll happens after at least one complete reconciliation pass.
+    wait_for_recovery(&sender, || other.state.lock().unwrap().pending_queries >= 2);
+    drop(wrong_relay);
+    let daemon_posts = other.state.lock().unwrap().messages.len();
+    let explicit = run(&sender, &args);
+    assert_eq!(
+        (daemon_posts, explicit.status.success(), other.state.lock().unwrap().messages.len()),
+        (0, false, 0),
+        "a retry was submitted to a different relay",
+    );
+    assert_eq!(std::fs::read(&receipt).unwrap(), saved);
+
+    original.configure(&sender, "agent-max");
+    original.state.lock().unwrap().enqueue_unavailable = false;
+    success(&sender, &args);
+    let state = original.state.lock().unwrap();
+    assert_eq!(state.messages.len(), 1);
+    assert_eq!(serde_json::to_value(&state.messages[0]).unwrap(), expected["envelope"]);
+}
+
 #[test]
 fn remote_inbox_preview_selects_transport_without_queueing() {
     let server = Server::new();
@@ -720,71 +907,29 @@ fn queued_retry_survives_name_change_and_remote_denial_without_stopping_receiver
 #[test]
 fn temporary_trust_lookup_failure_keeps_the_only_encrypted_stage_until_recovery() {
     let server = Server::new();
-    let a = fixture();
-    let b = fixture();
-    server.configure(&a, "agent-max");
-    server.configure(&b, "agent-hugo");
-    success(
-        &b,
-        &[
-            "external",
-            "add",
-            "--id",
-            "ext-hugo",
-            "--harness",
-            "grok-bot",
-        ],
-    );
-    success(
-        &a,
-        &[
-            "send",
-            "--mode", "inbox",
-            "recover-staged-marker",
-            "--to",
-            "Hugo Box/grok-bot/ext-hugo",
-            "--json",
-        ],
-    );
-    let (envelope, before) = {
-        let mut s = server.state.lock().unwrap();
-        s.pending_empty = true;
-        s.unavailable = true;
-        (s.messages[0].clone(), s.device_queries)
+    let recipient = fixture();
+    let (daemon, stage, inbox) = accept_while_inbox_is_blocked(&server, &recipient);
+    drop(daemon);
+    let encrypted = std::fs::read(&stage).unwrap();
+    std::fs::remove_dir(&inbox).unwrap();
+    let (device_queries, pending_queries) = {
+        let mut state = server.state.lock().unwrap();
+        state.unavailable = true;
+        (state.device_queries, state.pending_queries)
     };
-    let stage = b.write(
-        ".everett/relay-cloudflare/ingress/recover.json",
-        &serde_json::to_string(&envelope).unwrap(),
-    );
-    let _receiver = listen(&b);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if server.state.lock().unwrap().device_queries > before {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(
-        stage.exists(),
-        "temporary key lookup failure discarded the only encrypted copy"
-    );
-    assert!(
-        success(&b, &["inbox", "--session", "ext-hugo", "--peek", "--json"])["messages"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+
+    let mut restarted = listen(&recipient);
+    wait_for_recovery(&recipient, || {
+        let state = server.state.lock().unwrap();
+        // The pending request follows the stage scan and the failed key lookup.
+        state.device_queries > device_queries && state.pending_queries > pending_queries
+    });
+    assert!(restarted.0.try_wait().unwrap().is_none());
+    assert_eq!(std::fs::read(&stage).unwrap(), encrypted);
+    assert!(!inbox.exists());
+
     server.state.lock().unwrap().unavailable = false;
-    loop {
-        let inbox = success(&b, &["inbox", "--session", "ext-hugo", "--peek", "--json"]);
-        if inbox.to_string().contains("recover-staged-marker") && !stage.exists() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "stage did not recover: {inbox}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert_recovered(&recipient, &stage, &inbox);
 }
 
 #[test]

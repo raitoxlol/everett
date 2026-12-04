@@ -354,7 +354,7 @@ fn idle_push_has_no_recurring_http_requests_and_protocol_pings_do_not_poll() {
     assert_eq!(server.shared.count("/v2/relay/pending"), 1);
     assert_eq!(server.shared.connections.load(Ordering::SeqCst), 1);
     assert!(child.0.try_wait().unwrap().is_none());
-    f.write(".everett/inbox/claim.jsonl",&format!("{}\n",json!({"id":"local-claim","text":"consumed","relay_owner":"synthetic-owner","relay_recipient_device":"synthetic-agent","relay_sender_owner":"synthetic-owner","relay_message_id":"remote-claim"})));
+    f.write(".everett/inbox/claim.jsonl",&format!("{}\n",json!({"id":"local-claim","text":"consumed","relay_owner":"synthetic-owner","relay_recipient_device":"synthetic-agent","relay_sender_owner":"synthetic-owner","relay_message_id":"remote-claim","relay_origin":server.url})));
     f.write(".everett/inbox/claim.done", "local-claim\n");
     until(8, || server.shared.count("/v2/relay/observe") == 1);
     assert_eq!(

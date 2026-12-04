@@ -1,3 +1,4 @@
+mod relay_publication;
 pub(crate) mod t3_dispatch;
 
 use std::cell::OnceCell;
@@ -5,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use crate::error::{EverettError, Result};
 use crate::paths;
 use crate::proc::{parent_args, pid_alive};
 use crate::session::{home, now};
-use crate::storage::FileRevision;
+use crate::storage::FileVersion;
 
 pub const MAX_BATCH: usize = 5;
 pub const MAX_TEXT: usize = 2000;
@@ -78,7 +79,7 @@ pub fn path(session_id: &str) -> Result<PathBuf> {
     Ok(path_in(&home(), session_id))
 }
 
-fn done_path(session_id: &str) -> PathBuf {
+pub(crate) fn done_path(session_id: &str) -> PathBuf {
     inbox_dir().join(format!("{}.done", session_id))
 }
 
@@ -160,25 +161,96 @@ fn lock_file_until(target: &Path, deadline: Instant) -> Result<fs::File> {
     }
 }
 
-fn append_locked(target: &Path, line: &str) -> Result<()> {
-    append_locked_until(target, line, None)
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHORT_APPEND_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn append_locked_until(target: &Path, line: &str, deadline: Option<Instant>) -> Result<()> {
-    check_deadline(deadline)?;
+fn open_inbox_append(target: &Path) -> Result<fs::File> {
     if let Some(parent) = target.parent() {
         crate::storage::private_dir(parent)?;
     }
-    let mut f = crate::storage::open_private_append(target)
-        .map_err(|e| EverettError::new(2, format!("cannot write {}: {e}", target.display())))?;
-    check_deadline(deadline)?;
-    f.write_all(line.as_bytes())
-        .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))
+    #[cfg(unix)]
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target)
+        .map_err(|error| inbox_write_error(target, error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata().map_err(|error| inbox_write_error(target, error))?;
+        if !metadata.is_file() {
+            return Err(inbox_write_error(target, io::Error::other("expected a regular inbox file")));
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            let _ = file.set_permissions(PermissionsExt::from_mode(0o600));
+        }
+    }
+    #[cfg(windows)]
+    let file = crate::storage::open_private_lock(target)
+        .map_err(|error| inbox_write_error(target, error))?;
+    Ok(file)
 }
 
-fn append(target: &Path, line: &str) -> Result<()> {
-    let _guard = lock_file(target)?;
-    append_locked(target, line)
+fn append_inbox_line(
+    file: &mut fs::File,
+    target: &Path,
+    line: &str,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    check_deadline(deadline)?;
+    repair_inbox_tail(file).map_err(|error| inbox_write_error(target, error))?;
+    check_deadline(deadline)?;
+    #[cfg(test)]
+    if let Some(len) = SHORT_APPEND_AT.take() {
+        file.write_all(&line.as_bytes()[..len])
+            .map_err(|error| inbox_write_error(target, error))?;
+        return Err(inbox_write_error(
+            target,
+            std::io::Error::other("injected short append"),
+        ));
+    }
+    file.write_all(line.as_bytes())
+        .map_err(|error| inbox_write_error(target, error))
+}
+
+/// The caller holds the inbox lock. Preserve a complete legacy row without a
+/// newline and discard only an incomplete final row left by an interrupted write.
+fn repair_inbox_tail(file: &mut fs::File) -> io::Result<()> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut start = end;
+    let mut chunk = [0; 4096];
+    while start > 0 {
+        let len = start.min(chunk.len() as u64) as usize;
+        start -= len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk[..len])?;
+        if let Some(newline) = chunk[..len].iter().rposition(|&byte| byte == b'\n') {
+            start += newline as u64 + 1;
+            break;
+        }
+    }
+    if start == end {
+        return Ok(());
+    }
+
+    file.seek(SeekFrom::Start(start))?;
+    match serde_json::from_reader::<_, Map<String, Value>>(BufReader::new(file.take(end - start))) {
+        Ok(_) => {
+            file.seek(SeekFrom::End(0))?;
+            file.write_all(b"\n")
+        }
+        Err(error) if error.is_io() => Err(io::Error::from(error)),
+        Err(_) => {
+            file.set_len(start)?;
+            file.seek(SeekFrom::Start(start))?;
+            Ok(())
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +460,56 @@ pub(crate) fn post_with_deadline(
     extra: Option<Map<String, Value>>,
     deadline: Option<Instant>,
 ) -> Result<Map<String, Value>> {
+    post_inner(
+        to, text, sender, kind, reply_to, hops, from_harness, from_card, extra, deadline, Publication::Local,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_relay(
+    to: Recipient<'_>,
+    text: &str,
+    sender: &str,
+    kind: &str,
+    reply_to: &str,
+    hops: i64,
+    from_harness: &str,
+    from_card: &str,
+    extra: Map<String, Value>,
+    legacy_id: Option<&str>,
+) -> Result<Map<String, Value>> {
+    post_inner(
+        to, text, sender, kind, reply_to, hops, from_harness, from_card,
+        Some(extra), None, Publication::Relay { legacy_id },
+    )
+}
+
+pub(crate) fn confirm_retained_relay_row(session: &str, row: Map<String, Value>) -> Result<()> {
+    let target = path(session)?;
+    let _guard = lock_file(&target)?;
+    relay_publication::publish(&target, session, row, None, true)?;
+    Ok(())
+}
+
+enum Publication<'a> {
+    Local,
+    Relay { legacy_id: Option<&'a str> },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_inner(
+    to: Recipient<'_>,
+    text: &str,
+    sender: &str,
+    kind: &str,
+    reply_to: &str,
+    hops: i64,
+    from_harness: &str,
+    from_card: &str,
+    extra: Option<Map<String, Value>>,
+    deadline: Option<Instant>,
+    publication: Publication<'_>,
+) -> Result<Map<String, Value>> {
     let text = text.trim();
     if text.is_empty() {
         return Err(EverettError::new(2, "The message is empty."));
@@ -421,14 +543,25 @@ pub(crate) fn post_with_deadline(
         label_external(&mut message);
     }
     let target = path(to.id)?;
-    let line = serde_json::to_string(&message).unwrap() + "\n";
-    if let Some(deadline) = deadline {
-        let _guard = lock_file_until(&target, deadline)?;
-        append_locked_until(&target, &line, Some(deadline))?;
+    let _guard = if let Some(deadline) = deadline {
+        lock_file_until(&target, deadline)?
     } else {
-        append(&target, &line)?;
+        lock_file(&target)?
+    };
+    if let Publication::Relay { legacy_id } = publication {
+        return relay_publication::publish(&target, to.id, message, legacy_id, false);
     }
+    check_deadline(deadline)?;
+    let line = serde_json::to_string(&message).unwrap() + "\n";
+    let mut file = open_inbox_append(&target)?;
+    verify_inbox_for_publication(&file, to.id, deadline)
+        .map_err(|error| EverettError::new(error.code, format!("{}: {error}", target.display())))?;
+    append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
+}
+
+fn inbox_write_error(path: &Path, error: std::io::Error) -> EverettError {
+    EverettError::new(2, format!("cannot write {}: {error}", path.display()))
 }
 
 fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installation: Option<&Installation>) {
@@ -546,37 +679,111 @@ fn read_queue_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
-    Ok(read_inbox_if_present(session_id, strict)?.unwrap_or_default())
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PUBLICATION_ROWS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static JSON_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
-    read_inbox_at(&path(session_id)?, session_id, strict)
+pub(crate) fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
+    Ok(read_inbox_if_present(session_id, strict)?.map_or_else(Vec::new, |inbox| inbox.rows))
+}
+
+struct InboxRead {
+    rows: Vec<Map<String, Value>>,
+    corrupt_row: Option<EverettError>,
+}
+
+fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<InboxRead>> {
+    inspect_inbox_at(&path(session_id)?, session_id, strict)
 }
 
 fn read_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
-    let raw = match read_queue_bytes(source) {
-        Ok(raw) => raw,
+    Ok(inspect_inbox_at(source, session_id, strict)?.map(|inbox| inbox.rows))
+}
+
+fn inspect_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Option<InboxRead>> {
+    let mut file = match crate::storage::open_regular_read(source) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
+        Err(error) => return Err(inbox_read_error(session_id, error)),
     };
-    let mut out = Vec::new();
-    for (index, line) in raw.split(|&byte| byte == b'\n').enumerate() {
-        match serde_json::from_slice::<Value>(line) {
-            Ok(Value::Object(item)) if ["id", "text"].iter()
-                .all(|key| item.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())) => {
-                out.push(item);
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|error| inbox_read_error(session_id, error))?;
+    #[cfg(test)]
+    JSON_FILE_READS.set(JSON_FILE_READS.get() + 1);
+    let mut inbox = InboxRead {
+        rows: Vec::new(),
+        corrupt_row: None,
+    };
+    for (index, bytes) in raw.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        match inspect_inbox_line(bytes, session_id, index + 1, strict) {
+            Ok(Some(row)) => inbox.rows.push(row),
+            Ok(None) => (),
+            Err(error) if strict => return Err(error),
+            Err(error) => {
+                inbox.corrupt_row.get_or_insert(error);
             }
-            _ if strict && !std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) => {
-                return Err(EverettError::new(
-                    2,
-                    format!("cannot read inbox for {session_id}: malformed record on line {}", index + 1),
-                ));
-            }
-            _ => {}
         }
     }
-    Ok(Some(out))
+    Ok(Some(inbox))
+}
+
+fn inbox_read_error(session_id: &str, error: impl std::fmt::Display) -> EverettError {
+    EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))
+}
+
+fn invalid_utf8_error(session_id: &str, line: usize, error: std::str::Utf8Error) -> EverettError {
+    inbox_read_error(session_id, format!("invalid UTF-8 on line {line}: {error}"))
+}
+
+fn decode_inbox_line(bytes: &[u8]) -> std::result::Result<Option<&str>, std::str::Utf8Error> {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => Ok(Some(line)),
+        // A short append can stop inside the last character of an unfinished row.
+        Err(error) if error.error_len().is_none() && !bytes.ends_with(b"\n") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_inbox_for_publication(file: &fs::File, session_id: &str, deadline: Option<Instant>) -> Result<()> {
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    for line_number in 1.. {
+        check_deadline(deadline)?;
+        if reader.read_until(b'\n', &mut bytes)
+            .map_err(|error| inbox_read_error(session_id, error))? == 0
+        {
+            break;
+        }
+        inspect_inbox_line(&bytes, session_id, line_number, false)?;
+        bytes.clear();
+    }
+    Ok(())
+}
+
+fn inspect_inbox_line(
+    bytes: &[u8],
+    session_id: &str,
+    line_number: usize,
+    strict: bool,
+) -> Result<Option<Map<String, Value>>> {
+    let malformed = || inbox_read_error(session_id, format!("malformed record on line {line_number}"));
+    let Some(line) = decode_inbox_line(bytes)
+        .map_err(|error| invalid_utf8_error(session_id, line_number, error))?
+    else {
+        return if strict { Err(malformed()) } else { Ok(None) };
+    };
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str(line) {
+        Ok(Value::Object(row)) if ["id", "text"].iter().all(|key| {
+            row.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+        }) => Ok(Some(row)),
+        Err(error) if !strict && !bytes.ends_with(b"\n") && error.is_eof() => Ok(None),
+        _ => Err(malformed()),
+    }
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {
@@ -612,38 +819,40 @@ thread_local! {
 
 pub(crate) fn read_pending_for(recipient: Recipient<'_>) -> Result<Vec<Map<String, Value>>> {
     let at = now();
-    let snapshot = read_inbox_snapshot(recipient.id)?;
+    let snapshot = read_inbox_snapshot(recipient.id, false)?;
     Ok(eligible_pending(
         snapshot.messages.unwrap_or_default(), snapshot.acknowledged, at, recipient.matching(),
     ))
 }
 
 pub(crate) struct InboxSnapshot {
+    pub(crate) corrupt_row: Option<EverettError>,
     pub(crate) messages: Option<Vec<Map<String, Value>>>,
     pub(crate) acknowledged: HashSet<String>,
 }
 
-pub(crate) fn read_inbox_snapshot(session_id: &str) -> Result<InboxSnapshot> {
-    let messages = read_inbox_if_present(session_id, false)?;
+pub(crate) fn read_inbox_snapshot(session_id: &str, strict: bool) -> Result<InboxSnapshot> {
+    let messages = read_inbox_if_present(session_id, strict)?;
     let acknowledged = read_done_ids(session_id)?;
     #[cfg(test)]
     if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
         after_read(session_id);
     }
-    Ok(InboxSnapshot { messages, acknowledged })
+    let (messages, corrupt_row) = messages.map_or((None, None), |inbox| (Some(inbox.rows), inbox.corrupt_row));
+    Ok(InboxSnapshot { messages, acknowledged, corrupt_row })
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingRevision {
-    queue: Option<FileRevision>,
-    done: Option<FileRevision>,
+    queue: Option<FileVersion>,
+    done: Option<FileVersion>,
 }
 
 /// A missing file is a revision. Other metadata errors prevent cache reuse.
 pub(crate) fn pending_revision(session_id: &str) -> Option<PendingRevision> {
     Some(PendingRevision {
-        queue: FileRevision::read(&path(session_id).ok()?).ok()?,
-        done: FileRevision::read(&done_path(session_id)).ok()?,
+        queue: FileVersion::read_entry(&path(session_id).ok()?).ok()?,
+        done: FileVersion::read_entry(&done_path(session_id)).ok()?,
     })
 }
 
@@ -673,11 +882,13 @@ fn eligible_pending(
 ) -> Vec<Map<String, Value>> {
     messages.into_iter()
         .filter(addressed)
-        .filter(|m| {
-            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            valid_id(id) && row_is_current(m, at) && seen.insert(id.to_owned())
-        })
+        .filter(|message| include_pending(message, &mut seen, at))
         .collect()
+}
+
+fn include_pending(message: &Map<String, Value>, seen: &mut HashSet<String>, now: f64) -> bool {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    valid_id(id) && row_is_current(message, now) && seen.insert(id.to_owned())
 }
 
 pub fn mark_done(session_id: &str, ids: &[&str]) {
@@ -725,7 +936,13 @@ pub(crate) fn select_pending<'a>(
     let lock = lock_file(&target)?;
     let (harness, installation) = state_owner(recipient)?;
     let bound = Recipient::new(recipient.id, &harness).pinned(installation.as_ref());
-    let rows = read_inbox_at(&target, recipient.id, false)?.unwrap_or_default();
+    let inbox = inspect_inbox_at(&target, recipient.id, false).inspect_err(|error| {
+        eprintln!("everett: {}: {}", target.display(), error.message);
+    })?;
+    if let Some(error) = inbox.as_ref().and_then(|inbox| inbox.corrupt_row.as_ref()) {
+        eprintln!("everett: {}: {}", target.display(), error.message);
+    }
+    let rows = inbox.map_or_else(Vec::new, |inbox| inbox.rows);
     let acknowledgments = read_acknowledgments(&done_path(recipient.id))?;
     let seen = acknowledgments.split_whitespace().map(str::to_owned).collect();
     let items = eligible_pending(rows, seen, now(), bound.matching())
@@ -762,7 +979,7 @@ fn acknowledge_locked(session_id: &str, mut body: String, ids: &[&str]) -> Resul
     Ok(())
 }
 
-fn read_acknowledgments(path: &Path) -> Result<String> {
+pub(crate) fn read_acknowledgments(path: &Path) -> Result<String> {
     let mut body = String::new();
     match crate::storage::open_regular_read(path).and_then(|mut file| file.read_to_string(&mut body)) {
         Ok(_) => Ok(body),
@@ -774,7 +991,7 @@ fn read_acknowledgments(path: &Path) -> Result<String> {
                     repair(path);
                 }
             });
-            Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}")))
+            Err(EverettError::new(2, format!("cannot read inbox acknowledgements at {}: {error}", path.display())))
         }
     }
 }
@@ -801,8 +1018,12 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
     None
 }
 
-pub(crate) fn retained_in(session_id: &str, message_id: &str) -> Result<Option<Map<String, Value>>> {
-    let unreadable = |error| EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"));
+pub(crate) fn retained_in(
+    session_id: &str,
+    message_ids: &[String],
+    at_origin: impl Fn(&Map<String, Value>) -> bool,
+) -> Result<Option<Map<String, Value>>> {
+    let unreadable = |error| inbox_read_error(session_id, error);
     let mut file = match crate::storage::open_regular_read(&path(session_id)?) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -810,9 +1031,16 @@ pub(crate) fn retained_in(session_id: &str, message_id: &str) -> Result<Option<M
     };
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(unreadable)?;
-    Ok(text.lines().filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
-        .find(|row| row.get("id").and_then(Value::as_str) == Some(message_id)
-            && row.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty())))
+    Ok(text.lines()
+        .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+        .filter_map(|row| {
+            let id = row.get("id").and_then(Value::as_str)?;
+            let priority = message_ids.iter().position(|candidate| candidate == id)?;
+            let usable = row.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+            (usable && at_origin(&row)).then_some((priority, row))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, row)| row))
 }
 
 /// Look a message up by id in one session's inbox only; the message must be
@@ -1527,8 +1755,7 @@ fn persist_selected_context(bound: Recipient<'_>, rows: &[&Map<String, Value>]) 
     };
     let external = received.into_iter().any(external) || old.as_ref().is_some_and(external);
     let context = json!({"relay_sender_owner":source.get("relay_sender_owner"),"relay_message_id":source.get("relay_message_id"),"relay_owner":source.get("relay_owner"),"relay_device":source.get("relay_device"),"relay_recipient_device":source.get("relay_recipient_device"),"relay_grant_id":source.get("relay_grant_id"),"hops":hops,"external":external,"untrusted":external});
-    crate::storage::save(&target, context.to_string().as_bytes())?;
-    sync_lineage_dir(parent)
+    crate::storage::save_durable(&target, context.to_string().as_bytes())
 }
 
 /// The injection text for a batch, and the ids it actually contains (bounded).
@@ -1661,10 +1888,9 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
 /// ids still on disk.
-fn compact(session_id: &str, target: &Path) {
-    // An absent queue may be restored with records whose acknowledgements still apply.
-    let Ok(Some(messages)) = read_inbox_if_present(session_id, false) else { return };
-    let Ok(done) = read_done_ids(session_id) else { return };
+fn compact(session_id: &str, target: &Path, messages: Vec<Map<String, Value>>) {
+    let Ok(done) = read_acknowledgments(&done_path(session_id)) else { return };
+    let done: HashSet<&str> = done.split_whitespace().collect();
     let now = now();
     let kept: Vec<Map<String, Value>> = messages
         .into_iter()
@@ -1679,14 +1905,14 @@ fn compact(session_id: &str, target: &Path) {
         .collect();
     let body: String = kept
         .iter()
-        .filter_map(|m| serde_json::to_string(&Value::Object(m.clone())).ok())
+        .filter_map(|m| serde_json::to_string(m).ok())
         .map(|s| s + "\n")
         .collect();
     if rewrite_compacted_file(target, &body).is_err() {
         return;
     }
     let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, target);
-    let live_done: Vec<String> = done.iter().filter(|id| keep_ids.contains(id.as_str())).cloned().collect();
+    let live_done: Vec<&str> = done.iter().copied().filter(|id| keep_ids.contains(id)).collect();
     if live_done.len() != done.len() {
         let done_target = done_path(session_id);
         let body: String = live_done.iter().map(|i| format!("{i}\n")).collect();
@@ -1745,7 +1971,10 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
     let (text, ids) = render_for(&pending, None, Some(selection.recipient()));
     if !ids.is_empty() {
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-        let Ok(acknowledged) = selection.reveal(&ids, false) else {
+        let Ok(acknowledged) = selection.reveal(&ids, false).inspect_err(|error| {
+            eprintln!("everett: {}", error.message);
+            reap_stale(now());
+        }) else {
             return String::new();
         };
         let max_hops = pending.iter().filter(|row| {
@@ -1753,7 +1982,9 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
         }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max().unwrap_or(0);
         record_hops_for(selection.recipient(), max_hops);
     }
-    compact(session_id, &target);
+    if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
+        compact(session_id, &target, messages.rows);
+    }
     reap_stale(now());
     text
 }
@@ -2187,7 +2418,7 @@ mod claim_tests {
         fs::write(&queue, body).unwrap();
 
         let error = read_inbox(session, true).unwrap_err();
-        assert!(error.message.contains("malformed record on line 2"), "{error}");
+        assert!(error.message.contains("invalid UTF-8 on line 2"), "{error}");
         assert_eq!(find(id).unwrap()["id"], id);
         assert_eq!(pending(session, None)[0]["id"], id);
         fs::rename(&queue, &backup).unwrap();
@@ -2345,10 +2576,15 @@ mod reply_filter_tests {
         legacy.insert("id".into(), json!("legacy-binding"));
         legacy.remove("to_hermes_profile");
         let target = path(recipient.id).unwrap();
-        append(&target, &format!("{}\n", json!(legacy))).unwrap();
+        let append = |row: &Map<String, Value>| {
+            let _guard = lock_file(&target).unwrap();
+            let mut file = open_inbox_append(&target).unwrap();
+            append_inbox_line(&mut file, &target, &format!("{}\n", json!(row)), None).unwrap();
+        };
+        append(&legacy);
         legacy.insert("id".into(), json!("legacy-id-only"));
         legacy.remove("to_harness");
-        append(&target, &format!("{}\n", json!(legacy))).unwrap();
+        append(&legacy);
         assert_eq!(pending_for(recipient, None).len(), 1);
 
         std::env::set_var("HERMES_HOME", &standalone);

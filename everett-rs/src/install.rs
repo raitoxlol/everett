@@ -1558,7 +1558,7 @@ mod hermes_yaml_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod hook_identity_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
