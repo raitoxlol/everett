@@ -1563,7 +1563,7 @@ pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
             2
         }
     } else {
-        print_control_result(crate::control::capabilities(harness))
+        print_control_result(crate::send::require_local_prompt(None).and_then(|()| crate::control::capabilities(harness)))
     }
 }
 

@@ -652,6 +652,7 @@ fn stop_and_empty_start_do_not_write_mcp_log() {
     for args in [
         json!({"action":"stop","session":"anything"}),
         json!({"action":"start","harness":"claude","cwd":".","text":"   "}),
+        json!({"action":"start","harness":"claude","cwd":"/definitely/missing","text":"x"}),
     ] {
         let fx = fixture();
         let result = call(&fx, &fx.home().join("bin"), args);
@@ -680,6 +681,20 @@ fn t3_missing_destination_and_zero_timeout_do_not_write_mcp_log() {
             "invalid start logged: {log}"
         );
     }
+}
+
+#[test]
+fn cli_capabilities_requires_local_lineage_before_launcher_discovery() {
+    let fx = fixture();
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
+    fx.write(".t3/runtime/service-state.json", &json!({"protocol":4,"activeVersion":"secret-runtime"}).to_string());
+    let mut cmd = common::fixture_command(&fx.home());
+    cmd.args(["control", "capabilities"]).env("EVERETT_SESSION_ID", "caller");
+    let out = cmd.output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("Remote-derived"), "{text}");
+    assert!(!text.contains("secret-runtime"), "{text}");
 }
 
 #[test]

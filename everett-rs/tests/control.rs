@@ -298,6 +298,8 @@ fn invalid_control_timeout_never_dispatches_or_queues() {
     }
     assert!(!fx.home().join("t3-argv").exists());
     assert!(!fx.home().join(format!(".everett/inbox/{CLAUDE}.jsonl")).exists());
+    let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "invalid timeout logged: {log}");
 }
 
 #[test]

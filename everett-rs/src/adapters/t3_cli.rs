@@ -176,7 +176,6 @@ struct EffectiveLauncher {
     version: Option<String>,
     protocol: Option<u64>,
     unusable_reason: Option<&'static str>,
-    receipt_compatibility: Option<&'static str>,
 }
 
 fn managed_state_in(t3_home: &Path) -> Option<Value> {
@@ -194,8 +193,7 @@ fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
             protocol: None,
             unusable_reason: resolved.is_none().then_some(
                 "EVERETT_T3_BIN is empty or does not resolve to an executable",
-            ),
-            receipt_compatibility: resolved.is_some().then_some("unverified"),
+            )
         };
     }
     if let Some(binary) = managed_binary(t3_home) {
@@ -212,8 +210,7 @@ fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
                 .as_ref()
                 .and_then(|state| state.get("protocol"))
                 .and_then(Value::as_u64),
-            unusable_reason: None,
-            receipt_compatibility: Some("validated"),
+            unusable_reason: None
         };
     }
     if let Some(binary) = which("t3", path) {
@@ -222,8 +219,7 @@ fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
             path: Some(binary),
             version: None,
             protocol: None,
-            unusable_reason: None,
-            receipt_compatibility: Some("unverified"),
+            unusable_reason: None
         };
     }
     let installed = t3_home.join("bin").join("t3");
@@ -234,8 +230,7 @@ fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
             path: Some(legacy),
             version: None,
             protocol: None,
-            unusable_reason: None,
-            receipt_compatibility: Some("unverified"),
+            unusable_reason: None
         };
     }
     if let Some(state) = managed_state_in(t3_home) {
@@ -249,8 +244,7 @@ fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
             protocol: state.get("protocol").and_then(Value::as_u64),
             unusable_reason: Some(
                 "managed runtime is incomplete or speaks an unsupported service-launcher protocol",
-            ),
-            receipt_compatibility: None,
+            )
         };
     }
     EffectiveLauncher {
@@ -259,7 +253,6 @@ fn effective_launcher_in(t3_home: &Path, path: &str) -> EffectiveLauncher {
         version: None,
         protocol: None,
         unusable_reason: Some("no executable t3 launcher found"),
-        receipt_compatibility: None,
     }
 }
 
@@ -278,8 +271,7 @@ pub(crate) fn launcher_status_in(t3_home: &Path) -> Value {
         "path": launcher.path,
         "version": launcher.version,
         "protocol": launcher.protocol,
-        "unusable_reason": launcher.unusable_reason,
-        "receipt_compatibility": launcher.receipt_compatibility,
+        "unusable_reason": launcher.unusable_reason
     })
 }
 
@@ -298,6 +290,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+
+    #[test]
+    fn launcher_status_reports_protocol_without_claiming_receipt_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let status = launcher_status_in(root.path());
+        assert!(status.get("receipt_compatibility").is_none(), "{status}");
+    }
+
     #[test]
     fn json_output_skips_leading_log_noise() {
         let noisy = "[19:46] WARN (#20): migration diverges {\n  divergent: [\n    '73:X'\n  ]\n}\n[\n  {\"id\": \"t1\"}\n]\n";
@@ -310,6 +310,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn managed_protocol_four_runtime_is_accepted() {
         let root = tempfile::tempdir().unwrap();
         let version = "0.1.12-nightly.20261124.5191";

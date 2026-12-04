@@ -1883,11 +1883,16 @@ fn tool_broadcast(
             }
         }
     }
+    let evidence = results.iter().filter(|result| {
+        result.get("ok").and_then(Value::as_bool) == Some(true)
+            || result.get("message_id").and_then(Value::as_str).is_some()
+            || result.get("result").and_then(|value| value.get("message_id")).and_then(Value::as_str).is_some()
+    }).count();
     Ok(Map::from_iter([
         ("sent".into(), json!(sent)),
         ("failed".into(), json!(results.len() - sent)),
         ("delivery".into(), json!("sequential")),
-        ("partial_delivery_possible".into(), json!(sent > 0 && results.len() != sent)),
+        ("partial_delivery_possible".into(), json!(evidence > 0 && results.len() != evidence)),
         ("results".into(), json!(results)),
     ]))
 }
@@ -2088,6 +2093,15 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
             Vec::new(),
         ));
     }
+    if matches!(action, "send" | "wake") && args.get("timeout").and_then(Value::as_f64).is_some_and(|timeout| !timeout.is_finite() || timeout <= 0.0) {
+        return Some(control_type_error(
+            crate::capability::ControlCode::InvalidRequest,
+            harness,
+            if action == "wake" { crate::capability::Op::Wake } else { crate::capability::Op::Steer },
+            "timeout must be a finite number greater than zero",
+            Vec::new(),
+        ));
+    }
     if action != "start" {
         return None;
     }
@@ -2138,6 +2152,8 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
         }
     } else if actual.is_empty() {
         Err(crate::capability::ControlError::invalid_request("unknown", crate::capability::Op::Create, "start needs harness or a T3 project"))
+    } else if !cwd.is_empty() && !std::path::Path::new(cwd).is_dir() {
+        Err(crate::capability::ControlError::invalid_request(actual, crate::capability::Op::Create, "headless start cwd does not exist"))
     } else {
         crate::capability::validate(actual, &selection)
     };
