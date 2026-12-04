@@ -3,7 +3,6 @@ name: Rust binary
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -12,12 +11,14 @@ on:
         type: boolean
         default: false
 
+  workflow_call:
+
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.build_artifacts }}-${{ github.ref }}
-  cancel-in-progress: ${{ ! startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -221,7 +222,7 @@ jobs:
           path: dist/everett-*.tar.gz*
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     needs: [build, windows]
     runs-on: ubuntu-latest
     permissions:
@@ -243,8 +244,7 @@ jobs:
       - name: Publish binaries to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Everett ${GITHUB_REF_NAME#v}" --notes-file RELEASE_NOTES.md
+        run: python3 scripts/publish-release.py
 
   verify-public:
     needs: release

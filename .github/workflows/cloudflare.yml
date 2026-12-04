@@ -8,20 +8,29 @@ on:
   workflow_call:
     inputs:
       caller_run_id:
-        description: Caller run ID used only for concurrency grouping
-        required: false
+        description: Identifies a reusable invocation within a GitHub run. Concurrency groups are case-insensitive.
+        required: true
         type: string
-        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: cloudflare-${{ inputs.caller_run_id }}-${{ github.event_name }}-${{ github.ref }}
+  # Reusable calls have this input even when its value is empty.
+  group: cloudflare-${{ github.event_name }}-${{ !contains(toJSON(inputs), '"caller_run_id":') && github.event_name != 'workflow_dispatch' && github.ref || github.run_id }}${{ inputs.caller_run_id && format('-{0}', inputs.caller_run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
+  ref-key:
+    if: github.event_name == 'workflow_dispatch' && !contains(toJSON(inputs), '"caller_run_id":')
+    uses: ./.github/workflows/ref-key.yml
+
   test:
+    needs: ref-key
+    if: ${{ !cancelled() && (needs.ref-key.result == 'success' || needs.ref-key.result == 'skipped') }}
+    concurrency:
+      group: cloudflare-test-${{ github.event_name }}-${{ needs.ref-key.outputs.digest || github.run_id }}-${{ github.sha }}${{ inputs.caller_run_id && format('-{0}', inputs.caller_run_id) || '' }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     defaults:
       run:

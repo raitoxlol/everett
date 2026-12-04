@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Keep branch pushes from duplicating pull-request CI runs."""
+"""Check the trigger and concurrency policy of CI workflows."""
 
+import hashlib
+import os
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import dedent
 
 ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github/workflows"
+CI_WORKFLOWS = ("ci.yml", "cloudflare.yml", "rust.yml")
+REUSABLE_RELAY = 'contains(toJSON(inputs), \'"caller_run_id":\')'
+PINNED_REF = "github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'"
 
 
 def _scalar(text):
@@ -64,45 +74,75 @@ def trigger_events(path):
     return events
 
 
-def concurrency_settings(path):
-    """Parse the small top-level concurrency mapping used by workflows."""
+def concurrency_settings(workflow, *, workflow_level=False):
+    """Read the workflow or check job concurrency mapping."""
     settings = {}
+    job = "  test:"
+    block_indent = 0 if workflow_level else 4
+    in_scope = workflow_level
     in_block = False
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in (WORKFLOWS / workflow).read_text(encoding="utf-8").splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
         stripped = raw.strip()
-        if indent == 0:
-            in_block = stripped == "concurrency:"
+        if not workflow_level and indent <= 2:
+            in_scope = raw == job
+            in_block = False
             continue
-        if in_block and indent == 2:
+        if in_scope and indent <= block_indent:
+            in_block = indent == block_indent and stripped == "concurrency:"
+            continue
+        if in_block and indent == block_indent + 2:
             name, _, value = stripped.partition(":")
             settings[name] = _scalar(value)
     return settings
 
 
-def render_group(template, workflow, event, ref, build_artifacts="", caller_run_id=""):
-    return (
-        template.replace("${{ github.workflow }}", workflow)
-        .replace("${{ github.event_name }}", event)
-        .replace("${{ github.ref }}", ref)
-        .replace("${{ inputs.build_artifacts }}", build_artifacts)
-        .replace("${{ inputs.caller_run_id }}", caller_run_id)
-    )
+def render_group(
+    template, workflow, event, ref, *, caller_run_id=None,
+    run_id="12345", digest=True, sha="a" * 40,
+):
+    ref_digest = hashlib.sha256(ref.encode()).hexdigest() if digest else ""
+    manual = event == "workflow_dispatch"
+    tag = ref.startswith("refs/tags/")
+    relay_ref = f"!{REUSABLE_RELAY} && github.event_name != 'workflow_dispatch'"
+    values = {
+        "github.workflow": workflow,
+        "github.event_name": event,
+        "github.ref": ref,
+        "needs.ref-key.outputs.digest": ref_digest,
+        "needs.ref-key.outputs.digest || github.run_id": ref_digest or run_id,
+        f"{PINNED_REF} && github.ref || github.run_id": ref if not manual and not tag else run_id,
+        f"{relay_ref} && github.ref || github.run_id": ref if caller_run_id is None and not manual else run_id,
+        "inputs.caller_run_id && format('-{0}', inputs.caller_run_id) || ''":
+            f"-{caller_run_id}" if caller_run_id else "",
+        "github.sha": sha,
+    }
+    return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values[match[1]], template)
+
+
+def job_block(workflow, job):
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    match = re.search(rf"(?m)^  {re.escape(job)}:\n(?:^    .*\n|^\s*\n)*", text)
+    return match[0] if match else ""
 
 
 class CiTriggerTests(unittest.TestCase):
-    def test_release_journey_pushes_only_main_and_release_tags(self):
-        events = trigger_events(ROOT / ".github/workflows/ci.yml")
-        self.assertIn("pull_request", events)
-        self.assertIn("workflow_dispatch", events)
-        push = events.get("push", {})
-        self.assertEqual(["main"], push.get("branches"))
-        self.assertEqual(["v*"], push.get("tags"))
+    def test_rust_and_release_journey_triggers(self):
+        journey = trigger_events(WORKFLOWS / "ci.yml")
+        rust = trigger_events(WORKFLOWS / "rust.yml")
+        for events in (journey, rust):
+            self.assertIn("pull_request", events)
+            self.assertIn("workflow_dispatch", events)
+            self.assertEqual(["main"], events["push"]["branches"])
+        self.assertEqual(["v*"], journey["push"]["tags"])
+        self.assertNotIn("tags", rust["push"])
+        self.assertIn("workflow_call", rust)
+        self.assertEqual({"push": {"tags": ["v*"]}}, trigger_events(WORKFLOWS / "release-tags.yml"))
 
     def test_cloudflare_pushes_only_main(self):
-        events = trigger_events(ROOT / ".github/workflows/cloudflare.yml")
+        events = trigger_events(WORKFLOWS / "cloudflare.yml")
         self.assertIn("pull_request", events)
         self.assertIn("workflow_dispatch", events)
         self.assertIn("workflow_call", events)
@@ -121,75 +161,172 @@ class CiTriggerTests(unittest.TestCase):
             self.assertEqual(["main"], push["branches"])
             self.assertEqual(["v*"], push["tags"])
 
-    def test_repeated_ci_events_cancel_only_their_own_ref(self):
-        for workflow in ["ci.yml", "cloudflare.yml", "rust.yml"]:
+    def test_prs_and_main_pushes_lock_before_scheduling_any_runner(self):
+        cases = (("push", "refs/heads/main"), ("pull_request", "refs/pull/327/merge"))
+        for workflow in CI_WORKFLOWS:
             with self.subTest(workflow=workflow):
-                settings = concurrency_settings(ROOT / ".github/workflows" / workflow)
+                settings = concurrency_settings(workflow, workflow_level=True)
                 group = settings.get("group", "")
-                same = render_group(group, "Workflow", "push", "refs/heads/main")
-                self.assertEqual(same, render_group(group, "Workflow", "push", "refs/heads/main"))
-                self.assertNotEqual(
-                    same,
-                    render_group(group, "Workflow", "pull_request", "refs/heads/main"),
-                )
-                self.assertNotEqual(
-                    same,
-                    render_group(group, "Workflow", "push", "refs/heads/other"),
-                )
-                if workflow == "rust.yml":
-                    self.assertIn("startsWith(github.ref, 'refs/tags/')", settings.get("cancel-in-progress", ""))
-                else:
-                    self.assertEqual("true", settings.get("cancel-in-progress"))
+                self.assertEqual("true", settings.get("cancel-in-progress"))
+                self.assertIn("github.ref || github.run_id", group)
+                self.assertNotIn("needs.", group)
+                ref_job = job_block(workflow, "ref-key")
+                if ref_job:
+                    self.assertIn("if: github.event_name == 'workflow_dispatch'", ref_job)
+                    self.assertNotIn("'pull_request'", ref_job)
+                    self.assertIn(
+                        "if: ${{ !cancelled() && (needs.ref-key.result == 'success' || needs.ref-key.result == 'skipped') }}",
+                        job_block(workflow, "test"),
+                    )
+                groups = []
+                for event, ref in cases:
+                    first = render_group(group, workflow, event, ref)
+                    second = render_group(group, workflow, event, ref, run_id="67890", sha="b" * 40)
+                    self.assertIn(ref, first)
+                    self.assertEqual(first, second)
+                    groups.append(first)
+                self.assertNotEqual(*groups)
+                self.assertNotEqual(groups[1], render_group(group, workflow, "pull_request", "refs/pull/328/merge"))
+
+    def test_empty_reusable_relay_input_never_takes_a_standalone_lock(self):
+        workflow = "cloudflare.yml"
+        text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+        ref_job = text.split("  ref-key:\n", 1)[1].split("  test:\n", 1)[0]
+        context = {"workflow": "Cloudflare relay", "event": "pull_request", "ref": "refs/pull/327/merge"}
+        for workflow_level in (False, True):
+            with self.subTest(workflow_level=workflow_level):
+                group = concurrency_settings(workflow, workflow_level=workflow_level)["group"]
+                digest = "if:" not in ref_job
+                standalone = render_group(group, **context, digest=digest)
+                reusable = render_group(group, **context, caller_run_id="", run_id="67890", digest=digest)
+                self.assertNotEqual(standalone.casefold(), reusable.casefold())
+                self.assertIn("67890", reusable)
+                next_call = render_group(group, **context, caller_run_id="", run_id="98765", digest=digest)
+                self.assertNotEqual(reusable, next_call)
+        self.assertIn(f"if: github.event_name == 'workflow_dispatch' && !{REUSABLE_RELAY}", ref_job)
 
     def test_caller_and_reusable_relay_groups_are_distinct(self):
-        rust = concurrency_settings(ROOT / ".github/workflows/rust.yml")["group"]
-        relay = concurrency_settings(ROOT / ".github/workflows/cloudflare.yml")["group"]
-        context = {
-            "workflow": "Rust binary",
-            "event": "push",
-            "ref": "refs/tags/v9.9.9",
-        }
+        tag_push = {"workflow": "Rust release tags", "event": "push", "ref": "refs/tags/v9.9.9"}
+        rust = concurrency_settings("rust.yml", workflow_level=True)["group"]
+        for workflow_level in (False, True):
+            with self.subTest(workflow_level=workflow_level):
+                relay = concurrency_settings("cloudflare.yml", workflow_level=workflow_level)["group"]
+                self.assertNotEqual(
+                    render_group(rust, **tag_push),
+                    render_group(relay, **tag_push, caller_run_id="12345"),
+                )
+                self.assertTrue(relay.startswith("cloudflare-"), relay)
+
+    def test_reusable_relay_invocations_are_distinct_within_a_parent_run(self):
+        context = ("Rust release tags", "push", "refs/tags/v9.9.9")
+        for workflow_level in (False, True):
+            with self.subTest(workflow_level=workflow_level):
+                group = concurrency_settings("cloudflare.yml", workflow_level=workflow_level)["group"]
+                first = render_group(group, *context, caller_run_id="primary", digest=False)
+                second = render_group(group, *context, caller_run_id="secondary", digest=False)
+                different_run = render_group(
+                    group, *context, caller_run_id="primary", run_id="67890", digest=False,
+                )
+                self.assertEqual(3, len({first.casefold(), second.casefold(), different_run.casefold()}))
+
+    def test_rust_and_release_journey_qualification_runs_have_independent_slots(self):
+        for workflow in ("ci.yml", "rust.yml"):
+            with self.subTest(workflow=workflow):
+                self.assertFalse(job_block(workflow, "ref-key"))
+                early = concurrency_settings(workflow, workflow_level=True)["group"]
+                first = render_group(early, workflow, "workflow_dispatch", "refs/heads/Feature")
+                second = render_group(early, workflow, "workflow_dispatch", "refs/heads/feature", run_id="67890")
+                duplicate = render_group(early, workflow, "workflow_dispatch", "refs/heads/Feature", run_id="98765")
+                self.assertEqual(3, len({first.casefold(), second.casefold(), duplicate.casefold()}))
+        journey = concurrency_settings("ci.yml", workflow_level=True)["group"]
+        first = render_group(journey, "Release journey", "push", "refs/tags/v2.5.4", run_id="1")
+        second = render_group(journey, "Release journey", "push", "refs/tags/v2.5.4", run_id="2")
+        self.assertNotEqual(first, second)
+
+    def test_cloudflare_dispatches_distinguish_case_and_only_replace_same_commit(self):
+        workflow = "cloudflare.yml"
+        context = (workflow, "workflow_dispatch")
+        ref = "refs/heads/Feature"
+        early = concurrency_settings(workflow, workflow_level=True)["group"]
         self.assertNotEqual(
-            render_group(rust, **context),
-            render_group(relay, **context),
+            render_group(early, *context, ref, run_id="12345"),
+            render_group(early, *context, ref, run_id="67890"),
         )
-        self.assertNotIn("github.workflow", relay)
-        self.assertTrue(relay.startswith("cloudflare-"), relay)
+        late = concurrency_settings(workflow)["group"]
+        first = render_group(late, *context, ref, sha="a" * 40)
+        duplicate = render_group(late, *context, ref, run_id="67890", sha="a" * 40)
+        newer = render_group(late, *context, ref, run_id="67890", sha="b" * 40)
+        case_variant = render_group(late, *context, ref.lower(), sha="a" * 40)
+        self.assertEqual(first, duplicate)
+        self.assertNotEqual(first, newer)
+        self.assertNotEqual(first.casefold(), case_variant.casefold())
+        self.assertEqual("true", concurrency_settings(workflow)["cancel-in-progress"])
 
-    def test_rust_dispatch_modes_and_tags_do_not_cancel_active_publishers(self):
-        settings = concurrency_settings(ROOT / ".github/workflows/rust.yml")
-        group = settings.get("group", "")
-        self.assertIn("${{ inputs.build_artifacts }}", group)
-        base = {
-            "workflow": "Rust binary",
-            "event": "workflow_dispatch",
-            "ref": "refs/heads/main",
-        }
-        self.assertNotEqual(
-            render_group(group, **base, build_artifacts="false"),
-            render_group(group, **base, build_artifacts="true"),
-        )
-        cancel = settings.get("cancel-in-progress", "")
-        self.assertEqual("${{ ! startsWith(github.ref, 'refs/tags/') }}", cancel)
+    def test_ref_key_hashes_the_exact_ref(self):
+        workflow = (WORKFLOWS / "ref-key.yml").read_text(encoding="utf-8")
+        script = dedent(workflow.split("        run: |\n", 1)[1])
+        for ref in ("refs/heads/Feature", "refs/heads/feature", "refs/tags/v2.5.4-RC"):
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                env = dict(os.environ, GITHUB_REF=ref, GITHUB_OUTPUT=str(output))
+                subprocess.run([sys.executable, "-c", script], env=env, check=True)
+                digest = hashlib.sha256(ref.encode()).hexdigest()
+                self.assertEqual(f"value={digest}\n", output.read_text(encoding="utf-8"))
 
+    def test_only_release_tag_pushes_can_publish(self):
+        release = job_block("rust.yml", "release")
+        self.assertIn("github.event_name == 'push'", release)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", release)
+        self.assertIn("needs: [build, windows]", release)
+        self.assertIn("run: python3 scripts/publish-release.py", release)
+        for job in ("build", "relay"):
+            self.assertIn("inputs.build_artifacts == true", job_block("rust.yml", job))
 
-    def test_standalone_relay_dispatch_cannot_supply_caller_run_id(self):
-        text = (ROOT / ".github/workflows/cloudflare.yml").read_text(encoding="utf-8")
+    def test_release_verification_uses_only_the_workflows_github_token(self):
+        release = job_block("rust.yml", "release")
+        self.assertIn("GH_TOKEN: ${{ github.token }}", release)
+        for workflow in ("release-tags.yml", "rust.yml"):
+            self.assertNotIn("secrets:", (WORKFLOWS / workflow).read_text(encoding="utf-8"))
+        self.assertNotIn("secrets.", release)
+
+    def test_rust_publishers_queue_before_scheduling_any_runner(self):
+        settings = concurrency_settings("release-tags.yml", workflow_level=True)
+        caller = job_block("release-tags.yml", "rust")
+        self.assertIn("uses: ./.github/workflows/rust.yml", caller)
+        self.assertNotIn("runs-on:", caller)
+        self.assertIn("contents: write", caller)
+        self.assertEqual("max", settings.get("queue"))
+        self.assertEqual("false", settings.get("cancel-in-progress", "false"))
+        self.assertTrue(settings["group"])
+        self.assertNotIn("${{", settings["group"])
+        rust_group = concurrency_settings("rust.yml", workflow_level=True)["group"]
+        tags = [f"refs/tags/v2.5.{patch}" for patch in range(3)]
+        groups = [render_group(rust_group, "Rust release tags", "push", tag, run_id=str(run))
+                  for run, tag in enumerate(tags, 1)]
+        self.assertEqual(3, len(set(groups)))
+        self.assertNotIn(settings["group"].casefold(), [group.casefold() for group in groups])
+
+    def test_rust_and_release_journey_check_names_are_stable(self):
+        # GitHub prefixes every called workflow check with the caller job name.
+        for workflow, jobs in (
+            ("ci.yml", ("host-evidence-python39", "verify")),
+            ("rust.yml", ("test", "windows", "msrv", "fixture-isolation", "dispatch-model",
+                          "delivery-model", "projection-and-transcript-models", "private-writes")),
+        ):
+            with self.subTest(workflow=workflow):
+                for job in jobs:
+                    self.assertIn("runs-on:", job_block(workflow, job))
+        self.assertIn("name: Windows x64 release qualification", job_block("rust.yml", "windows"))
+
+    def test_only_reusable_relay_requires_caller_run_id(self):
+        text = (WORKFLOWS / "cloudflare.yml").read_text(encoding="utf-8")
         dispatch = text.split("  workflow_dispatch:\n", 1)[1].split("  workflow_call:\n", 1)[0]
         self.assertNotIn("caller_run_id", dispatch)
         call = text.split("  workflow_call:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertIn("caller_run_id", call)
+        self.assertRegex(call, r"(?m)^      caller_run_id:\n(?:^        [^\n]+\n)*?^        required: true$")
 
-    def test_reusable_relay_uses_caller_run_id_not_standalone_key(self):
-        settings = concurrency_settings(ROOT / ".github/workflows/cloudflare.yml")
-        group = settings.get("group", "")
-        self.assertIn("${{ inputs.caller_run_id }}", group)
-        context = {"workflow": "Rust binary", "event": "workflow_dispatch", "ref": "refs/heads/main"}
-        standalone = render_group(group, **context, caller_run_id="")
-        reusable = render_group(group, **context, caller_run_id="12345")
-        self.assertNotEqual(standalone, reusable)
-        self.assertIn("12345", reusable)
-        rust = (ROOT / ".github/workflows/rust.yml").read_text(encoding="utf-8")
+    def test_rust_passes_its_caller_run_id(self):
+        rust = job_block("rust.yml", "relay")
         self.assertIn("caller_run_id: ${{ github.run_id }}", rust)
 
 
