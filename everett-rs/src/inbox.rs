@@ -212,9 +212,12 @@ impl<'a> Recipient<'a> {
     }
 
     fn current_installation(self, pickup: bool) -> Result<Installation> {
+        self.installation_from_profile(hermes::inbox_profile(self.id)?.as_ref(), pickup)
+    }
+
+    fn installation_from_profile(self, profile: Option<&hermes::InboxProfile>, pickup: bool) -> Result<Installation> {
         let unavailable = || EverettError::new(4, format!("Cannot verify the Hermes installation for inbox {:?}.", self.id));
-        let current = hermes::inbox_profile(self.id)?
-            .filter(|profile| !pickup || profile.permits_pickup())
+        let current = profile.filter(|profile| !pickup || profile.permits_pickup())
             .ok_or_else(unavailable)?
             .installation()?;
         let expected = if pickup && std::env::var("EVERETT_SESSION_ID").as_deref() == Ok(self.id) {
@@ -276,6 +279,20 @@ impl<'a> Recipient<'a> {
         }
         let claimed = (!self.harness.is_empty()).then_some(self.harness);
         crate::registry::inbox_owner(self.id, claimed)
+    }
+
+    pub(crate) fn verified_owner(self, pickup: bool) -> Result<Option<(String, Option<Installation>)>> {
+        if self.id == HUMAN && self.harness.is_empty() {
+            return Ok(None);
+        }
+        let claimed = (!self.harness.is_empty()).then_some(self.harness);
+        let Some(owner) = crate::registry::inbox_binding(self.id, claimed)? else { return Ok(None) };
+        let installation = if owner.harness == "hermes" {
+            Some(self.installation_from_profile(owner.hermes_profile.as_ref(), pickup)?)
+        } else {
+            None
+        };
+        Ok(Some((owner.harness, installation)))
     }
 
     pub(crate) fn matches(self, item: &Map<String, Value>) -> bool {
@@ -392,13 +409,12 @@ pub(crate) fn post_with_deadline(
             message.insert(k, v);
         }
     }
-    let owner = if to.harness.is_empty() && to.id != HUMAN {
-        to.owner()?.unwrap_or_default()
+    if to.harness.is_empty() && to.id != HUMAN {
+        let (harness, installation) = to.verified_owner(false)?.unwrap_or_default();
+        bind_row(&mut message, Recipient::new(to.id, &harness), installation.as_ref());
     } else {
-        to.harness.to_owned()
-    };
-    let bound = Recipient::new(to.id, &owner).pinned(to.installation);
-    bind_row(&mut message, bound, bound.installation(false)?.as_ref());
+        bind_row(&mut message, to, to.installation(false)?.as_ref());
+    }
     if crate::adapters::external::is_external(from_harness) {
         label_external(&mut message);
     }
@@ -858,6 +874,8 @@ pub(crate) struct SentRequest {
 }
 
 pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str>) -> Result<Vec<SentRequest>> {
+    let installation = sender.installation(true)?;
+    let sender = sender.pinned(installation.as_ref());
     let files = match recipient {
         Some(id) => vec![path(id)?],
         None => paths::glob(&inbox_dir(), "*.jsonl"),
@@ -877,6 +895,7 @@ pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str
     }
     requests.sort_by(|a, b| b.ts.total_cmp(&a.ts).then_with(|| a.message_id.cmp(&b.message_id)));
     requests.truncate(50);
+    sender.verify_current(true)?;
     Ok(requests)
 }
 
@@ -1239,16 +1258,14 @@ fn state_owner(recipient: Recipient<'_>) -> Result<(String, Option<Installation>
     if !valid_id(recipient.id) {
         return Err(EverettError::new(2, "invalid inbox recipient"));
     }
-    let harness = if recipient.harness.is_empty() {
-        recipient.owner()?.unwrap_or_default()
+    let (harness, installation) = if recipient.harness.is_empty() {
+        recipient.verified_owner(true)?.unwrap_or_default()
     } else {
-        recipient.harness.to_owned()
+        (recipient.harness.to_owned(), recipient.installation(true)?)
     };
     if !harness.is_empty() && !valid_id(&harness) {
         return Err(EverettError::new(2, "invalid inbox harness"));
     }
-    let resolved = Recipient::new(recipient.id, &harness).pinned(recipient.installation);
-    let installation = resolved.installation(true)?;
     Ok((harness, installation))
 }
 
@@ -1423,8 +1440,10 @@ fn hermes_lineage_installation(id: &str, context: &Map<String, Value>) -> Result
         })
     });
     let installation = |row: &Map<String, Value>| {
-        if row["to"] == id && row["to_harness"] == "hermes" {
-            row["to_hermes_profile"].as_str().and_then(Installation::parse)
+        if row.get("to").and_then(Value::as_str) == Some(id)
+            && row.get("to_harness").and_then(Value::as_str) == Some("hermes")
+        {
+            row.get("to_hermes_profile").and_then(Value::as_str).and_then(Installation::parse)
         } else {
             None
         }

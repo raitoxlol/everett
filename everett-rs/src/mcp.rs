@@ -1053,7 +1053,6 @@ pub(crate) fn tool_send(
         out.insert("note".into(), json!(note));
         return Ok(out);
     }
-    crate::send::command_for(&session, &text).map_err(ToolFailure::Tool)?;
     let result = send_for_recipient(
         &session,
         &text,

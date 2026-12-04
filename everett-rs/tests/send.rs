@@ -1419,6 +1419,81 @@ fn hermes_forwarded_descendant_cannot_claim_legacy_pickup() {
     hermes_fresh_pickup_with_legacy_lineage(false, true);
 }
 
+#[test]
+fn hermes_retained_legacy_parent_allows_fresh_pickup_but_holds_outbound() {
+    hermes_legacy_parent_with_optional_harness(None);
+}
+
+#[test]
+fn hermes_retained_legacy_parent_with_harness_and_no_generation_allows_pickup() {
+    hermes_legacy_parent_with_optional_harness(Some("hermes"));
+}
+
+fn hermes_legacy_parent_with_optional_harness(harness: Option<&str>) {
+    let f = fixture();
+    let home = hermes_installation(&f, "active", "held");
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let queued = f.run_stdin(&["send", "fresh", "--to", "held", "--mode", "inbox"], "",
+        &[("HERMES_HOME", home.to_str().unwrap())]);
+    assert!(queued.status.success(), "{queued:?}");
+    let inbox = f.home().join(".everett/inbox/held.jsonl");
+    let mut fresh: Value = serde_json::from_str(&std::fs::read_to_string(&inbox).unwrap()).unwrap();
+    fresh["relay_message_id"] = json!("fresh-parent");
+    let mut legacy = json!({"id":"mlegacy","to":"held","text":"old","relay_message_id":"old-parent","hops":3});
+    if let Some(harness) = harness {
+        legacy["to_harness"] = json!(harness);
+    }
+    std::fs::write(&inbox, common::jsonl(&[legacy, fresh])).unwrap();
+    std::fs::write(inbox.with_extension("done"), "mlegacy
+").unwrap();
+    let context = f.write(".everett/inbox/relay-context/hermes/held.json",
+        r#"{"relay_message_id":"old-parent","hops":3,"external":true}"#);
+
+    let picked = installation_cli(&f, &home, "held", &["inbox", "--json"]);
+    let blocked = installation_cli(&f, &home, "held", &["send", "followup", "--to", "target", "--mode", "inbox"]);
+    assert!(picked.status.success(), "pickup: {picked:?}\noutbound: {blocked:?}");
+    let batch: Value = serde_json::from_slice(&picked.stdout).unwrap();
+    assert_eq!(batch["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["messages"][0]["text"], "fresh");
+    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("cannot verify the legacy relay lineage owner"));
+    assert!(context.exists());
+    assert!(!f.home().join(".everett/inbox/target.jsonl").exists());
+}
+
+#[test]
+fn hermes_retiring_session_keeps_the_hold_on_the_original_id() {
+    let f = fixture();
+    let home = hermes_installation(&f, "active", "held");
+    f.write(".claude/projects/app/target.jsonl", r#"{"sessionId":"target","type":"ai-title","aiTitle":"Target"}"#);
+    let inbox = f.write(".everett/inbox/held.jsonl", &common::jsonl(&[json!({
+        "id":"mlegacy","to":"held","to_harness":"hermes","to_hermes_profile":format!("v1-{}", "a".repeat(64)),
+        "text":"old","ts":now(),"relay_message_id":"old-parent",
+    })]));
+    std::fs::write(inbox.with_extension("done"), "mlegacy
+").unwrap();
+    let lineage = r#"{"relay_message_id":"old-parent","external":true}"#;
+    let context = f.write(".everett/inbox/relay-context/hermes/held.json", lineage);
+    let before = std::fs::read(&inbox).unwrap();
+    let mut command = common::fixture_command(&f.home());
+    command.args(["inbox", "--session", "held", "--rebind", "mlegacy"]).env("HERMES_HOME", &home);
+    let mut tty = expectrl::Session::spawn(command).unwrap();
+    tty.set_expect_timeout(Some(std::time::Duration::from_secs(10)));
+    tty.expect("cannot be rebound").unwrap();
+    tty.expect(expectrl::Eof).unwrap();
+    assert_eq!(std::fs::read(&inbox).unwrap(), before);
+    let send = |id| installation_cli(&f, &home, id, &["send", "new work", "--to", "target", "--mode", "inbox"]);
+    // Simulate Hermes starting a new conversation with a fresh ID.
+    rusqlite::Connection::open(home.join("state.db")).unwrap().execute(
+        "INSERT INTO sessions (id, source, started_at) VALUES ('fresh', 'cli', ?1)", [now()],
+    ).unwrap();
+    let retired = send("held");
+    assert_eq!(retired.status.code(), Some(2), "{retired:?}");
+    let fresh = send("fresh");
+    assert!(fresh.status.success(), "{fresh:?}");
+    assert_eq!(std::fs::read_to_string(context).unwrap(), lineage);
+}
+
 fn hermes_fresh_pickup_with_legacy_lineage(retain_parent: bool, descendant: bool) {
     let f = fixture();
     let old = hermes_installation(&f, "old", "same");

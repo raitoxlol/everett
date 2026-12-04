@@ -1450,25 +1450,36 @@ class InstallationNoticeTest(unittest.TestCase):
                 )
                 self.assertEqual(request.returncode, 0, request.stderr)
                 requests.append(f"{json.loads(request.stdout)['message_id']} -> {target}")
-            creds = root / ".everett" / "cloudflare-auth.json"
-            with os.fdopen(os.open(creds, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
-                json.dump({
-                    "issuer": issuer, "owner": "test-owner", "agent_id": "test-device",
-                    "device_name": "Hermes test", "token": FIXTURE_TOKEN,
-                    "expires_at": int(time.time() * 1000) + 120_000,
-                }, stream)
             ctx = FakeContext(settings={"binary": binary})
             with patch.dict(os.environ, {**env, "HERMES_HOME": str(active)}, clear=True), \
                     closing(sqlite3.connect(active / "state.db")) as old_db:
                 PLUGIN.register(ctx)
                 self.addCleanup(ctx.unload)
                 ctx.hooks["on_session_start"][0](session_id=sid)
+                cli_sent = subprocess.run(
+                    [binary, "sent", "--json"],
+                    env={**env, "HERMES_HOME": str(active),
+                         "EVERETT_SESSION_ID": sid, "EVERETT_HARNESS_NAME": "hermes"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(cli_sent.returncode, 0, cli_sent.stderr)
+                local_request = json.loads(cli_sent.stdout)["requests"][0]
+                self.assertEqual(f"{local_request['message_id']} -> {local_request['to']}", requests[0])
+                sent = ctx.commands["everett"]["handler"]
+                self.assertIn(requests[0], sent("sent", session_id=sid))
+                mcp_sent = ctx.tools["everett_sent"]["handler"]
+                self.assertTrue(json.loads(mcp_sent({}, session_id=sid)).get("isError"))
+                creds = root / ".everett" / "cloudflare-auth.json"
+                with os.fdopen(os.open(creds, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+                    json.dump({
+                        "issuer": issuer, "owner": "test-owner", "agent_id": "test-device",
+                        "device_name": "Hermes test", "token": FIXTURE_TOKEN,
+                        "expires_at": int(time.time() * 1000) + 120_000,
+                    }, stream)
                 inbox = ctx.tools["everett_inbox"]["handler"]
                 before = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertIn("messages", before)
                 self.assertEqual([item["text"] for item in before["messages"]], ["first conversation"])
-                sent = ctx.commands["everett"]["handler"]
-                self.assertIn(requests[0], sent("sent", session_id=sid))
                 legacy = EVERETT_MOD.EverettMcpClient(binary, session_id=sid, profile_home=active)
                 self.addCleanup(legacy.close)
                 legacy.initialize()

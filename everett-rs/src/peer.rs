@@ -812,9 +812,9 @@ fn receive(client: &str, request: Request) -> Result<Value> {
     extra.insert("peer_key".into(), json!(idempotency_key));
     extra.insert("peer_digest".into(), json!(digest));
     extra.insert("peer_sender".into(), json!(from.session));
-    crate::registry::validate_inbox_owner(&target.harness, &target.id)?;
+    let recipient = crate::send::local_inbox_target(&target)?;
     let message = inbox::post_to(
-        inbox::Recipient::new(&target.id, &target.harness),
+        recipient,
         &text,
         &format!("{client}/{}/{}", from.harness, from.session),
         "message",
@@ -858,8 +858,8 @@ pub(crate) fn retain_reply(
     {
         return Err(bad("external/untrusted replies require relay or local inbox; SSH cannot preserve this provenance"));
     }
-    let client = original["peer_client"]
-        .as_str()
+    let client = original.get("peer_client")
+        .and_then(Value::as_str)
         .ok_or_else(|| bad("missing peer client"))?;
     valid(client)?;
     let _guard = delivery_lock()?;
@@ -888,7 +888,7 @@ pub(crate) fn retain_reply(
             None,
         )?
     };
-    Ok(serde_json::from_value(json!({"mode":"peer-reply", "message_id":message["id"], "reply_to":mid, "to":original["from"], "pickup":"status polling"})).unwrap())
+    Ok(serde_json::from_value(json!({"mode":"peer-reply", "message_id":message["id"], "reply_to":mid, "to":original.get("from"), "pickup":"status polling"})).unwrap())
 }
 
 pub fn ls(name: &str, hours: f64, all: bool, harness: &str) -> Result<Value> {
@@ -1204,6 +1204,42 @@ pub fn remove(name: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_receive_cannot_switch_generations_after_discovery() {
+        if !crate::test_support::isolated("peer::tests::ssh_receive_cannot_switch_generations_after_discovery") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let database = home.path().join(".hermes/state.db");
+        let replacement = home.path().join("replacement.db");
+        crate::test_support::hermes_database(&database, "same", "original");
+        crate::test_support::hermes_database(&replacement, "same", "replacement");
+
+        // Session discovery invokes ps after reading the Hermes session snapshot.
+        let ps = home.path().join("ps");
+        let quote = |path: &Path| crate::proc::shlex_quote(&path.to_string_lossy());
+        std::fs::write(&ps, format!("#!/bin/sh\nif [ -f {0} ]; then /bin/mv {0} {1}; fi\n",
+            quote(&replacement), quote(&database))).unwrap();
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", home.path());
+        let request = || Request::Send {
+            session: "same".into(), harness: "hermes".into(), text: "for the selected owner".into(),
+            from: Sender { session: "sender".into(), harness: "claude".into(), card: String::new() },
+            idempotency_key: "key".into(), hops: 1,
+        };
+        let result = receive("remote", request());
+        assert!(!replacement.exists(), "discovery fixture did not swap the database");
+        assert_eq!(result.unwrap_err().code, 4);
+        assert!(inbox::read("same").is_empty());
+        receive("remote", request()).unwrap();
+        assert_eq!(inbox::read("same").len(), 1);
+    }
 
     #[test]
     fn shared_alias_lock_serializes_transport_claims() {

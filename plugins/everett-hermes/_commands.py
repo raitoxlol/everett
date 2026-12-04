@@ -31,7 +31,7 @@ def make_everett_command(
     cwd_resolver: Callable[[], str],
     live_wake_enabled: Callable[[], bool],
     peek_inbox_ids: Callable[[str], list[str]],
-    sent_requests: Callable[[str], str],
+    sent_requests: Callable[[str], str | None],
     on_session_key: Callable[[str, str | None], None] | None = None,
     live_wake_note: Callable[[], str] = _no_note,
 ) -> Callable[..., str]:
@@ -177,12 +177,15 @@ def _show_card(session_id: str | None) -> str:
     return f"Everett card ({status}) for {session_id}:\n{body}"
 
 
-def _show_sent(session_id: str | None, sent_requests: Callable[[str], str]) -> str:
+def _show_sent(session_id: str | None, sent_requests: Callable[[str], str | None]) -> str:
     if not valid_session_id(session_id):
         return "No Hermes session ID is bound to this command context."
     assert session_id is not None
+    result = sent_requests(session_id)
+    if result is None:
+        return "Could not read sent Everett requests for this session."
     try:
-        data = json.loads(sent_requests(session_id))
+        data = json.loads(result)
     except json.JSONDecodeError:
         return "Everett returned malformed sent-request output."
     if not isinstance(data, dict) or data.get("isError"):

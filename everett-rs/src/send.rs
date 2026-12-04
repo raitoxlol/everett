@@ -185,6 +185,10 @@ pub(crate) fn resume_command(
             &child
         }
     };
+    if session.harness == "hermes" {
+        return Err(EverettError::new(4,
+            "Hermes headless resume cannot enforce the selected database generation. Use --mode inbox."));
+    }
     let mut command = command_for(session, text)?;
     let invalid_cwd = || EverettError::new(2, "Resume requires the existing working directory recorded for this session.");
     let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
@@ -574,6 +578,8 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
         PingTransport::InboxOnly
     } else if session.source == "t3code" {
         PingTransport::T3
+    } else if session.harness == "hermes" {
+        PingTransport::InboxOnly
     } else if crate::omp_wake::available(session) {
         PingTransport::OmpExtension
     } else if attached(session, ps_out) {
@@ -908,10 +914,11 @@ pub(crate) fn queue_conversation_inbox(
         return Err(EverettError::new(2, "Conversation sends require another local inbox."));
     }
     let who = sender_info_as(Some(caller), Some(caller_harness));
-    let owner = to.owner()?.ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
-    let recipient = inbox::Recipient::new(to.id, &owner);
-    let installation = recipient.installation(false)?;
-    let message = post_inbox_message(recipient.pinned(installation.as_ref()), text, &who, None)?;
+    let (harness, installation) = to.verified_owner(false)?
+        .ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
+    let recipient = inbox::Recipient::new(to.id, &harness).pinned(installation.as_ref());
+    recipient.verify_current(false)?;
+    let message = post_inbox_message(recipient, text, &who, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
         ("to".into(), json!(to.id)),
@@ -932,15 +939,14 @@ pub(crate) struct InboxOptions<'a> {
     pub t3_binding: Option<&'a inbox::t3_dispatch::Binding>,
 }
 
-fn local_inbox_target(session: &Session) -> Result<Recipient<'_>> {
+pub(crate) fn local_inbox_target(session: &Session) -> Result<Recipient<'_>> {
     let recipient = Recipient::new(&session.id, &session.harness).pinned(session.hermes_installation.as_ref());
     if session.harness == "hermes" && session.hermes_installation.is_none() {
         return Err(EverettError::new(4, format!(
             "Cannot verify the Hermes installation selected for inbox {:?}.", session.id
         )));
     }
-    crate::registry::validate_inbox_owner(&session.harness, &session.id)?;
-    recipient.verify_current(false)?;
+    recipient.verified_owner(false)?;
     Ok(recipient)
 }
 
@@ -1118,9 +1124,9 @@ pub fn reply_as(
         ));
     };
     if original.get("to_harness").and_then(Value::as_str) == Some("hermes") {
-        let installation = original["to_hermes_profile"].as_str()
+        let installation = original.get("to_hermes_profile").and_then(Value::as_str)
             .and_then(crate::adapters::hermes::Installation::parse);
-        Recipient::new(original["to"].as_str().unwrap_or(""), "hermes")
+        Recipient::new(original.get("to").and_then(Value::as_str).unwrap_or(""), "hermes")
             .reply_destination(installation.as_ref())?.verify_current(true)?;
     }
     sender.verify_current(true)?;
@@ -1206,6 +1212,66 @@ fn post_local_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hermes_headless_send_requires_a_generation_enforcing_transport() {
+        if !crate::test_support::isolated("send::tests::hermes_headless_send_requires_a_generation_enforcing_transport") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let profile = home.path().join(".hermes");
+        std::fs::create_dir(&profile).unwrap();
+        let active = profile.join("state.db");
+        let binary = home.path().join("hermes");
+        let started = home.path().join("started");
+        std::fs::write(&binary, format!("#!/bin/sh\nprintf 'replacement' > {}\n", crate::proc::shlex_quote(&started.to_string_lossy()))).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", home.path());
+        let replacement = home.path().join("replacement.db");
+        crate::test_support::hermes_database(&active, "same", "original");
+        crate::test_support::hermes_database(&replacement, "same", "replacement");
+        let mut selected = crate::registry::scan(24.0, true, None, "hermes").pop().unwrap();
+        assert_eq!(selected.title, "original");
+        assert!(selected.hermes_installation.is_some());
+        selected.last_active -= 120.0;
+        selected.cwd = home.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        std::fs::rename(replacement, active).unwrap();
+        let resume = send(&selected, "for the original", 3.0, 0.0, None);
+        let ping = ping_as(&selected, "for the original", 3.0, None, None);
+        assert!(!started.exists(), "Everett launched Hermes after its database was replaced");
+        assert!(resume.err().unwrap().message.contains("--mode inbox"));
+        assert!(ping.err().unwrap().message.contains("--mode inbox"));
+        assert!(inbox::read("same").is_empty());
+    }
+
+    #[test]
+    fn conversation_queue_cannot_switch_generations_after_selecting_the_owner() {
+        if !crate::test_support::isolated("send::tests::conversation_queue_cannot_switch_generations_after_selecting_the_owner") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let database = home.path().join(".hermes/state.db");
+        let replacement = home.path().join("replacement.db");
+        crate::test_support::hermes_database(&database, "same", "original");
+        crate::test_support::hermes_database(&replacement, "same", "replacement");
+
+        crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
+            std::fs::rename(replacement, database).unwrap();
+        }))));
+        let result = queue_conversation_inbox(Recipient::new("same", ""), "for the selected owner", "caller", "claude");
+        assert_eq!(result.unwrap_err().code, 4);
+        assert!(inbox::read("same").is_empty());
+
+        queue_conversation_inbox(Recipient::new("same", ""), "for the replacement", "caller", "claude").unwrap();
+        assert_eq!(inbox::read("same")[0]["text"], "for the replacement");
+    }
 
     #[test]
     fn selected_hermes_session_cannot_enqueue_to_a_replacement_database() {

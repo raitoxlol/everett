@@ -24,8 +24,8 @@ full ID rather than this CLI-only profile shortcut.
 
 ## Default local sends
 
-`everett send` and `everett_send` default to `ping`. An idle local target runs
-headless immediately and returns its reply, without waiting for a busy target to
+`everett send` and `everett_send` default to `ping`. An idle local target with
+headless support runs immediately and returns its reply, without waiting for a busy target to
 go quiet. A verified attached local Claude background session receives a fixed
 native nudge to read its durable inbox. The original message stays in the inbox;
 it is never interpolated into the native nudge.
@@ -47,8 +47,8 @@ For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
 `transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
-thread. External agents, attached sessions without a supported wake transport,
-and remote transports have no immediate ping path. They fail without queueing.
+thread. Hermes, external agents, attached sessions without a supported wake
+transport, and remote transports have no immediate ping path. They fail without queueing.
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
 being alive does not prove it can receive a prompt. Legacy queue delivery requires
 an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
@@ -214,7 +214,9 @@ receipt. Ask the sender to resend if the row has expired, has a current-format
 or unrecognized binding, or exists only as an unbound relay request.
 
 Hermes delivery and replies also require the database generation. Local sends
-bind the request to the generation observed with the selected session. If
+bind the request to the generation observed with the selected session. Use
+`--mode inbox` for Hermes delivery. The Hermes CLI cannot enforce that generation
+when it opens a session, so Everett refuses headless ping and automated resume. If
 verification detects a replacement before enqueueing, the send fails. A database
 move or a restore of the same database carries its generation. To treat a restored
 copy as a new installation, stop Hermes for that profile and run
@@ -242,10 +244,20 @@ historical generation. A forwarded row carrying the same parent ID cannot
 establish the original pickup. If the evidence is missing or ambiguous, Everett
 can still reveal and acknowledge new messages that carry the current generation.
 It preserves the ambiguous lineage and holds outbound forwarding, replies, and
-prompt delivery that depend on it. To recover, restore the original
-generation-bound parent row from a
-trusted Everett inbox backup while preserving current rows. The next lineage
-check uses that evidence to place the legacy record in its original scope.
+prompt delivery that depend on it. To recover the original session, restore the
+generation-bound parent row from a trusted Everett inbox backup while preserving
+current rows. The next lineage check places the legacy record in its original
+scope.
+
+If the original row was pruned or your backup predates generation binding,
+retire that Hermes session and start a fresh conversation with a new session ID.
+Keep the retired session's inbox, acknowledgements, and relay lineage in place.
+Update any route or subscription that points to the retired ID. If it had a relay
+address, withdraw it and register the address for the new session. Ask senders
+to resend still-needed requests there. Keep the new conversation separate from
+the retired one so its outbound requests cannot forward the unverified lineage.
+`--rebind` applies only to pending rows. Rotating the installation leaves the
+legacy lineage and outbound hold in place for the retired ID.
 
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 

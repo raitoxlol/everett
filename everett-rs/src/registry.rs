@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use crate::adapters::{external, t3code};
+use crate::adapters::{external, hermes, t3code};
 use crate::error::{EverettError, Result};
 use crate::proc::ps_commands;
 use crate::session::{now, Session};
@@ -87,14 +87,28 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
 /// Resolve an inbox across every owner source, including sessions outside the
 /// send window. Live and T3 records corroborate ownership by harness and ID.
 pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<String>> {
-    resolve_inbox_owner(id, claimed, true)
+    inbox_binding(id, claimed).map(|owner| owner.map(|owner| owner.harness))
 }
 
 pub(crate) fn discovered_inbox_owner(id: &str) -> Result<Option<String>> {
-    resolve_inbox_owner(id, None, false)
+    resolve_inbox_owner(id, None, false).map(|owner| owner.map(|owner| owner.harness))
 }
 
-fn resolve_inbox_owner(id: &str, claimed: Option<&str>, include_live: bool) -> Result<Option<String>> {
+pub(crate) struct InboxOwner {
+    pub(crate) harness: String,
+    pub(crate) hermes_profile: Option<hermes::InboxProfile>,
+}
+
+pub(crate) fn inbox_binding(id: &str, claimed: Option<&str>) -> Result<Option<InboxOwner>> {
+    resolve_inbox_owner(id, claimed, true)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_INBOX_OWNER_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::default();
+}
+
+fn resolve_inbox_owner(id: &str, claimed: Option<&str>, include_live: bool) -> Result<Option<InboxOwner>> {
     use crate::inbox::{self, same_name};
 
     let conflict = || inbox::owner_conflict(id);
@@ -131,14 +145,26 @@ fn resolve_inbox_owner(id: &str, claimed: Option<&str>, include_live: bool) -> R
             return Err(conflict());
         }
     }
+    let mut hermes_profile = None;
     for name in crate::harness::NATIVE {
+        if *name == "hermes" {
+            hermes_profile = hermes::inbox_profile(id)?;
+            if hermes_profile.is_some() {
+                add(name, id)?;
+            }
+            continue;
+        }
         match crate::adapters::inbox_owner_count(name, id)? {
             0 => {}
             1 => add(name, id)?,
             _ => return Err(conflict()),
         }
     }
-    Ok(owner)
+    #[cfg(test)]
+    if let Some(after_scan) = AFTER_INBOX_OWNER_SCAN.with(|hook| hook.take()) {
+        after_scan();
+    }
+    Ok(owner.map(|harness| InboxOwner { harness, hermes_profile }))
 }
 
 pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {

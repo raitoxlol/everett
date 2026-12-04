@@ -23,6 +23,7 @@ from ._everett import (
     release_live_session,
     recipient_installation,
     resolved_hermes_home,
+    run_cli,
     session_start_prompt_context,
     write_fallback_auto_card,
 )
@@ -677,6 +678,18 @@ def register(ctx: Any) -> None:
     ctx.register_hook("transform_tool_result", _transform_tool_result)
     ctx.register_hook("pre_verify", _pre_verify)
 
+    def read_sent_requests(session_id: str) -> str | None:
+        with _live_bind_lock(session_id):
+            recipient = pinned_recipient(session_id)
+            if recipient is None or recipient[0] != resolved_hermes_home():
+                return None
+            home, installation = recipient
+            result = run_cli(
+                resolve_binary(), ["sent", "--json"], session_id=session_id,
+                profile_home=home, installation=installation,
+            )
+            return result.stdout if result is not None and result.returncode == 0 else None
+
     # 5. Native /everett slash command across CLI, TUI, Desktop, and gateway.
     if hasattr(ctx, "register_command"):
         ctx.register_command(
@@ -687,7 +700,7 @@ def register(ctx: Any) -> None:
                 live_wake_enabled=lambda: wake_watcher is not None,
                 live_wake_note=_live_wake_note,
                 peek_inbox_ids=peek_inbox_ids,
-                sent_requests=lambda sid: call_session_tool("everett_sent", {}, sid),
+                sent_requests=read_sent_requests,
                 on_session_key=lambda sid, key: _remember_session(sid, session_key=key),
             ),
             description="Inspect Everett status, local sessions, inbox, card, sent requests, and shared core.",

@@ -110,6 +110,11 @@ if args[:2] == ["hook", "hermes_release"]:
 if args[:2] == ["inbox", "--recipient-installation"]:
     print(json.dumps({"installation": installation}))
     raise SystemExit(0)
+if args == ["sent", "--json"]:
+    assert os.environ["EVERETT_SESSION_ID"] == "hermes-cmd-extra"
+    assert os.environ["EVERETT_HERMES_INSTALLATION"] == installation
+    print(json.dumps({"requests": [{"message_id": "mreq101", "to": "peer-codex-1", "ts": 1700000000.0}]}))
+    raise SystemExit(0)
 if args[:1] == ["mcp"]:
     for raw in sys.stdin:
         msg = json.loads(raw)
@@ -128,10 +133,6 @@ if args[:1] == ["mcp"]:
             ]}}), flush=True)
         elif method == "tools/call":
             payload = {"session_id": os.environ.get("EVERETT_SESSION_ID"), "harness": "hermes"}
-            if msg["params"]["name"] == "everett_sent":
-                assert os.environ["EVERETT_SESSION_ID"] == "hermes-cmd-extra"
-                assert os.environ["EVERETT_HERMES_INSTALLATION"] == installation
-                payload = {"requests": [{"message_id": "mreq101", "to": "peer-codex-1", "ts": 1700000000.0}]}
             print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}}), flush=True)
     raise SystemExit(0)
 raise SystemExit(2)

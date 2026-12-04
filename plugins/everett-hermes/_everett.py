@@ -662,7 +662,9 @@ def _requires_verified_inbox(name: str, arguments: Mapping[str, Any]) -> bool:
 
 
 def build_child_env(
-    session_id: str | None = None, *, profile_home: Path | None | object = _CURRENT_HERMES_HOME
+    session_id: str | None = None, *,
+    profile_home: Path | None | object = _CURRENT_HERMES_HOME,
+    installation: str | None = None,
 ) -> dict[str, str]:
     """Build the child env from an allowlist, never from all of os.environ.
 
@@ -682,6 +684,8 @@ def build_child_env(
     env.pop("HERMES_HOME", None)
     env.pop("EVERETT_HERMES_PROFILE", None)
     env.pop(_INSTALLATION_ENV, None)
+    if installation is not None:
+        env[_INSTALLATION_ENV] = installation
     if isinstance(profile_home, Path):
         env["HERMES_HOME"] = str(profile_home)
         env["EVERETT_HERMES_PROFILE"] = _profile_name_from_home(profile_home)
@@ -726,10 +730,8 @@ class EverettMcpClient:
         self.retire_when_idle = False
         self.queue_only_inbox = False
         self.verified_recipient_inbox = False
-        env = build_child_env(self.session_id, profile_home=profile_home)
+        env = build_child_env(self.session_id, profile_home=profile_home, installation=installation)
         env["EVERETT_HERMES_QUEUE_ONLY_INBOX"] = "1"
-        if installation is not None:
-            env[_INSTALLATION_ENV] = installation
 
         self._proc = subprocess.Popen(
             [binary, "mcp", "--harness", "hermes"],
@@ -1395,6 +1397,7 @@ def run_cli(
     cwd: str | None = None,
     timeout: float = CLI_TIMEOUT_SECONDS,
     profile_home: Path | None | object = _CURRENT_HERMES_HOME,
+    installation: str | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     if not binary:
         return None
@@ -1406,7 +1409,7 @@ def run_cli(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=build_child_env(session_id, profile_home=profile_home),
+            env=build_child_env(session_id, profile_home=profile_home, installation=installation),
             cwd=_valid_cwd(cwd),
         )
     except (OSError, subprocess.SubprocessError):

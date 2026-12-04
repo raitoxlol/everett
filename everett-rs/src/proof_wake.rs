@@ -137,8 +137,7 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
     if inbox::hop_limit().is_some_and(|l| hops >= l) {
         return Err(EverettError::new(7, "Hop limit reached; nothing was queued."));
     }
-    crate::registry::validate_inbox_owner(&target.harness, &target.id)?;
-    let recipient = inbox::Recipient::new(&target.id, &target.harness);
+    let recipient = send::local_inbox_target(target)?;
     let metadata = installation.as_ref().map(|binding| Map::from_iter([("from_hermes_profile".into(), json!(binding))]));
     let message = inbox::post_with_deadline(recipient, body, sender.id, "message", "", hops + 1,
         sender.harness, who["from_card"].as_str().unwrap_or(""), metadata, Some(deadline))?;

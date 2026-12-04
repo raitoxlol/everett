@@ -4006,6 +4006,68 @@ fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
     assert_eq!(inbox::read("recipient").len(), 2);
 }
 
+#[test]
+fn listener_parks_a_bound_hermes_stage_until_wal_verification_recovers() {
+    if !crate::test_support::isolated("relay::tests::listener_parks_a_bound_hermes_stage_until_wal_verification_recovers") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (alice, bob) = cross_org_devices();
+    activate(home.path(), &bob, ([3; 32], [4; 32]), vec![]);
+    let address = "hermes@wmm.10462";
+    crate::access::set_settings(None, Some("allowlist"), None, None).unwrap();
+    crate::access::allow_sender(None, &alice.device.owner, &alice.device.device_id, Some(address), None, false).unwrap();
+    let profile = home.path().join(".hermes");
+    fixture_hermes_db(&profile, "recipient");
+    let database = profile.join("state.db");
+    let wal = rusqlite::Connection::open(&database).unwrap();
+    wal.execute("UPDATE state_meta SET value=?1 WHERE key='db_file_generation'", ["a".repeat(32)]).unwrap();
+    wal.pragma_update(None, "application_id", 0x2aaaaaaa).unwrap();
+    let installation = inbox::Recipient::new("recipient", "hermes").installation(false).unwrap().unwrap();
+    let mut request = payload(1);
+    let Payload::Inbox { harness, recipient_generation, .. } = &mut request else { unreachable!() };
+    *harness = "hermes".into();
+    *recipient_generation = Some(installation.route_token("recipient"));
+    let envelope = alice.seal(&bob.device, "wal-mismatch", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let attestation = Attestation {
+        sender_device: Some(alice.device.clone()),
+        inbox: Some(InboxBinding { address: address.into(), harness: "hermes".into(), session: "recipient".into() }),
+    };
+    let mut stage = Staged::new(&envelope, &attestation);
+    stage.installation = Some(installation);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    write(&path, &StagedFile::Row(Box::new(stage))).unwrap();
+    wal.pragma_update(None, "journal_mode", "WAL").unwrap();
+    wal.execute("INSERT INTO state_meta VALUES ('everett_delivery_epoch', ?1)", ["b".repeat(32)]).unwrap();
+    assert!(crate::adapters::hermes::inbox_profile("recipient").err().unwrap().message.contains("database and WAL delivery generations differ"));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let page = json!({"serverNow":milliseconds(),"envelopes":[],"isDone":true,"continueCursor":""});
+    let mut rejected = RejectedCache::new();
+    let mut deferred = false;
+    let mut dormant = DormantIngress::default();
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page.clone()))]);
+    assert!(!rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());
+    assert!(path.exists() && inbox::read("recipient").is_empty());
+    assert!(!deferred && !has_stage(&bob, &ingress, &dormant), "push listener would schedule another backend poll");
+    assert!(matches!(
+        import_ingress(&bob, &envelope, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
+    assert!(!dormant.reconsider(milliseconds()));
+
+    wal.execute("DELETE FROM state_meta WHERE key='everett_delivery_epoch'", []).unwrap();
+    wal.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
+    assert!(dormant.reconsider(milliseconds()));
+    assert!(has_stage(&bob, &ingress, &dormant));
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({}))), ("relay:pending", Ok(page))]);
+    assert!(rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());
+    assert!(!path.exists());
+    assert_eq!(inbox::read("recipient").len(), 1);
+}
+
 fn fixture_hermes_db(home: &Path, session: &str) {
     fs::create_dir_all(home).unwrap();
     let db = rusqlite::Connection::open(home.join("state.db")).unwrap();

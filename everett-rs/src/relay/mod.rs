@@ -702,8 +702,8 @@ pub fn register_inbox(
                 return Err(bad("Register a Hermes relay address from the recipient device."));
             }
         }
-        crate::registry::validate_inbox_owner(harness, session)?;
-        let installation = inbox::Recipient::new(session, harness).installation(true)?
+        let installation = inbox::Recipient::new(session, harness).verified_owner(true)?
+            .and_then(|(_, installation)| installation)
             .ok_or_else(|| bad("Cannot verify the Hermes recipient generation."))?;
         args["recipientGeneration"] = json!(installation.route_token(session));
     }
@@ -1046,7 +1046,8 @@ pub fn send_address_as(
     caller.require_sender()?;
     let context = inbox::relay_context_for(caller)?;
     if context.as_ref().is_some_and(|m| {
-        m["relay_owner"] != owner || m["relay_recipient_device"] != keys.device.device_id
+        m.get("relay_owner").and_then(Value::as_str) != Some(owner.as_str())
+            || m.get("relay_recipient_device").and_then(Value::as_str) != Some(keys.device.device_id.as_str())
     }) {
         return Err(bad("remote lineage belongs to another org/account"));
     }
@@ -1493,12 +1494,15 @@ pub(crate) fn local_send_context(
 ) -> Result<(Option<Parent>, i64, bool)> {
     caller.require_sender()?;
     let context = inbox::relay_context_for(caller)?;
-    if context.as_ref().is_some_and(|m| m["relay_owner"] != owner || m["relay_recipient_device"] != device) {
+    if context.as_ref().is_some_and(|m| {
+        m.get("relay_owner").and_then(Value::as_str) != Some(owner)
+            || m.get("relay_recipient_device").and_then(Value::as_str) != Some(device)
+    }) {
         return Err(bad("remote lineage belongs to another org/account"));
     }
     let parent = context.as_ref().map(|m| Parent {
-        owner: m["relay_sender_owner"].as_str().unwrap_or("").into(),
-        message_id: m["relay_message_id"].as_str().unwrap_or("").into(),
+        owner: m.get("relay_sender_owner").and_then(Value::as_str).unwrap_or("").into(),
+        message_id: m.get("relay_message_id").and_then(Value::as_str).unwrap_or("").into(),
     });
     let hops = send::remote_hops(caller, context.as_ref())?;
     if parent.is_none() && hops != 1 {
@@ -1570,33 +1574,33 @@ pub(crate) fn retain_reply(
 ) -> Result<Map<String, Value>> {
     let owner = relay_account()?.owner;
     let keys = verified_keys(&owner)?;
-    if original["relay_owner"] != owner
-        || original["relay_recipient_device"] != keys.device.device_id
+    if original.get("relay_owner").and_then(Value::as_str) != Some(owner.as_str())
+        || original.get("relay_recipient_device").and_then(Value::as_str) != Some(keys.device.device_id.as_str())
     {
         return Err(bad("message belongs to another signed-in account"));
     }
-    let sender_device = original["relay_device"]
-        .as_str()
+    let sender_device = original.get("relay_device")
+        .and_then(Value::as_str)
         .ok_or_else(|| bad("missing sender device"))?;
-    let sender_owner = original["relay_sender_owner"]
-        .as_str()
+    let sender_owner = original.get("relay_sender_owner")
+        .and_then(Value::as_str)
         .ok_or_else(|| bad("missing sender owner"))?;
-    let grant_id = original["relay_grant_id"].as_str();
+    let grant_id = original.get("relay_grant_id").and_then(Value::as_str);
     if sender_owner != owner {
         crate::access::check_outgoing_cross_org()?;
     }
-    let attested = sender_owner != owner
-        && grant_id.is_some()
-        && original.get("relay_sender_device").is_some_and(Value::is_object);
-    let (name, direct_pin) = if attested {
-        let device: Device = serde_json::from_value(original["relay_sender_device"].clone())
+    let sender_attestation = original.get("relay_sender_device").filter(|device| {
+        sender_owner != owner && grant_id.is_some() && device.is_object()
+    });
+    let (name, direct_pin) = if let Some(bundle) = sender_attestation {
+        let device: Device = serde_json::from_value(bundle.clone())
             .map_err(bad)?;
         device.verify()?;
         if device.owner != sender_owner || device.device_id != sender_device {
             return Err(bad("attested sender bundle does not match the message"));
         }
-        let label = original["relay_inbox_address"]
-            .as_str()
+        let label = original.get("relay_inbox_address")
+            .and_then(Value::as_str)
             .filter(|a| inbox_address(a))
             .unwrap_or(sender_device)
             .to_string();
@@ -1618,15 +1622,15 @@ pub(crate) fn retain_reply(
             "cross-org relay threads are limited to 3 hops; answer here instead",
         ));
     }
-    let mid = original["relay_message_id"]
-        .as_str()
+    let mid = original.get("relay_message_id")
+        .and_then(Value::as_str)
         .ok_or_else(|| bad("missing message id"))?;
     let payload = Payload::Inbox {
-        session: original["relay_sender"]
-            .as_str()
+        session: original.get("relay_sender")
+            .and_then(Value::as_str)
             .ok_or_else(|| bad("missing reply destination"))?
             .into(),
-        harness: original["from_harness"].as_str().unwrap_or("").into(),
+        harness: original.get("from_harness").and_then(Value::as_str).unwrap_or("").into(),
         text: text.trim().into(),
         from: who["sender"].as_str().unwrap_or(inbox::HUMAN).into(),
         from_harness: who["from_harness"].as_str().unwrap_or("").into(),
@@ -1645,10 +1649,7 @@ pub(crate) fn retain_reply(
                 .is_some_and(inbox::external),
     };
     let parent = Parent {
-        owner: original["relay_sender_owner"]
-            .as_str()
-            .ok_or_else(|| bad("missing sender owner"))?
-            .into(),
+        owner: sender_owner.into(),
         message_id: mid.into(),
     };
     let reply_key = format!(
@@ -1864,6 +1865,11 @@ impl HermesGeneration {
     }
 }
 
+fn verified_hermes_generation(session: &str) -> Option<Installation> {
+    inbox::Recipient::new(session, "hermes").verified_owner(false)
+        .ok().flatten().and_then(|(_, installation)| installation)
+}
+
 enum DormantHermes {
     Unbound(&'static str),
     Waiting { session: String, generation: HermesGeneration },
@@ -2013,12 +2019,13 @@ fn import_ingress(
             let retained_harness;
             let recipient = if let Some(row) = &existing {
                 let stored = row.get("to_harness").and_then(Value::as_str).unwrap_or("");
-                if row["to"] != session || row["relay_digest"] != digest
+                if row.get("to").and_then(Value::as_str) != Some(session.as_str())
+                    || row.get("relay_digest").and_then(Value::as_str) != Some(digest.as_str())
                     || (!reply_to.is_empty() && !inbox::is_reply_to(row, &reply_to))
                     || (legacy_reply && !crate::harness::ALL.contains(&stored))
                     || (!legacy_reply && stored != harness)
                     || installation.as_ref().or(reply_installation.as_ref())
-                        .is_some_and(|bound| row["to_hermes_profile"] != bound.as_str())
+                        .is_some_and(|bound| row.get("to_hermes_profile").and_then(Value::as_str) != Some(bound.as_str()))
                 {
                     return Err(bad("retained row does not match the original recipient"));
                 }
@@ -2053,14 +2060,11 @@ fn import_ingress(
                         Some(pin) => HermesGeneration::Installation(pin),
                         None => HermesGeneration::Route(token),
                     };
-                    let current = crate::adapters::hermes::inbox_profile(&session)
-                        .map(|profile| profile.and_then(|profile| profile.existing_installation()))
-                        .map_err(|error| unavailable(error.message))?;
-                    let Some(current) = current.filter(|current| generation.matches(&session, current)) else {
+                    let Some(current) = verified_hermes_generation(&session)
+                        .filter(|current| generation.matches(&session, current))
+                    else {
                         return Ok(ImportCheck::Dormant(DormantHermes::Waiting { session, generation }));
                     };
-                    crate::registry::validate_inbox_owner(&harness, &session)
-                        .map_err(|error| unavailable(error.message))?;
                     if !attested && !crate::registry::scan(24.0 * 365.0, true, None, &harness)
                         .iter().any(|listed| listed.id == session && listed.harness == harness)
                     {
@@ -3149,7 +3153,7 @@ impl DormantIngress {
             }
             if let DormantHermes::Waiting { session, generation } = reason {
                 let installation = current.entry(session.clone()).or_insert_with(|| {
-                    inbox::Recipient::new(session, "hermes").installation(false).ok().flatten()
+                    verified_hermes_generation(session)
                 });
                 if installation.as_ref().is_some_and(|installation| generation.matches(session, installation)) {
                     ready = true;
