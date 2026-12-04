@@ -1883,16 +1883,21 @@ fn tool_broadcast(
             }
         }
     }
-    let evidence = results.iter().filter(|result| {
-        result.get("ok").and_then(Value::as_bool) == Some(true)
-            || result.get("message_id").and_then(Value::as_str).is_some()
-            || result.get("result").and_then(|value| value.get("message_id")).and_then(Value::as_str).is_some()
-    }).count();
+    let mut possibly_delivered = 0usize;
+    let mut possibly_failed = 0usize;
+    for result in &results {
+        let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
+        let retained = result.get("message_id").and_then(Value::as_str).is_some()
+            || result.get("result").and_then(|value| value.get("message_id")).and_then(Value::as_str).is_some();
+        let uncertain = retained && (!ok || result.get("state").and_then(Value::as_str) == Some("dispatch_unconfirmed"));
+        possibly_delivered += usize::from(ok || uncertain);
+        possibly_failed += usize::from(!ok || uncertain);
+    }
     Ok(Map::from_iter([
         ("sent".into(), json!(sent)),
         ("failed".into(), json!(results.len() - sent)),
         ("delivery".into(), json!("sequential")),
-        ("partial_delivery_possible".into(), json!(evidence > 0 && results.len() != evidence)),
+        ("partial_delivery_possible".into(), json!(possibly_delivered > 0 && possibly_failed > 0)),
         ("results".into(), json!(results)),
     ]))
 }
@@ -2147,6 +2152,8 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
     let result = if crate::capability::t3_start_destination(actual, project) {
         if project.is_empty() && cwd.is_empty() {
             Err(crate::capability::ControlError::invalid_request("t3", crate::capability::Op::Create, "T3 start needs project or cwd"))
+        } else if project.is_empty() && !std::path::Path::new(cwd).is_dir() {
+            Err(crate::capability::ControlError::invalid_request("t3", crate::capability::Op::Create, "T3 start fallback cwd does not exist or is not a directory"))
         } else {
             crate::capability::validate_t3(&selection)
         }

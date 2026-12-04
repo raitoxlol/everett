@@ -1554,6 +1554,9 @@ pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, ho
 }
 
 pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
+    if let Err(error) = crate::send::require_local_prompt(None) {
+        return print_control_result(Err(error));
+    }
     if markdown {
         if harness.is_empty() {
             print!("{}", crate::capability::markdown());
@@ -1563,7 +1566,7 @@ pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
             2
         }
     } else {
-        print_control_result(crate::send::require_local_prompt(None).and_then(|()| crate::control::capabilities(harness)))
+        print_control_result(crate::control::capabilities(harness))
     }
 }
 

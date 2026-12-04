@@ -568,6 +568,87 @@ fn broadcast_reports_sequential_partial_delivery_and_typed_target_failures() {
     assert_eq!(failure["control_error"]["op"], "resume", "{failure}");
 }
 
+fn plant_t3_thread(fx: &common::Fixture, thread: &str, session: &str) {
+    let path = fx.home().join(".t3/userdata/statev2.sqlite");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let con = rusqlite::Connection::open(path).unwrap();
+    con.execute_batch(include_str!("fixtures/t3_v2.sql")).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    con.execute("INSERT INTO projection_projects VALUES ('p','Project','/work/project',NULL,'[]',?1,?1,NULL)", [&now]).unwrap();
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,payload_json) VALUES (?1,'p','T3 wake task','codex','full-access','default','provider',?2,?2,'{}')",
+        [thread, &now],
+    ).unwrap();
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id,thread_id,provider,driver,status,updated_at,payload_json) VALUES ('provider',?1,'codex','codex','idle',?2,?3)",
+        [thread, &now, &json!({"driver":"codex","nativeThreadRef":{"driver":"codex","nativeId":session,"strength":"strong"}}).to_string()],
+    ).unwrap();
+}
+
+fn failing_t3_send(fx: &common::Fixture, thread: &str) -> String {
+    let path = fx.home().join("fake-t3-failing");
+    let receipt = json!({"threadId":thread,"messageId":"t3-message","runId":"run-1","status":"running","delivery":"started"});
+    fs::write(
+        &path,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/t3-argv\"\nprintf '%s\\n' '{receipt}'\nexit 1\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn broadcast_counts_retained_unconfirmed_nudge_as_possible_delivery_and_failure() {
+    let fx = fixture();
+    let thread = "broadcast-t3-thread";
+    plant_t3_thread(&fx, thread, "broadcast-provider-session");
+    write_claude_session(&fx, "c-1");
+    let t3 = failing_t3_send(&fx, thread);
+    let bin = fake_harness(&fx, "claude");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let result = mcp_calls(
+        &fx,
+        &[],
+        &[("PATH", &path), ("EVERETT_T3_BIN", &t3), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_broadcast", json!({"targets":[thread,"c-1"],"text":"continue","timeout":1}))],
+    )
+    .remove(0);
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = tool_json(&result);
+    let t3_result = receipt["results"].as_array().unwrap().iter().find(|row| row["target"] == thread).unwrap();
+    assert_eq!(t3_result["ok"], false, "{t3_result}");
+    assert!(t3_result["message_id"].as_str().unwrap_or("").starts_with('m'), "{t3_result}");
+    assert!(receipt["results"].as_array().unwrap().iter().any(|row| row["target"] == "c-1" && row["ok"] == true), "{receipt}");
+    assert_eq!(receipt["partial_delivery_possible"], true, "{receipt}");
+}
+
+#[test]
+fn broadcast_confirmed_successes_do_not_count_retained_inbox_ids_as_failures() {
+    let fx = fixture();
+    let thread = "broadcast-t3-success";
+    plant_t3_thread(&fx, thread, "broadcast-provider-success");
+    write_claude_session(&fx, "c-1");
+    let receipt = json!({"threadId":thread,"messageId":"t3-message","runId":"run-1","status":"running","delivery":"started"});
+    let t3_path = fx.home().join("fake-t3-success");
+    fs::write(&t3_path, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
+    fs::set_permissions(&t3_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let t3 = t3_path.to_string_lossy().into_owned();
+    let bin = fake_harness(&fx, "claude");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let result = mcp_calls(
+        &fx,
+        &[],
+        &[("PATH", &path), ("EVERETT_T3_BIN", &t3), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_broadcast", json!({"targets":[thread,"c-1"],"text":"continue","timeout":1}))],
+    )
+    .remove(0);
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["sent"], 2, "{receipt}");
+    assert_eq!(receipt["failed"], 0, "{receipt}");
+    assert_eq!(receipt["partial_delivery_possible"], false, "{receipt}");
+}
+
 #[test]
 fn broadcast_description_documents_sequential_partial_delivery() {
     let fx = fixture();
@@ -695,6 +776,38 @@ fn cli_capabilities_requires_local_lineage_before_launcher_discovery() {
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(text.contains("Remote-derived"), "{text}");
     assert!(!text.contains("secret-runtime"), "{text}");
+}
+
+#[test]
+fn t3_missing_fallback_cwd_is_typed_invalid_before_log_or_launch() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx);
+    let missing = fx.home().join("missing-cwd");
+    let result = call_t3(
+        &fx,
+        &t3,
+        json!({"action":"start","harness":"t3","cwd":missing,"text":"build"}),
+    );
+    let error = control_error(&result);
+    assert_eq!(error["code"], "invalid_request", "{error}");
+    assert_eq!(error["harness"], "t3", "{error}");
+    assert!(error["message"].as_str().unwrap_or("").contains("cwd"), "{error}");
+    assert!(!fx.home().join("t3-argv").exists(), "missing cwd reached t3");
+    let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "missing cwd logged: {log}");
+}
+
+#[test]
+fn cli_capabilities_markdown_requires_local_lineage() {
+    let fx = fixture();
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
+    let mut cmd = common::fixture_command(&fx.home());
+    cmd.args(["control", "capabilities", "--markdown"]).env("EVERETT_SESSION_ID", "caller");
+    let out = cmd.output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("Remote-derived"), "{text}");
+    assert!(!text.contains("# Everett control capability matrix"), "{text}");
 }
 
 #[test]
