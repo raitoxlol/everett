@@ -65,6 +65,10 @@ jobs:
           relay::tests::daemon_recovers_local_publication_failures_without_restarting
           relay::tests::recovery_retains_accepted_stage_while_recipient_transcript_is_unavailable
           relay::tests::staged_retry_repairs_a_short_inbox_append_before_retirement
+          relay::tests::staged_publication_checks_the_intended_inbox
+          relay::tests::receiver_missing_inboxes_leave_room_for_later_ready_wakes
+          relay::tests::unbound_legacy_stage_files_are_retained_without_observing
+          relay::tests::per_agent_key_paths_and_exact_idempotent_ciphertext_retry
           relay::tests::generated_thread_retries_reject_unsafe_records_before_mutation
           relay::thread::tests::private_retry_record_reuses_exact_pair_and_rejects_changed_text
           storage::windows::tests::legacy_owner_repair_rejects_enabled_non_admin_group

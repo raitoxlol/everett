@@ -993,6 +993,10 @@ impl Credential {
     }
 
     pub(crate) fn validate_relay_binding(&self) -> Result<()> {
+        self.validated_relay_origin().map(|_| ())
+    }
+
+    fn validated_relay_origin(&self) -> Result<String> {
         if crate::config::get("auth.provider", Some("EVERETT_AUTH_PROVIDER"), "cloudflare")
             != "cloudflare"
         {
@@ -1001,7 +1005,7 @@ impl Credential {
                 "Cloudflare relay denied: provider changed; restart the relay",
             ));
         }
-        self.relay_origin()?;
+        let origin = self.relay_origin()?;
         let current = load()?.ok_or_else(|| {
             fail(
                 1,
@@ -1018,13 +1022,15 @@ impl Credential {
                 "Cloudflare relay denied: signed-in identity changed; restart the relay",
             ));
         }
-        Ok(())
+        if current.relay_origin()? != origin {
+            return Err(fail(1, "Cloudflare relay denied: relay origin changed; restart the relay"));
+        }
+        Ok(origin)
     }
 
     pub(crate) fn notification_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        self.validate_relay_binding()?;
-        let origin = self.relay_origin()?;
+        let origin = self.validated_relay_origin()?;
         let address = if let Some(host) = origin.strip_prefix("https://") {
             format!("wss://{host}/v2/relay/watch")
         } else if let Some(host) = origin.strip_prefix("http://") {
@@ -1035,11 +1041,12 @@ impl Credential {
         Ok(request)
     }
 
-    pub(crate) fn relay_request_with_origin(
+    pub(crate) fn relay_request(
         &self,
+        origin: &str,
         name: &str,
         value: &Value,
-    ) -> std::result::Result<(Value, String), RelayRequestError> {
+    ) -> std::result::Result<Value, RelayRequestError> {
         let operation = match name {
             "relay:whoami" => "whoami", "relay:register" => "register", "relay:device" => "device",
             "relay:devices" => "devices", "relay:credentials" => "credentials", "relay:memberships" => "memberships",
@@ -1054,10 +1061,11 @@ impl Credential {
             "relay:threadSend" => "threadSend", "relay:threadRead" => "threadRead",
             _ => return Err(fail(2, "this operation is not supported by the Cloudflare relay; SSH publication and cross-owner grants are unavailable").into()),
         };
-        self.validate_relay_binding()?;
-        let issuer = self.relay_origin()?;
+        if self.validated_relay_origin()? != origin {
+            return Err(fail(1, "Cloudflare relay denied: relay origin changed; restart the relay").into());
+        }
         let (status, body) = request_limited(
-            &issuer,
+            origin,
             &format!("/v2/relay/{operation}"),
             value,
             Some(&self.token),
@@ -1093,12 +1101,12 @@ impl Credential {
             }
             return Err(fail(6, &format!("Cloudflare relay {operation} unavailable (HTTP {status}); delivery is unconfirmed; retry with the same idempotency key")).into());
         }
-        let result = body.get("result").cloned().ok_or_else(|| {
+        body.get("result").cloned().ok_or_else(|| {
             fail(
                 6,
                 "Cloudflare relay returned an invalid result; delivery is unconfirmed",
             )
-        })?;
-        Ok((result, issuer))
+            .into()
+        })
     }
 }

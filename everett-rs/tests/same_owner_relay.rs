@@ -349,6 +349,79 @@ fn accepted_stage_survives_stale_observation_with_valid_identity() {
     assert_recovered(&recipient, &stage, &inbox);
 }
 #[test]
+fn accepted_stage_recovers_only_on_its_supplying_relay() {
+    let original = Server::new();
+    let other = Server::new();
+    let recipient = fixture();
+    let (daemon, stage, inbox) = accept_while_inbox_is_blocked(&original, &recipient);
+    drop(daemon);
+    let encrypted = std::fs::read(&stage).unwrap();
+
+    other.configure(&recipient, "agent-hugo");
+    {
+        let mut state = other.state.lock().unwrap();
+        state.devices = original.state.lock().unwrap().devices.clone();
+        state.accept_deliveries = true;
+        state.delivery_error = Some((403, "message_not_for_agent"));
+    }
+    std::fs::remove_dir(&inbox).unwrap();
+    let wrong_relay = listen(&recipient);
+    wait_for_recovery(&recipient, || other.state.lock().unwrap().pending_queries > 0);
+    drop(wrong_relay);
+    assert!(stage.exists(), "relay change discarded the accepted copy");
+    assert_eq!(std::fs::read(&stage).unwrap(), encrypted);
+    assert_eq!(other.state.lock().unwrap().delivery_observations, 0);
+    assert!(!inbox.exists());
+
+    original.configure(&recipient, "agent-hugo");
+    let _restarted = listen(&recipient);
+    assert_recovered(&recipient, &stage, &inbox);
+}
+
+#[test]
+fn daemon_and_explicit_retries_are_bound_to_the_original_relay() {
+    let original = Server::new();
+    let other = Server::new();
+    let sender = fixture();
+    let recipient = fixture();
+    original.configure(&sender, "agent-max");
+    original.configure(&recipient, "agent-hugo");
+    original.state.lock().unwrap().enqueue_unavailable = true;
+    let args = [
+        "send", "--mode", "inbox", "offline relay binding fixture",
+        "--to", "id:agent-hugo/grok-bot/ext-hugo",
+        "--idempotency-key", "bound-retry-fixture", "--json",
+    ];
+    assert!(!run(&sender, &args).status.success());
+    let queue = sender.home().join(".everett/relay-cloudflare/outgoing");
+    let receipt = queue.read_dir().unwrap().next().unwrap().unwrap().path();
+    let saved = std::fs::read(&receipt).unwrap();
+    let expected: Value = serde_json::from_slice(&saved).unwrap();
+
+    other.configure(&sender, "agent-max");
+    other.state.lock().unwrap().devices = original.state.lock().unwrap().devices.clone();
+    let wrong_relay = listen(&sender);
+    // The second poll happens after at least one complete reconciliation pass.
+    wait_for_recovery(&sender, || other.state.lock().unwrap().pending_queries >= 2);
+    drop(wrong_relay);
+    let daemon_posts = other.state.lock().unwrap().messages.len();
+    let explicit = run(&sender, &args);
+    assert_eq!(
+        (daemon_posts, explicit.status.success(), other.state.lock().unwrap().messages.len()),
+        (0, false, 0),
+        "a retry was submitted to a different relay",
+    );
+    assert_eq!(std::fs::read(&receipt).unwrap(), saved);
+
+    original.configure(&sender, "agent-max");
+    original.state.lock().unwrap().enqueue_unavailable = false;
+    success(&sender, &args);
+    let state = original.state.lock().unwrap();
+    assert_eq!(state.messages.len(), 1);
+    assert_eq!(serde_json::to_value(&state.messages[0]).unwrap(), expected["envelope"]);
+}
+
+#[test]
 fn remote_inbox_preview_selects_transport_without_queueing() {
     let server = Server::new();
     let f = fixture();
@@ -833,91 +906,30 @@ fn queued_retry_survives_name_change_and_remote_denial_without_stopping_receiver
 
 #[test]
 fn temporary_trust_lookup_failure_keeps_the_only_encrypted_stage_until_recovery() {
-    use std::os::unix::fs::PermissionsExt;
-
     let server = Server::new();
-    let a = fixture();
-    let b = fixture();
-    server.configure(&a, "agent-max");
-    server.configure(&b, "agent-hugo");
-    success(
-        &b,
-        &[
-            "external",
-            "add",
-            "--id",
-            "ext-hugo",
-            "--harness",
-            "grok-bot",
-        ],
-    );
-    success(
-        &a,
-        &[
-            "send",
-            "--mode", "inbox",
-            "recover-staged-marker",
-            "--to",
-            "Hugo Box/grok-bot/ext-hugo",
-            "--json",
-        ],
-    );
-    let (envelope, device_queries, pending_queries) = {
-        let mut s = server.state.lock().unwrap();
-        s.pending_empty = true;
-        s.unavailable = true;
-        (s.messages[0].clone(), s.device_queries, s.pending_queries)
+    let recipient = fixture();
+    let (daemon, stage, inbox) = accept_while_inbox_is_blocked(&server, &recipient);
+    drop(daemon);
+    let encrypted = std::fs::read(&stage).unwrap();
+    std::fs::remove_dir(&inbox).unwrap();
+    let (device_queries, pending_queries) = {
+        let mut state = server.state.lock().unwrap();
+        state.unavailable = true;
+        (state.device_queries, state.pending_queries)
     };
-    let stage = b.write(
-        ".everett/relay-cloudflare/ingress/recover.json",
-        &serde_json::to_string(&envelope).unwrap(),
-    );
-    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut receiver = listen(&b);
-    let relay_log = || std::fs::read_to_string(b.home().join("relay-test.stderr")).unwrap_or_default();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let lookup_completed = {
-            let s = server.state.lock().unwrap();
-            // The pending request follows the local stage scan, including the failed lookup.
-            s.device_queries > device_queries && s.pending_queries > pending_queries
-        };
-        if lookup_completed {
-            break;
-        }
-        assert!(receiver.0.try_wait().unwrap().is_none(), "{}", relay_log());
-        assert!(
-            Instant::now() < deadline,
-            "initial stage lookup did not finish: {}",
-            relay_log()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        stage.exists(),
-        "temporary key lookup failure discarded the only encrypted copy"
-    );
-    assert!(
-        success(&b, &["inbox", "--session", "ext-hugo", "--peek", "--json"])["messages"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+
+    let mut restarted = listen(&recipient);
+    wait_for_recovery(&recipient, || {
+        let state = server.state.lock().unwrap();
+        // The pending request follows the stage scan and the failed key lookup.
+        state.device_queries > device_queries && state.pending_queries > pending_queries
+    });
+    assert!(restarted.0.try_wait().unwrap().is_none());
+    assert_eq!(std::fs::read(&stage).unwrap(), encrypted);
+    assert!(!inbox.exists());
+
     server.state.lock().unwrap().unavailable = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let inbox = success(&b, &["inbox", "--session", "ext-hugo", "--peek", "--json"]);
-        if inbox.to_string().contains("recover-staged-marker") && !stage.exists() {
-            break;
-        }
-        assert!(receiver.0.try_wait().unwrap().is_none(), "{}", relay_log());
-        assert!(
-            Instant::now() < deadline,
-            "stage did not recover: {inbox}; {}",
-            relay_log()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert_recovered(&recipient, &stage, &inbox);
 }
 
 #[test]

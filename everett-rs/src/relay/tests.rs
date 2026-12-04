@@ -4,6 +4,8 @@ use crate::receiver_wake;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 
+const FIXTURE_ORIGIN: &str = "https://relay.example";
+
 static NATIVE_DEVICES: Mutex<Vec<Device>> = Mutex::new(vec![]);
 static NATIVE_SCRIPT: Mutex<std::collections::VecDeque<(&'static str, std::result::Result<Value, &'static str>)>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -12,7 +14,13 @@ static NATIVE_DEVICE_CALLS: Mutex<Vec<String>> = Mutex::new(vec![]);
 static NATIVE_DENY_DEVICE_RECHECK: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
 static ON_NATIVE_DEVICE_RECHECK: Mutex<Option<fn()>> = Mutex::new(None);
 
-static ON_NATIVE_WHOAMI: Mutex<Option<fn()>> = Mutex::new(None);
+static BEFORE_NATIVE_CLIENT_BINDING: Mutex<Option<fn()>> = Mutex::new(None);
+
+pub(super) fn before_native_client_binding() {
+    if let Some(callback) = *BEFORE_NATIVE_CLIENT_BINDING.lock().unwrap() {
+        callback();
+    }
+}
 
 fn configure(keys: &Keys, devices: Vec<Device>) {
     *NATIVE_DEVICES.lock().unwrap() = devices;
@@ -21,10 +29,10 @@ fn configure(keys: &Keys, devices: Vec<Device>) {
     NATIVE_DEVICE_CALLS.lock().unwrap().clear();
     NATIVE_DENY_DEVICE_RECHECK.lock().unwrap().clear();
     *ON_NATIVE_DEVICE_RECHECK.lock().unwrap() = None;
-    *ON_NATIVE_WHOAMI.lock().unwrap() = None;
+    *BEFORE_NATIVE_CLIENT_BINDING.lock().unwrap() = None;
     crate::storage::private_dir(crate::cloudflare_auth::credential_path().parent().unwrap()).unwrap();
     write(&crate::cloudflare_auth::credential_path(), &json!({
-        "issuer":"https://relay.example", "agent_id":keys.device.device_id,
+        "issuer":FIXTURE_ORIGIN, "agent_id":keys.device.device_id,
         "owner":keys.device.owner, "device_name":"fixture",
         "token":format!("evt_{}", "a".repeat(64)), "expires_at":u64::MAX
     })).unwrap();
@@ -382,6 +390,7 @@ fn per_agent_key_paths_and_exact_idempotent_ciphertext_retry() {
         harness: "claude".into(),
         sender_installation: None,
         posted: false,
+        relay_origin: Some(FIXTURE_ORIGIN.into()),
         direct: None,
         posted_at: None,
         replied_at: None,
@@ -405,7 +414,16 @@ fn per_agent_key_paths_and_exact_idempotent_ciphertext_retry() {
         [10; 32],
     );
     assert!(reuse_outgoing(&path, "digest", &rotated, &pin).is_err());
+    let mut legacy = Outgoing { relay_origin: None, ..out.clone() };
+    write(&path, &legacy).unwrap();
+    let error = reuse_outgoing(&path, "digest", &a, &pin).err().unwrap();
+    assert!(error.message.contains("no verified relay origin"));
+    legacy.direct = Some(pin.clone());
+    write(&path, &legacy).unwrap();
+    assert_eq!(reuse_outgoing(&path, "digest", &a, &pin).unwrap().unwrap().envelope, out.envelope);
     let mut changed = pin;
+    changed.deployment = "https://second-relay.example".into();
+    assert!(reuse_outgoing(&path, "digest", &a, &changed).is_err());
     changed.grant_id = Some("changed-grant".into());
     assert!(reuse_outgoing(&path, "digest", &a, &changed).is_err());
 }
@@ -600,6 +618,7 @@ fn rejected_cache_is_bounded_and_expires_duplicate_suppression() {
 }
 
 pub(super) struct TestClient {
+    origin: String,
     native: Option<crate::cloudflare_auth::Credential>,
     responses: std::collections::VecDeque<(&'static str, std::result::Result<Value, &'static str>)>,
     calls: Vec<(String, Value)>,
@@ -612,25 +631,24 @@ type TestRelayRequest = dyn FnMut(&str, &Value) + Send;
 
 impl TestClient {
     fn fake(responses: Vec<(&'static str, std::result::Result<Value, &'static str>)>) -> Self {
-        Self { native: None, responses: responses.into(), calls: vec![], before_response: None, on_request: None, observation_rejection: None }
+        Self { origin: FIXTURE_ORIGIN.into(), native: None, responses: responses.into(), calls: vec![], before_response: None, on_request: None, observation_rejection: None }
     }
 
-    pub fn native(stored: crate::cloudflare_auth::Credential) -> Self {
-        Self { native: Some(stored), ..Self::fake(vec![]) }
+    pub fn native(stored: crate::cloudflare_auth::Credential, origin: String) -> Self {
+        Self { native: Some(stored), origin, ..Self::fake(vec![]) }
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 
     pub async fn call(&mut self, name: &str, value: Value) -> std::result::Result<Value, RelayRequestError> {
-        self.call_with_origin(name, value).await.map(|(result, _)| result)
-    }
-
-    pub async fn call_with_origin(&mut self, name: &str, value: Value) -> std::result::Result<(Value, String), RelayRequestError> {
         if let Some(stored) = &self.native {
-            let origin = stored.relay_origin()?;
+            if stored.relay_origin()? != self.origin {
+                return Err(EverettError::new(1, "Cloudflare relay denied: relay origin changed; restart the relay").into());
+            }
             if name == "relay:whoami" {
-                if let Some(callback) = *ON_NATIVE_WHOAMI.lock().unwrap() {
-                    callback();
-                }
-                return Ok((json!({"owner":stored.owner,"deviceId":stored.agent_id}), origin));
+                return Ok(json!({"owner":stored.owner,"deviceId":stored.agent_id}));
             }
             if name == "relay:device" {
                 let device = value["deviceId"].as_str().unwrap();
@@ -647,11 +665,11 @@ impl TestClient {
                         on_recheck();
                     }
                 }
-                if origin == "https://alternate-relay.example" {
+                if self.origin() == "https://alternate-relay.example" {
                     let device = NATIVE_DEVICES.lock().unwrap().iter()
                         .find(|device| value["deviceId"] == device.device_id).cloned().unwrap();
                     let alternate = Keys::new(device.owner, device.device_id, [51; 32], [52; 32]);
-                    return Ok((json!(alternate.device), origin));
+                    return Ok(json!(alternate.device));
                 }
                 let scripted = NATIVE_SCRIPT
                     .lock()
@@ -660,7 +678,7 @@ impl TestClient {
                     .is_some_and(|(next, _)| *next == name);
                 if !scripted {
                     let device = json!(NATIVE_DEVICES.lock().unwrap().iter().find(|d| value["deviceId"] == d.device_id));
-                    return Ok((device, origin));
+                    return Ok(device);
                 }
             }
             let (expected, result) = NATIVE_SCRIPT
@@ -670,7 +688,7 @@ impl TestClient {
                 .unwrap_or_else(|| panic!("unexpected native fixture request: {name}"));
             assert_eq!(name, expected);
             NATIVE_CALLS.lock().unwrap().push((name.to_string(), value));
-            return result.map(|result| (result, origin)).map_err(|e| EverettError::new(1, e).into());
+            return result.map_err(|e| EverettError::new(1, e).into());
         }
         if let Some(callback) = self.before_response.take() {
             callback(name);
@@ -681,7 +699,7 @@ impl TestClient {
         let (expected, result) = self.responses.pop_front().expect("unexpected relay request");
         assert_eq!(name, expected);
         self.calls.push((name.to_string(), value));
-        result.map(|result| (result, String::new())).map_err(|e| RelayRequestError {
+        result.map_err(|e| RelayRequestError {
             error: EverettError::new(1, e),
             rejection: if name == "relay:observe" {
                 self.observation_rejection.map(|(status, code)| (status, code.into()))
@@ -690,6 +708,11 @@ impl TestClient {
             },
         })
     }
+}
+
+async fn publish_fixture(client: &mut TestClient, keys: &Keys, path: &Path) -> Result<StageOutcome> {
+    let stage = read_staged(path)?;
+    publish_staged(client, keys, path, &stage).await
 }
 
 fn queued_webhook_retry(keys: &Keys) -> PathBuf {
@@ -891,7 +914,7 @@ fn polling_activity_counts_only_successful_ingress_publication() {
     ]);
     let mut dormant = DormantIngress::default();
     assert!(!rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false, true, &mut dormant)).unwrap());
-    let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let path = stage_path(&ingress, FIXTURE_ORIGIN, &envelope);
     assert!(path.exists() && has_stage(&b, &ingress, &dormant));
     assert!(inbox::read("recipient").is_empty());
     let mut early_poll = TestClient::fake(vec![("relay:pending", Ok(page(vec![envelope], true)))]);
@@ -997,7 +1020,7 @@ fn daemon_recovers_local_publication_failures_without_restarting() {
     crate::storage::private_dir(&ingress).unwrap();
     let stage_paths = envelopes
         .each_ref()
-        .map(|row| ingress.join(format!("{}.json", local_message_id(row))));
+        .map(|row| stage_path(&ingress, FIXTURE_ORIGIN, row));
     #[cfg(windows)]
     let retirement_obstruction = stage_paths[2].with_extension("json.retired");
     #[cfg(windows)]
@@ -1095,7 +1118,7 @@ fn recovery_requires_stage_directory_sync_before_observing_delivery() {
     let envelope = a
         .seal(&b.device, "stage-sync", &payload(1), now, TTL, Some(grant()), None)
         .unwrap();
-    let stage = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let stage = stage_path(&ingress, FIXTURE_ORIGIN, &envelope);
     let row = json!({
         "envelope": envelope,
         "inbox": {"address":"codex@nuc.10461", "harness":"codex", "session":"recipient"},
@@ -1160,7 +1183,7 @@ fn recovery_retains_accepted_stage_while_recipient_transcript_is_unavailable() {
     let envelope = a
         .seal(&b.device, "unavailable-recipient", &payload(1), now, TTL, None, None)
         .unwrap();
-    let stage = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let stage = stage_path(&ingress, FIXTURE_ORIGIN, &envelope);
     let mut first = TestClient::fake(vec![
         ("relay:pending", Ok(pending_page(vec![json!({"envelope":envelope})], now))),
         ("relay:observe", Ok(json!({}))),
@@ -1224,7 +1247,7 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
             None,
         )
         .unwrap();
-    let stage = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let stage = stage_path(&ingress, FIXTURE_ORIGIN, &envelope);
     let attestation = Attestation {
         inbox: Some(InboxBinding {
             address: "codex@nuc.10461".into(),
@@ -1235,7 +1258,7 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     };
     write(
         &stage,
-        &StagedFile::Row(Staged::new(&envelope, &attestation)),
+        &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN),
     )
     .unwrap();
     let earlier = inbox::post(
@@ -1257,13 +1280,10 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     inbox::SHORT_APPEND_AT.set(Some(13));
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(
-        rt.block_on(publish_staged(
+        rt.block_on(publish_fixture(
             &mut client,
             &b,
-            &stage,
-            &envelope,
-            &attestation
-        ))
+            &stage))
         .unwrap(),
         StageOutcome::Deferred,
     );
@@ -1277,7 +1297,7 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     crate::storage::save_durable(&policy, b"incomplete policy").unwrap();
     let mut unavailable = TestClient::fake(vec![]);
     assert_eq!(
-        rt.block_on(publish_staged(&mut unavailable, &b, &stage, &envelope, &attestation)).unwrap(),
+        rt.block_on(publish_fixture(&mut unavailable, &b, &stage)).unwrap(),
         StageOutcome::Deferred,
     );
     assert!(stage.exists(), "unreadable access policy must retain the accepted stage");
@@ -1285,13 +1305,10 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     fs::remove_file(policy).unwrap();
 
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
-    rt.block_on(publish_staged(
+    rt.block_on(publish_fixture(
         &mut client,
         &b,
-        &stage,
-        &envelope,
-        &attestation,
-    ))
+        &stage))
     .unwrap();
     assert!(!stage.exists());
     let rows = inbox::read_inbox("recipient", true).unwrap();
@@ -1303,7 +1320,7 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     // rediscovers that row, repairs the suffix, and does not append it again.
     write(
         &stage,
-        &StagedFile::Row(Staged::new(&envelope, &attestation)),
+        &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN),
     )
     .unwrap();
     let mut corrupt = fs::read(&target).unwrap();
@@ -1312,13 +1329,10 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     assert_eq!(inbox::pending("recipient", None), rows, "a torn tail hid complete pending rows");
     let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(
-        rt.block_on(publish_staged(
+        rt.block_on(publish_fixture(
             &mut client,
             &b,
-            &stage,
-            &envelope,
-            &attestation
-        ))
+            &stage))
         .unwrap(),
         StageOutcome::Settled,
     );
@@ -1332,6 +1346,53 @@ fn staged_retry_repairs_a_short_inbox_append_before_retirement() {
     let with_next = inbox::read_inbox("recipient", true).unwrap();
     assert_eq!(&with_next[..2], rows);
     assert_eq!(with_next[2]["text"], "next row");
+}
+
+#[test]
+fn staged_publication_checks_the_intended_inbox() {
+    if !crate::test_support::isolated("relay::tests::staged_publication_checks_the_intended_inbox") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
+    let (sender, recipient) = cross_org_devices();
+    configure(&recipient, vec![]);
+    let now = milliseconds();
+    let envelope = sender
+        .seal(&recipient.device, "intended-inbox", &payload(1), now, TTL, Some(grant()), None)
+        .unwrap();
+    let local_id = local_message_id(&envelope);
+    let digest = format!("{:x}", Sha256::digest(envelope.signed_bytes()));
+    let attestation = Attestation {
+        inbox: Some(InboxBinding {
+            address: "codex@nuc.10461".into(),
+            harness: "codex".into(),
+            session: "recipient".into(),
+        }),
+        sender_device: Some(sender.device.clone()),
+    };
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let stage = ingress.join(format!("{local_id}.json"));
+    write(&stage, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
+    inbox::post(
+        "sibling", "sibling row", "", "message", "", 0, "", "",
+        Some(serde_json::from_value(json!({"id":local_id,"relay_digest":digest})).unwrap()),
+    ).unwrap();
+    inbox::post("recipient", "unrelated row", "", "message", "", 0, "", "", None).unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    assert_eq!(
+        rt.block_on(publish_fixture(&mut client, &recipient, &stage)).unwrap(),
+        StageOutcome::Settled,
+    );
+    let rows = inbox::pending("recipient", None);
+    assert!(rows.iter().any(|row| row["id"] == local_id && row["relay_digest"] == digest),
+        "the stage settled without the intended inbox row");
+    assert!(!stage.exists());
 }
 
 #[cfg(windows)]
@@ -1365,6 +1426,7 @@ fn reconciliation_recovers_legacy_group_owned_outgoing() {
             session: "sender".into(),
             harness: "claude".into(),
             posted,
+            relay_origin: Some(FIXTURE_ORIGIN.into()),
             direct: None,
             posted_at: None,
             replied_at: None,
@@ -1453,6 +1515,7 @@ fn idle_reconciliation_reads_history_only_on_the_first_tick() {
             session: "sender".into(),
             harness: "claude".into(),
             posted: true,
+            relay_origin: Some(FIXTURE_ORIGIN.into()),
             direct: None,
             posted_at: None,
             replied_at: None,
@@ -1508,6 +1571,7 @@ fn reconciliation_caps_outgoing_history_without_evicting_cached_records() {
         session: "sender".into(),
         harness: "claude".into(),
         posted: true,
+        relay_origin: Some(FIXTURE_ORIGIN.into()),
         direct: None,
         posted_at: None,
         replied_at: None,
@@ -1719,7 +1783,7 @@ fn newly_posted_local_requests_keep_polling_active_without_reposting() {
             peer: "id:agent-b".into(),
             envelope: a.seal(&b.device, "posted-activity", &payload(1), milliseconds() - age, TTL, None, None).unwrap(),
             digest: "fixture".into(), session: "sender".into(), harness: "claude".into(),
-            sender_installation: None, posted: true, direct: None, posted_at: None, replied_at: None, relay_evidence: None, state, reply_pending: None,
+            sender_installation: None, posted: true, relay_origin: Some(FIXTURE_ORIGIN.into()), direct: None, posted_at: None, replied_at: None, relay_evidence: None, state, reply_pending: None,
         };
         write(&path, &out).unwrap();
         let before = fs::read(&path).unwrap();
@@ -1789,8 +1853,8 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     let allowed_row = incoming("allow", milliseconds());
     let denied_path = root().join("ingress/deny.json");
     let allowed_path = root().join("ingress/allow.json");
-    write(&denied_path, &denied_row).unwrap();
-    write(&allowed_path, &allowed_row).unwrap();
+    write(&denied_path, &Staged::new(&denied_row, &Attestation::default(), FIXTURE_ORIGIN)).unwrap();
+    write(&allowed_path, &Staged::new(&allowed_row, &Attestation::default(), FIXTURE_ORIGIN)).unwrap();
     let mut client = TestClient::fake(vec![
         ("relay:observe", Err("Cloudflare relay denied: changed sender key")),
         (
@@ -1802,10 +1866,10 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     client.observation_rejection = Some((403, "device_key_changed"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default())
+        publish_fixture(&mut client, &b, &denied_path)
             .await
             .unwrap();
-        publish_staged(&mut client, &b, &allowed_path, &StagedFile::Bare(Box::new(allowed_row.clone())), &allowed_row, &Attestation::default())
+        publish_fixture(&mut client, &b, &allowed_path)
             .await
             .unwrap();
     });
@@ -1827,13 +1891,13 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
             true,
         ),
     ] {
-        write(&denied_path, &denied_row).unwrap();
+        write(&denied_path, &Staged::new(&denied_row, &Attestation::default(), FIXTURE_ORIGIN)).unwrap();
         let mut client = TestClient::fake(vec![
             ("relay:observe", Err("Cloudflare relay denied: revoked grant")),
             ("relay:whoami", own_response),
         ]);
         client.observation_rejection = Some((403, "inbox_not_allowed"));
-        let outcome = rt.block_on(publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default()));
+        let outcome = rt.block_on(publish_fixture(&mut client, &b, &denied_path));
         assert_eq!(outcome.is_err(), terminal);
         assert!(
             denied_path.exists(),
@@ -1852,7 +1916,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
         ]);
         client.observation_rejection = Some(rejection);
         assert_eq!(
-            rt.block_on(publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default())).unwrap(),
+            rt.block_on(publish_fixture(&mut client, &b, &denied_path)).unwrap(),
             StageOutcome::Deferred,
             "{rejection:?}",
         );
@@ -1871,14 +1935,14 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     assert!(denied_path.exists() && has_stage(&b, ingress, &dormant));
     let future = incoming("future", milliseconds() + 600_000);
     let future_path = root().join("ingress/future.json");
-    write(&future_path, &future).unwrap();
+    write(&future_path, &Staged::new(&future, &Attestation::default(), FIXTURE_ORIGIN)).unwrap();
     let mut skewed = TestClient::fake(vec![
         ("relay:observe", Err("Cloudflare relay denied: stale observation")),
         ("relay:whoami", Ok(json!({"owner":b.device.owner,"deviceId":b.device.device_id}))),
     ]);
     skewed.observation_rejection = Some((400, "stale_observation"));
     assert_eq!(
-        rt.block_on(publish_staged(&mut skewed, &b, &future_path, &StagedFile::Bare(Box::new(future.clone())), &future, &Attestation::default())).unwrap(),
+        rt.block_on(publish_fixture(&mut skewed, &b, &future_path)).unwrap(),
         StageOutcome::Deferred,
     );
     assert!(skewed.responses.is_empty() && future_path.exists());
@@ -1886,17 +1950,17 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     // retain encrypted staging. An invalid inbox path is deterministic offline.
     let blocked = incoming("blocked", milliseconds());
     let blocked_path = root().join("ingress/blocked.json");
-    write(&blocked_path, &blocked).unwrap();
+    write(&blocked_path, &Staged::new(&blocked, &Attestation::default(), FIXTURE_ORIGIN)).unwrap();
     fs::remove_file(inbox::path("x-1").unwrap()).unwrap();
     fs::create_dir(inbox::path("x-1").unwrap()).unwrap();
     let mut committed = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
-    assert!(matches!(rt
-        .block_on(publish_staged(&mut committed, &b, &blocked_path, &StagedFile::Bare(Box::new(blocked.clone())), &blocked, &Attestation::default()))
-        .unwrap(), StagePublication::Deferred));
+    assert_eq!(rt
+        .block_on(publish_fixture(&mut committed, &b, &blocked_path))
+        .unwrap(), StageOutcome::Deferred);
     assert!(blocked_path.exists());
     fs::remove_dir(inbox::path("x-1").unwrap()).unwrap();
     let mut retry = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
-    rt.block_on(publish_staged(&mut retry, &b, &blocked_path, &StagedFile::Bare(Box::new(blocked.clone())), &blocked, &Attestation::default()))
+    rt.block_on(publish_fixture(&mut retry, &b, &blocked_path))
         .unwrap();
     assert!(!blocked_path.exists());
     // Claimed observations use the remote ID and remote sender owner, not the
@@ -2287,7 +2351,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     crate::storage::private_dir(&ingress).unwrap();
     let path = ingress.join(format!("{local_id}.json"));
     let attestation = Attestation::default();
-    write(&path, &StagedFile::Row(Staged::new(&envelope, &attestation))).unwrap();
+    write(&path, &Staged::new(&envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
 
     // The backend has accepted delivery. Block the ledger so import stops after
     // publishing the inbox row and keeps its encrypted stage for the next poll.
@@ -2298,7 +2362,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut committed = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert_eq!(rt
-        .block_on(publish_staged(&mut committed, &b, &path, &envelope, &attestation))
+        .block_on(publish_fixture(&mut committed, &b, &path))
         .unwrap(), StageOutcome::Deferred);
     assert!(committed.responses.is_empty());
     assert!(path.exists());
@@ -2329,14 +2393,14 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     let inbox_path = inbox::path(session_id).unwrap();
     let saved_inbox = inbox_path.with_extension("saved");
     fs::rename(&inbox_path, &saved_inbox).unwrap();
-    drain_receiver_wakes(&b).unwrap();
+    drain_receiver_wakes(&b, &mut ReceiverWakeDrain::default()).unwrap();
     assert_eq!(
         receiver_wake::pending(&root(), milliseconds()).unwrap().len(),
         1,
         "a missing inbox file permanently skipped the queued wake",
     );
     fs::create_dir(&inbox_path).unwrap();
-    drain_receiver_wakes(&b).unwrap();
+    drain_receiver_wakes(&b, &mut ReceiverWakeDrain::default()).unwrap();
     assert_eq!(
         receiver_wake::pending(&root(), milliseconds()).unwrap().len(),
         1,
@@ -2344,7 +2408,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     );
     fs::remove_dir(&inbox_path).unwrap();
     fs::rename(&saved_inbox, &inbox_path).unwrap();
-    assert!(receiver_inbox_pending(&jobs[0]).unwrap());
+    assert!(matches!(receiver_inbox_pending(&jobs[0]).unwrap(), ReceiverInboxStatus::Pending));
 
     let mut attaches = 0;
     let result = receiver_wake::attempt(
@@ -2373,6 +2437,70 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
     import_inner(&b, &envelope, &Attestation::default(), now, true).unwrap();
     assert!(receiver_wake::pending(&root(), now).unwrap().is_empty());
     assert_eq!(attaches, 1);
+}
+
+#[test]
+fn receiver_missing_inboxes_leave_room_for_later_ready_wakes() {
+    if !crate::test_support::isolated("relay::tests::receiver_missing_inboxes_leave_room_for_later_ready_wakes") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
+    std::env::set_var("PATH", home.path());
+    let (sender, recipient) = devices();
+    configure(&recipient, vec![sender.device.clone()]);
+    crate::storage::private_dir(&root()).unwrap();
+    let missing = "38cab978-79c0-4f42-9aee-5c30d8aa6e4c";
+    let ready = "38cab978-79c0-4f42-9aee-5c30d8aa6e4d";
+    let cwd = fs::canonicalize(home.path()).unwrap().to_string_lossy().into_owned();
+    write(&root().join("receiver-wake.json"), &json!({
+        "version":1, "enabled":true, "allow":[
+            {"session_id":missing,"cwd":cwd,"sender_device_id":sender.device.device_id},
+            {"session_id":ready,"cwd":cwd,"sender_device_id":sender.device.device_id},
+        ]
+    })).unwrap();
+    let digest = "a".repeat(64);
+    let first_check = milliseconds() - 1000;
+    for index in 0..=32 {
+        let local_id = format!("relay-{index:064x}");
+        let session_id = if index == 32 { ready } else { missing };
+        receiver_wake::schedule(&root(), receiver_wake::Imported {
+            local_id,
+            digest: digest.clone(),
+            relay_message_id: format!("fixture-{index}"),
+            reply_to: None,
+            sender_session: "sender-session".into(),
+            sender_harness: "claude".into(),
+            relay_parent_owner: None,
+            relay_parent_message_id: None,
+            owner: recipient.device.owner.clone(),
+            sender_owner: sender.device.owner.clone(),
+            recipient_owner: recipient.device.owner.clone(),
+            sender_device_id: sender.device.device_id.clone(),
+            recipient_device_id: recipient.device.device_id.clone(),
+            grant_id: None,
+            session_id: session_id.into(),
+            harness: "claude".into(),
+            cwd: cwd.clone(),
+            expires_at: first_check + TTL,
+            hops: 1,
+            external: false,
+        }, first_check).unwrap();
+    }
+    inbox::post(ready, "wake fixture", "", "message", "", 1, "claude", "",
+        Some(serde_json::from_value(json!({"id":format!("relay-{:064x}", 32),"relay_digest":digest})).unwrap()),
+    ).unwrap();
+
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&recipient, &mut drain).unwrap();
+    drain_receiver_wakes(&recipient, &mut drain).unwrap();
+    let jobs = receiver_wake::pending(&root(), milliseconds()).unwrap();
+    assert_eq!(jobs.len(), 33, "missing inboxes must stay deferred");
+    let job = jobs.iter().find(|job| job.imported.session_id == ready).unwrap();
+    assert!(matches!(job.state, receiver_wake::State::Deferred { checked_at, .. } if checked_at > first_check),
+        "the ready job never reached sender verification and attach preparation");
 }
 
 #[test]
@@ -2996,7 +3124,7 @@ fn round19_receiver_rejects_sender_result_from_transient_origin() {
     }
     let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
-    *ON_NATIVE_WHOAMI.lock().unwrap() = Some(|| {
+    *BEFORE_NATIVE_CLIENT_BINDING.lock().unwrap() = Some(|| {
         if NATIVE_DEVICE_CALLS.lock().unwrap().len() == 1 {
             crate::config::set_value("auth.base_url", "https://alternate-relay.example").unwrap();
         }
@@ -4303,31 +4431,75 @@ fn inbox_address_matches_the_relay_wire_rule() {
 }
 
 #[test]
-fn legacy_bare_envelope_stage_files_still_load() {
-    let (a, b) = devices();
-    let envelope = a
-        .seal(&b.device, "legacy", &payload(1), 1000, TTL, None, None)
+fn unbound_legacy_stage_files_are_retained_without_observing() {
+    if !crate::test_support::isolated("relay::tests::unbound_legacy_stage_files_are_retained_without_observing") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_HOME", home.path());
+    let (sender, recipient) = cross_org_devices();
+    configure(&recipient, vec![]);
+    let now = milliseconds();
+    let envelope = sender
+        .seal(&recipient.device, "legacy", &payload(1), now, TTL, Some(grant()), None)
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bare.json");
     write(&path, &envelope).unwrap();
-    let (recovered, attestation) = read_staged(&path).unwrap();
-    assert_eq!(recovered, envelope);
+    let recovered = read_staged(&path).unwrap();
+    let attestation = recovered.attestation();
+    assert_eq!(recovered.envelope, envelope);
     assert!(attestation.inbox.is_none() && attestation.sender_device.is_none());
     let staged_path = dir.path().join("staged.json");
-    let record = StagedFile::Row(Box::new(Staged::new(&envelope, &Attestation {
+    let record = Staged::new(&envelope, &Attestation {
         inbox: Some(InboxBinding {
             address: "claude@wmm.10462".into(),
             harness: "claude".into(),
             session: "inbox-b".into(),
         }),
         sender_device: Some(a.device.clone()),
-    })));
+    }, FIXTURE_ORIGIN);
     write(&staged_path, &record).unwrap();
-    let (recovered, attestation) = read_staged(&staged_path).unwrap();
-    assert_eq!(recovered, envelope);
+    let recovered = read_staged(&staged_path).unwrap();
+    let attestation = recovered.attestation();
+    assert_eq!(recovered.envelope, envelope);
     assert_eq!(attestation.inbox.unwrap().session, "inbox-b");
     assert_eq!(attestation.sender_device.unwrap(), a.device);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let bare_path = ingress.join("bare.json");
+    write(&bare_path, &envelope).unwrap();
+    let row_path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    let binding = json!({"address":"codex@nuc.10461","harness":"codex","session":"recipient"});
+    write(&row_path, &json!({"envelope":envelope,"inbox":binding,"senderDevice":sender.device})).unwrap();
+    let bare = read_staged(&bare_path).unwrap();
+    assert_eq!(bare.envelope, envelope);
+    assert!(bare.relay_origin.is_none() && bare.inbox.is_none() && bare.sender_device.is_none());
+    let row = read_staged(&row_path).unwrap();
+    assert_eq!(row.envelope, envelope);
+    assert!(row.relay_origin.is_none());
+    assert_eq!(row.inbox.unwrap().session, "recipient");
+    assert_eq!(row.sender_device.unwrap(), sender.device);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(pending_page(vec![], now)))]);
+    assert!(!rt.block_on(receive(
+        &mut client, &recipient, &ingress, &mut RejectedCache::new(), &mut false, true,
+    )).unwrap());
+    assert!(inbox::read("recipient").is_empty());
+    let originals = [&bare_path, &row_path].map(|path| fs::read(path).unwrap());
+
+    let mut client = TestClient::fake(vec![
+        ("relay:pending", Ok(pending_page(vec![json!({
+            "envelope":envelope, "inbox":binding, "senderDevice":sender.device,
+        })], now))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    assert!(rt.block_on(receive(
+        &mut client, &recipient, &ingress, &mut RejectedCache::new(), &mut false, true,
+    )).unwrap());
+    assert_eq!(inbox::read("recipient").len(), 1);
+    assert_eq!([&bare_path, &row_path].map(|path| fs::read(path).unwrap()), originals);
 }
 
 fn cross_org_devices() -> (Keys, Keys) {
@@ -4840,7 +5012,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
     crate::storage::private_dir(&ingress).unwrap();
     let reply_path = ingress.join(format!("{}.json", local_message_id(&reply_envelope)));
     let attestation = Attestation { inbox: None, sender_device: Some(bob.device.clone()) };
-    write(&reply_path, &StagedFile::Row(Staged::new(&reply_envelope, &attestation))).unwrap();
+    write(&reply_path, &Staged::new(&reply_envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
     let (receipt, _) = find_outgoing(&alice.device.owner, &request_envelope.message_id).unwrap();
     #[cfg(unix)]
     fs::set_permissions(&receipt, fs::Permissions::from_mode(0o644)).unwrap();
@@ -4851,7 +5023,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
     };
     let mut client = TestClient::fake(vec![]);
     assert_eq!(
-        rt.block_on(publish_staged(&mut client, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+        rt.block_on(publish_fixture(&mut client, &alice, &reply_path)).unwrap(),
         StageOutcome::Deferred,
     );
     assert!(reply_path.exists(), "an incomplete receipt lookup must retain the accepted reply");
@@ -4867,18 +5039,18 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
     mismatched.session = "other-inbox".into();
     write(&receipt, &mismatched).unwrap();
     assert_eq!(
-        rt.block_on(publish_staged(&mut client, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+        rt.block_on(publish_fixture(&mut client, &alice, &reply_path)).unwrap(),
         StageOutcome::Settled,
     );
     assert!(!reply_path.exists());
     assert!(inbox::read("inbox-a").is_empty());
     write(&receipt, &matching).unwrap();
-    write(&reply_path, &StagedFile::Row(Staged::new(&reply_envelope, &attestation))).unwrap();
+    write(&reply_path, &Staged::new(&reply_envelope, &attestation, FIXTURE_ORIGIN)).unwrap();
 
     let saved_receipt = home_a.path().join("original-receipt.saved");
     fs::rename(&receipt, &saved_receipt).unwrap();
     assert_eq!(
-        rt.block_on(publish_staged(&mut client, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+        rt.block_on(publish_fixture(&mut client, &alice, &reply_path)).unwrap(),
         StageOutcome::Deferred,
         "a missing original receipt must defer the accepted reply",
     );
@@ -4891,7 +5063,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
         let mut first = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
         first.on_request = Some(Box::new(|_, _| crate::storage::FAIL_SAVE_SYNC.set(true)));
         assert_eq!(
-            rt.block_on(publish_staged(&mut first, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+            rt.block_on(publish_fixture(&mut first, &alice, &reply_path)).unwrap(),
             StageOutcome::Deferred,
         );
         assert!(reply_path.exists());
@@ -4901,7 +5073,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
         let mut blocked = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
         blocked.on_request = Some(Box::new(|_, _| crate::storage::FAIL_SAVE_SYNC.set(true)));
         assert_eq!(
-            rt.block_on(publish_staged(&mut blocked, &alice, &reply_path, &reply_envelope, &attestation)).unwrap(),
+            rt.block_on(publish_fixture(&mut blocked, &alice, &reply_path)).unwrap(),
             StageOutcome::Deferred,
             "stage retired while the already-Replied receipt still could not be synced",
         );
@@ -4998,7 +5170,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
     let staged_path = ingress.join("tampered.json");
     write(
         &staged_path,
-        &StagedFile::Row(Box::new(Staged::new(
+        &Staged::new(
             &envelope,
             &Attestation {
                 inbox: Some(InboxBinding {
@@ -5008,12 +5180,12 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
                 }),
                 sender_device: Some(alice.device.clone()),
             },
-        ))),
+            FIXTURE_ORIGIN,
+        ),
     )
     .unwrap();
     let mut client = TestClient::fake(vec![]);
-    let (recovered, attestation) = read_staged(&staged_path).unwrap();
-    rt.block_on(publish_staged(&mut client, &bob, &staged_path, &recovered, &attestation)).unwrap();
+    rt.block_on(publish_fixture(&mut client, &bob, &staged_path)).unwrap();
     assert!(!staged_path.exists(), "a tampered stage is refused and removed");
     assert!(inbox::read("inbox-b").is_empty() && inbox::read("tampered").is_empty());
     assert!(client.calls.is_empty());
@@ -5067,7 +5239,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
     let staged_path = ingress.join("revoked.json");
     write(
         &staged_path,
-        &StagedFile::Row(Box::new(Staged::new(
+        &Staged::new(
             &envelope,
             &Attestation {
                 inbox: Some(InboxBinding {
@@ -5077,7 +5249,8 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
                 }),
                 sender_device: Some(alice.device.clone()),
             },
-        ))),
+            FIXTURE_ORIGIN,
+        ),
     )
     .unwrap();
     let mut client = TestClient::fake(vec![
@@ -5085,8 +5258,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
         ("relay:whoami", Ok(json!({"owner":bob.device.owner,"deviceId":bob.device.device_id}))),
     ]);
     client.observation_rejection = Some((403, "inbox_not_allowed"));
-    let (recovered, attestation) = read_staged(&staged_path).unwrap();
-    rt.block_on(publish_staged(&mut client, &bob, &staged_path, &recovered, &attestation)).unwrap();
+    rt.block_on(publish_fixture(&mut client, &bob, &staged_path)).unwrap();
     assert!(!staged_path.exists());
     assert!(inbox::read("inbox-b").is_empty());
 

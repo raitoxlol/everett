@@ -73,6 +73,23 @@ CLI example above, a gateway binding must use an exact
 `id:DEVICE_ID/HARNESS/SESSION_ID` address, not a device name. The physical
 public-relay checks above do not verify this gateway path.
 
+### Recovery after a relay URL change
+
+Encrypted ingress and outgoing retry records retain the exact normalized origin
+that supplied the ingress or was selected for the outgoing attempt. Keep that origin configured to finish any
+in-flight work. Peer aliases still apply when resolving peers for new sends.
+An outgoing retry through a different origin fails even if the account and
+device keys match.
+
+The daemon preserves older ingress files that have no recorded origin. If the
+server still returns the envelope as pending, the daemon stages that delivery
+under the server's verified origin and can publish it normally. An accepted
+legacy stage that the server no longer returns stays on disk for recovery.
+Older outgoing records for directly addressed inboxes can retry against their
+stored deployment. Other older outgoing records remain available as local
+receipts, with automatic and explicit replay disabled. Before sending again
+with a new idempotency key, check whether the original was delivered.
+
 ## Optional receiver-side Claude wake
 
 Wake is off by default. To allow a narrowly scoped Mac-to-NUC wake, create

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -543,6 +543,9 @@ fn post_inner(
     } else {
         lock_file(&target)?
     };
+    if durable && sync_matching_relay_row(&target, &message)? {
+        return Ok(message);
+    }
     #[cfg(windows)]
     if durable {
         match target.symlink_metadata() {
@@ -573,14 +576,39 @@ fn sync_post(file: &fs::File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn flush_relay_inbox(session_id: &str) -> Result<()> {
-    let target = path(session_id)?;
-    let _guard = lock_file(&target)?;
-    // FlushFileBuffers and tail truncation need a writable handle on Windows.
-    let mut file = crate::storage::open_regular_update(&target)
-        .map_err(|error| inbox_write_error(&target, error))?;
-    repair_inbox_tail(&mut file).map_err(|error| inbox_write_error(&target, error))?;
-    sync_post(&file, &target)
+/// The caller holds the session lock. Confirm publication and flush through the
+/// same handle because a previous append may have returned a durability error.
+fn sync_matching_relay_row(target: &Path, message: &Map<String, Value>) -> Result<bool> {
+    let mut file = match crate::storage::open_regular_update(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(inbox_write_error(target, error)),
+    };
+    let mut matched = false;
+    for line in BufReader::new(&mut file).split(b'\n') {
+        let line = line.map_err(|error| inbox_write_error(target, error))?;
+        let Ok(row) = serde_json::from_slice::<Map<String, Value>>(&line) else {
+            continue;
+        };
+        if row.get("id") != message.get("id")
+            || row.get("text").and_then(Value::as_str).is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        if row.get("relay_digest") != message.get("relay_digest")
+            || row.get("to") != message.get("to")
+            || row.get("text") != message.get("text")
+        {
+            return Err(EverettError::new(2, "duplicate relay message id has different content"));
+        }
+        matched = true;
+        break;
+    }
+    if matched {
+        repair_inbox_tail(&mut file).map_err(|error| inbox_write_error(target, error))?;
+        sync_post(&file, target)?;
+    }
+    Ok(matched)
 }
 
 fn bind_row(message: &mut Map<String, Value>, recipient: Recipient<'_>, installation: Option<&Installation>) {
