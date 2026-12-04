@@ -1,18 +1,10 @@
 //! The control-plane capability matrix and selection validation.
 //!
-//! Flags and value sets were verified against the CLIs installed on 2026-12-04:
+//! Operation surfaces were verified against the CLIs installed on 2026-12-04:
 //! claude 2.1.336, codex-cli 0.174.0, omp 19.4.3, pi 1.8.0,
 //! Hermes Agent 0.23.3, grok 1.0.100, devin 3000.16.16, Muse Code 1.4.25,
-//! and t3 v0.1.12-nightly.20261124.5191. `codex exec --help` documents
-//! `-m` and `-c model_reasoning_effort=<v>`; its values are the union of the
-//! bundled `codex debug models --bundled` catalog because levels remain
-//! model-dependent. Grok's help documents the flag but not values; its local
-//! CLI diagnostic names none, minimal, low, medium, high, xhigh and max.
-//! Everett's public effort enum intentionally omits CLI-only off/none states.
-
-use std::collections::HashMap;
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+//! and t3 v0.1.12-nightly.20261124.5191. No harness currently gives Everett a
+//! trustworthy pre-launch source for effective provider, model, or effort.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -215,15 +207,6 @@ pub struct HarnessSpec {
     pub verified: &'static str,
 }
 
-const CODEX_EFFORTS: &[Effort] = &[
-    Effort::Low,
-    Effort::Medium,
-    Effort::High,
-    Effort::Xhigh,
-    Effort::Max,
-    Effort::Ultra,
-];
-
 const NO_HEADLESS_STEER: Support =
     Support::Impossible("no verified harness surface injects into a running headless turn");
 const CONTROL_WAKE_ONLY_T3: Support = Support::Unsupported("everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume");
@@ -263,7 +246,7 @@ const T3: HarnessSpec = HarnessSpec {
     harness: "t3",
     model_flag: Some("--model"),
     provider_flag: Some("--provider"),
-    effort: EffortCapability::Unsupported("t3 exposes --option id=value, but option ids and accepted values depend on the selected provider instance and model; Everett has no deterministic safe mapping"),
+    effort: EffortCapability::Unsupported("Everett cannot verify this selection before launch; t3 may substitute or clamp it. Use the attested T3 MCP gateway path instead."),
     ops: Ops {
         create: Support::Supported,
         resume: Support::Supported,
@@ -281,7 +264,7 @@ const CLAUDE: HarnessSpec = HarnessSpec {
     harness: "claude",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
+    effort: EffortCapability::Unsupported("Everett cannot verify this selection before launch; claude may substitute or clamp it."),
     ops: ops_with(
         Support::Supported,
         NO_HEADLESS_STEER,
@@ -297,20 +280,21 @@ const CODEX: HarnessSpec = HarnessSpec {
     harness: "codex",
     model_flag: Some("-m"),
     provider_flag: None,
-    effort: EffortCapability::Args {
-        kind: EffortArgs::CodexConfig,
-        accepted: CODEX_EFFORTS,
-    },
+    effort: EffortCapability::Unsupported(
+        "Everett cannot verify this selection before launch; codex may substitute or clamp it.",
+    ),
     ops: OPS_NORMAL,
     hooked: true,
-    verified: "codex-cli 0.174.0: exec --help and bundled model catalog",
+    verified: "codex-cli 0.174.0: exec --help",
 };
 
 const OMP: HarnessSpec = HarnessSpec {
     harness: "omp",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
+    effort: EffortCapability::Unsupported(
+        "Everett cannot verify this selection before launch; omp may substitute or clamp it.",
+    ),
     ops: ops_with(
         Support::Supported,
         Support::Partial(
@@ -328,7 +312,7 @@ const PI: HarnessSpec = HarnessSpec {
     harness: "pi",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("pi clamps --thinking to the selected model's levels, so Everett cannot validate the exact effective effort before launch"),
+    effort: EffortCapability::Unsupported("Everett cannot verify this selection before launch; pi may substitute or clamp it."),
     ops: ops_with(
         Support::Supported,
         Support::Unsupported("Everett's Pi integration has no verified steer surface"),
@@ -344,7 +328,9 @@ const HERMES: HarnessSpec = HarnessSpec {
     harness: "hermes",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
+    effort: EffortCapability::Unsupported(
+        "Everett cannot verify this selection before launch; hermes may substitute or clamp it.",
+    ),
     ops: ops_with(
         Support::Partial(
             "only verified CLI sessions in the selected Hermes installation/profile resume",
@@ -362,7 +348,9 @@ const GROK: HarnessSpec = HarnessSpec {
     harness: "grok",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
+    effort: EffortCapability::Unsupported(
+        "Everett cannot verify this selection before launch; grok may substitute or clamp it.",
+    ),
     ops: OPS_NORMAL,
     hooked: true,
     verified: "grok 1.0.100: --help plus local CLI validation text",
@@ -372,7 +360,7 @@ const DEVIN: HarnessSpec = HarnessSpec {
     harness: "devin",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("the devin CLI has no exact effort selection surface"),
+    effort: EffortCapability::Unsupported("Everett cannot verify this selection before launch; devin may substitute or clamp it."),
     ops: ops_with(
         Support::Supported,
         NO_HEADLESS_STEER,
@@ -388,7 +376,7 @@ const MUSE: HarnessSpec = HarnessSpec {
     harness: "muse",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
+    effort: EffortCapability::Unsupported("Everett cannot verify this selection before launch; muse may substitute or clamp it."),
     ops: ops_with(
         Support::Impossible("muse exec --session-id only assigns a session id; muse resume is interactive and accepts no prompt"),
         NO_HEADLESS_STEER,
@@ -581,243 +569,25 @@ fn validate_token(kind: &str, value: &str, harness: &str) -> std::result::Result
     ))
 }
 
-fn model_validation(harness: &str) -> (&'static str, &'static str) {
-    match harness {
-        "codex" => ("catalog", "exact ids and per-model efforts come from the catalog loaded by the spawned codex CLI when it matches that executable and is no older than 14 days"),
-        "omp" | "pi" => ("unsupported", "the CLI fuzzy-matches model selectors, so Everett cannot prove the exact model before launch"),
-        "claude" | "hermes" | "grok" | "devin" | "muse" => ("unsupported", "no local exact-model catalog or verified strict pre-launch rejection exists"),
-        "t3" => ("unsupported", "the protocol-4 local runtime does not reject unknown exact models before thread creation; use the attested T3 MCP gateway path instead"),
-        _ => ("unsupported", "unknown harness"),
+pub fn unverifiable_selection_reason(harness: &str) -> String {
+    let reason = format!(
+        "Everett cannot verify this selection before launch; {harness} may substitute or clamp it."
+    );
+    if harness == "t3" {
+        format!("{reason} Use the attested T3 MCP gateway path instead.")
+    } else {
+        reason
     }
 }
 
-fn codex_control_error(message: String, accepted: Vec<String>) -> ControlError {
-    ControlError::new(
-        ControlCode::UnsupportedSelection,
-        "codex",
-        Op::Create,
-        message,
-        accepted,
-    )
-}
-
-fn codex_cli_version() -> std::result::Result<String, ControlError> {
-    let path = std::env::var("PATH").unwrap_or_else(|_| ":/bin:/usr/bin".into());
-    let Some(binary) = crate::proc::which("codex", &path) else {
-        return Err(codex_control_error(
-            "codex model selection requires the codex executable Everett would spawn to be on PATH"
-                .into(),
-            Vec::new(),
-        ));
-    };
-    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    if let Some(version) = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&binary).cloned())
-    {
-        return Ok(version);
-    }
-    let output = Command::new(&binary)
-        .arg("--version")
-        .env_clear()
-        .envs(crate::execution::child_env(&HashMap::new()))
-        .output()
-        .map_err(|error| {
-            codex_control_error(
-                format!(
-                    "could not run the codex executable Everett would spawn for --version: {error}"
-                ),
-                Vec::new(),
-            )
-        })?;
-    if !output.status.success() {
-        return Err(codex_control_error(
-            format!(
-                "the codex executable Everett would spawn exited {} for --version",
-                output.status
-            ),
-            Vec::new(),
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let version = stdout
-        .split_whitespace()
-        .filter_map(|token| semver::Version::parse(token).ok())
-        .map(|version| version.to_string())
-        .next()
-        .ok_or_else(|| {
-            codex_control_error(
-                format!(
-                    "could not parse codex --version output from the spawned executable: {}",
-                    stdout.trim()
-                ),
-                Vec::new(),
-            )
-        })?;
-    if let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-        cache.insert(binary, version.clone());
-    }
-    Ok(version)
-}
-
-fn nested_toml_key(value: &toml::Value, key: &str) -> bool {
-    match value {
-        toml::Value::Table(table) => table
-            .iter()
-            .any(|(name, child)| (name == key) || nested_toml_key(child, key)),
-        toml::Value::Array(items) => items.iter().any(|item| nested_toml_key(item, key)),
-        _ => false,
-    }
-}
-
-fn codex_catalog_path() -> std::result::Result<std::path::PathBuf, ControlError> {
-    let home = crate::adapters::codex::data_home();
-    let config_path = home.join("config.toml");
-    let unresolved = || {
-        codex_control_error(
-            "codex config uses a profile or catalog override Everett cannot fully resolve; use a top-level model_catalog_json path or refresh the default catalog".into(),
-            Vec::new(),
-        )
-    };
-    if let Ok(config_text) = std::fs::read_to_string(&config_path) {
-        let config: toml::Value = config_text.parse().map_err(|_| {
-            codex_control_error(
-                format!("codex config at {} is not valid TOML; cannot resolve the effective model catalog", config_path.display()),
-                Vec::new(),
-            )
-        })?;
-        let table = config.as_table().cloned().unwrap_or_default();
-        let mut nested = table.clone();
-        let top_override = nested.remove("model_catalog_json");
-        if table.contains_key("profile")
-            || nested_toml_key(&toml::Value::Table(nested), "model_catalog_json")
-        {
-            return Err(unresolved());
-        }
-        if let Some(value) = top_override {
-            let Some(path) = value.as_str() else {
-                return Err(unresolved());
-            };
-            let path = if let Some(rest) = path.strip_prefix("~/") {
-                crate::session::home().join(rest)
-            } else {
-                let path = std::path::PathBuf::from(path);
-                if path.is_absolute() {
-                    path
-                } else {
-                    home.join(path)
-                }
-            };
-            return Ok(path);
-        }
-    }
-    Ok(home.join("models_cache.json"))
-}
-
-fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, ControlError> {
-    let path = codex_catalog_path()?;
-    let error = |message: String, accepted: Vec<String>| codex_control_error(message, accepted);
-    let raw = std::fs::read_to_string(&path).map_err(|_| {
-        error(
-            format!("codex model selection requires the CLI-maintained catalog at {}; run codex once, or omit model", path.display()),
-            Vec::new(),
-        )
-    })?;
-    let catalog: Value = serde_json::from_str(&raw).map_err(|_| {
-        error(
-            format!(
-                "codex model catalog at {} is not valid JSON",
-                path.display()
-            ),
-            Vec::new(),
-        )
-    })?;
-    let cli_version = codex_cli_version()?;
-    let client_version = catalog
-        .get("client_version")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if client_version != cli_version {
-        return Err(error(
-            "codex model catalog was written by a different CLI version; run codex once to refresh its model catalog".to_string(),
-            Vec::new(),
-        ));
-    }
-    let fetched = catalog
-        .get("fetched_at")
-        .and_then(Value::as_str)
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .map(|at| at.with_timezone(&chrono::Utc));
-    let Some(fetched) = fetched else {
-        return Err(error(
-            "codex model catalog has no valid fetched_at timestamp; run codex once to refresh its model catalog".to_string(),
-            Vec::new(),
-        ));
-    };
-    let age = chrono::Utc::now().signed_duration_since(fetched);
-    if age < chrono::Duration::zero() {
-        return Err(error(
-            "codex model catalog is future-dated; run codex once to refresh its model catalog"
-                .to_string(),
-            Vec::new(),
-        ));
-    }
-    if age > chrono::Duration::days(14) {
-        return Err(error(
-            "codex model catalog is older than 14 days; run codex once to refresh its model catalog".to_string(),
-            Vec::new(),
-        ));
-    }
-    let models = catalog
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let accepted: Vec<String> = models
-        .iter()
-        .filter(|m| {
-            m.get("supported_in_api")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-        })
-        .filter_map(|m| m.get("slug").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    let Some(entry) = models.iter().find(|m| {
-        m.get("slug").and_then(Value::as_str) == Some(model)
-            && m.get("supported_in_api")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-    }) else {
-        return Err(error(
-            format!("model {model:?} is not in codex's local exact-model catalog"),
-            accepted,
-        ));
-    };
-    let efforts = entry
-        .get("supported_reasoning_levels")
-        .and_then(Value::as_array)
-        .map(|levels| {
-            levels
-                .iter()
-                .filter_map(|level| level.get("effort").and_then(Value::as_str))
-                .filter_map(Effort::parse)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if efforts.is_empty() {
-        return Err(error(
-            format!("codex catalog lists no Everett-supported effort values for {model}"),
-            Vec::new(),
-        ));
-    }
-    Ok(efforts)
+fn model_validation(harness: &str) -> (&'static str, String) {
+    ("unsupported", unverifiable_selection_reason(harness))
 }
 
 /// Validate a create-time selection before a command path, process, session or
-/// receipt exists. `provider` is deliberately rejected for headless CLIs: their
-/// provider-like flags do not identify T3 provider instances and are outside this surface.
+/// receipt exists. Every currently selectable field fails closed because no
+/// harness gives Everett a trustworthy pre-launch verification source; the
+/// typed plumbing remains the single place a future verified source can enable one.
 pub fn validate(
     harness: &str,
     selection: &Selection,
@@ -840,56 +610,32 @@ pub fn validate(
             ControlCode::UnsupportedSelection,
             harness,
             Op::Create,
-            "provider selection is available only for T3 starts; omit provider for a headless harness",
+            unverifiable_selection_reason(harness),
             Vec::new(),
         ));
     }
     let mut argv = Vec::new();
-    let mut catalog_efforts = None;
     let model = if let Some(model) = &selection.model {
         validate_token("model", model, harness)?;
-        if harness != "codex" {
-            let (_, reason) = model_validation(harness);
+        let (source, reason) = model_validation(harness);
+        if source == "unsupported" {
             return Err(ControlError::new(
                 ControlCode::UnsupportedSelection,
                 harness,
                 Op::Create,
-                format!("model selection is not supported for {harness}: {reason}"),
+                reason,
                 Vec::new(),
             ));
         }
-        catalog_efforts = Some(codex_catalog_efforts(model)?);
-        let flag = spec.model_flag.expect("codex has a model flag");
+        let flag = spec
+            .model_flag
+            .expect("a supported model source names its flag");
         argv.extend([flag.to_string(), model.clone()]);
         Some(model.clone())
     } else {
         None
     };
     let effort = if let Some(effort) = selection.effort {
-        if harness == "codex" {
-            let Some(model_efforts) = catalog_efforts.as_deref() else {
-                return Err(ControlError::invalid_request(
-                    harness,
-                    Op::Create,
-                    "codex effort requires an explicit catalog-validated model because the default model is unobserved",
-                ));
-            };
-            if !model_efforts.contains(&effort) {
-                return Err(ControlError::new(
-                    ControlCode::UnsupportedSelection,
-                    harness,
-                    Op::Create,
-                    format!(
-                        "effort {:?} is not supported for {} on {}; accepted values: {}",
-                        effort.as_str(),
-                        selection.model.as_deref().unwrap_or("the selected model"),
-                        harness,
-                        Effort::names(model_efforts).join(", ")
-                    ),
-                    Effort::names(model_efforts),
-                ));
-            }
-        }
         match spec.effort {
             EffortCapability::Args { kind, accepted } if accepted.contains(&effort) => {
                 match kind {
@@ -921,7 +667,7 @@ pub fn validate(
                     ControlCode::UnsupportedSelection,
                     harness,
                     Op::Create,
-                    format!("effort is not supported for {harness}: {reason}"),
+                    reason,
                     Vec::new(),
                 ));
             }
@@ -940,23 +686,15 @@ pub fn t3_start_destination(harness: &str, project: &str) -> bool {
     harness == "t3" || (harness.is_empty() && !project.is_empty())
 }
 
-/// Validate the selectable part of a T3 start. Everett passes provider/model
-/// through to `t3`; effort is rejected because the CLI exposes only generic
-/// `--option id=value` passthrough, with ids and values dependent on the model.
+/// Validate the selectable part of a T3 start. Local T3 selection currently
+/// fails closed because Everett cannot verify what the runtime will substitute.
 pub fn validate_t3(selection: &Selection) -> std::result::Result<(), ControlError> {
-    if selection.provider.is_some() && selection.model.is_none() {
-        return Err(ControlError::invalid_request(
-            "t3",
-            Op::Create,
-            "provider requires model",
-        ));
-    }
     if selection.provider.is_some() || selection.model.is_some() || selection.effort.is_some() {
         return Err(ControlError::new(
             ControlCode::UnsupportedSelection,
             "t3",
             Op::Create,
-            "provider/model/effort selection is not supported for local T3 starts because the protocol-4 runtime does not validate exact values before thread creation; use the attested T3 MCP gateway path instead",
+            unverifiable_selection_reason("t3"),
             Vec::new(),
         ));
     }
@@ -982,13 +720,12 @@ fn effort_json(spec: &HarnessSpec) -> Value {
 }
 
 fn provider_json(spec: &HarnessSpec) -> Value {
-    if spec.harness == "t3" {
-        json!({"state":"unsupported","reason":"the protocol-4 local runtime does not validate exact provider instances before thread creation; use the attested T3 MCP gateway path instead","argument":spec.provider_flag,"applies_to":[]})
-    } else if spec.provider_flag.is_some() {
-        json!({"state":"supported","reason":Value::Null,"argument":spec.provider_flag,"applies_to":["create"]})
-    } else {
-        json!({"state":"impossible","reason":"provider-instance selection exists only for T3 starts","applies_to":[]})
-    }
+    json!({
+        "state":"unsupported",
+        "reason":unverifiable_selection_reason(spec.harness),
+        "argument":spec.provider_flag,
+        "applies_to":[],
+    })
 }
 
 fn model_json(spec: &HarnessSpec) -> Value {
@@ -1165,57 +902,18 @@ mod tests {
     }
 
     #[test]
-    fn validation_builds_documented_selection_argv() {
-        let claude = validate("claude", &selection(None, Some(Effort::High))).unwrap_err();
-        assert_eq!(claude.code, ControlCode::UnsupportedSelection);
-        assert!(validate("claude", &selection(Some("sonnet"), None)).is_err());
-        let grok = validate("grok", &selection(None, Some(Effort::Low))).unwrap_err();
-        assert_eq!(grok.code, ControlCode::UnsupportedSelection);
-
-        if !crate::test_support::isolated(
-            "capability::tests::validation_builds_documented_selection_argv",
-        ) {
-            return;
+    fn validation_keeps_typed_plumbing_while_selection_fails_closed() {
+        let unselected = validate("claude", &selection(None, None)).unwrap();
+        assert!(unselected.argv.is_empty());
+        for (harness, selection) in [
+            ("claude", selection(None, Some(Effort::High))),
+            ("grok", selection(None, Some(Effort::Low))),
+            ("codex", selection(Some("gpt-6.2-sol"), Some(Effort::Xhigh))),
+        ] {
+            let error = validate(harness, &selection).unwrap_err();
+            assert_eq!(error.code, ControlCode::UnsupportedSelection);
+            assert_eq!(error.message, unverifiable_selection_reason(harness));
         }
-        let home = tempfile::tempdir().unwrap();
-        let bin = home.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let codex_bin = bin.join("codex");
-        std::fs::write(&codex_bin, "#!/bin/sh
-echo 'codex-cli 0.174.0'
-").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
-        std::env::set_var("CODEX_HOME", home.path());
-        std::fs::write(
-            home.path().join("models_cache.json"),
-            serde_json::json!({"client_version":"0.174.0","fetched_at":chrono::Utc::now().to_rfc3339(),"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,
-                "supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]}]})
-            .to_string(),
-        )
-        .unwrap();
-        let codex = validate(
-            "codex",
-            &selection(Some("gpt-6.2-sol"), Some(Effort::Xhigh)),
-        )
-        .unwrap();
-        assert_eq!(
-            codex.argv,
-            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"]
-        );
-        let ultra = validate(
-            "codex",
-            &selection(Some("gpt-6.2-sol"), Some(Effort::Ultra)),
-        )
-        .unwrap_err();
-        assert_eq!(ultra.code, ControlCode::UnsupportedSelection);
-        std::env::remove_var("CODEX_HOME");
-        std::env::set_var("PATH", path);
     }
 
     #[test]

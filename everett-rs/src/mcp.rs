@@ -235,7 +235,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_control",
-                "description": "Owner-local control. threads lists T3 threads. capabilities returns the operation and selection matrix. start opens a T3 thread or headless session after validating provider/model/effort before any side effect. send continues a T3 thread or pings another session. wake is only a T3 thread nudge. read returns recent T3 or transcript messages. wait=true blocks where supported. Remote-derived callers are refused.",
+                "description": "Owner-local control. threads lists T3 threads. capabilities returns the operation and selection matrix. start opens a T3 thread or headless session after validating provider/model/effort before any side effect; those selections are currently unsupported for every harness because Everett cannot verify them before launch. send continues a T3 thread or pings another session. wake is only a T3 thread nudge. read returns recent T3 or transcript messages. wait=true blocks where supported. Remote-derived callers are refused.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["threads", "capabilities", "start", "send", "wake", "read", "stop"]},
                     "session": s("Everett session id or unique prefix (any harness)."),
@@ -245,9 +245,9 @@ pub fn tools() -> &'static Vec<Value> {
                     "project": s("T3 project id or a path inside it (threads/start)."),
                     "cwd": s("Working directory for a headless start."),
                     "title": s("T3 thread title."),
-                    "provider": s("T3 provider instance id; requires model."),
-                    "model": s("Create-time model selection."),
-                    "effort": {"type": "string", "description": "Create-time effort: minimal, low, medium, high, xhigh, max or ultra; each harness accepts only its advertised subset."},
+                    "provider": s("Create-time provider selection. Currently unsupported for every harness: Everett cannot verify this selection before launch; <harness> may substitute or clamp it."),
+                    "model": s("Create-time model selection. Currently unsupported for every harness: Everett cannot verify this selection before launch; <harness> may substitute or clamp it."),
+                    "effort": {"type": "string", "description": "Create-time effort selection: minimal, low, medium, high, xhigh, max or ultra. Currently unsupported for every harness: Everett cannot verify this selection before launch; <harness> may substitute or clamp it."},
                     "worktree": s("T3: start in a new worktree based on this ref."),
                     "branch": s("T3: branch name for that worktree."),
                     "wait": {"type": "boolean", "description": "Wait for the reply (T3 start/send). Headless starts always wait."},
@@ -2503,6 +2503,11 @@ fn call_tool(
     }
     let identity = call_identity(params, launch);
     let caller = crate::inbox::Recipient::caller(&identity);
+    if name == "everett_control" {
+        if let Err(error) = crate::send::require_local_prompt_for(caller) {
+            return Ok(tool_result(error_data(&error.message), true));
+        }
+    }
     let hermes = launch == Some("hermes") || caller.harness == "hermes";
     let pin = std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV);
     if hermes && (requires_hermes_installation(name, &args) || pin.is_some()) {

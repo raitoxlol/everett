@@ -65,19 +65,19 @@ fn invalid_headless_selection_fails_before_any_spawn_side_effect() {
             "claude",
             json!({"provider": "anthropic"}),
             "unsupported_selection",
-            "provider",
+            "substitute or clamp",
         ),
         (
             "devin",
             json!({"effort": "high"}),
             "unsupported_selection",
-            "effort",
+            "substitute or clamp",
         ),
         (
             "claude",
             json!({"effort": "minimal"}),
             "unsupported_selection",
-            "effort",
+            "substitute or clamp",
         ),
         (
             "claude",
@@ -270,8 +270,14 @@ fn committed_capability_doc_matches_the_spec() {
 
 #[test]
 fn headless_provider_model_and_effort_selection_are_unsupported() {
-    for harness in ["claude", "codex", "omp", "pi", "hermes", "grok", "devin", "muse"] {
-        for (field, value) in [("provider", "openai"), ("model", "some-model"), ("effort", "high")] {
+    for harness in [
+        "claude", "codex", "omp", "pi", "hermes", "grok", "devin", "muse",
+    ] {
+        for (field, value) in [
+            ("provider", "openai"),
+            ("model", "some-model"),
+            ("effort", "high"),
+        ] {
             let fx = fixture();
             let bin = fake_harness(&fx, harness);
             let cwd = fx.home().to_string_lossy().to_string();
@@ -281,7 +287,10 @@ fn headless_provider_model_and_effort_selection_are_unsupported() {
                 json!({"action":"start","harness":harness,"cwd":cwd,"text":"must not run",field:value}),
             );
             let error = control_error(&result);
-            assert_eq!(error["code"], "unsupported_selection", "{harness} {field}: {error}");
+            assert_eq!(
+                error["code"], "unsupported_selection",
+                "{harness} {field}: {error}"
+            );
             assert_eq!(
                 error["message"],
                 format!("Everett cannot verify this selection before launch; {harness} may substitute or clamp it."),
@@ -677,7 +686,9 @@ fn t3_missing_destination_and_zero_timeout_do_not_write_mcp_log() {
 fn markdown_uses_the_same_provider_and_binding_predicates_as_json() {
     let text = everett::capability::markdown();
     assert!(
-        text.contains("Everett cannot verify this selection before launch; t3 may substitute or clamp it."),
+        text.contains(
+            "Everett cannot verify this selection before launch; t3 may substitute or clamp it."
+        ),
         "{text}"
     );
     assert!(text.contains("T3-bound"), "{text}");
