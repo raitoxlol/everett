@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::Instant;
 #[cfg(unix)]
 use std::time::Duration;
@@ -23,6 +24,7 @@ use fs2::FileExt;
 
 #[cfg(windows)]
 mod windows;
+use regex::Regex;
 use serde_json::Value;
 
 use crate::error::{EverettError, Result};
@@ -35,6 +37,7 @@ pub const ATTACH_TIMEOUT: f64 = 30.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WakeOutcome {
     PromptSent { client_pid: u32, target_pid: u32 },
+    PromptNotSent { detail: String },
     NotAttached { detail: String },
     Failed { detail: String },
     TimedOut { client_pid: u32, target_pid: u32 },
@@ -55,7 +58,7 @@ pub trait WakeRunner {
         timeout: f64,
         receipt: &str,
         target_pid: u32,
-    ) -> std::result::Result<PtyOutput, String>;
+    ) -> std::result::Result<PtyOutput, PtyError>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +68,27 @@ pub struct PtyOutput {
     pub output: String,
     pub timed_out: bool,
     pub cancelled: bool,
+}
+
+#[derive(Debug)]
+pub enum PtyError {
+    BeforeLaunch(String),
+    AfterLaunch(String),
+}
+
+impl PtyError {
+    fn before_launch(error: impl std::fmt::Display) -> Self {
+        Self::BeforeLaunch(error.to_string())
+    }
+
+    fn after_launch(error: impl std::fmt::Display) -> Self {
+        Self::AfterLaunch(error.to_string())
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static FAIL_PTY_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(unix)]
@@ -146,8 +170,16 @@ impl WakeRunner for BudgetWakeRunner {
         SystemWakeRunner.capture(argv, cwd, self.remaining(timeout)?)
     }
 
-    fn attach(&self, argv: &[String], cwd: &str, timeout: f64, receipt: &str, target_pid: u32) -> std::result::Result<PtyOutput, String> {
-        run_pty_until(argv, cwd, self.remaining(timeout)?, receipt, target_pid, Some(self.deadline))
+    fn attach(
+        &self,
+        argv: &[String],
+        cwd: &str,
+        timeout: f64,
+        receipt: &str,
+        target_pid: u32,
+    ) -> std::result::Result<PtyOutput, PtyError> {
+        let timeout = self.remaining(timeout).map_err(PtyError::BeforeLaunch)?;
+        run_pty_until(argv, cwd, timeout, receipt, target_pid, Some(self.deadline))
     }
 }
 
@@ -170,7 +202,7 @@ impl WakeRunner for SystemWakeRunner {
         timeout: f64,
         receipt: &str,
         target_pid: u32,
-    ) -> std::result::Result<PtyOutput, String> {
+    ) -> std::result::Result<PtyOutput, PtyError> {
         run_pty(argv, cwd, timeout, receipt, target_pid)
     }
 }
@@ -311,21 +343,30 @@ pub fn wake_with(
     message_id: &str,
     runner: &dyn WakeRunner,
 ) -> WakeOutcome {
-    if !valid_message_id(message_id) {
-        return WakeOutcome::NotAttached {
-            detail: "the queued Everett message has an invalid ID.".into(),
-        };
+    match recheck_with(prepared, message_id, runner) {
+        Ok(checked) => attach_with(checked, runner),
+        Err(error) => WakeOutcome::NotAttached { detail: error.message },
     }
-    let nudge = match fixed_nudge(&prepared.session_id, message_id) {
-        Ok(nudge) => nudge,
-        Err(error) => return WakeOutcome::NotAttached { detail: error.message },
-    };
-    let argv = vec![
-        prepared.binary.clone(),
-        "--resume".into(),
-        prepared.session_id.clone(),
-        nudge,
-    ];
+}
+
+pub(crate) struct CheckedWake<'a> {
+    prepared: &'a PreparedWake,
+    argv: Vec<String>,
+}
+
+pub(crate) fn recheck<'a>(prepared: &'a PreparedWake, message_id: &str) -> Result<CheckedWake<'a>> {
+    recheck_with(prepared, message_id, &SystemWakeRunner)
+}
+
+fn recheck_with<'a>(
+    prepared: &'a PreparedWake,
+    message_id: &str,
+    runner: &dyn WakeRunner,
+) -> Result<CheckedWake<'a>> {
+    if !valid_message_id(message_id) {
+        return Err(reject("the queued Everett message has an invalid ID."));
+    }
+    let nudge = fixed_nudge(&prepared.session_id, message_id)?;
     let agents = match runner.capture(
         &[prepared.binary.clone(), "agents".into(), "--json".into()],
         &prepared.cwd,
@@ -333,32 +374,31 @@ pub fn wake_with(
     ) {
         Ok(output) if output.code == 0 => output.stdout,
         _ => {
-            return WakeOutcome::NotAttached {
-                detail: "could not recheck Claude background session state before attach.".into(),
-            }
+            return Err(reject("could not recheck Claude background session state before attach."));
         }
     };
-    let expected_cwd = match fs::canonicalize(&prepared.cwd) {
-        Ok(path) => path,
-        Err(error) => {
-            return WakeOutcome::NotAttached {
-                detail: format!("trusted Claude cwd disappeared: {error}"),
-            }
-        }
-    };
-    match matching_background_pid(&agents, &prepared.session_id, &expected_cwd) {
-        Ok(pid) if pid == prepared.target_pid => {}
-        Ok(_) => {
-            return WakeOutcome::NotAttached {
-                detail: "Claude background session PID changed after preflight.".into(),
-            }
-        }
-        Err(error) => {
-            return WakeOutcome::NotAttached {
-                detail: error.message,
-            }
-        }
+    let expected_cwd = fs::canonicalize(&prepared.cwd)
+        .map_err(|error| reject(format!("trusted Claude cwd disappeared: {error}")))?;
+    if matching_background_pid(&agents, &prepared.session_id, &expected_cwd)? != prepared.target_pid {
+        return Err(reject("Claude background session PID changed after preflight."));
     }
+    if !pid_alive(prepared.target_pid) {
+        return Err(reject("Claude background session PID is no longer alive."));
+    }
+    Ok(CheckedWake {
+        prepared,
+        argv: vec![prepared.binary.clone(), "--resume".into(), prepared.session_id.clone(), nudge],
+    })
+}
+
+impl CheckedWake<'_> {
+    pub(crate) fn attach(self) -> WakeOutcome {
+        attach_with(self, &SystemWakeRunner)
+    }
+}
+
+fn attach_with(checked: CheckedWake<'_>, runner: &dyn WakeRunner) -> WakeOutcome {
+    let CheckedWake { prepared, argv } = checked;
     if !pid_alive(prepared.target_pid) {
         return WakeOutcome::NotAttached {
             detail: "Claude background session PID is no longer alive.".into(),
@@ -389,10 +429,16 @@ pub fn wake_with(
                 target_pid: prepared.target_pid,
             }
         }
+        Ok(result)
+            if result.client_pid != prepared.target_pid
+                && prompt_delivery_denied(&result.output, short) =>
+        {
+            WakeOutcome::PromptNotSent {
+                detail: "Claude reported that the prompt was not sent.".into(),
+            }
+        }
         Ok(result) => {
-            let detail = if result.output.contains("Your prompt was not sent") {
-                "Claude reported that the prompt was not sent."
-            } else if result.client_pid == prepared.target_pid {
+            let detail = if result.client_pid == prepared.target_pid {
                 "Claude attach resolved to the background session PID; refusing to terminate that process."
             } else {
                 "Claude did not emit the expected background-session receipt."
@@ -401,10 +447,25 @@ pub fn wake_with(
                 detail: detail.into(),
             }
         }
-        Err(error) => WakeOutcome::Failed {
-            detail: format!("could not attach to Claude through a PTY: {error}"),
+        Err(PtyError::BeforeLaunch(error)) => WakeOutcome::NotAttached {
+            detail: format!("could not start the Claude connector: {error}"),
+        },
+        Err(PtyError::AfterLaunch(error)) => WakeOutcome::Failed {
+            detail: format!("could not confirm the Claude prompt through the PTY: {error}"),
         },
     }
+}
+
+fn prompt_delivery_denied(output: &str, short: &str) -> bool {
+    static TERMINAL_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
+            .unwrap()
+    });
+    let text = TERMINAL_ESCAPE.replace_all(output, " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let header = format!(" is running in the background ({short}). ");
+    text.split_once(&header)
+        .is_some_and(|(_, status)| status.starts_with("Your prompt was not sent to it: "))
 }
 
 fn checked_capture(runner: &dyn WakeRunner, argv: &[String], cwd: &str) -> Result<RunOutput> {
@@ -511,19 +572,19 @@ fn fixed_nudge(session_id: &str, message_id: &str) -> Result<String> {
     ))
 }
 
-#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(pid) = i32::try_from(pid) else {
         return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // A zombie retains its PID but cannot receive a prompt.
+        crate::proc::process_identity(pid).is_some()
     }
-    // SAFETY: kill(pid, 0) only checks process existence and sends no signal.
-    let rc = unsafe { libc::kill(pid as i32, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    crate::proc::pid_alive(pid as i32)
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        crate::proc::pid_alive(pid)
+    }
 }
 
 fn reject(message: impl Into<String>) -> EverettError {
@@ -536,7 +597,7 @@ fn run_pty(
     timeout: f64,
     receipt: &str,
     target_pid: u32,
-) -> std::result::Result<PtyOutput, String> {
+) -> std::result::Result<PtyOutput, PtyError> {
     run_pty_until(argv, cwd, timeout, receipt, target_pid, None)
 }
 
@@ -548,9 +609,13 @@ fn run_pty_until(
     receipt: &str,
     target_pid: u32,
     proof_deadline: Option<Instant>,
-) -> std::result::Result<PtyOutput, String> {
+) -> std::result::Result<PtyOutput, PtyError> {
     if argv.is_empty() || !timeout.is_finite() || timeout <= 0.0 {
-        return Err("invalid PTY command or timeout".into());
+        return Err(PtyError::before_launch("invalid PTY command or timeout"));
+    }
+    #[cfg(test)]
+    if FAIL_PTY_ALLOCATION.replace(false) {
+        return Err(PtyError::before_launch("injected openpty failure"));
     }
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -571,16 +636,23 @@ fn run_pty_until(
         )
     } != 0
     {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(PtyError::before_launch(std::io::Error::last_os_error()));
     }
     // SAFETY: each descriptor was returned by openpty and is owned exactly once here.
     let mut master = unsafe { File::from_raw_fd(master_fd) };
     let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let stdin = slave.try_clone().map_err(|e| e.to_string())?;
-    let stdout = slave.try_clone().map_err(|e| e.to_string())?;
+    let stdin = slave.try_clone().map_err(PtyError::before_launch)?;
+    let stdout = slave.try_clone().map_err(PtyError::before_launch)?;
     let stderr = slave;
+    // SAFETY: set nonblocking on the owned PTY master so output drains cannot hang.
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(PtyError::before_launch(std::io::Error::last_os_error()));
+    }
     let _signals = ScopedSignals::install()
-        .map_err(|e| format!("cannot install scoped cancel handlers: {e}"))?;
+        .map_err(|e| PtyError::before_launch(format!("cannot install scoped cancel handlers: {e}")))?;
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -600,19 +672,12 @@ fn run_pty_until(
             Ok(())
         });
     }
-    let child: Child = command.spawn().map_err(|e| e.to_string())?;
+    let child: Child = command.spawn().map_err(PtyError::before_launch)?;
     let client_pid = child.id();
     if client_pid == target_pid {
-        return Err("connector PID matched target daemon PID; stopped before attach".into());
+        return Err(PtyError::after_launch("connector PID matched target daemon PID"));
     }
     let mut child = ChildGuard(Some(child));
-    // SAFETY: set nonblocking on the owned PTY master so output drains cannot hang.
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
     let mut output = String::new();
     let attach_deadline = Instant::now() + Duration::from_secs_f64(timeout.min(300.0));
     let deadline = proof_deadline.map_or(attach_deadline, |deadline| deadline.min(attach_deadline));
@@ -631,7 +696,7 @@ fn run_pty_until(
                 });
             }
             Ok(None) => {}
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(PtyError::after_launch(error)),
         }
         if CANCEL_REQUESTED.load(Ordering::Relaxed) {
             terminate_connector(&mut child);
@@ -665,7 +730,7 @@ fn run_pty_until(
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(error.to_string());
+            return Err(PtyError::after_launch(error));
         }
         if ready == 0 {
             continue;
@@ -720,7 +785,7 @@ fn run_pty_until(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(PtyError::after_launch(error)),
         }
     }
 }
@@ -733,9 +798,8 @@ fn run_pty_until(
     receipt: &str,
     target_pid: u32,
     proof_deadline: Option<Instant>,
-) -> std::result::Result<PtyOutput, String> {
+) -> std::result::Result<PtyOutput, PtyError> {
     windows::run(argv, cwd, timeout, receipt, target_pid, proof_deadline)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(unix)]
@@ -825,6 +889,22 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn round19_exited_claude_pid_is_dead_before_it_is_reaped() {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let pid = child.id();
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        // SAFETY: waitid writes to the provided siginfo_t. WNOWAIT leaves the exited child unreaped.
+        let result = unsafe {
+            libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT)
+        };
+        let alive = pid_alive(pid);
+        child.wait().unwrap();
+        assert_eq!(result, 0);
+        assert!(!alive);
+    }
+
     #[test]
     fn version_gate_and_message_id_gate_are_strict() {
         assert!(version_at_least("2.1.285 (Claude Code)", MIN_VERSION));
@@ -888,7 +968,7 @@ mod tests {
             _: f64,
             _: &str,
             _: u32,
-        ) -> std::result::Result<PtyOutput, String> {
+        ) -> std::result::Result<PtyOutput, PtyError> {
             self.seen.lock().unwrap().push(argv.to_vec());
             Ok(self.attached.clone())
         }
@@ -969,9 +1049,9 @@ mod tests {
     }
 
     #[test]
-    fn wrong_receipt_and_timeout_are_distinct_and_do_not_claim_sent() {
+    fn explicit_delivery_denial_and_timeout_are_distinct() {
         let cwd = std::env::current_dir().unwrap();
-        let id = "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea";
+        let id = "9b72c2f9-7c1e-4367-96bf-3851c6b5eeca";
         let prepared = PreparedWake {
             binary: "/usr/bin/claude".into(),
             session_id: id.into(),
@@ -993,7 +1073,15 @@ mod tests {
             attached: PtyOutput {
                 client_pid: target_pid + 1,
                 code: 1,
-                output: "Your prompt was not sent".into(),
+                output: concat!(
+                    "\x1b7\x1b[r\x1b8\x1b[?25hThat\x1b[6Gsession\x1b[14Gis\x1b[17Grunning",
+                    "\x1b[25Gin\x1b[28Gthe\x1b[32Gbackground\x1b[43G(9b72c2f9).",
+                    "\x1b[55GYour\x1b[60Gprompt\x1b[67Gwas\r\r\n",
+                    "not\x1b[5Gsent\x1b[10Gto\x1b[13Git:\x1b[17Ga\x1b[19Gprompt\x1b[26Gstarting",
+                    "\x1b[35Gwith\x1b[40G/\x1b[42Gwould\x1b[48Grun\x1b[52Gas\x1b[55Ga",
+                    "\x1b[57Gcommand\x1b[65Gthere.\r\r\n",
+                )
+                .into(),
                 timed_out: false,
                 cancelled: false,
             },
@@ -1001,7 +1089,7 @@ mod tests {
         };
         assert!(matches!(
             wake_with(&prepared, "m0123456789", &failed),
-            WakeOutcome::Failed { .. }
+            WakeOutcome::PromptNotSent { .. }
         ));
         let timeout = FakeRunner {
             agents: base,

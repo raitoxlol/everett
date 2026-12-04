@@ -1018,6 +1018,10 @@ impl Credential {
     }
 
     pub(crate) fn relay_request(&self, name: &str, value: &Value) -> Result<Value> {
+        self.relay_request_with_origin(name, value).map(|(result, _)| result)
+    }
+
+    pub(crate) fn relay_request_with_origin(&self, name: &str, value: &Value) -> Result<(Value, String)> {
         let operation = match name {
             "relay:whoami" => "whoami", "relay:register" => "register", "relay:device" => "device",
             "relay:devices" => "devices", "relay:credentials" => "credentials", "relay:memberships" => "memberships",
@@ -1068,11 +1072,12 @@ impl Credential {
             }
             return Err(fail(6, &format!("Cloudflare relay {operation} unavailable (HTTP {status}); delivery is unconfirmed; retry with the same idempotency key")));
         }
-        body.get("result").cloned().ok_or_else(|| {
+        let result = body.get("result").cloned().ok_or_else(|| {
             fail(
                 6,
                 "Cloudflare relay returned an invalid result; delivery is unconfirmed",
             )
-        })
+        })?;
+        Ok((result, issuer))
     }
 }

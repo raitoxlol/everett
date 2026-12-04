@@ -186,6 +186,31 @@ fn wake_candidates_exclude_external_remote_consumed_expired_and_nudged_ids() {
 }
 
 #[test]
+fn wake_pending_retries_after_acknowledgments_are_readable() {
+    let f = cli_fixture();
+    f.write(&format!(".everett/inbox/{SID}.jsonl"), &jsonl(&[
+        json!({"id":"mclaimed","to":SID,"text":"Already delivered","ts":now()}),
+        json!({"id":"mpending","to":SID,"text":"Still waiting","ts":now()}),
+    ]));
+    let done = f.write(&format!(".everett/inbox/{SID}.done"), "mclaimed\n");
+    let backup = done.with_extension("backup");
+    let pending = || {
+        let out = f.run(&["hook", "omp_wake_pending", SID]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Vec<String>>(&out.stdout).unwrap()
+    };
+
+    std::fs::rename(&done, &backup).unwrap();
+    std::fs::create_dir(&done).unwrap();
+    let blocked = pending();
+    std::fs::remove_dir(&done).unwrap();
+    std::fs::rename(&backup, &done).unwrap();
+
+    assert!(blocked.is_empty(), "watcher received IDs while acknowledgments were unreadable: {blocked:?}");
+    assert_eq!(pending(), vec!["mpending"]);
+}
+
+#[test]
 fn nudged_messages_skip_passive_hook_but_explicit_read_records_receipt() {
     let f = cli_fixture();
     let message = json!({"id":"m123abc","to":SID,"from":"sender","text":"private sender text","ts":now(),"hops":1});

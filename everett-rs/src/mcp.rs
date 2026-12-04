@@ -1323,7 +1323,7 @@ pub(crate) fn tool_inbox(
         &sid,
         args.contains_key("message_id").then_some(message_id.as_str()),
         args.contains_key("reply_to").then_some(reply_to.as_str()),
-    );
+    )?;
     let overhead = inbox_batch_overhead(&sid);
     let mut size = overhead;
     let mut messages = Vec::new();

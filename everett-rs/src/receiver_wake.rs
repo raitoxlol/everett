@@ -9,6 +9,7 @@ use crate::error::{EverettError, Result};
 
 const POLICY_FILE: &str = "receiver-wake.json";
 const JOBS_DIR: &str = "receiver-wake/jobs";
+const ATTEMPT_ROLLED_BACK: i32 = 6;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -103,15 +104,21 @@ pub struct Job {
 pub enum AttemptOutcome {
     PromptSent { client_pid: u32, target_pid: u32 },
     Deferred(String),
+    Skipped(String),
     Uncertain(String),
     Cancelled,
+}
+
+pub(crate) enum ValidationFailure {
+    Deferred(String),
+    Skipped(String),
 }
 
 fn bad(message: impl ToString) -> EverettError {
     EverettError::new(2, format!("receiver wake: {}", message.to_string()))
 }
 
-fn policy_path(root: &Path) -> PathBuf {
+pub(crate) fn policy_path(root: &Path) -> PathBuf {
     root.join(POLICY_FILE)
 }
 
@@ -250,13 +257,14 @@ pub fn pending(root: &Path, now: i64) -> Result<Vec<Job>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
+    let _guard = crate::storage::lock(&dir.join("ledger.lock"))?;
     let mut jobs = Vec::new();
     for path in crate::paths::glob(&dir, "relay-*.json") {
         let mut job: Job = read(&path)?;
         if let State::Attempting { started_at } = job.state {
             job.state = State::Uncertain {
                 at: started_at,
-                reason: "relay stopped during attach; automatic retry suppressed".into(),
+                reason: "relay stopped after recording an attach attempt; automatic retry suppressed".into(),
             };
             write(&path, &job)?;
         }
@@ -264,6 +272,11 @@ pub fn pending(root: &Path, now: i64) -> Result<Vec<Job>> {
             jobs.push(job);
         }
     }
+    // Check older jobs first so repeated deferrals leave room in the next batch.
+    jobs.sort_by_key(|job| match job.state {
+        State::Deferred { checked_at, .. } => checked_at,
+        _ => i64::MAX,
+    });
     Ok(jobs)
 }
 
@@ -281,22 +294,32 @@ pub fn defer(root: &Path, local_id: &str, reason: &str, now: i64) -> Result<()> 
 }
 
 pub fn begin_attempt(root: &Path, local_id: &str, now: i64) -> Result<bool> {
-    let mut claimed = false;
-    update(root, local_id, |job| match job.state {
-        State::Deferred { .. } if job.imported.expires_at > now => {
-            job.state = State::Attempting { started_at: now };
-            claimed = true;
-            Ok(())
+    let dir = jobs_path(root);
+    let _guard = crate::storage::lock(&dir.join("ledger.lock"))?;
+    let path = dir.join(format!("{local_id}.json"));
+    let mut job = read(&path)?;
+    if !matches!(job.state, State::Deferred { .. }) || job.imported.expires_at <= now {
+        return Ok(false);
+    }
+
+    let deferred = std::mem::replace(&mut job.state, State::Attempting { started_at: now });
+    save_job(&path, &job)?;
+    if let Err(sync_error) = sync_dir(&dir) {
+        // The rename is visible even though its durability is unconfirmed.
+        // Restore the original state before recovery can read the ledger.
+        job.state = deferred;
+        if let Err(restore_error) = write(&path, &job) {
+            return Err(bad(format!("{sync_error}; could not restore deferred wake: {restore_error}")));
         }
-        _ => Ok(()),
-    })?;
-    Ok(claimed)
+        return Err(EverettError::new(ATTEMPT_ROLLED_BACK, sync_error.message));
+    }
+    Ok(true)
 }
 
 pub fn finish(root: &Path, local_id: &str, state: State) -> Result<()> {
     if !matches!(
         state,
-        State::PromptSent { .. } | State::Uncertain { .. } | State::Cancelled { .. }
+        State::PromptSent { .. } | State::Uncertain { .. } | State::Cancelled { .. } | State::Skipped { .. }
     ) {
         return Err(bad("invalid terminal state"));
     }
@@ -319,22 +342,35 @@ pub fn skip(root: &Path, local_id: &str, reason: &str, now: i64) -> Result<()> {
     })
 }
 
-pub fn attempt<P>(
+pub(crate) fn attempt<P>(
     root: &Path,
     local_id: &str,
-    now: i64,
-    prepare: impl FnOnce() -> std::result::Result<P, String>,
+    now: impl FnOnce() -> i64,
+    validate: impl FnOnce() -> std::result::Result<P, ValidationFailure>,
     attach: impl FnOnce(P, &str) -> AttemptOutcome,
 ) -> Result<Option<AttemptOutcome>> {
-    let prepared = match prepare() {
+    // Validation can block. Keep the wake retryable until an attach is imminent.
+    let validated = validate();
+    let now = now();
+    let prepared = match validated {
         Ok(prepared) => prepared,
-        Err(reason) => {
+        Err(ValidationFailure::Deferred(reason)) => {
             defer(root, local_id, &reason, now)?;
-            return Ok(None);
+            return Ok(Some(AttemptOutcome::Deferred(reason)));
+        }
+        Err(ValidationFailure::Skipped(reason)) => {
+            skip(root, local_id, &reason, now)?;
+            return Ok(Some(AttemptOutcome::Skipped(reason)));
         }
     };
-    if !begin_attempt(root, local_id, now)? {
-        return Ok(None);
+    match begin_attempt(root, local_id, now) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        // The original deferred record is already durable. Keep draining other jobs.
+        Err(error) if error.code == ATTEMPT_ROLLED_BACK => {
+            return Ok(Some(AttemptOutcome::Deferred(error.message)));
+        }
+        Err(error) => return Err(error),
     }
     let outcome = attach(prepared, local_id);
     match &outcome {
@@ -344,6 +380,11 @@ pub fn attempt<P>(
             State::PromptSent { at: now, client_pid: *client_pid, target_pid: *target_pid },
         )?,
         AttemptOutcome::Deferred(reason) => defer(root, local_id, reason, now)?,
+        AttemptOutcome::Skipped(reason) => finish(
+            root,
+            local_id,
+            State::Skipped { at: now, reason: reason.clone() },
+        )?,
         AttemptOutcome::Uncertain(reason) => finish(
             root,
             local_id,
@@ -368,14 +409,37 @@ fn read(path: &Path) -> Result<Job> {
 }
 
 fn write(path: &Path, job: &Job) -> Result<()> {
-    crate::storage::save(path, &serde_json::to_vec_pretty(job).map_err(bad)?)?;
+    save_job(path, job)?;
     sync_dir(
         path.parent()
             .ok_or_else(|| bad("missing ledger directory"))?,
     )
 }
 
+fn save_job(path: &Path, job: &Job) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_LEDGER_SAVE.replace(false) {
+        return Err(bad("injected failure before ledger rename"));
+    }
+    crate::storage::save(path, &serde_json::to_vec_pretty(job).map_err(bad)?)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_LEDGER_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_LEDGER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_ledger_sync() {
+    FAIL_LEDGER_SYNC.set(true);
+}
+
 fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_LEDGER_SYNC.replace(false) {
+        return Err(bad("injected ledger directory sync failure"));
+    }
     fs::File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(bad)
@@ -508,6 +572,93 @@ mod tests {
     }
 
     #[test]
+    fn round19_failed_attempt_directory_sync_keeps_wake_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let imported = fixture(temp.path());
+        let path = jobs_path(temp.path()).join(format!("{}.json", imported.local_id));
+        assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
+        let original = read(&path).unwrap();
+
+        fail_next_ledger_sync();
+        let outcome = attempt(
+            temp.path(),
+            &imported.local_id,
+            || 11,
+            || Ok(()),
+            |(), _| panic!("connector must not run after failed directory sync"),
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, Some(AttemptOutcome::Deferred(ref reason))
+            if reason.contains("injected ledger directory sync failure")), "{outcome:?}");
+        let restarted = pending(temp.path(), 12).unwrap();
+        let stored = read(&path).unwrap();
+        assert_eq!(stored, original);
+        assert_eq!(restarted, [original]);
+        assert!(begin_attempt(temp.path(), &imported.local_id, 13).unwrap());
+    }
+
+    #[test]
+    fn round19_failed_attempt_save_before_rename_keeps_wake_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let imported = fixture(temp.path());
+        assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
+
+        FAIL_LEDGER_SAVE.set(true);
+        let error = attempt(
+            temp.path(),
+            &imported.local_id,
+            || 11,
+            || Ok(()),
+            |(), _| panic!("connector must not run after an attempt write fails"),
+        )
+        .unwrap_err();
+
+        assert!(error.message.contains("injected failure before ledger rename"), "{error}");
+        assert_eq!(pending(temp.path(), 12).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn round19_failed_outcome_publication_recovers_visible_ledger_state() {
+        for deferred in [false, true] {
+            for before_rename in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let imported = fixture(temp.path());
+                let path = jobs_path(temp.path()).join(format!("{}.json", imported.local_id));
+                assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
+
+                attempt(temp.path(), &imported.local_id, || 11, || Ok(()), |(), _| {
+                    assert!(matches!(read(&path).unwrap().state, State::Attempting { .. }));
+                    if before_rename {
+                        FAIL_LEDGER_SAVE.set(true);
+                    } else {
+                        FAIL_LEDGER_SYNC.set(true);
+                    }
+                    if deferred {
+                        AttemptOutcome::Deferred("connector did not start".into())
+                    } else {
+                        AttemptOutcome::PromptSent { client_pid: 123, target_pid: 456 }
+                    }
+                })
+                .unwrap_err();
+
+                let restarted = pending(temp.path(), 12).unwrap();
+                let state = read(&path).unwrap().state;
+                if before_rename {
+                    assert!(restarted.is_empty());
+                    assert!(matches!(state, State::Uncertain { .. }), "{state:?}");
+                } else if deferred {
+                    assert_eq!(restarted.len(), 1);
+                    assert!(matches!(state, State::Deferred { .. }), "{state:?}");
+                } else {
+                    assert!(restarted.is_empty());
+                    assert!(matches!(state, State::PromptSent { .. }), "{state:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn persisted_job_defers_then_allows_one_attempt_and_restart_suppresses_retry() {
         let temp = tempfile::tempdir().unwrap();
         let imported = fixture(temp.path());
@@ -545,17 +696,17 @@ mod tests {
         let busy: Option<AttemptOutcome> = attempt(
             temp.path(),
             &imported.local_id,
-            11,
-            || Err::<(), String>("Claude background session is active".into()),
+            || 11,
+            || Err::<(), _>(ValidationFailure::Deferred("Claude background session is active".into())),
             |_, _| panic!("busy fake Claude must not attach"),
         )
         .unwrap();
-        assert_eq!(busy, None);
+        assert_eq!(busy, Some(AttemptOutcome::Deferred("Claude background session is active".into())));
         assert!(matches!(pending(temp.path(), 11).unwrap()[0].state, State::Deferred { .. }));
         let attached = attempt(
             temp.path(),
             &imported.local_id,
-            12,
+            || 12,
             || Ok(()),
             |(), message_id| {
                 attaches += 1;
@@ -569,7 +720,7 @@ mod tests {
         let duplicate = attempt(
             temp.path(),
             &imported.local_id,
-            13,
+            || 13,
             || Ok(()),
             |(), _| { attaches += 1; AttemptOutcome::PromptSent { client_pid: 21, target_pid: 10 } },
         )

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::error::{EverettError, Result};
 use crate::paths;
 use crate::proc::{parent_args, pid_alive};
 use crate::session::{home, now};
+use crate::storage::FileRevision;
 
 pub const MAX_BATCH: usize = 5;
 pub const MAX_TEXT: usize = 2000;
@@ -137,25 +138,15 @@ fn lock_file_until(target: &Path, deadline: Instant) -> Result<fs::File> {
     }
 }
 
-fn append_locked(target: &PathBuf, line: &str) -> Result<()> {
+fn append_locked(target: &Path, line: &str) -> Result<()> {
     append_locked_until(target, line, None)
 }
 
-fn append_locked_until(target: &PathBuf, line: &str, deadline: Option<Instant>) -> Result<()> {
+fn append_locked_until(target: &Path, line: &str, deadline: Option<Instant>) -> Result<()> {
     check_deadline(deadline)?;
     if let Some(parent) = target.parent() {
         crate::storage::private_dir(parent)?;
     }
-    #[cfg(unix)]
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(target)
-        .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))?;
-    #[cfg(unix)]
-    let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-    #[cfg(windows)]
     let mut f = crate::storage::open_private_append(target)
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {e}", target.display())))?;
     check_deadline(deadline)?;
@@ -163,7 +154,7 @@ fn append_locked_until(target: &PathBuf, line: &str, deadline: Option<Instant>) 
         .map_err(|e| EverettError::new(2, format!("cannot write {}: {}", target.display(), e)))
 }
 
-fn append(target: &PathBuf, line: &str) -> Result<()> {
+fn append(target: &Path, line: &str) -> Result<()> {
     let _guard = lock_file(target)?;
     append_locked(target, line)
 }
@@ -242,43 +233,114 @@ pub fn read(session_id: &str) -> Vec<Map<String, Value>> {
     read_inbox(session_id, false).unwrap_or_default()
 }
 
+fn read_queue_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    crate::storage::open_regular_read(path)?.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 fn read_inbox(session_id: &str, strict: bool) -> Result<Vec<Map<String, Value>>> {
-    let mut out = Vec::new();
-    let raw = match fs::read_to_string(path(session_id)?) {
+    Ok(read_inbox_if_present(session_id, strict)?.unwrap_or_default())
+}
+
+fn read_inbox_if_present(session_id: &str, strict: bool) -> Result<Option<Vec<Map<String, Value>>>> {
+    let raw = match read_queue_bytes(&path(session_id)?) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(EverettError::new(2, format!("cannot read inbox for {session_id}: {error}"))),
     };
-    for (index, line) in raw.lines().enumerate() {
-        match serde_json::from_str::<Value>(line) {
+    let mut out = Vec::new();
+    for (index, line) in raw.split(|&byte| byte == b'\n').enumerate() {
+        match serde_json::from_slice::<Value>(line) {
             Ok(Value::Object(item)) if ["id", "text"].iter()
                 .all(|key| item.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())) => {
                 out.push(item);
             }
-            _ if strict && !line.trim().is_empty() => return Err(EverettError::new(2,
-                format!("cannot read inbox for {session_id}: malformed record on line {}", index + 1))),
+            _ if strict && !std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) => {
+                return Err(EverettError::new(
+                    2,
+                    format!("cannot read inbox for {session_id}: malformed record on line {}", index + 1),
+                ));
+            }
             _ => {}
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 pub fn done_ids(session_id: &str) -> HashSet<String> {
-    fs::read_to_string(done_path(session_id))
-        .map(|t| t.split_whitespace().map(|s| s.to_string()).collect())
-        .unwrap_or_default()
+    read_done_ids(session_id).unwrap_or_default()
+}
+
+fn read_done_ids(session_id: &str) -> Result<HashSet<String>> {
+    Ok(read_acknowledgments(&done_path(session_id))?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Undelivered, unexpired messages, oldest first.
 pub fn pending(session_id: &str, at: Option<f64>) -> Vec<Map<String, Value>> {
-    let now = at.unwrap_or_else(now);
-    let mut seen = done_ids(session_id);
-    read(session_id)
-        .into_iter()
+    let at = at.unwrap_or_else(now);
+    let seen = done_ids(session_id);
+    select_pending(read(session_id), seen, at)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_READ_PENDING_ACKS: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
+    match read_pending_snapshot(session_id)? {
+        PendingInbox::Present(messages) => Ok(messages),
+        PendingInbox::Missing { .. } => Ok(Vec::new()),
+    }
+}
+
+pub(crate) enum PendingInbox {
+    Present(Vec<Map<String, Value>>),
+    Missing { acknowledged: HashSet<String> },
+}
+
+pub(crate) fn read_pending_snapshot(session_id: &str) -> Result<PendingInbox> {
+    let at = now();
+    let messages = read_inbox_if_present(session_id, false)?;
+    let seen = read_done_ids(session_id)?;
+    #[cfg(test)]
+    if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
+        after_read(session_id);
+    }
+    Ok(match messages {
+        Some(messages) => PendingInbox::Present(select_pending(messages, seen, at)),
+        None => PendingInbox::Missing { acknowledged: seen },
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PendingRevision {
+    queue: Option<FileRevision>,
+    done: Option<FileRevision>,
+}
+
+/// A missing file is a revision. Other metadata errors prevent cache reuse.
+pub(crate) fn pending_revision(session_id: &str) -> Option<PendingRevision> {
+    Some(PendingRevision {
+        queue: FileRevision::read(&path(session_id).ok()?).ok()?,
+        done: FileRevision::read(&done_path(session_id)).ok()?,
+    })
+}
+
+fn select_pending(
+    messages: Vec<Map<String, Value>>,
+    mut seen: HashSet<String>,
+    at: f64,
+) -> Vec<Map<String, Value>> {
+    messages.into_iter()
         .filter(|m| {
             let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            valid_id(id) && now - ts < TTL && seen.insert(id.to_owned())
+            valid_id(id) && at - ts < TTL && seen.insert(id.to_owned())
         })
         .collect()
 }
@@ -295,15 +357,15 @@ pub(crate) fn pending_matching(
     session: &str,
     message_id: Option<&str>,
     reply_to: Option<&str>,
-) -> Vec<Map<String, Value>> {
-    let mut items = pending(session, None);
+) -> Result<Vec<Map<String, Value>>> {
+    let mut items = read_pending(session)?;
     if let Some(id) = message_id {
         items.retain(|item| item.get("id").and_then(Value::as_str) == Some(id));
     }
     if let Some(original) = reply_to {
         items.retain(|item| is_reply_to(item, original));
     }
-    items
+    Ok(items)
 }
 
 /// Call after selecting the rows that fit the response. Peek records provenance without claiming.
@@ -323,7 +385,7 @@ pub(crate) fn claim_pending(session_id: &str, selected: &[&str]) -> Result<HashS
     }
     let selected: HashSet<&str> = selected.iter().copied().collect();
     let _guard = lock_file(&target)?;
-    let eligible = pending(session_id, None);
+    let eligible = read_pending(session_id)?;
     let ids: Vec<_> = eligible.iter().filter_map(|item| item["id"].as_str())
         .filter(|id| selected.contains(id))
         .collect();
@@ -361,10 +423,19 @@ fn acknowledge_locked(session_id: &str, ids: &[&str]) -> Result<()> {
 }
 
 fn read_acknowledgments(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(body) => Ok(body),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}"))),
+    let mut body = String::new();
+    match crate::storage::open_regular_read(path).and_then(|mut file| file.read_to_string(&mut body)) {
+        Ok(_) => Ok(body),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => {
+            #[cfg(test)]
+            claim_tests::ACK_READ_FAILURE.with(|hook| {
+                if let Some(repair) = hook.take() {
+                    repair(path);
+                }
+            });
+            Err(EverettError::new(2, format!("cannot read inbox acknowledgements: {error}")))
+        }
     }
 }
 
@@ -375,12 +446,12 @@ pub fn find(message_id: &str) -> Option<Map<String, Value>> {
         return None;
     }
     for file in paths::glob(&folder, "*.jsonl") {
-        let Ok(text) = fs::read_to_string(&file) else { continue };
-        if !text.contains(message_id) {
+        let Ok(raw) = read_queue_bytes(&file) else { continue };
+        if std::str::from_utf8(&raw).is_ok_and(|text| !text.contains(message_id)) {
             continue;
         }
-        for line in text.lines() {
-            if let Ok(Value::Object(item)) = serde_json::from_str::<Value>(line) {
+        for line in raw.split(|&byte| byte == b'\n') {
+            if let Ok(Value::Object(item)) = serde_json::from_slice::<Value>(line) {
                 if item.get("id").and_then(|v| v.as_str()) == Some(message_id) {
                     return Some(item);
                 }
@@ -800,7 +871,7 @@ pub fn persist_relay_context(session_id: &str, ids: &[&str]) -> Result<()> {
     let _provenance_guard = crate::storage::lock(&target.with_extension("lock"))?;
     let old = relay_context(session_id);
     let ids: HashSet<_> = ids.iter().copied().collect();
-    let received: Vec<_> = read(session_id)
+    let received: Vec<_> = read_inbox(session_id, false)?
         .into_iter()
         .filter(|m| {
             m.get("id")
@@ -956,10 +1027,13 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
 
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
-/// ids still on disk, and reap stale live records.
-fn compact(session_id: &str) {
+/// ids still on disk.
+fn compact(session_id: &str, target: &Path) {
+    // An absent queue may be restored with records whose acknowledgements still apply.
+    let Ok(Some(messages)) = read_inbox_if_present(session_id, false) else { return };
+    let Ok(done) = read_done_ids(session_id) else { return };
     let now = now();
-    let kept: Vec<Map<String, Value>> = read(session_id)
+    let kept: Vec<Map<String, Value>> = messages
         .into_iter()
         .filter(|m| {
             let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -970,18 +1044,15 @@ fn compact(session_id: &str) {
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
         .collect();
-    let done = done_ids(session_id);
-    if let Ok(target) = path(session_id) {
-        let body: String = kept
-            .iter()
-            .filter_map(|m| serde_json::to_string(&Value::Object(m.clone())).ok())
-            .map(|s| s + "\n")
-            .collect();
-        if rewrite_compacted_file(&target, &body).is_err() {
-            return;
-        }
-        let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, &target);
+    let body: String = kept
+        .iter()
+        .filter_map(|m| serde_json::to_string(&Value::Object(m.clone())).ok())
+        .map(|s| s + "\n")
+        .collect();
+    if rewrite_compacted_file(target, &body).is_err() {
+        return;
     }
+    let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, target);
     let live_done: Vec<String> = done.iter().filter(|id| keep_ids.contains(id.as_str())).cloned().collect();
     if live_done.len() != done.len() {
         let done_target = done_path(session_id);
@@ -994,7 +1065,6 @@ fn compact(session_id: &str) {
             }
         }
     }
-    reap_stale(now);
 }
 
 fn reap_stale(now: f64) {
@@ -1034,10 +1104,11 @@ pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
     let Ok(_guard) = lock_file(&target) else {
         return String::new();
     };
-    let pending_msgs: Vec<_> = pending(session_id, None)
-        .into_iter()
-        .filter(|m| !m.get("id").and_then(Value::as_str).is_some_and(|id| excluded.contains(id)))
-        .collect();
+    let Ok(mut pending_msgs) = read_pending(session_id) else {
+        reap_stale(now());
+        return String::new();
+    };
+    pending_msgs.retain(|m| !m.get("id").and_then(Value::as_str).is_some_and(|id| excluded.contains(id)));
     let (text, ids) = render(&pending_msgs, None);
     if !ids.is_empty() {
         let acknowledged: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -1056,7 +1127,8 @@ pub fn take_excluding(session_id: &str, excluded: &HashSet<String>) -> String {
             .unwrap_or(0);
         record_hops(session_id, max_hops);
     }
-    compact(session_id);
+    compact(session_id, &target);
+    reap_stale(now());
     text
 }
 
@@ -1289,6 +1361,132 @@ pub fn live(session_id: &str) -> Option<Map<String, Value>> {
         return None; // a recycled PID can't keep a dead session "attached" forever
     }
     Some(data)
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    type AckRepair = fn(&Path);
+
+    thread_local! {
+        pub(super) static ACK_READ_FAILURE: Cell<Option<AckRepair>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn pending_revision_detects_equal_length_ack_replacement_with_preserved_timestamps() {
+        if !crate::test_support::isolated("inbox::claim_tests::pending_revision_detects_equal_length_ack_replacement_with_preserved_timestamps") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let session = "worker";
+        fs::create_dir_all(inbox_dir()).unwrap();
+        let done = done_path(session);
+        fs::write(&done, b"old-id\n").unwrap();
+        let original = fs::metadata(&done).unwrap();
+        let previous = pending_revision(session).unwrap();
+
+        let replacement = done.with_extension("replacement");
+        fs::write(&replacement, b"new-id\n").unwrap();
+        let times = fs::FileTimes::new().set_modified(original.modified().unwrap());
+        #[cfg(windows)]
+        let times = {
+            use std::os::windows::fs::FileTimesExt;
+            times.set_created(original.created().unwrap())
+        };
+        fs::OpenOptions::new().write(true).open(&replacement).unwrap().set_times(times).unwrap();
+        fs::rename(&replacement, &done).unwrap();
+
+        let current = fs::metadata(&done).unwrap();
+        assert_eq!(current.len(), original.len());
+        assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(current.created().unwrap(), original.created().unwrap());
+            assert_eq!(current.file_attributes(), original.file_attributes());
+        }
+        assert!(pending_revision(session).unwrap() != previous, "ack replacement reused the revision");
+    }
+
+    #[test]
+    fn hook_waits_for_next_pickup_when_ack_read_fails() {
+        if !crate::test_support::isolated("inbox::claim_tests::hook_waits_for_next_pickup_when_ack_read_fails") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let session = "worker";
+        let delivered = post(session, "Already delivered", HUMAN, "message", "", 0, "", "", None).unwrap();
+        let waiting = post(session, "Still waiting", HUMAN, "message", "", 0, "", "", None).unwrap();
+        let delivered_id = delivered["id"].as_str().unwrap();
+        let waiting_id = waiting["id"].as_str().unwrap();
+        let done = done_path(session);
+        mark_done(session, &[delivered_id]);
+        fs::rename(&done, done.with_extension("backup")).unwrap();
+        fs::create_dir(&done).unwrap();
+        let stale = live_path("stale");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        let live = fs::File::create(&stale).unwrap();
+        live.set_modified(std::time::SystemTime::now() - Duration::from_secs_f64(LIVE_TTL + 60.0))
+            .unwrap();
+        drop(live);
+
+        ACK_READ_FAILURE.with(|hook| hook.set(Some(|path| {
+            fs::remove_dir(path).unwrap();
+            fs::rename(path.with_extension("backup"), path).unwrap();
+        })));
+        let blocked = take(session);
+        assert!(blocked.is_empty(), "pickup rendered messages after a failed read: {blocked}");
+        assert!(!stale.exists(), "pickup left a stale live record after a failed read");
+        assert_eq!(fs::read_to_string(&done).unwrap(), format!("{delivered_id}\n"));
+
+        let recovered = take(session);
+        assert!(recovered.contains("Still waiting"), "{recovered}");
+        assert!(!recovered.contains("Already delivered"), "{recovered}");
+        assert_eq!(fs::read_to_string(&done).unwrap(), format!("{delivered_id}\n{waiting_id}\n"));
+        assert!(take(session).is_empty());
+    }
+
+    #[test]
+    fn claim_reports_read_errors_after_selection() {
+        if !crate::test_support::isolated("inbox::claim_tests::claim_reports_read_errors_after_selection") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let session = "worker";
+        let queued = post(session, "Check the build", HUMAN, "message", "", 0, "", "", None).unwrap();
+        let id = queued["id"].as_str().unwrap();
+        let queue = path(session).unwrap();
+        let done = done_path(session);
+        let backup = queue.with_extension("backup");
+        let mut body = b" \r\n{\"id\":\"broken\",\"text\":\"\xff\"}\n".to_vec();
+        body.extend(fs::read(&queue).unwrap());
+        fs::write(&queue, body).unwrap();
+
+        let error = read_inbox(session, true).unwrap_err();
+        assert!(error.message.contains("malformed record on line 2"), "{error}");
+        assert_eq!(find(id).unwrap()["id"], id);
+        assert_eq!(pending(session, None)[0]["id"], id);
+        fs::rename(&queue, &backup).unwrap();
+        fs::create_dir(&queue).unwrap();
+        let error = claim_pending(session, &[id]).unwrap_err();
+        assert!(error.message.contains("cannot read inbox for worker"), "{error}");
+        assert!(!done.exists());
+        fs::remove_dir(&queue).unwrap();
+        fs::rename(&backup, &queue).unwrap();
+
+        fs::create_dir(&done).unwrap();
+        let error = claim_pending(session, &[id]).unwrap_err();
+        assert!(error.message.contains("cannot read inbox acknowledgements"), "{error}");
+        fs::remove_dir(&done).unwrap();
+
+        assert_eq!(claim_pending(session, &[id]).unwrap(), HashSet::from([id.to_owned()]));
+        assert!(claim_pending(session, &[id]).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

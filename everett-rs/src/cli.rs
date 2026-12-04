@@ -859,7 +859,8 @@ fn send_wake_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: 
         crate::claude_wake::WakeOutcome::NotAttached { detail } => Some(format!("WAKE DEFERRED  {}", detail)),
         crate::claude_wake::WakeOutcome::TimedOut { client_pid, target_pid } => Some(format!("WAKE TIMED OUT  client {} / background {}", client_pid, target_pid)),
         crate::claude_wake::WakeOutcome::Cancelled { client_pid, target_pid } => Some(format!("WAKE CANCELLED  client {} / background {}; request remains recorded; it may already be read", client_pid, target_pid)),
-        crate::claude_wake::WakeOutcome::Failed { detail } => Some(format!("WAKE FAILED  {}", detail)),
+        crate::claude_wake::WakeOutcome::Failed { detail }
+        | crate::claude_wake::WakeOutcome::PromptNotSent { detail } => Some(format!("WAKE FAILED  {}", detail)),
     };
     let mut lines = vec![routed_line, Some(format!("QUEUED  {}", label)), Some(format!("  Everett message {}", message_id)), wake_line];
     if let Some(reply) = reply_text {
@@ -875,7 +876,7 @@ fn send_wake_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: 
     } else if matches!(&wake, crate::claude_wake::WakeOutcome::Cancelled { .. }) {
         130
     } else if reply_error.is_some()
-        || matches!(&wake, crate::claude_wake::WakeOutcome::Failed { .. })
+        || matches!(&wake, crate::claude_wake::WakeOutcome::Failed { .. } | crate::claude_wake::WakeOutcome::PromptNotSent { .. })
     {
         5
     } else {
@@ -889,7 +890,8 @@ fn wake_json(outcome: &crate::claude_wake::WakeOutcome) -> Value {
         crate::claude_wake::WakeOutcome::NotAttached { detail } => json!({"state":"not_attached","detail":detail}),
         crate::claude_wake::WakeOutcome::TimedOut { client_pid, target_pid } => json!({"state":"timed_out","client_pid":client_pid,"target_pid":target_pid}),
         crate::claude_wake::WakeOutcome::Cancelled { client_pid, target_pid } => json!({"state":"cancelled","client_pid":client_pid,"target_pid":target_pid}),
-        crate::claude_wake::WakeOutcome::Failed { detail } => json!({"state":"failed","detail":detail}),
+        crate::claude_wake::WakeOutcome::Failed { detail }
+        | crate::claude_wake::WakeOutcome::PromptNotSent { detail } => json!({"state":"failed","detail":detail}),
     }
 }
 
@@ -1091,7 +1093,13 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         .session
         .clone()
         .unwrap_or(if caller.is_empty() { crate::inbox::HUMAN.to_string() } else { caller });
-    let mut items = crate::inbox::pending_matching(&sid, args.message.as_deref(), args.reply_to.as_deref());
+    let mut items = match crate::inbox::pending_matching(&sid, args.message.as_deref(), args.reply_to.as_deref()) {
+        Ok(items) => items,
+        Err(error) => {
+            eprintln!("everett: {error}");
+            return error.code;
+        }
+    };
     let viewed_ids: Vec<&str> = items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
     let read = crate::inbox::reveal_pending(&sid, &viewed_ids, args.peek);
     let claimed = match read {

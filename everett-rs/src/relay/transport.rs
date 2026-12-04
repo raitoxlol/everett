@@ -12,9 +12,17 @@ impl Client {
         name: &str,
         value: serde_json::Value,
     ) -> crate::error::Result<serde_json::Value> {
+        self.call_with_origin(name, value).await.map(|(result, _)| result)
+    }
+
+    pub async fn call_with_origin(
+        &mut self,
+        name: &str,
+        value: serde_json::Value,
+    ) -> crate::error::Result<(serde_json::Value, String)> {
         let stored = self.stored.clone();
         let name = name.to_string();
-        tokio::task::spawn_blocking(move || stored.relay_request(&name, &value))
+        tokio::task::spawn_blocking(move || stored.relay_request_with_origin(&name, &value))
             .await
             .map_err(|_| super::bad("Cloudflare relay worker failed"))?
     }

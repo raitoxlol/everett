@@ -713,6 +713,24 @@ fn spawn_dir_defaults_to_best_match() {
 }
 
 #[test]
+fn cli_send_inbox_rejects_symlinked_queue() {
+    let fx = fixture();
+    common::plant(&fx, "claude.jsonl", ".claude/projects/-work-app/c-1.jsonl");
+    let backing = fx.write(".everett/inbox/backing.jsonl", "existing queue\n");
+    let queue = fx.home().join(".everett/inbox/c-1.jsonl");
+    std::os::unix::fs::symlink(&backing, &queue).unwrap();
+
+    let out = fx.run(&["send", "--to", "c-1", "--mode", "inbox", "--json", "Check the build"]);
+
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot write") && stderr.contains("c-1.jsonl"), "{stderr}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(std::fs::read_link(&queue).unwrap(), backing);
+    assert_eq!(std::fs::read_to_string(&backing).unwrap(), "existing queue\n");
+}
+
+#[test]
 fn cli_remote_derived_delivery_is_inbox_only_and_durable_hops_do_not_expire() {
     let fx = fixture();
     common::plant(&fx, "claude.jsonl", ".claude/projects/-work-app/c-1.jsonl");

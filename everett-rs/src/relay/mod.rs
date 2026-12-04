@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -249,6 +249,10 @@ pub(crate) fn state_dir() -> PathBuf {
     root()
 }
 fn milliseconds() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = tests::RELAY_NOW_MS.get() {
+        return now;
+    }
     (session::now() * 1000.0) as i64
 }
 
@@ -386,13 +390,13 @@ fn same_owner_device(selector: &str, owner: &str, by_name: bool) -> Result<Paire
         } else {
             selector
         };
-        let device = active_same_owner_device(&mut client, &owner, &id).await?;
+        let (device, deployment) = active_same_owner_device(&mut client, &owner, &id).await?;
         if device.device_id == relay_account()?.agent {
             return Err(bad("cannot relay to this device; use the local inbox"));
         }
         Ok(Paired {
             device,
-            deployment: deployment()?,
+            deployment,
             grant_id: None,
         })
     })
@@ -539,22 +543,26 @@ async fn query(client: &mut RelayClient, name: &str, value: Value) -> Result<Val
 /// The presentation directory is bounded. Existence, key pinning, and
 /// rotation recovery must use the owner-authorized exact-device query instead.
 async fn exact_device(client: &mut RelayClient, device_id: &str) -> Result<Device> {
+    exact_device_with_origin(client, device_id).await.map(|(device, _)| device)
+}
+
+async fn exact_device_with_origin(client: &mut RelayClient, device_id: &str) -> Result<(Device, String)> {
     valid(device_id)?;
-    serde_json::from_value(query(client, "relay:device", json!({"deviceId":device_id})).await?)
-        .map_err(bad)
+    let (result, origin) = client.call_with_origin("relay:device", json!({"deviceId":device_id})).await?;
+    Ok((serde_json::from_value(result).map_err(bad)?, origin))
 }
 
 async fn active_same_owner_device(
     client: &mut RelayClient,
     owner: &str,
     device_id: &str,
-) -> Result<Device> {
-    let device = exact_device(client, device_id).await?;
+) -> Result<(Device, String)> {
+    let (device, origin) = exact_device_with_origin(client, device_id).await?;
     device.verify()?;
     if device.owner != owner || device.device_id != device_id {
         return Err(bad("device owner or identifier mismatch"));
     }
-    Ok(device)
+    Ok((device, origin))
 }
 
 async fn commit_rotation(
@@ -2027,7 +2035,25 @@ fn record_receiver_import(keys: &Keys, envelope: &Envelope, context: ImportedRec
     Ok(())
 }
 
-fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
+const RECEIVER_WAKE_BATCH_LIMIT: usize = 32;
+const RECEIVER_WAKE_LOOKUP_LIMIT: usize = 5;
+const RECEIVER_WAKE_NOT_PENDING: &str = "verified inbox row was already consumed or its digest changed";
+const RECEIVER_WAKE_MISSING_QUEUE: &str = "verified inbox queue is missing";
+const RECEIVER_WAKE_AUTH_CHANGED: &str = "receiver identity or wake policy changed before attachment";
+const RECEIVER_WAKE_READ_BUDGET_EXHAUSTED: &str = "inbox verification budget exhausted";
+const RECEIVER_WAKE_UNSTABLE_INBOX: &str = "could not verify a stable inbox revision";
+const RECEIVER_WAKE_EXPIRED: &str = "verified import expired before attachment";
+
+#[derive(Default)]
+struct ReceiverWakeDrain {
+    sender_order: VecDeque<String>,
+    inbox_cursor: Option<String>,
+}
+
+fn drain_receiver_wakes(keys: &Keys, drain: &mut ReceiverWakeDrain) -> Result<()> {
+    use crate::claude_wake::WakeOutcome;
+    use crate::receiver_wake::{AttemptOutcome, ValidationFailure};
+
     let identity = match relay_account() {
         Ok(identity) if identity.owner == keys.device.owner && identity.agent == keys.device.device_id => identity,
         _ => return Ok(()),
@@ -2039,34 +2065,102 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
         _ => return Ok(()),
     };
     let now = milliseconds();
-    for job in crate::receiver_wake::pending(&receiver_root, now)?
-        .into_iter()
-        .take(32)
-    {
+    let mut jobs = crate::receiver_wake::pending(&receiver_root, now)?;
+    jobs.retain(|job| {
         let imported = &job.imported;
-        if imported.owner != owner
-            || imported.recipient_device_id != keys.device.device_id
-            || imported.sender_owner != owner
-            || imported.recipient_owner != owner
-            || imported.grant_id.is_some()
-            || imported.external
-            || imported.harness != "claude"
+        imported.owner == owner
+            && imported.recipient_device_id == keys.device.device_id
+            && imported.sender_owner == owner
+            && imported.recipient_owner == owner
+            && imported.grant_id.is_none()
+            && !imported.external
+            && imported.harness == "claude"
+            && receiver_job_allowed(&policy, imported)
+    });
+
+    // Keep the senders that missed a lookup ahead of those already checked.
+    let sender_order = &mut drain.sender_order;
+    let mut new_senders: HashSet<_> = jobs
+        .iter()
+        .map(|job| job.imported.sender_device_id.as_str())
+        .collect();
+    sender_order.retain(|sender| new_senders.remove(sender.as_str()));
+    for job in &jobs {
+        let sender = &job.imported.sender_device_id;
+        if new_senders.remove(sender.as_str()) {
+            sender_order.push_back(sender.clone());
+        }
+    }
+
+    // Give the first waiting sender's oldest job both lookup slots before later senders
+    // can exhaust the budget. Keep the remaining jobs in least-recently-checked order.
+    let first_waiting_job = sender_order.front().and_then(|sender| {
+        jobs.iter()
+            .position(|job| &job.imported.sender_device_id == sender)
+    });
+    if let Some(index) = first_waiting_job {
+        jobs[..=index].rotate_right(1);
+    }
+
+    let mut inbox_checks = ReceiverInboxVerification::new(&jobs, drain.inbox_cursor.as_deref());
+    let mut sender_trust = HashMap::new();
+    let mut remaining_lookups = RECEIVER_WAKE_LOOKUP_LIMIT;
+    for job in &jobs {
+        if remaining_lookups == 0 || inbox_checks.reads == RECEIVER_WAKE_BATCH_LIMIT {
+            break;
+        }
+        let imported = &job.imported;
+        let local_id = imported.local_id.as_str();
+        let sender = imported.sender_device_id.as_str();
+        let waiting_index = match sender_trust.get(sender) {
+            Some(true) => None,
+            Some(false) => continue,
+            None => {
+                // Reserve a lookup for the fresh trust check before attachment.
+                let Some(index) = sender_order
+                    .iter()
+                    .take(remaining_lookups - 1)
+                    .position(|id| id == sender)
+                else {
+                    continue;
+                };
+                Some(index)
+            }
+        };
+        // Interleave cleanup with candidates while reserving reads for the candidate,
+        // its pre-trust refresh, and its uncached pre-attachment check.
+        if inbox_checks.reads >= RECEIVER_WAKE_LOOKUP_LIMIT {
+            let cursor_limit = (inbox_checks.reads + 1).min(RECEIVER_WAKE_BATCH_LIMIT - 3);
+            inbox_checks.scan(&receiver_root, now, cursor_limit)?;
+        }
+        let Some(inbox_read) = inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT - 2) else {
+            continue;
+        };
+        if let Some(index) = waiting_index {
+            let sender_id = sender_order.remove(index).expect("sender was found in the queue");
+            sender_order.push_back(sender_id);
+        }
+        let ReceiverInboxRead::Complete(pending) = inbox_read else {
+            // An invalidated candidate still spent a read. Let older unchecked jobs go next.
+            crate::receiver_wake::defer(&receiver_root, local_id, RECEIVER_WAKE_UNSTABLE_INBOX, now)?;
+            continue;
+        };
+        let checked_at = milliseconds();
+        if imported.expires_at <= checked_at {
+            inbox_checks.retire(&receiver_root, local_id, RECEIVER_WAKE_EXPIRED, checked_at)?;
+            continue;
+        }
+        if waiting_index.is_some()
+            && !matches!(pending, Ok(ReceiverInboxStatus::NotPending | ReceiverInboxStatus::MissingQueue))
         {
-            continue;
+            remaining_lookups -= 1;
+            let is_trusted = trusted(sender, &imported.sender_owner, None).is_ok();
+            sender_trust.insert(sender, is_trusted);
+            if !is_trusted {
+                continue;
+            }
         }
-        if !receiver_job_allowed(&policy, imported) {
-            continue;
-        }
-        if !receiver_inbox_pending(&job) {
-            crate::receiver_wake::skip(
-                &receiver_root,
-                &imported.local_id,
-                "verified inbox row was already consumed or its digest changed",
-                now,
-            )?;
-            continue;
-        }
-        if trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err() {
+        if !inbox_checks.check(&receiver_root, local_id, pending, now)? {
             continue;
         }
         let session = session::Session::new("claude", &imported.session_id, &imported.cwd, "", "", 0.0);
@@ -2077,51 +2171,165 @@ fn drain_receiver_wakes(keys: &Keys) -> Result<()> {
                 continue;
             }
         };
-        let current_owner = match relay_account() {
-            Ok(account) if account.owner == owner && account.agent == keys.device.device_id => account.owner,
-            _ => continue,
-        };
-        if current_owner != imported.owner || keys.device.device_id != imported.recipient_device_id { continue; }
-        let current_policy = match crate::receiver_wake::load_policy(&receiver_root) {
-            Ok(policy) if policy.enabled => policy,
-            _ => continue,
-        };
-        if !receiver_job_allowed(&current_policy, imported) || trusted(&imported.sender_device_id, &imported.sender_owner, None).is_err()
-            || keys.device.owner != owner
-        {
+        if let Err(error) = crate::claude_wake::recheck(&prepared, local_id) {
+            crate::receiver_wake::defer(&receiver_root, local_id, &error.message, milliseconds())?;
             continue;
         }
-        if !receiver_inbox_pending(&job) {
-            crate::receiver_wake::skip(
-                &receiver_root,
-                &imported.local_id,
-                "verified inbox row was already consumed or its digest changed",
-                milliseconds(),
-            )?;
+        if !receiver_still_allowed(&receiver_root, imported) {
             continue;
         }
         let outcome = crate::receiver_wake::attempt(
             &receiver_root,
-            &imported.local_id,
-            milliseconds(),
-            || Ok(prepared),
-            |prepared, local_id| match crate::claude_wake::wake(&prepared, local_id) {
-                crate::claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } => crate::receiver_wake::AttemptOutcome::PromptSent { client_pid, target_pid },
-                crate::claude_wake::WakeOutcome::NotAttached { detail } => crate::receiver_wake::AttemptOutcome::Deferred(detail),
-                crate::claude_wake::WakeOutcome::Cancelled { .. } => crate::receiver_wake::AttemptOutcome::Cancelled,
-                crate::claude_wake::WakeOutcome::TimedOut { .. } => crate::receiver_wake::AttemptOutcome::Uncertain("Claude attach timed out after it may have received the nudge".into()),
-                crate::claude_wake::WakeOutcome::Failed { detail } => crate::receiver_wake::AttemptOutcome::Uncertain(detail),
+            local_id,
+            milliseconds,
+            || {
+                // The early Claude check can block. Refresh pending status and
+                // expiry before spending the final trust slot.
+                let refreshed = inbox_checks.verify(job, RECEIVER_WAKE_BATCH_LIMIT - 1).ok_or_else(|| {
+                    ValidationFailure::Deferred(RECEIVER_WAKE_READ_BUDGET_EXHAUSTED.into())
+                })?;
+                refreshed.require_pending()?;
+                let authorization = ReceiverAuthorization::capture(&receiver_root, imported)
+                    .ok_or_else(|| ValidationFailure::Deferred(RECEIVER_WAKE_AUTH_CHANGED.into()))?;
+                if imported.expires_at <= milliseconds() {
+                    return Err(ValidationFailure::Skipped(RECEIVER_WAKE_EXPIRED.into()));
+                }
+                if authorization.credential.expired() {
+                    return Err(ValidationFailure::Deferred(RECEIVER_WAKE_AUTH_CHANGED.into()));
+                }
+                remaining_lookups -= 1;
+                let (_, pin) = trusted(sender, &imported.sender_owner, None).map_err(|error| {
+                    sender_trust.insert(sender, false);
+                    ValidationFailure::Deferred(error.message)
+                })?;
+                if pin.deployment != authorization.origin
+                    || !authorization.is_current(&receiver_root)
+                    || !receiver_policy_allows_job(&receiver_root, imported)
+                {
+                    return Err(ValidationFailure::Deferred(RECEIVER_WAKE_AUTH_CHANGED.into()));
+                }
+
+                // Trust lookup can block while Claude starts work under the same PID.
+                let checked = crate::claude_wake::recheck(&prepared, local_id)
+                    .map_err(|error| ValidationFailure::Deferred(error.message))?;
+                let revision = inbox::pending_revision(&imported.session_id);
+                let final_read = inbox_checks
+                    .read_uncached(job, RECEIVER_WAKE_BATCH_LIMIT, revision.clone())
+                    .ok_or_else(|| ValidationFailure::Deferred(RECEIVER_WAKE_READ_BUDGET_EXHAUSTED.into()))?;
+                final_read.require_pending()?;
+                let revision = revision
+                    .ok_or_else(|| ValidationFailure::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into()))?;
+                if !authorization.is_current(&receiver_root) {
+                    return Err(ValidationFailure::Deferred(RECEIVER_WAKE_AUTH_CHANGED.into()));
+                }
+                if imported.expires_at <= milliseconds() {
+                    return Err(ValidationFailure::Skipped(RECEIVER_WAKE_EXPIRED.into()));
+                }
+                Ok((checked, revision, authorization))
+            },
+            |(checked, revision, authorization), _| {
+                #[cfg(test)]
+                tests::observe_receiver_attachment_transition(job);
+
+                // The durable transition can block. Compare revisions without
+                // spending another inbox read or making another external query.
+                if inbox::pending_revision(&imported.session_id).as_ref() != Some(&revision) {
+                    return AttemptOutcome::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into());
+                }
+                if !authorization.is_current(&receiver_root) {
+                    return AttemptOutcome::Deferred(RECEIVER_WAKE_AUTH_CHANGED.into());
+                }
+                if imported.expires_at <= milliseconds() {
+                    return AttemptOutcome::Skipped(RECEIVER_WAKE_EXPIRED.into());
+                }
+                // Claude and the inbox are independent. Either can change between
+                // its last check and the external attach, even with the same PID.
+                match checked.attach() {
+                    WakeOutcome::PromptSent { client_pid, target_pid } => {
+                        AttemptOutcome::PromptSent { client_pid, target_pid }
+                    }
+                    WakeOutcome::NotAttached { detail } | WakeOutcome::PromptNotSent { detail } => {
+                        AttemptOutcome::Deferred(detail)
+                    }
+                    WakeOutcome::Cancelled { .. } => AttemptOutcome::Cancelled,
+                    WakeOutcome::TimedOut { .. } => AttemptOutcome::Uncertain(
+                        "Claude attach timed out after it may have received the nudge".into(),
+                    ),
+                    WakeOutcome::Failed { detail } => AttemptOutcome::Uncertain(detail),
+                }
             },
         )?;
         match outcome {
-            Some(crate::receiver_wake::AttemptOutcome::Cancelled) => {
+            Some(AttemptOutcome::Cancelled) => {
                 return Err(EverettError::new(130, "relay receiver wake cancelled; stopping relay"));
             }
-            Some(crate::receiver_wake::AttemptOutcome::PromptSent { .. } | crate::receiver_wake::AttemptOutcome::Uncertain(_)) => break,
-            Some(crate::receiver_wake::AttemptOutcome::Deferred(_)) | None => continue,
+            Some(AttemptOutcome::PromptSent { .. } | AttemptOutcome::Uncertain(_)) => break,
+            Some(AttemptOutcome::Skipped(_)) => {
+                inbox_checks.retired.insert(local_id);
+            }
+            Some(AttemptOutcome::Deferred(_)) | None => {}
         }
     }
+    inbox_checks.scan(&receiver_root, now, RECEIVER_WAKE_BATCH_LIMIT)?;
+    if let Some(local_id) = inbox_checks.last_scanned {
+        drain.inbox_cursor = Some(local_id.to_owned());
+    }
+    if !inbox_checks.retired.is_empty() {
+        let pending_senders: HashSet<_> = jobs
+            .iter()
+            .filter(|job| !inbox_checks.retired.contains(job.imported.local_id.as_str()))
+            .map(|job| job.imported.sender_device_id.as_str())
+            .collect();
+        sender_order.retain(|sender| pending_senders.contains(sender.as_str()));
+    }
     Ok(())
+}
+
+struct ReceiverAuthorization {
+    policy_revision: crate::storage::FileRevision,
+    credential_revision: crate::storage::FileRevision,
+    credential: crate::cloudflare_auth::Credential,
+    origin: String,
+}
+
+impl ReceiverAuthorization {
+    fn capture(root: &Path, imported: &crate::receiver_wake::Imported) -> Option<Self> {
+        use crate::storage::FileRevision;
+
+        let policy_revision = FileRevision::read_regular(&crate::receiver_wake::policy_path(root))?;
+        let credential_revision = FileRevision::read_regular(&crate::cloudflare_auth::credential_path())?;
+        crate::cloudflare_auth::require_provider().ok()?;
+        let credential = crate::cloudflare_auth::load().ok()??;
+        if credential.owner != imported.owner || credential.agent_id != imported.recipient_device_id {
+            return None;
+        }
+        let origin = credential.relay_origin().ok()?;
+        Some(Self { policy_revision, credential_revision, credential, origin })
+    }
+
+    fn is_current(&self, root: &Path) -> bool {
+        use crate::storage::FileRevision;
+
+        crate::cloudflare_auth::require_provider().is_ok()
+            && self.credential.relay_origin().is_ok_and(|origin| origin == self.origin)
+            && FileRevision::read_regular(&crate::receiver_wake::policy_path(root)).as_ref()
+                == Some(&self.policy_revision)
+            && FileRevision::read_regular(&crate::cloudflare_auth::credential_path()).as_ref()
+                == Some(&self.credential_revision)
+            && !self.credential.expired()
+    }
+}
+
+fn receiver_still_allowed(root: &Path, imported: &crate::receiver_wake::Imported) -> bool {
+    relay_account().is_ok_and(|account| {
+        account.owner == imported.owner && account.agent == imported.recipient_device_id
+    }) && receiver_policy_allows_job(root, imported)
+}
+
+fn receiver_policy_allows_job(root: &Path, imported: &crate::receiver_wake::Imported) -> bool {
+    crate::receiver_wake::load_policy(root).is_ok_and(|policy| {
+        policy.enabled && receiver_job_allowed(&policy, imported)
+    })
 }
 
 fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate::receiver_wake::Imported) -> bool {
@@ -2132,14 +2340,197 @@ fn receiver_job_allowed(policy: &crate::receiver_wake::Policy, imported: &crate:
     })
 }
 
-fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> bool {
-    crate::inbox::pending(&job.imported.session_id, None)
-        .iter()
-        .any(|message| {
-            message.get("id").and_then(Value::as_str) == Some(&job.imported.local_id)
-                && message.get("relay_digest").and_then(Value::as_str)
-                    == Some(&job.imported.digest)
-        })
+struct ReceiverInboxVerification<'a> {
+    cursor: std::vec::IntoIter<&'a crate::receiver_wake::Job>,
+    last_scanned: Option<&'a str>,
+    checked: HashMap<&'a str, ReceiverInboxCheck>,
+    reads: usize,
+    retired: HashSet<&'a str>,
+}
+
+struct ReceiverInboxCheck {
+    revision: inbox::PendingRevision,
+    pending: Result<ReceiverInboxStatus>,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiverInboxStatus {
+    Pending,
+    NotPending,
+    MissingQueue,
+}
+
+enum ReceiverInboxRead {
+    Complete(Result<ReceiverInboxStatus>),
+    UnstableRevision,
+}
+
+impl ReceiverInboxRead {
+    fn require_pending(self) -> std::result::Result<(), crate::receiver_wake::ValidationFailure> {
+        use crate::receiver_wake::ValidationFailure;
+
+        match self {
+            Self::Complete(Ok(ReceiverInboxStatus::Pending)) => Ok(()),
+            Self::Complete(Ok(ReceiverInboxStatus::NotPending)) => {
+                Err(ValidationFailure::Skipped(RECEIVER_WAKE_NOT_PENDING.into()))
+            }
+            Self::Complete(Ok(ReceiverInboxStatus::MissingQueue)) => {
+                Err(ValidationFailure::Deferred(RECEIVER_WAKE_MISSING_QUEUE.into()))
+            }
+            Self::Complete(Err(error)) => Err(ValidationFailure::Deferred(error.message)),
+            Self::UnstableRevision => Err(ValidationFailure::Deferred(RECEIVER_WAKE_UNSTABLE_INBOX.into())),
+        }
+    }
+}
+
+impl<'a> ReceiverInboxVerification<'a> {
+    fn new(jobs: &'a [crate::receiver_wake::Job], after: Option<&str>) -> Self {
+        // Resume in ID order even if the last scanned ID is no longer eligible.
+        let mut jobs_by_id: Vec<_> = jobs.iter().collect();
+        jobs_by_id.sort_unstable_by_key(|job| job.imported.local_id.as_str());
+        let start = after.map_or(0, |id| {
+            jobs_by_id.partition_point(|job| job.imported.local_id.as_str() <= id)
+        });
+        jobs_by_id.rotate_left(start);
+        Self {
+            cursor: jobs_by_id.into_iter(),
+            last_scanned: None,
+            checked: HashMap::new(),
+            reads: 0,
+            retired: HashSet::new(),
+        }
+    }
+
+    fn verify(
+        &mut self,
+        job: &'a crate::receiver_wake::Job,
+        read_limit: usize,
+    ) -> Option<ReceiverInboxRead> {
+        let local_id = job.imported.local_id.as_str();
+        if self.retired.contains(local_id) {
+            return Some(ReceiverInboxRead::Complete(Ok(ReceiverInboxStatus::NotPending)));
+        }
+        let cached = self.checked.get(local_id);
+        if cached.is_none() && self.reads >= read_limit {
+            return None;
+        }
+        let session_id = &job.imported.session_id;
+        let revision = inbox::pending_revision(session_id);
+        if let Some(check) = cached {
+            if revision.as_ref() == Some(&check.revision) {
+                return Some(ReceiverInboxRead::Complete(check.pending.clone()));
+            }
+        }
+        self.read_uncached(job, read_limit, revision)
+    }
+
+    fn read_uncached(
+        &mut self,
+        job: &'a crate::receiver_wake::Job,
+        read_limit: usize,
+        revision: Option<inbox::PendingRevision>,
+    ) -> Option<ReceiverInboxRead> {
+        if self.reads >= read_limit {
+            return None;
+        }
+        let local_id = job.imported.local_id.as_str();
+        self.reads += 1;
+        let read = read_receiver_inbox(job, revision.as_ref());
+        match (&read, revision) {
+            (ReceiverInboxRead::Complete(pending), Some(revision)) => {
+                self.checked.insert(local_id, ReceiverInboxCheck { revision, pending: pending.clone() });
+            }
+            _ => {
+                self.checked.remove(local_id);
+            }
+        }
+        Some(read)
+    }
+
+    fn retire(&mut self, root: &Path, local_id: &'a str, reason: &str, now: i64) -> Result<()> {
+        if self.retired.contains(local_id) {
+            return Ok(());
+        }
+        crate::receiver_wake::skip(root, local_id, reason, now)?;
+        self.retired.insert(local_id);
+        Ok(())
+    }
+
+    fn check(
+        &mut self,
+        root: &Path,
+        local_id: &'a str,
+        pending: Result<ReceiverInboxStatus>,
+        now: i64,
+    ) -> Result<bool> {
+        match pending {
+            Ok(ReceiverInboxStatus::Pending) => return Ok(true),
+            Ok(ReceiverInboxStatus::NotPending) => self.retire(root, local_id, RECEIVER_WAKE_NOT_PENDING, now)?,
+            Ok(ReceiverInboxStatus::MissingQueue) => {
+                crate::receiver_wake::defer(root, local_id, RECEIVER_WAKE_MISSING_QUEUE, now)?;
+            }
+            Err(error) => crate::receiver_wake::defer(root, local_id, &error.message, now)?,
+        }
+        Ok(false)
+    }
+
+    fn scan(&mut self, root: &Path, now: i64, read_limit: usize) -> Result<()> {
+        while self.reads < read_limit {
+            let Some(job) = self.cursor.next() else {
+                break;
+            };
+            let local_id = job.imported.local_id.as_str();
+            // Read errors follow the deferral path after a trust check.
+            if matches!(
+                self.verify(job, read_limit),
+                Some(ReceiverInboxRead::Complete(Ok(ReceiverInboxStatus::NotPending)))
+            ) {
+                self.retire(root, local_id, RECEIVER_WAKE_NOT_PENDING, now)?;
+            }
+            self.last_scanned = Some(local_id);
+        }
+        Ok(())
+    }
+}
+
+fn read_receiver_inbox(
+    job: &crate::receiver_wake::Job,
+    revision: Option<&inbox::PendingRevision>,
+) -> ReceiverInboxRead {
+    let pending = receiver_inbox_pending(job);
+    // A writer can replace the queue or acknowledgements while this snapshot is being read.
+    let latest_revision = inbox::pending_revision(&job.imported.session_id);
+    if revision != latest_revision.as_ref() || (revision.is_none() && pending.is_ok()) {
+        return ReceiverInboxRead::UnstableRevision;
+    }
+    ReceiverInboxRead::Complete(pending)
+}
+
+fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInboxStatus> {
+    use ReceiverInboxStatus::{MissingQueue, NotPending, Pending};
+
+    let snapshot = inbox::read_pending_snapshot(&job.imported.session_id);
+    #[cfg(test)]
+    tests::observe_receiver_inbox_read(job);
+    Ok(match snapshot? {
+        inbox::PendingInbox::Present(messages) => {
+            if messages.iter().any(|message| {
+                message.get("id").and_then(Value::as_str) == Some(&job.imported.local_id)
+                    && message.get("relay_digest").and_then(Value::as_str) == Some(&job.imported.digest)
+            }) {
+                Pending
+            } else {
+                NotPending
+            }
+        }
+        inbox::PendingInbox::Missing { acknowledged } => {
+            if acknowledged.contains(&job.imported.local_id) {
+                NotPending
+            } else {
+                MissingQueue
+            }
+        }
+    })
 }
 
 fn local_message_id(envelope: &Envelope) -> String {
@@ -2263,7 +2654,7 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                     Err(error) => Err(error),
                 }
             } else if out.envelope.recipient_owner == keys.device.owner && out.envelope.grant_id.is_none() {
-                active_same_owner_device(client, &keys.device.owner, &out.envelope.to_device).await.map(|device| (device, None))
+                active_same_owner_device(client, &keys.device.owner, &out.envelope.to_device).await.map(|(device, _)| (device, None))
             } else {
                 paired(&out.peer, &keys.device.owner).map(|pin| (pin.device, pin.grant_id))
             };
@@ -2659,6 +3050,7 @@ async fn run_native(
     let mut registered = false;
     let mut notices: Option<notifications::Listener> = None;
     let mut consumed = 0u64;
+    let mut receiver_wakes = ReceiverWakeDrain::default();
     // Retained encrypted stages retry with backoff (5s doubling to 300s) so a
     // persistently undeliverable row cannot reintroduce steady idle requests.
     let mut retry_delay = Duration::from_secs(5);
@@ -2698,7 +3090,7 @@ async fn run_native(
             if reconcile(&mut client, keys, &mut rejected).await? && !push {
                 polling.activity(tokio::time::Instant::now());
             }
-            drain_receiver_wakes(keys)?;
+            drain_receiver_wakes(keys, &mut receiver_wakes)?;
             poll_receiver_webhook(&mut client, keys).await?;
             Ok(())
         }
