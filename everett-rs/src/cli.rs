@@ -477,8 +477,12 @@ fn cmd_remote_send(args: &Args, to: &str) -> i32 {
             }));
             return 0;
         }
-        return match crate::peer::target(to).and_then(|(peer, _, _)| {
-            crate::peer::uses_cloudflare(peer).map(|relay| (peer, relay))
+        return match crate::peer::target(to).and_then(|(peer, harness, _)| {
+            let relay = crate::peer::uses_cloudflare(peer)?;
+            if relay {
+                crate::relay::validate_unaddressed_recipient(harness)?;
+            }
+            Ok((peer, relay))
         }) {
             Ok((peer, relay)) => {
                 println!("{}", json!({
@@ -551,23 +555,24 @@ pub fn cmd_send(args: &Args) -> i32 {
         eprintln!("everett: --timeout must be a finite number greater than zero.");
         return 2;
     }
-    if let Err(e) = crate::send::guard_delivery(&args.mode, args.spawn, None) {
+    let identity = crate::host::caller_identity();
+    let caller = crate::inbox::Recipient::caller(&identity);
+    if let Err(e) = crate::send::guard_delivery_for(&args.mode, args.spawn, caller) {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    if let Err(e) = crate::send::hop_env() {
+    if let Err(e) = crate::send::hop_env_for_recipient(caller) {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
     let mut r = Map::new();
-    let session;
-    if let Some(to) = &args.to {
+    let session = if let Some(to) = &args.to {
         if args.spawn {
             eprintln!("everett: --to and --spawn are exclusive.");
             return 2;
         }
         let sessions = crate::registry::scan(args.hours, true, None, "");
-        session = match crate::registry::find_cli_target(to, &sessions) {
+        let session = match crate::registry::find_cli_target(to, &sessions) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("everett: {}", e.message);
@@ -584,6 +589,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         r.insert("confidence".into(), json!(1.0));
         r.insert("router".into(), json!("direct"));
         r.insert("session".into(), session.to_dict());
+        session
     } else {
         let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
         let caller = crate::host::caller_session_id();
@@ -631,8 +637,8 @@ pub fn cmd_send(args: &Args) -> i32 {
             return 0;
         };
         r = result;
-        session = selected;
-    }
+        selected
+    };
     let label = session_label(&session);
     let routed_line = if args.to.is_some() {
         None
@@ -644,18 +650,23 @@ pub fn cmd_send(args: &Args) -> i32 {
             r.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0)
         ))
     };
-    let caller = crate::host::caller_session_id();
-    if let Err(e) = crate::send::refuse_self(&session, if caller.is_empty() { None } else { Some(&caller) }) {
+    if let Err(e) = crate::send::refuse_self(&session, identity["session_id"].as_str()) {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, None) {
+    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, caller) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("everett: {}", e.message);
             return e.code;
         }
     }};
+    if args.dry_run {
+        if let Err(e) = delivery.validate_inbox_target(&session) {
+            eprintln!("everett: {}", e.message);
+            return e.code;
+        }
+    }
     let mode = delivery.mode();
     if mode == "inbox" {
         if args.wake {
@@ -663,7 +674,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         }
         return send_inbox_cmd(args, &r, &session, &label, routed_line);
     }
-    if let (false, crate::send::Delivery::Ping(binding)) = (args.dry_run, &delivery) {
+    if let (false, crate::send::Delivery::Ping { binding, .. }) = (args.dry_run, &delivery) {
         return match crate::send::ping_with_binding(&session, args.text.as_deref().unwrap_or(""), args.timeout, None, None, binding.as_ref()) {
             Ok(result) => {
                 let heading = if result.get("pinged").and_then(Value::as_bool) == Some(true) {
@@ -706,28 +717,17 @@ pub fn cmd_send(args: &Args) -> i32 {
                 return error.code;
             }
         }
-        let ping_transport = if mode == "ping" {
-            crate::send::ping_transport(&session, None)
+        let transport = if let crate::send::Delivery::Ping { transport, .. } = &delivery {
+            transport.name()
         } else {
-            crate::send::PingTransport::Headless
+            "resume"
         };
-        if ping_transport == crate::send::PingTransport::Attached {
-            if let Err(error) = crate::claude_wake::validate_target(&session) {
+        let command = match delivery.preview_command(&session, text) {
+            Ok(command) => command,
+            Err(error) => {
                 eprintln!("everett: {}", error.message);
                 return error.code;
             }
-        }
-        let transport = ping_transport.name();
-        let command = if transport == "resume" {
-            match crate::send::command_for(&session, args.text.as_deref().unwrap_or("")) {
-                Ok(command) => Some(command),
-                Err(error) => {
-                    eprintln!("everett: {}", error.message);
-                    return error.code;
-                }
-            }
-        } else {
-            None
         };
         let blocked_running = transport == "resume"
             && (session.running || crate::registry::session_running(&session, None, None));
@@ -745,7 +745,7 @@ pub fn cmd_send(args: &Args) -> i32 {
         payload.insert("transport".into(), json!(transport));
         payload.insert("command".into(), json!(command));
         payload.insert("blocked_running".into(), json!(blocked_running));
-        if let crate::send::Delivery::Ping(Some(binding)) = &delivery {
+        if let crate::send::Delivery::Ping { binding: Some(binding), .. } = &delivery {
             payload.insert("thread_id".into(), json!(binding.thread));
         }
         let preview = command.as_ref().map(|argv| crate::proc::shlex_join(argv))
@@ -1008,8 +1008,8 @@ pub fn cmd_reply(args: &Args) -> i32 {
 }
 
 pub fn cmd_sent(to: Option<&str>, json: bool) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sender = if caller.is_empty() { crate::inbox::HUMAN } else { &caller };
+    let identity = crate::host::caller_identity();
+    let sender = crate::inbox::Recipient::caller(&identity);
     let requests = match crate::inbox::recent_sent_requests(sender, to) {
         Ok(requests) => requests,
         Err(error) => {
@@ -1032,8 +1032,8 @@ pub fn cmd_sent(to: Option<&str>, json: bool) -> i32 {
 }
 
 pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sender = if caller.is_empty() { crate::inbox::HUMAN } else { &caller };
+    let identity = crate::host::caller_identity();
+    let sender = crate::inbox::Recipient::caller(&identity);
     match crate::t3_wake::retry(sender, message_id) {
         Ok(receipt) => {
             if json {
@@ -1058,10 +1058,10 @@ pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
 }
 
 pub fn cmd_status(message_id: &str, json: bool) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sender = if caller.is_empty() { crate::inbox::HUMAN } else { &caller };
-    match crate::inbox::sent_status(sender, message_id).and_then(|status| {
-        crate::inbox::reveal_status_reply(sender, &status)?;
+    let identity = crate::host::caller_identity();
+    let sender = crate::inbox::Recipient::caller(&identity);
+    match crate::inbox::sent_status(sender, message_id).and_then(|(status, reply)| {
+        crate::inbox::reveal_status_reply(sender, reply.as_ref())?;
         Ok(status)
     }) {
         Ok(status) => {
@@ -1087,33 +1087,116 @@ pub fn cmd_status(message_id: &str, json: bool) -> i32 {
     }
 }
 
-pub fn cmd_inbox(args: &Args) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let sid = args
-        .session
-        .clone()
-        .unwrap_or(if caller.is_empty() { crate::inbox::HUMAN.to_string() } else { caller });
-    let mut items = match crate::inbox::pending_matching(&sid, args.message.as_deref(), args.reply_to.as_deref()) {
-        Ok(items) => items,
+pub fn cmd_inbox(
+    args: &Args,
+    snapshot: Option<&std::path::Path>,
+    rebind: Option<&str>,
+    recipient_installation: bool,
+    profile_generation: bool,
+    rotate_installation: bool,
+) -> i32 {
+    let identity = crate::host::caller_identity();
+    let caller = identity.get("session_id").and_then(Value::as_str).unwrap_or("");
+    let sid = args.session.as_deref().unwrap_or(if caller.is_empty() { crate::inbox::HUMAN } else { caller });
+    if !caller.is_empty() && sid != caller {
+        eprintln!("everett: --session conflicts with the host-detected caller session.");
+        return 2;
+    }
+    let harness = if !caller.is_empty() {
+        identity["harness"].as_str().unwrap_or("").to_owned()
+    } else if args.session.is_some() && sid != crate::inbox::HUMAN {
+        match crate::registry::inbox_owner(sid, None) {
+            Ok(harness) => harness.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("everett: {error}");
+                return error.code;
+            }
+        }
+    } else {
+        String::new()
+    };
+    let recipient = crate::inbox::Recipient::new(sid, &harness);
+    if rebind.is_some() || rotate_installation {
+        use std::io::IsTerminal;
+        if !caller.is_empty() || !std::io::stdin().is_terminal() {
+            eprintln!("everett: inbox ownership changes require a direct local terminal.");
+            return 2;
+        }
+        if rotate_installation {
+            return match crate::inbox::rotate_hermes_installation(sid) {
+                Ok(()) => {
+                    println!("ROTATED  Hermes installation for {sid}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("everett: {error}");
+                    error.code
+                }
+            };
+        }
+    }
+    if let Some(message_id) = rebind {
+        return match crate::inbox::rebind(recipient, message_id) {
+            Ok(()) => {
+                if args.json {
+                    println!("{}", json!({"session": sid, "message_id": message_id, "rebound": true}));
+                } else {
+                    println!("REBOUND  {message_id} to {harness}/{sid}");
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("everett: {error}");
+                error.code
+            }
+        };
+    }
+    if recipient_installation {
+        let result = if profile_generation {
+            if caller.is_empty() || harness != "hermes" {
+                return 4;
+            }
+            crate::adapters::hermes::calling_installation().map(Some)
+        } else {
+            recipient.installation(true)
+        };
+        return match result {
+            Ok(Some(installation)) => {
+                println!("{}", json!({"installation": installation}));
+                0
+            }
+            _ => 4,
+        };
+    }
+    if let Some(snapshot) = snapshot {
+        return match crate::inbox::snapshot_ids(recipient, snapshot) {
+            Ok(messages) => {
+                println!("{}", json!({"session":sid,"messages":messages}));
+                0
+            }
+            Err(error) => {
+                eprintln!("everett: {error}");
+                error.code
+            }
+        };
+    }
+    let selection = match crate::inbox::select_pending(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
+        Ok(selection) => selection,
         Err(error) => {
             eprintln!("everett: {error}");
             return error.code;
         }
     };
-    let viewed_ids: Vec<&str> = items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
-    let read = crate::inbox::reveal_pending(&sid, &viewed_ids, args.peek);
-    let claimed = match read {
-        Ok(claimed) => claimed,
-        Err(error) => {
-            eprintln!("everett: {error}");
-            return error.code;
-        }
-    };
-    if let Some(claimed) = claimed {
-        items.retain(|item| item["id"].as_str().is_some_and(|id| claimed.contains(id)));
+    let items = &selection.items;
+    let viewed_ids: Vec<_> = items.iter().filter_map(|row| row["id"].as_str()).collect();
+    if let Err(error) = selection.reveal(&viewed_ids, args.peek) {
+        eprintln!("everett: {error}");
+        return error.code;
+    }
+    if !args.peek {
         if let Some(hops) = items.iter().filter(|m| m.contains_key("peer_client") || m.contains_key("peer_reply_id") || m.contains_key("relay_device"))
             .filter_map(|m| m.get("hops").and_then(Value::as_i64)).max() {
-            crate::inbox::record_hops(&sid, hops);
+            crate::inbox::record_hops_for(selection.recipient(), hops);
         }
     }
     if args.json {
@@ -1127,7 +1210,7 @@ pub fn cmd_inbox(args: &Args) -> i32 {
         println!("inbox {}: empty", sid);
         return 0;
     }
-    for m in &items {
+    for m in items {
         let kind = match m.get("kind").and_then(|v| v.as_str()) {
             Some("reply") => format!("reply to {}", m.get("reply_to").and_then(|v| v.as_str()).unwrap_or("")),
             Some("event") => "event".to_string(),
@@ -1242,10 +1325,17 @@ pub fn cmd_events(args: &Args) -> i32 {
 }
 
 pub fn cmd_subscribe(args: &Args) -> i32 {
-    let caller = crate::host::caller_session_id();
-    let subscriber = args.as_.clone().unwrap_or(caller);
+    let identity = crate::host::caller_identity();
+    let caller = crate::inbox::Recipient::caller(&identity);
+    let subscriber = args.as_.as_deref().unwrap_or_else(|| identity.get("session_id").and_then(Value::as_str).unwrap_or(""));
+    if caller.id != crate::inbox::HUMAN && subscriber != caller.id {
+        eprintln!("everett: --as conflicts with the host-detected caller session.");
+        return 2;
+    }
+    let harness = if subscriber == caller.id { caller.harness } else { "" };
+    let recipient = crate::inbox::Recipient::new(subscriber, harness);
     let target = crate::events::resolve_target(args.target.as_deref().unwrap_or(""));
-    match crate::events::subscribe(&subscriber, &target, args.remove) {
+    match crate::events::subscribe_for(recipient, &target, args.remove) {
         Ok(current) => {
             let verb = if args.remove { "unsubscribed from" } else { "subscribed to" };
             println!(

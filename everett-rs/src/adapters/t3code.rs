@@ -336,6 +336,14 @@ fn read_threads(path: &Path, prompt_scope: Option<PromptScope<'_>>) -> Projectio
     })
 }
 
+pub(crate) fn inbox_owners(id: &str) -> Vec<(String, String)> {
+    let projection = read_threads(&db_path(), None);
+    projection.active.keys().chain(&projection.hidden)
+        .filter(|(_, session)| crate::inbox::same_name(id, session))
+        .cloned()
+        .collect()
+}
+
 /// Active T3 metadata keyed by harness/native ID, never by provider instance ID.
 pub fn threads(path: &Path) -> ThreadMap {
     read_threads(path, None)

@@ -148,6 +148,7 @@ fn payload(hops: i64) -> Payload {
         reply_to: String::new(),
         hops,
         external_untrusted: false,
+        recipient_generation: None,
     }
 }
 
@@ -377,6 +378,7 @@ fn per_agent_key_paths_and_exact_idempotent_ciphertext_retry() {
         digest: "digest".into(),
         session: "sender".into(),
         harness: "claude".into(),
+        sender_installation: None,
         posted: false,
         direct: None,
         posted_at: None,
@@ -417,7 +419,7 @@ fn denied_agent_or_grant_observation_drops_cached_staging_before_publication() {
         let path = dir.path().join("pending.json");
         write(&path, &e).unwrap();
         let err = EverettError::new(1, format!("Cloudflare relay denied: {reason}"));
-        assert!(finish_staged(&b, &path, &StagedFile::Bare(e.clone()), &e, &Attestation::default(), Err(err)).is_err());
+        assert!(finish_staged(&b, &path, &StagedFile::Bare(Box::new(e.clone())), &e, &Attestation::default(), Err(err)).is_err());
         assert!(
             !path.exists(),
             "denial must remove the cached encrypted row"
@@ -425,7 +427,7 @@ fn denied_agent_or_grant_observation_drops_cached_staging_before_publication() {
     }
     let path = dir.path().join("uncertain.json");
     write(&path, &e).unwrap();
-    assert!(finish_staged(&b, &path, &StagedFile::Bare(e.clone()), &e, &Attestation::default(), Err(bad("Cloudflare mutation timed out"))).is_err());
+    assert!(finish_staged(&b, &path, &StagedFile::Bare(Box::new(e.clone())), &e, &Attestation::default(), Err(bad("Cloudflare mutation timed out"))).is_err());
     assert!(path.exists(),"uncertain committed delivery retains encrypted durable recovery, never plaintext publication");
 }
 
@@ -835,8 +837,8 @@ fn webhook_retry_reloads_after_authorization_without_holding_the_ledger_lock() {
 }
 
 #[test]
-fn polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active() {
-    if !crate::test_support::isolated("relay::tests::polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active") {
+fn polling_activity_counts_only_successful_ingress_publication() {
+    if !crate::test_support::isolated("relay::tests::polling_activity_counts_only_successful_ingress_publication") {
         return;
     }
     let _env = RECEIVER_ENV_LOCK.lock().unwrap();
@@ -864,26 +866,27 @@ fn polling_activity_ignores_rejected_rows_and_keeps_uncertain_ingress_active() {
     let mut rejected = RejectedCache::new();
     let mut invalid_client = TestClient::fake(vec![("relay:pending", Ok(page(vec![invalid], true)))]);
     let mut deferred = false;
-    assert!(!rt.block_on(receive(&mut invalid_client, &b, &ingress, &mut rejected, &mut deferred)).unwrap());
+    assert!(!rt.block_on(receive(&mut invalid_client, &b, &ingress, &mut rejected, &mut deferred, &mut DormantIngress::default())).unwrap());
     assert!(!deferred, "a forged signature is permanent, not a transient retry");
     let mut uncertain = TestClient::fake(vec![
         ("relay:pending", Ok(page(vec![], false))),
         ("relay:pending", Ok(page(vec![envelope.clone()], true))),
         ("relay:observe", Err("network")),
     ]);
-    assert!(rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false)).unwrap());
+    let mut dormant = DormantIngress::default();
+    assert!(!rt.block_on(receive(&mut uncertain, &b, &ingress, &mut rejected, &mut false, &mut dormant)).unwrap());
     let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
-    assert!(path.exists());
+    assert!(path.exists() && has_stage(&b, &ingress, &dormant));
     assert!(inbox::read("recipient").is_empty());
     let mut recovered = TestClient::fake(vec![
         ("relay:observe", Ok(json!({}))),
         ("relay:pending", Ok(page(vec![], true))),
     ]);
-    assert!(rt.block_on(receive(&mut recovered, &b, &ingress, &mut rejected, &mut false)).unwrap());
+    assert!(rt.block_on(receive(&mut recovered, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
     assert!(!path.exists());
     assert_eq!(inbox::read("recipient").len(), 1);
     let mut idle = TestClient::fake(vec![("relay:pending", Ok(page(vec![], true)))]);
-    assert!(!rt.block_on(receive(&mut idle, &b, &ingress, &mut rejected, &mut false)).unwrap());
+    assert!(!rt.block_on(receive(&mut idle, &b, &ingress, &mut rejected, &mut false, &mut DormantIngress::default())).unwrap());
 }
 
 #[test]
@@ -911,7 +914,7 @@ fn newly_posted_local_requests_keep_polling_active_without_reposting() {
             peer: "id:agent-b".into(),
             envelope: a.seal(&b.device, "posted-activity", &payload(1), milliseconds() - age, TTL, None, None).unwrap(),
             digest: "fixture".into(), session: "sender".into(), harness: "claude".into(),
-            posted: true, direct: None, posted_at: None, replied_at: None, relay_evidence: None, state, reply_pending: None,
+            sender_installation: None, posted: true, direct: None, posted_at: None, replied_at: None, relay_evidence: None, state, reply_pending: None,
         };
         write(&path, &out).unwrap();
         let before = fs::read(&path).unwrap();
@@ -963,6 +966,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: false,
+                recipient_generation: None,
             },
             milliseconds(),
             TTL,
@@ -987,10 +991,10 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     ]);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(denied_row.clone()), &denied_row, &Attestation::default())
+        publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default())
             .await
             .unwrap();
-        publish_staged(&mut client, &b, &allowed_path, &StagedFile::Bare(allowed_row.clone()), &allowed_row, &Attestation::default())
+        publish_staged(&mut client, &b, &allowed_path, &StagedFile::Bare(Box::new(allowed_row.clone())), &allowed_row, &Attestation::default())
             .await
             .unwrap();
     });
@@ -1017,24 +1021,24 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
             ("relay:observe", Err("Cloudflare relay denied: revoked grant")),
             ("relay:whoami", own_response),
         ]);
-        let outcome = rt.block_on(publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(denied_row.clone()), &denied_row, &Attestation::default()));
+        let outcome = rt.block_on(publish_staged(&mut client, &b, &denied_path, &StagedFile::Bare(Box::new(denied_row.clone())), &denied_row, &Attestation::default()));
         assert_eq!(outcome.is_err(), terminal);
         assert!(
             denied_path.exists(),
             "uncertainty/own revocation must not delete the sole ciphertext inside publisher"
         );
     }
-    let mut transient = TestClient::fake(vec![("relay:observe", Err("network"))]);
-    rt.block_on(publish_staged(
-        &mut transient,
-        &b,
-        &denied_path,
-        &StagedFile::Bare(denied_row.clone()),
-        &denied_row,
-        &Attestation::default(),
-    ))
-    .unwrap();
-    assert!(denied_path.exists());
+    let mut transient = TestClient::fake(vec![
+        ("relay:observe", Err("network")),
+        ("relay:pending", Ok(json!({"serverNow":milliseconds(),"envelopes":[],"isDone":true,"continueCursor":""}))),
+    ]);
+    let ingress = denied_path.parent().unwrap();
+    let mut dormant = DormantIngress::default();
+    let mut deferred = false;
+    assert!(!rt.block_on(receive(
+        &mut transient, &b, ingress, &mut RejectedCache::new(), &mut deferred, &mut dormant,
+    )).unwrap(), "failed publication must not count as relay activity");
+    assert!(denied_path.exists() && has_stage(&b, ingress, &dormant));
     // Failure publishing to the inbox after the backend deleted the row must
     // retain encrypted staging. An invalid inbox path is deterministic offline.
     let blocked = incoming("blocked");
@@ -1044,17 +1048,17 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     fs::create_dir(inbox::path("x-1").unwrap()).unwrap();
     let mut committed = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert!(rt
-        .block_on(publish_staged(&mut committed, &b, &blocked_path, &StagedFile::Bare(blocked.clone()), &blocked, &Attestation::default()))
+        .block_on(publish_staged(&mut committed, &b, &blocked_path, &StagedFile::Bare(Box::new(blocked.clone())), &blocked, &Attestation::default()))
         .is_err());
     assert!(blocked_path.exists());
     fs::remove_dir(inbox::path("x-1").unwrap()).unwrap();
     let mut retry = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
-    rt.block_on(publish_staged(&mut retry, &b, &blocked_path, &StagedFile::Bare(blocked.clone()), &blocked, &Attestation::default()))
+    rt.block_on(publish_staged(&mut retry, &b, &blocked_path, &StagedFile::Bare(Box::new(blocked.clone())), &blocked, &Attestation::default()))
         .unwrap();
     assert!(!blocked_path.exists());
     // Claimed observations use the remote ID and remote sender owner, not the
     // independently generated local inbox ID. Reconcile retries idempotently.
-    inbox::take("x-1");
+    inbox::take_for(inbox::Recipient::new("x-1", "codex"), &Default::default());
     let mut claims = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
     assert!(rt.block_on(reconcile(&mut claims, &b, &mut RejectedCache::new())).unwrap());
     assert_eq!(claims.calls[0].1["state"], "claimed");
@@ -1111,6 +1115,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
         reply_to: blocked.message_id.clone(),
         hops: 2,
         external_untrusted: false,
+        recipient_generation: None,
     };
     let (path, outgoing) = prepare(
         "peer",
@@ -1121,6 +1126,7 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
             owner: a.device.owner.clone(),
             message_id: blocked.message_id.clone(),
         }),
+        None,
     )
     .unwrap();
     let mut unavailable = TestClient::fake(vec![("relay:enqueue", Err("network"))]);
@@ -1147,6 +1153,196 @@ fn relay_transport_denied_row_does_not_block_allowed_and_own_revocation_stops() 
     assert!(read::<Outgoing>(&path).unwrap().reply_pending.is_none());
     rt.block_on(reconcile(&mut recovered, &b, &mut RejectedCache::new())).unwrap();
     assert_eq!(recovered.calls.len(), 2);
+}
+
+#[test]
+fn relay_import_refuses_a_shared_local_inbox_before_publication() {
+    use std::fs::{File, FileTimes};
+    use std::time::SystemTime;
+
+    if !crate::test_support::isolated("relay::tests::relay_import_refuses_a_shared_local_inbox_before_publication") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (sender, recipient) = devices();
+    configure(&recipient, vec![sender.device.clone(), recipient.device.clone()]);
+    crate::storage::private_dir(&root().join("peers")).unwrap();
+    write(&peer_path("sender").unwrap(), &Paired {
+        device: sender.device.clone(),
+        deployment: "https://relay.example".into(),
+        grant_id: None,
+    }).unwrap();
+
+    let codex = home.path().join(".codex/sessions/2026/10/12/x.jsonl");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, include_str!("../../tests/fixtures/codex.jsonl")).unwrap();
+    let claude = home.path().join(".claude/projects/app/x-1.jsonl");
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    fs::write(&claude, r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Old Claude session"}"#).unwrap();
+    File::open(&claude).unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(400 * 24 * 3600)))
+        .unwrap();
+    let envelope = sender.seal(&recipient.device, "shared-inbox", &Payload::Inbox {
+        session: "x-1".into(),
+        harness: "codex".into(),
+        text: "for Codex only".into(),
+        from: "remote-session".into(),
+        from_harness: "claude".into(),
+        from_card: String::new(),
+        reply_to: String::new(),
+        hops: 1,
+        external_untrusted: false,
+        recipient_generation: None,
+    }, milliseconds(), TTL, None, None).unwrap();
+
+    for publish in [false, true] {
+        let error = import_inner(&recipient, &envelope, &Attestation::default(), milliseconds(), publish)
+            .expect_err("the requested harness exists, but the inbox ID is shared");
+        assert!(error.message.contains("share a local inbox"), "{error}");
+    }
+    assert!(!inbox::path("x-1").unwrap().exists());
+
+    let parked = claude.with_extension("parked");
+    fs::rename(&claude, &parked).unwrap();
+    let attestation = Attestation::default();
+    import_inner(&recipient, &envelope, &attestation, milliseconds(), false).unwrap();
+    let stage = StagedFile::Bare(Box::new(envelope.clone()));
+    let stage_path = root().join("ingress/shared-inbox.json");
+    crate::storage::private_dir(stage_path.parent().unwrap()).unwrap();
+    write(&stage_path, &stage).unwrap();
+    // The backend committed delivery before a new local owner made publication fail.
+    fs::rename(parked, &claude).unwrap();
+    assert!(finish_staged(&recipient, &stage_path, &stage, &envelope, &attestation, Ok(())).is_err());
+    assert!(stage_path.exists());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut blocked = TestClient::fake(vec![]);
+    rt.block_on(publish_staged(&mut blocked, &recipient, &stage_path, &stage, &envelope, &attestation)).unwrap();
+    assert!(blocked.calls.is_empty());
+    assert!(stage_path.exists(), "the only copy after backend acknowledgment must survive");
+    assert!(inbox::read("x-1").is_empty());
+
+    fs::remove_file(&claude).unwrap();
+    let mut retry = TestClient::fake(vec![("relay:observe", Ok(json!({})))]);
+    rt.block_on(publish_staged(&mut retry, &recipient, &stage_path, &stage, &envelope, &attestation)).unwrap();
+    assert_eq!(retry.calls.len(), 1);
+    assert!(!stage_path.exists());
+    let rows = inbox::read("x-1");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["to_harness"], "codex");
+    assert_eq!(rows[0]["text"], "for Codex only");
+    fs::remove_file(inbox::path("x-1").unwrap()).unwrap();
+    fs::write(&claude, r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Claude session"}"#).unwrap();
+
+    let archived = home.path().join(".codex/archived_sessions/rollout-x.jsonl");
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::rename(codex, archived).unwrap();
+    File::options().write(true).open(&claude).unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now())).unwrap();
+    let envelope = sender.seal(&recipient.device, "archived-inbox", &Payload::Inbox {
+        session: "x-1".into(),
+        harness: "claude".into(),
+        text: "for Claude only".into(),
+        from: "remote-session".into(),
+        from_harness: "codex".into(),
+        from_card: String::new(),
+        reply_to: String::new(),
+        hops: 1,
+        external_untrusted: false,
+        recipient_generation: None,
+    }, milliseconds(), TTL, None, None).unwrap();
+    for publish in [false, true] {
+        let error = import_inner(&recipient, &envelope, &Attestation::default(), milliseconds(), publish)
+            .expect_err("archived Codex still owns the inbox ID");
+        assert!(error.message.contains("share a local inbox"), "{error}");
+    }
+    assert!(!inbox::path("x-1").unwrap().exists());
+}
+
+#[test]
+fn legacy_correlated_reply_stays_dormant_unless_already_published() {
+    if !crate::test_support::isolated("relay::tests::legacy_correlated_reply_stays_dormant_unless_already_published") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("EVERETT_NOTIFY", "none");
+    let (local, remote) = devices();
+    activate(home.path(), &local, ([1; 32], [2; 32]), vec![remote.device.clone()]);
+    crate::storage::private_dir(&root().join("peers")).unwrap();
+    write(&peer_path("remote").unwrap(), &Paired {
+        device: remote.device.clone(),
+        deployment: "https://relay.example".into(),
+        grant_id: None,
+    }).unwrap();
+    let mut request = payload(1);
+    let Payload::Inbox { from_harness, .. } = &mut request else { unreachable!() };
+    from_harness.clear();
+    let (request_path, outgoing) = prepare("remote", "legacy-request", &request, &local, None, None).unwrap();
+    assert!(outgoing.harness.is_empty());
+
+    let transcript = home.path().join(".claude/projects/fixture/sender.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, r#"{"sessionId":"sender","type":"ai-title","aiTitle":"Sender"}"#).unwrap();
+    let parent = Parent { owner: local.device.owner.clone(), message_id: outgoing.envelope.message_id.clone() };
+    let reply = remote.seal(&local.device, "legacy-reply", &Payload::Inbox {
+        session: "sender".into(),
+        harness: String::new(),
+        text: "fixture reply".into(),
+        from: "recipient".into(),
+        from_harness: "codex".into(),
+        from_card: String::new(),
+        reply_to: parent.message_id.clone(),
+        hops: 2,
+        external_untrusted: false,
+        recipient_generation: None,
+    }, milliseconds(), TTL, None, Some(parent)).unwrap();
+
+    let duplicate = home.path().join(".codex/archived_sessions/rollout-sender.jsonl");
+    fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
+    fs::write(&duplicate, include_str!("../../tests/fixtures/codex.jsonl").replace("x-1", "sender")).unwrap();
+    let unavailable = import(&local, &reply, milliseconds()).unwrap_err();
+    assert_eq!(unavailable.code, INBOX_UNAVAILABLE);
+    assert!(inbox::read("sender").is_empty());
+    fs::remove_file(duplicate).unwrap();
+
+    assert_eq!(import(&local, &reply, milliseconds()).unwrap_err().code, INBOX_UNAVAILABLE);
+    assert!(inbox::read("sender").is_empty());
+    // Model a row published by an older runtime whose reply receipt was interrupted.
+    let digest = format!("{:x}", Sha256::digest(reply.signed_bytes()));
+    let row = json!({
+        "id":local_message_id(&reply), "to":"sender", "to_harness":"claude", "kind":"reply",
+        "reply_to":outgoing.envelope.message_id, "text":"previously published", "ts":crate::session::now(),
+        "relay_digest":digest,
+    });
+    let inbox_path = inbox::path("sender").unwrap();
+    crate::storage::private_dir(inbox_path.parent().unwrap()).unwrap();
+    fs::write(&inbox_path, format!("{row}\n")).unwrap();
+    write(&request_path, &outgoing).unwrap();
+    fs::remove_file(transcript).unwrap();
+    let attestation = Attestation::default();
+    let staged = StagedFile::Row(Box::new(Staged::new(&reply, &attestation)));
+    let stage_path = request_path.with_file_name("reply-stage.json");
+    write(&stage_path, &staged).unwrap();
+    let mut retained = inbox::read("sender").pop().unwrap();
+    let original_row = json!(retained);
+    for (field, value) in [("relay_digest", json!("wrong")), ("to_harness", Value::Null)] {
+        retained.insert(field.into(), value);
+        fs::write(&inbox_path, format!("{}\n", json!(retained))).unwrap();
+        let error = import_inner(&local, &reply, &attestation, milliseconds(), false).unwrap_err();
+        assert_ne!(error.code, INBOX_UNAVAILABLE, "an invalid retained row cannot authorize recovery");
+        retained = original_row.as_object().unwrap().clone();
+    }
+    fs::write(&inbox_path, format!("{original_row}\n")).unwrap();
+    import_inner(&local, &reply, &attestation, milliseconds(), false).unwrap();
+    finish_staged(&local, &stage_path, &staged, &reply, &attestation, Ok(())).unwrap();
+    assert!(!stage_path.exists());
+    let rows = inbox::read("sender");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["to_harness"], "claude");
+    assert_eq!(rows[0]["kind"], "reply");
+    assert_eq!(read::<Outgoing>(&request_path).unwrap().state, State::Replied);
 }
 
 #[test]
@@ -1206,6 +1402,7 @@ fn signed_import_schedules_exact_receiver_job_and_fake_claude_attaches_once() {
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: false,
+                recipient_generation: None,
             },
             now,
             TTL,
@@ -1305,6 +1502,7 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
                     reply_to: String::new(),
                     hops: 1,
                     external_untrusted: false,
+                    recipient_generation: None,
                 },
                 now,
                 TTL,
@@ -1315,7 +1513,7 @@ fn receiver_defers_wakes_until_inbox_files_are_readable() {
         import_inner(&receiver, &envelope, &Attestation::default(), now, true).unwrap();
         local_message_id(&envelope)
     });
-    inbox::mark_done(claimed_session, &[&claimed_id]);
+    claim_receiver_wake_inbox(claimed_session, &[&claimed_id]);
     let done = inbox::inbox_dir().join(format!("{claimed_session}.done"));
     let queue = inbox::path(pending_session).unwrap();
     let files = [done, queue].map(|path| {
@@ -1418,8 +1616,8 @@ fn receiver_wake_batch(
         };
         assert!(receiver_wake::schedule(&root(), imported, checked_at).unwrap());
     }
-    inbox::post(
-        HEALTHY_WAKE_SESSION, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+    inbox::post_to(
+        inbox::Recipient::new(HEALTHY_WAKE_SESSION, "claude"), "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
         Some(serde_json::from_value(json!({"id":healthy_id, "relay_digest":digest})).unwrap()),
     )
     .unwrap();
@@ -1440,9 +1638,14 @@ fn receiver_wake_reason(local_id: &str) -> String {
     }
 }
 
+fn claim_receiver_wake_inbox(session_id: &str, ids: &[&str]) {
+    let claimed = inbox::claim_pending(inbox::Recipient::new(session_id, "claude"), ids).unwrap();
+    assert_eq!(claimed.len(), ids.len());
+}
+
 fn post_receiver_wake_inbox(imported: &receiver_wake::Imported) {
-    inbox::post(
-        &imported.session_id,
+    inbox::post_to(
+        inbox::Recipient::new(&imported.session_id, "claude"),
         "Verified fixture body",
         "sender-session",
         "message",
@@ -1561,7 +1764,8 @@ fn receiver_retires_consumed_jobs_without_looking_up_revoked_sender() {
     fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
     let consumed_ids: Vec<_> = (0..64).map(|index| format!("relay-{index:064x}")).collect();
     let consumed_ids: Vec<_> = consumed_ids.iter().map(String::as_str).collect();
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &consumed_ids);
+    let done = inbox::path(BLOCKED_WAKE_SESSION).unwrap().with_extension("done");
+    crate::storage::save(&done, format!("{}\n", consumed_ids.join("\n")).as_bytes()).unwrap();
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), consumed_ids.len());
 
     let mut drain = ReceiverWakeDrain::default();
@@ -1606,8 +1810,8 @@ fn receiver_wake_after_five_acknowledgements(
         .iter()
         .map(|job| {
             let imported = &job.imported;
-            inbox::post(
-                BLOCKED_WAKE_SESSION,
+            inbox::post_to(
+                inbox::Recipient::new(BLOCKED_WAKE_SESSION, "claude"),
                 "Verified fixture body",
                 "sender-session",
                 "message",
@@ -1625,7 +1829,7 @@ fn receiver_wake_after_five_acknowledgements(
         })
         .collect();
     let ids: Vec<_> = acknowledged_ids.iter().map(String::as_str).collect();
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &ids);
+    claim_receiver_wake_inbox(BLOCKED_WAKE_SESSION, &ids);
     assert_eq!(inbox::done_ids(BLOCKED_WAKE_SESSION).len(), 5);
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
     (home, receiver, healthy_id, acknowledged_ids)
@@ -1675,7 +1879,7 @@ fn receiver_rechecks_acknowledgement_after_cursor_read_before_trust() {
     AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
         if job.imported.session_id == HEALTHY_WAKE_SESSION {
             AFTER_RECEIVER_INBOX_READ.set(None);
-            inbox::mark_done(HEALTHY_WAKE_SESSION, &[&job.imported.local_id]);
+            claim_receiver_wake_inbox(HEALTHY_WAKE_SESSION, &[&job.imported.local_id]);
         }
     }));
 
@@ -2366,6 +2570,41 @@ fn receiver_defers_after_attachment_transition(reason: &str, change: fn(&receive
 }
 
 #[test]
+fn receiver_retries_after_ambiguous_claude_inbox_owner_is_resolved() {
+    if !crate::test_support::isolated("relay::tests::receiver_retries_after_ambiguous_claude_inbox_owner_is_resolved") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    let projects = home.path().join(".claude/projects");
+    let transcript = json!({"sessionId": HEALTHY_WAKE_SESSION, "cwd": home.path()});
+    for project in ["original", "duplicate"] {
+        let dir = projects.join(project);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("transcript.jsonl"), format!("{transcript}\n")).unwrap();
+    }
+
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let ambiguous: receiver_wake::Job = read(&path).unwrap();
+
+    fs::remove_file(projects.join("duplicate/transcript.jsonl")).unwrap();
+    assert_eq!(inbox::pending_for(inbox::Recipient::new(HEALTHY_WAKE_SESSION, "claude"), None).len(), 1);
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+    let retried: receiver_wake::Job = read(&path).unwrap();
+
+    assert!(
+        matches!(retried.state, receiver_wake::State::PromptSent { .. }),
+        "verified row stayed pending: first={:?}, second={:?}", ambiguous.state, retried.state,
+    );
+    assert!(matches!(ambiguous.state, receiver_wake::State::Deferred { ref reason, .. }
+        if reason == RECEIVER_WAKE_UNVERIFIED_RECIPIENT), "{ambiguous:?}");
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert_eq!(invocations.lines().filter(|line| *line == "--resume").count(), 1);
+}
+
+#[test]
 fn receiver_defers_missing_queue_without_losing_its_wake() {
     if !crate::test_support::isolated("relay::tests::receiver_defers_missing_queue_without_losing_its_wake") {
         return;
@@ -2379,7 +2618,7 @@ fn receiver_defers_missing_queue_without_losing_its_wake() {
     acknowledged.local_id.clone_from(&acknowledged_id);
     post_receiver_wake_inbox(&acknowledged);
     receiver_wake::schedule(&root(), acknowledged, now - 10).unwrap();
-    inbox::mark_done(HEALTHY_WAKE_SESSION, &[&acknowledged_id]);
+    claim_receiver_wake_inbox(HEALTHY_WAKE_SESSION, &[&acknowledged_id]);
     let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
     let backup = queue.with_extension("backup");
     fs::rename(&queue, &backup).unwrap();
@@ -2499,7 +2738,7 @@ fn receiver_final_validation_defers_when_acknowledgement_changes_during_read() {
         if session_id == HEALTHY_WAKE_SESSION && NATIVE_DEVICE_CALLS.lock().unwrap().len() == 2 {
             inbox::AFTER_READ_PENDING_ACKS.set(None);
             let healthy_id = format!("relay-{:064x}", 5);
-            inbox::mark_done(session_id, &[&healthy_id]);
+            claim_receiver_wake_inbox(session_id, &[&healthy_id]);
         }
     }));
     let mut drain = ReceiverWakeDrain::default();
@@ -2585,12 +2824,12 @@ fn receiver_inbox_cleanup_advances_past_untrusted_pending_jobs() {
     let consumed_id = format!("relay-{:064x}", 32);
     for job in jobs.iter().filter(|job| job.imported.session_id == BLOCKED_WAKE_SESSION) {
         let imported = &job.imported;
-        inbox::post(
-            BLOCKED_WAKE_SESSION, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+        inbox::post_to(
+            inbox::Recipient::new(BLOCKED_WAKE_SESSION, "claude"), "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
             Some(serde_json::from_value(json!({"id":imported.local_id,"relay_digest":imported.digest})).unwrap()),
         ).unwrap();
     }
-    inbox::mark_done(BLOCKED_WAKE_SESSION, &[&consumed_id]);
+    claim_receiver_wake_inbox(BLOCKED_WAKE_SESSION, &[&consumed_id]);
     // Keep the acknowledged job behind the scheduler batch by check time.
     receiver_wake::defer(&root(), &consumed_id, "recently checked", milliseconds() + 1_000).unwrap();
 
@@ -2619,7 +2858,7 @@ fn receiver_inbox_cleanup_reaches_acknowledged_wake_after_allow_rule_restored() 
     let mut policy = receiver_wake::load_policy(&root()).unwrap();
     let restored_rule = policy.allow.remove(1);
     write(&policy_path, &policy).unwrap();
-    inbox::mark_done(HEALTHY_WAKE_SESSION, &[&consumed_id]);
+    claim_receiver_wake_inbox(HEALTHY_WAKE_SESSION, &[&consumed_id]);
     assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&consumed_id));
 
     // Both batches start older than any retries. The acknowledged wake is the oldest.
@@ -2693,8 +2932,8 @@ fn receiver_gives_waiting_sender_both_lookups_after_fresh_trust_failures() {
     let before = receiver_wake::pending(&root(), milliseconds()).unwrap();
     for job in &before[..2] {
         let imported = &job.imported;
-        inbox::post(
-            &imported.session_id, "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
+        inbox::post_to(
+            inbox::Recipient::new(&imported.session_id, "claude"), "Verified fixture body", "sender-session", "message", "", 1, "claude", "",
             Some(serde_json::from_value(json!({"id":imported.local_id,"relay_digest":imported.digest})).unwrap()),
         )
         .unwrap();
@@ -2862,8 +3101,8 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
         external: false,
     };
     receiver_wake::schedule(&root(), imported.clone(), milliseconds()).unwrap();
-    inbox::post(
-        session_id,
+    inbox::post_to(
+        inbox::Recipient::new(session_id, "claude"),
         "verified fixture body",
         "mac-device/claude/mac-session",
         "message",
@@ -2881,7 +3120,7 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
     let mut changed_digest = job.clone();
     changed_digest.imported.digest = "e".repeat(64);
     assert!(matches!(receiver_inbox_pending(&changed_digest).unwrap(), ReceiverInboxStatus::NotPending));
-    inbox::take(session_id);
+    inbox::take_for(inbox::Recipient::new(session_id, "claude"), &Default::default());
     assert!(matches!(receiver_inbox_pending(&job).unwrap(), ReceiverInboxStatus::NotPending));
     receiver_wake::skip(
         &root(),
@@ -2978,6 +3217,7 @@ fn imported_external_inbox_posts_one_webhook_without_the_message_text() {
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: false,
+                recipient_generation: None,
             },
             now,
             TTL,
@@ -3008,6 +3248,7 @@ fn imported_external_inbox_posts_one_webhook_without_the_message_text() {
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: true,
+                recipient_generation: None,
             },
             now,
             TTL,
@@ -3164,14 +3405,14 @@ fn legacy_bare_envelope_stage_files_still_load() {
     assert_eq!(recovered, envelope);
     assert!(attestation.inbox.is_none() && attestation.sender_device.is_none());
     let staged_path = dir.path().join("staged.json");
-    let record = StagedFile::Row(Staged::new(&envelope, &Attestation {
+    let record = StagedFile::Row(Box::new(Staged::new(&envelope, &Attestation {
         inbox: Some(InboxBinding {
             address: "claude@wmm.10462".into(),
             harness: "claude".into(),
             session: "inbox-b".into(),
         }),
         sender_device: Some(a.device.clone()),
-    }));
+    })));
     write(&staged_path, &record).unwrap();
     let (staged, recovered, attestation) = read_staged(&staged_path).unwrap();
     assert!(matches!(staged, StagedFile::Row(_)));
@@ -3223,6 +3464,7 @@ fn cross_org_envelope(sender: &Keys, recipient: &Keys, session: &str, grant_id: 
                 reply_to: String::new(),
                 hops: 1,
                 external_untrusted: true,
+                recipient_generation: None,
             },
             milliseconds(),
             TTL,
@@ -3306,7 +3548,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
         ("relay:observe", Ok(json!({}))),
     ]);
     let mut deferred = false;
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred, &mut DormantIngress::default())).unwrap();
     let messages = inbox::read("inbox-b");
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["external"], true);
@@ -3352,7 +3594,7 @@ fn cross_org_address_send_and_correlated_reply_between_two_accounts() {
         ),
         ("relay:observe", Ok(json!({}))),
     ]);
-    rt.block_on(receive(&mut client, &alice, &ingress, &mut RejectedCache::new(), &mut deferred)).unwrap();
+    rt.block_on(receive(&mut client, &alice, &ingress, &mut RejectedCache::new(), &mut deferred, &mut DormantIngress::default())).unwrap();
     let (_, outgoing) = find_outgoing(&alice.device.owner, &request_envelope.message_id).unwrap();
     assert_eq!(outgoing.state, State::Replied);
     let replies = inbox::read("inbox-a");
@@ -3402,7 +3644,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
             "relay:pending",
             Ok(pending_page(vec![row], milliseconds())),
         )]);
-        rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false)).unwrap();
+        rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false, &mut DormantIngress::default())).unwrap();
         assert!(inbox::read("inbox-b").is_empty() && inbox::read("other").is_empty());
         assert_eq!(client.calls.len(), 1, "nothing authorized, observed, or imported");
     }
@@ -3416,7 +3658,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
             milliseconds(),
         )),
     )]);
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false, &mut DormantIngress::default())).unwrap();
     assert!(inbox::read("inbox-b").is_empty());
     assert_eq!(client.calls.len(), 1);
 
@@ -3429,7 +3671,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
             milliseconds(),
         )),
     )]);
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut false, &mut DormantIngress::default())).unwrap();
     assert!(inbox::read("inbox-b").is_empty());
     assert_eq!(client.calls.len(), 1);
 
@@ -3438,7 +3680,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
     let staged_path = ingress.join("tampered.json");
     write(
         &staged_path,
-        &StagedFile::Row(Staged::new(
+        &StagedFile::Row(Box::new(Staged::new(
             &envelope,
             &Attestation {
                 inbox: Some(InboxBinding {
@@ -3448,7 +3690,7 @@ fn cross_org_exact_inbox_mismatch_and_forged_sender_bundle_are_rejected() {
                 }),
                 sender_device: Some(alice.device.clone()),
             },
-        )),
+        ))),
     )
     .unwrap();
     let mut client = TestClient::fake(vec![]);
@@ -3507,7 +3749,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
     let staged_path = ingress.join("revoked.json");
     write(
         &staged_path,
-        &StagedFile::Row(Staged::new(
+        &StagedFile::Row(Box::new(Staged::new(
             &envelope,
             &Attestation {
                 inbox: Some(InboxBinding {
@@ -3517,7 +3759,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
                 }),
                 sender_device: Some(alice.device.clone()),
             },
-        )),
+        ))),
     )
     .unwrap();
     let mut client = TestClient::fake(vec![
@@ -3541,7 +3783,7 @@ fn cross_org_denied_sender_and_revoked_grant_are_rejected() {
         ("relay:observe", Ok(json!({}))),
     ]);
     let mut deferred = false;
-    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred)).unwrap();
+    rt.block_on(receive(&mut client, &bob, &ingress, &mut RejectedCache::new(), &mut deferred, &mut DormantIngress::default())).unwrap();
     assert_eq!(inbox::read("inbox-b").len(), 1);
     *NATIVE_SCRIPT.lock().unwrap() = vec![(
         "relay:enqueue",
@@ -3655,6 +3897,7 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
         reply_to: envelope.message_id.clone(),
         hops: 2,
         external_untrusted: true,
+        recipient_generation: None,
     };
     let (reply_path, _) = prepare_for(
         address,
@@ -3667,6 +3910,7 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
             owner: envelope.owner.clone(),
             message_id: envelope.message_id.clone(),
         }),
+        None,
     )
     .unwrap();
     let mut client = TestClient::fake(vec![]);
@@ -3684,4 +3928,296 @@ fn local_access_policy_enforces_cross_org_send_and_receive_rules() {
     let envelope2 = cross_org_envelope(&alice, &bob, "inbox-b", grant_id);
     assert!(import_inner(&bob, &envelope2, &attestation, now, true).is_err());
     assert_eq!(inbox::read("inbox-b").len(), 1);
+}
+
+#[test]
+fn hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation() {
+    if !crate::test_support::isolated("relay::tests::hermes_ingress_parks_unbound_rows_and_waits_for_the_original_generation") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (alice, bob) = cross_org_devices();
+    activate(home.path(), &bob, ([3; 32], [4; 32]), vec![]);
+    let address = "hermes@wmm.10462";
+    let grant_id = grant();
+    crate::access::set_settings(None, Some("allowlist"), None, None).unwrap();
+    crate::access::allow_sender(None, &alice.device.owner, &alice.device.device_id, Some(address), None, false).unwrap();
+    let mut request = payload(1);
+    let Payload::Inbox { harness, .. } = &mut request else { unreachable!() };
+    *harness = "hermes".into();
+    let envelope = alice.seal(&bob.device, "missing-profile", &request, milliseconds(), TTL, Some(grant_id), None).unwrap();
+    let unstaged = alice.seal(&bob.device, "unstaged-unbound", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let attestation = Attestation {
+        sender_device: Some(alice.device.clone()),
+        inbox: Some(InboxBinding { address: address.into(), harness: "hermes".into(), session: "recipient".into() }),
+    };
+    for publish in [false, true] {
+        let error = import_inner(&bob, &envelope, &attestation, milliseconds(), publish).unwrap_err();
+        assert_eq!(error.code, INBOX_UNAVAILABLE, "{error:?}");
+    }
+    assert!(inbox::read("recipient").is_empty());
+
+    let profile = home.path().join(".hermes");
+    fixture_hermes_db(&profile, "recipient");
+
+    let legacy = StagedFile::Row(Box::new(Staged::new(&envelope, &attestation)));
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    write(&path, &legacy).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut client = TestClient::fake(vec![]);
+    rt.block_on(publish_staged(&mut client, &bob, &path, &legacy, &envelope, &attestation)).unwrap();
+    assert!(client.calls.is_empty());
+    assert!(inbox::read("recipient").is_empty());
+    assert!(path.exists());
+
+    assert!(matches!(
+        import_ingress(&bob, &envelope, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Unbound(_))
+    ));
+    assert!(inbox::read("recipient").is_empty());
+    let recipient = inbox::Recipient::new("recipient", "hermes");
+    let original_generation = recipient.installation(false).unwrap().unwrap();
+    let Payload::Inbox { recipient_generation, .. } = &mut request else { unreachable!() };
+    *recipient_generation = Some(original_generation.route_token("recipient"));
+    let bound = alice.seal(&bob.device, "bound-profile", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let pending = alice.seal(&bob.device, "pending-bound", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let original = home.path().join("original");
+    fs::rename(&profile, &original).unwrap();
+    fixture_hermes_db(&profile, "recipient");
+    assert!(matches!(
+        import_ingress(&bob, &bound, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
+    assert!(inbox::read("recipient").is_empty());
+    fs::remove_dir_all(&profile).unwrap();
+    fs::rename(&original, &profile).unwrap();
+    let ImportCheck::Ready(Some(installation)) =
+        import_ingress(&bob, &bound, &attestation, milliseconds(), false, IngressSource::Pending).unwrap()
+    else { panic!("expected the original installation to qualify") };
+    let mut bound_stage = Staged::new(&bound, &attestation);
+    bound_stage.installation = Some(installation.clone());
+    let bound_path = ingress.join(format!("{}.json", local_message_id(&bound)));
+    write(&bound_path, &StagedFile::Row(Box::new(bound_stage))).unwrap();
+
+    fs::rename(&profile, &original).unwrap();
+    let source = IngressSource::Staged(Some(&installation));
+    let page = |envelopes: &[Envelope]| json!({
+        "serverNow":milliseconds(),
+        "envelopes":envelopes.iter().map(|envelope| json!({
+            "envelope":envelope,"inbox":attestation.inbox,"senderDevice":attestation.sender_device
+        })).collect::<Vec<_>>(),
+        "isDone":true, "continueCursor":""
+    });
+    let mut deferred = false;
+    let mut dormant = DormantIngress::default();
+    let mut rejected = RejectedCache::new();
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page(&[])))]);
+    assert!(!rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap(),
+        "a missing stage owner must not count as relay activity");
+    assert!(!deferred && !has_stage(&bob, &ingress, &dormant));
+    let tick = tokio::time::Instant::now();
+    let delay = Duration::from_secs;
+    crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("parked generation miss scanned other harnesses")));
+    });
+    assert!(bound_path.exists() && !dormant.reconsider(milliseconds(), tick));
+    assert!(crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| hook.borrow_mut().take().is_some()));
+
+    fixture_hermes_db(&profile, "recipient");
+    assert!(matches!(
+        import_ingress(&bob, &bound, &attestation, milliseconds(), true, source).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
+    assert!(inbox::read("recipient").is_empty());
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page(&[envelope, unstaged, pending.clone()])))]);
+    let busy = rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap();
+    assert!(!busy, "dormant Hermes stages must not hold polling at five seconds");
+    assert!(!deferred, "dormant envelopes must not trigger backend retries");
+    assert!(path.exists() && bound_path.exists(), "retain the staged ciphertext");
+    assert!(!has_stage(&bob, &ingress, &dormant));
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(5)), "a replacement generation cannot resume delivery");
+
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(10)), "the replacement still cannot resume delivery");
+    fs::remove_dir_all(&profile).unwrap();
+    fs::rename(&original, &profile).unwrap();
+    assert!(!dormant.reconsider(milliseconds(), tick + delay(19)), "a second miss doubles the interval");
+    assert!(dormant.reconsider(milliseconds(), tick + delay(20)));
+    assert!(has_stage(&bob, &ingress, &dormant));
+    let mut client = TestClient::fake(vec![
+        ("relay:observe", Ok(json!({}))),
+        ("relay:pending", Ok(page(&[pending]))),
+        ("relay:observe", Ok(json!({}))),
+    ]);
+    assert!(rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());
+    assert!(path.exists() && !bound_path.exists());
+    assert!(!has_stage(&bob, &ingress, &dormant));
+    assert_eq!(inbox::read("recipient").len(), 2);
+}
+
+#[test]
+fn dormant_hermes_retry_resets_when_mail_is_parked_and_when_a_generation_matches() {
+    if !crate::test_support::isolated("relay::tests::dormant_hermes_retry_resets_when_mail_is_parked_and_when_a_generation_matches") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    std::env::set_var("EVERETT_HOME", home.path());
+    let profile = home.path().join(".hermes");
+    let database = profile.join("state.db");
+    fixture_hermes_db(&profile, "first");
+    let generation = verified_hermes_generation("first").unwrap();
+    let parked_database = profile.join("parked.db");
+    fs::rename(&database, &parked_database).unwrap();
+
+    let mut dormant = DormantIngress::default();
+    let waiting = |session: &str| DormantHermes::Waiting {
+        session: session.into(),
+        generation: HermesGeneration::Installation(generation.clone()),
+    };
+    let now = milliseconds();
+    let start = tokio::time::Instant::now();
+    let tick = |seconds| start + Duration::from_secs(seconds);
+    dormant.park("stale.json".into(), waiting("stale"), None);
+    for seconds in [0, 5, 15, 35, 75, 155, 315] {
+        assert!(!dormant.reconsider(now, tick(seconds)));
+    }
+
+    dormant.park("first.json".into(), waiting("first"), None);
+    dormant.park("second.json".into(), waiting("second"), None);
+    assert!(!dormant.reconsider(now, tick(320)));
+    fs::rename(&parked_database, &database).unwrap();
+    assert!(dormant.reconsider(now, tick(325)), "new mail should not inherit a five-minute wait");
+    assert!(!dormant.entries.contains_key(Path::new("first.json")));
+    assert!(dormant.entries.contains_key(Path::new("second.json")));
+
+    rusqlite::Connection::open(database).unwrap().execute("INSERT INTO sessions VALUES ('second')", []).unwrap();
+    assert!(!dormant.reconsider(now, tick(329)), "matching resets the retry interval to five seconds");
+    assert!(dormant.reconsider(now, tick(330)), "remaining mail should be reconsidered after five seconds");
+    assert!(!dormant.entries.contains_key(Path::new("second.json")));
+    assert!(dormant.entries.contains_key(Path::new("stale.json")));
+}
+
+#[test]
+fn listener_parks_a_bound_hermes_stage_until_wal_verification_recovers() {
+    if !crate::test_support::isolated("relay::tests::listener_parks_a_bound_hermes_stage_until_wal_verification_recovers") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (alice, bob) = cross_org_devices();
+    activate(home.path(), &bob, ([3; 32], [4; 32]), vec![]);
+    let address = "hermes@wmm.10462";
+    crate::access::set_settings(None, Some("allowlist"), None, None).unwrap();
+    crate::access::allow_sender(None, &alice.device.owner, &alice.device.device_id, Some(address), None, false).unwrap();
+    let profile = home.path().join(".hermes");
+    fixture_hermes_db(&profile, "recipient");
+    let database = profile.join("state.db");
+    let wal = rusqlite::Connection::open(&database).unwrap();
+    wal.execute("UPDATE state_meta SET value=?1 WHERE key='db_file_generation'", ["a".repeat(32)]).unwrap();
+    wal.pragma_update(None, "application_id", 0x2aaaaaaa).unwrap();
+    let installation = inbox::Recipient::new("recipient", "hermes").installation(false).unwrap().unwrap();
+    let mut request = payload(1);
+    let Payload::Inbox { harness, recipient_generation, .. } = &mut request else { unreachable!() };
+    *harness = "hermes".into();
+    *recipient_generation = Some(installation.route_token("recipient"));
+    let envelope = alice.seal(&bob.device, "wal-mismatch", &request, milliseconds(), TTL, Some(grant()), None).unwrap();
+    let attestation = Attestation {
+        sender_device: Some(alice.device.clone()),
+        inbox: Some(InboxBinding { address: address.into(), harness: "hermes".into(), session: "recipient".into() }),
+    };
+    let mut stage = Staged::new(&envelope, &attestation);
+    stage.installation = Some(installation);
+    let ingress = root().join("ingress");
+    crate::storage::private_dir(&ingress).unwrap();
+    let path = ingress.join(format!("{}.json", local_message_id(&envelope)));
+    write(&path, &StagedFile::Row(Box::new(stage))).unwrap();
+    wal.pragma_update(None, "journal_mode", "WAL").unwrap();
+    wal.execute("INSERT INTO state_meta VALUES ('everett_delivery_epoch', ?1)", ["b".repeat(32)]).unwrap();
+    assert!(crate::adapters::hermes::inbox_profile("recipient").err().unwrap().message.contains("database and WAL delivery generations differ"));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let page = json!({"serverNow":milliseconds(),"envelopes":[],"isDone":true,"continueCursor":""});
+    let mut rejected = RejectedCache::new();
+    let mut deferred = false;
+    let mut dormant = DormantIngress::default();
+    let mut client = TestClient::fake(vec![("relay:pending", Ok(page.clone()))]);
+    assert!(!rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());
+    assert!(path.exists() && inbox::read("recipient").is_empty());
+    assert!(!deferred && !has_stage(&bob, &ingress, &dormant), "push listener would schedule another backend poll");
+    assert!(matches!(
+        import_ingress(&bob, &envelope, &attestation, milliseconds(), false, IngressSource::Pending).unwrap(),
+        ImportCheck::Dormant(DormantHermes::Waiting { .. })
+    ));
+    let tick = tokio::time::Instant::now();
+    assert!(!dormant.reconsider(milliseconds(), tick));
+
+    wal.execute("DELETE FROM state_meta WHERE key='everett_delivery_epoch'", []).unwrap();
+    wal.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
+    assert!(dormant.reconsider(milliseconds(), tick + Duration::from_secs(5)));
+    assert!(has_stage(&bob, &ingress, &dormant));
+    let mut client = TestClient::fake(vec![("relay:observe", Ok(json!({}))), ("relay:pending", Ok(page))]);
+    assert!(rt.block_on(receive(&mut client, &bob, &ingress, &mut rejected, &mut deferred, &mut dormant)).unwrap());
+    assert!(!path.exists());
+    assert_eq!(inbox::read("recipient").len(), 1);
+}
+
+fn fixture_hermes_db(home: &Path, session: &str) {
+    fs::create_dir_all(home).unwrap();
+    let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+    db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+    db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
+    db.execute("INSERT INTO sessions VALUES (?)", [session]).unwrap();
+}
+
+#[test]
+fn hermes_relay_reply_keeps_request_installation_and_protects_idempotency() {
+    if !crate::test_support::isolated("relay::tests::hermes_relay_reply_keeps_request_installation_and_protects_idempotency") {
+        return;
+    }
+    let root_dir = tempfile::tempdir().unwrap();
+    let (local, remote) = devices();
+    activate(root_dir.path(), &local, ([1; 32], [2; 32]), vec![remote.device.clone()]);
+    let pin = Paired { device: remote.device.clone(), deployment: "https://relay.example".into(), grant_id: None };
+    let a = root_dir.path().join("hermes-a");
+    let b = root_dir.path().join("hermes-b");
+    for path in [&a, &b] {
+        fixture_hermes_db(path, "sender");
+    }
+    let recipient = inbox::Recipient::new("sender", "hermes");
+    std::env::set_var("HERMES_HOME", &a);
+    let a_installation = recipient.installation(true).unwrap();
+    let mut request = payload(1);
+    let Payload::Inbox { from_harness, .. } = &mut request else { unreachable!() };
+    *from_harness = "hermes".into();
+    let (path, outgoing) = prepare_for("remote", pin.clone(), true, "request-key", &request, &local, None, a_installation.clone()).unwrap();
+
+    std::env::set_var("HERMES_HOME", &b);
+    let b_installation = recipient.installation(true).unwrap();
+    assert_ne!(a_installation, b_installation);
+    assert!(prepare_for("remote", pin, true, "request-key", &request, &local, None, b_installation).is_err());
+    let parent = Parent { owner: local.device.owner.clone(), message_id: outgoing.envelope.message_id.clone() };
+    let reply = remote.seal(&local.device, "test-reply", &Payload::Inbox {
+        session: "sender".into(),
+        harness: "hermes".into(),
+        text: "for the original installation".into(),
+        from: "recipient".into(),
+        from_harness: "codex".into(),
+        from_card: String::new(),
+        reply_to: parent.message_id.clone(),
+        hops: 2,
+        external_untrusted: false,
+        recipient_generation: None,
+    }, milliseconds(), TTL, None, Some(parent)).unwrap();
+
+    import(&local, &reply, milliseconds()).unwrap();
+    assert!(inbox::pending_for(recipient, None).is_empty());
+    std::env::set_var("HERMES_HOME", &a);
+    assert_eq!(inbox::pending_for(recipient, None)[0]["text"], "for the original installation");
+    assert_eq!(read::<Outgoing>(&path).unwrap().state, State::Replied);
+    assert_eq!(agent_status_for(&outgoing.envelope.message_id, recipient).unwrap()["state"], "replied");
+    std::env::set_var("HERMES_HOME", &b);
+    let error = agent_status_for(&outgoing.envelope.message_id, recipient).unwrap_err();
+    assert!(error.message.contains("another session or delivery generation"), "{error}");
 }

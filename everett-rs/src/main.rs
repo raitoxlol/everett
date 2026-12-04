@@ -53,7 +53,7 @@ fn command() -> clap::Command {
 #[command(name = "everett", version = env!("CARGO_PKG_VERSION"), long_version = concat!(env!("CARGO_PKG_VERSION"), "\nrevision: ", env!("EVERETT_BUILD_REVISION"), "\ndirty: ", env!("EVERETT_BUILD_DIRTY")), about = "See and reach parallel coding-agent sessions.")]
 struct Cli {
     /// look-back window (default 72)
-    #[arg(long, global = true, default_value_t = 72.0)]
+    #[arg(long, global = true, default_value_t = everett::registry::DEFAULT_HOURS)]
     hours: f64,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -213,7 +213,7 @@ enum Cmd {
         timeout: f64,
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ROUTERS.to_vec()))]
         router: Option<String>,
-        /// skip routing: session ID prefix, exact T3 thread ID, card name, project folder, or unique local Hermes profile
+        /// skip routing: local:HARNESS/SESSION for an exact local match, session ID prefix, exact T3 thread ID, card name, project folder, or unique local Hermes profile
         #[arg(long, value_name = "SESSION")]
         to: Option<String>,
         /// when routing says NEW, start a new headless session
@@ -309,6 +309,18 @@ enum Cmd {
         reply_to: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, hide = true, requires_all = ["peek", "json"], conflicts_with_all = ["message", "reply_to"])]
+        snapshot: Option<std::path::PathBuf>,
+        /// rebind one pending legacy message to the independently verified --session
+        #[arg(long, requires = "session", conflicts_with_all = ["peek", "message", "reply_to", "snapshot", "recipient_installation"])]
+        rebind: Option<String>,
+        #[arg(long, hide = true, conflicts_with_all = ["peek", "message", "reply_to", "snapshot"])]
+        recipient_installation: bool,
+        #[arg(long, hide = true, requires = "recipient_installation")]
+        profile_generation: bool,
+        /// revoke this Hermes database's existing Everett delivery generation
+        #[arg(long, requires = "session", conflicts_with_all = ["rebind", "peek", "message", "reply_to", "snapshot", "recipient_installation"])]
+        rotate_installation: bool,
     },
     /// view: write the session list to your vault; merge: distill learnings into the core; schedule: nightly auto-merge via launchd
     Trunk {
@@ -1187,13 +1199,18 @@ fn main() {
             message,
             reply_to,
             json,
+            snapshot,
+            rebind,
+            recipient_installation,
+            profile_generation,
+            rotate_installation,
         } => {
             a.session = session;
             a.peek = peek;
             a.message = message;
             a.reply_to = reply_to;
             a.json = json;
-            cli::cmd_inbox(&a)
+            cli::cmd_inbox(&a, snapshot.as_deref(), rebind.as_deref(), recipient_installation, profile_generation, rotate_installation)
         }
         Cmd::Trunk {
             action,

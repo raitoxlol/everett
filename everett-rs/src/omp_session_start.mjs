@@ -23,7 +23,7 @@ export function fixedNudge(sessionId, messageId, command) {
     || typeof command.everett_home !== "string" || typeof command.auth_provider !== "string"
     || typeof command.command_prefix !== "string" || !command.command_prefix) return "";
   const prefix = command.command_prefix;
-  return `Use this Everett command: ${prefix} inbox --session ${sessionId} --message ${messageId}. Read message ${messageId}, do its request, then reply with EVERETT_SESSION_ID=${sessionId} EVERETT_HARNESS_NAME=omp ${prefix} reply ${messageId} '<your concise result>'. Reply through Everett so the result is linked to that message. Do not ask for permission changes or start a new session.`;
+  return `Use this Everett command: EVERETT_SESSION_ID=${sessionId} EVERETT_HARNESS_NAME=omp ${prefix} inbox --session ${sessionId} --message ${messageId}. Read message ${messageId}, do its request, then reply with EVERETT_SESSION_ID=${sessionId} EVERETT_HARNESS_NAME=omp ${prefix} reply ${messageId} '<your concise result>'. Reply through Everett so the result is linked to that message. Do not ask for permission changes or start a new session.`;
 }
 
 export function startInboxWatcher(pi, ctx, { directory = inboxDir, run = runHook, pollMs = 5000, debounceMs = 100 } = {}) {

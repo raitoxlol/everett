@@ -152,6 +152,7 @@ impl Pair {
         let mut cmd = self.command(true);
         cmd.arg("mcp")
             .env("EVERETT_SESSION_ID", "worker")
+            .env("EVERETT_HARNESS_NAME", "openai-dot")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -656,7 +657,7 @@ fn body_hops_authorization_and_offline_are_bounded() {
         Some(7)
     );
     let live: Value = serde_json::from_str(
-        &fs::read_to_string(p.remote.path().join(".everett/inbox/live/worker.json")).unwrap(),
+        &fs::read_to_string(p.remote.path().join(".everett/inbox/hops/openai-dot/worker.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(live["hops"], 3);

@@ -24,8 +24,8 @@ full ID rather than this CLI-only profile shortcut.
 
 ## Default local sends
 
-`everett send` and `everett_send` default to `ping`. An idle local target runs
-headless immediately and returns its reply, without waiting for a busy target to
+`everett send` and `everett_send` default to `ping`. An idle local target with
+headless support runs immediately and returns its reply, without waiting for a busy target to
 go quiet. A verified attached local Claude background session receives a fixed
 native nudge to read its durable inbox. The original message stays in the inbox;
 it is never interpolated into the native nudge.
@@ -47,8 +47,8 @@ For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
 `transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
-thread. External agents, attached sessions without a supported wake transport,
-and remote transports have no immediate ping path. They fail without queueing.
+thread. External agents, Hermes chat-platform sessions, attached sessions
+without a supported wake transport, and remote transports fail without queueing.
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
 being alive does not prove it can receive a prompt. Legacy queue delivery requires
 an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
@@ -147,19 +147,22 @@ local MCP sends can use it. The older `--wake` compatibility command retains its
 exact-target, interactive-human restrictions. Neither path allows remote-derived
 callers to promote agent data into owner prompts.
 
-Default ping does not require an interactive stdin: CLI automation and local MCP
-callers use the same private PTY connector. After target validation, the request is
-recorded before native preflight/attach. A preflight or attach failure returns an
-explicit error with the retained message ID, not a successful ping; do not blindly
-retry. Invalid or unsupported targets are rejected before an inbox item is created.
+CLI automation and local MCP use the same private PTY connector for default
+Claude ping. Everett verifies that the target is a supported, live background
+agent before it queues the request. If attachment fails after verification, the
+queued request stays in the inbox and the error includes its message ID. Check
+that ID with `everett status` before retrying.
+
+Headless ping and resume resolve relative `PATH` entries against the session's
+working directory. The dry run shows the executable Everett will launch.
 
 ## Local send receipts
 
 Recover a lost local request ID with `everett sent [--to EXACT_RECIPIENT_ID] [--json]`
 or `everett_sent(to=...)`: both return up to 50 recent requests for the current sender,
 newest first. Use `everett status MESSAGE_ID` / `everett_status` before retrying.
-If T3 dispatch fails after Everett writes the inbox request, JSON CLI output and MCP
-tool errors include the retained `message_id` for recovery.
+If T3 dispatch or Claude attachment fails after Everett writes the inbox request,
+JSON CLI output and MCP tool errors include the retained `message_id` for recovery.
 For a still-queued T3 request, `everett retry MESSAGE_ID` / `everett_retry` reuses that
 request rather than creating another inbox item. Everett reuses confirmed dispatch receipts.
 If dispatch is unconfirmed, follow the error's recovery instructions. Some failures direct you
@@ -194,6 +197,89 @@ appear again. Records remain available for `reply_to` lookup until expiry.
 Normal inbox reads claim messages under the inbox lock before returning them, and
 hooks persist pickup acknowledgement before returning work. If acknowledgement fails,
 the hook does not return that work. Peek remains non-consuming.
+
+New messages queued for a resolved session record the recipient's harness and
+exact session ID. Everett checks both when peeking, claiming, and replying.
+When binding a manual MCP launch with `EVERETT_SESSION_ID`, also provide
+`EVERETT_HARNESS_NAME` or launch with `everett mcp --harness HARNESS`. Local
+inbox names reserve ASCII case variants across platforms. Legacy ID-only rows
+stay dormant in session inboxes even after Everett discovers a unique owner.
+The human inbox keeps ID-only pickup. For a pending local legacy row whose
+intended recipient you know, run
+`everett inbox --session SESSION_ID --rebind MESSAGE_ID` in a direct terminal
+using the intended profile. Everett requires independent discovery and readable
+acknowledgements. A Hermes row is eligible with no generation field or a
+well-formed version-one binding. The command binds one pending row and prints a
+receipt. Ask the sender to resend if the row has expired, has a current-format
+or unrecognized binding, or exists only as an unbound relay request.
+
+Hermes delivery and replies also require the database generation. Local sends
+bind the request to the generation observed with the selected session. For an
+idle interactive Hermes session, default ping and explicit `auto` or `resume`
+use a headless Hermes CLI. Everett checks the selected generation again after
+the idle wait, just before starting the CLI. A change between that check and
+when Hermes opens the database can still affect headless delivery. Use
+`--mode inbox` to keep the request bound to the selected generation through
+pickup. It also works for chat-platform and attached Hermes sessions. If
+verification detects a replacement before enqueueing, the send fails. A database
+move or a restore of the same database carries its generation. To treat a restored
+copy as a new installation, stop Hermes for that profile and run
+`everett inbox --session SESSION_ID --rotate-installation` from a direct terminal
+with the intended `HERMES_HOME`. Restart Hermes, register its relay addresses
+again, and ask senders to resend work queued for the old generation. Rotation
+requires exclusive SQLite access before writing and checkpointing an
+Everett-specific epoch in the selected database. If a reader holds the WAL,
+the command fails before changing the epoch. Close the connection and retry.
+Everett compares the Hermes stamp and epoch in the physical database with the
+generation SQLite reads through an active write-ahead log. Delivery stops if
+they disagree. Close Hermes and its database connections before restoring a
+consistent backup. Copies made before rotation retain their old generation.
+Rotate again if an older backup should start with a fresh inbox. Older Hermes
+databases can appear in listings before they have a stamp. All Everett send
+modes require a verifiable generation. For an older database with `state_meta`
+and no generation stamp, stop Hermes for that profile first. Run
+`everett inbox --session SESSION_ID --rotate-installation` from a direct
+terminal with the intended `HERMES_HOME`, then restart Hermes.
+
+Subscriptions, relay lineage, and hop memory follow the receiving session,
+harness, and Hermes generation where applicable. Resubscribe from the intended
+session to activate an older or rotated subscription.
+
+Everett moves legacy Hermes relay lineage when a retained original ingress row
+matches the parent ID, recorded provenance, and hop count and identifies the
+historical generation. A forwarded row carrying the same parent ID cannot
+establish the original pickup. If the evidence is missing or ambiguous, Everett
+can still reveal and acknowledge new messages that carry the current generation.
+It preserves the ambiguous lineage and holds outbound forwarding, replies, and
+prompt delivery that depend on it. To recover the original session, restore the
+generation-bound parent row from a trusted Everett inbox backup while preserving
+current rows. The next lineage check places the legacy record in its original
+scope.
+
+If the original row was pruned or your backup predates generation binding,
+start a fresh conversation with a new session ID. Keep the retired session's
+inbox, acknowledgements, and relay lineage in place. Update any route or
+subscription that points to the retired ID.
+
+If the retired session has a relay address, keep it and its grants active while
+you make the transition.
+
+1. Ask senders to pause sends to the old address. Collect its queued and parked
+   mail while the old address is active. Use the original verified Hermes
+   generation so the relay listener can publish its bound stages, then pick up
+   the messages from the old inbox. Check sender receipts for requests still
+   outstanding.
+2. Register a different relay address for the new session. Issue new grants
+   for each cross-account sender device and give those senders the new
+   address. Ask them to resend still-needed requests there, including any
+   old requests you could not recover.
+3. Remove the old address last, after accounting for its outstanding mail and
+   replies. Removal revokes its grants, so the relay withholds queued
+   cross-account requests and can deny publication of locally parked stages.
+
+See [registering and granting relay addresses](agent-relay.md#cross-account-addressed-inboxes).
+`--rebind` applies only to pending rows. Rotating the installation leaves the
+legacy lineage and outbound hold in place for the retired ID.
 
 Dashboard consumers can use the [versioned delivery and agent status fields](dashboard-status.md).
 

@@ -4,7 +4,7 @@ use common::{fixture, jsonl, Fixture};
 use serde_json::{json, Value};
 
 fn run(fx: &Fixture, caller: &str, args: &[&str]) -> Value {
-    let result = fx.run_stdin(args, "", &[("EVERETT_SESSION_ID", caller)]);
+    let result = fx.run_stdin(args, "", &[("CLAUDE_SESSION_ID", caller)]);
     assert!(result.status.success(), "{args:?}: {result:?}");
     serde_json::from_str(&fx.stdout(&result)).unwrap()
 }
@@ -35,7 +35,7 @@ fn dashboard_tracks_real_local_pickup_reply_and_independent_card() {
     assert_eq!(pickup["delivery"]["state"], "picked_up");
     let picked_up_at = pickup["delivery"]["evidence"]["picked_up_at_ms"].as_i64().unwrap();
     assert!(picked_up_at >= queue_time);
-    let reply = fx.run_stdin(&["reply", id, "The retry cap is five."], "", &[("EVERETT_SESSION_ID", "worker")]);
+    let reply = fx.run_stdin(&["reply", id, "The retry cap is five."], "", &[("CLAUDE_SESSION_ID", "worker")]);
     assert!(reply.status.success(), "{reply:?}");
     let replied = status();
     assert_eq!(replied["delivery"]["state"], "replied");

@@ -171,7 +171,8 @@ pub fn record(
         );
         write_json(&state_dir().join(format!("{}.json", session)), &Value::Object(state_doc))?;
     }
-    route(&event);
+    let source_installation = inbox::Recipient::new(&session, &harness).installation(true).ok().flatten();
+    route_from(&event, source_installation.as_ref());
     if HUMAN_KINDS.contains(&kind) {
         notify(&event, "", None);
     }
@@ -179,29 +180,52 @@ pub fn record(
 }
 
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum Subscription {
+    Legacy(Vec<String>),
+    Bound(HashMap<String, Vec<String>>),
+}
+
+impl Subscription {
+    fn into_bindings(self) -> HashMap<String, Vec<String>> {
+        match self {
+            Self::Legacy(targets) => HashMap::from([(String::new(), targets)]),
+            Self::Bound(bindings) => bindings,
+        }
+    }
+}
+
+fn subscription_records() -> HashMap<String, Subscription> {
+    let Ok(data) = fs::read(subs_path()) else { return HashMap::new() };
+    serde_json::from_slice::<Map<String, Value>>(&data).unwrap_or_default()
+        .into_iter().filter_map(|(id, value)| {
+            serde_json::from_value(value).ok().map(|record| (id, record))
+        }).collect()
+}
+
+fn lock_subscriptions() -> Result<fs::File> {
+    let path = subs_path();
+    fs::create_dir_all(path.parent().unwrap())
+        .map_err(|error| EverettError::new(2, format!("cannot lock subscriptions: {error}")))?;
+    crate::storage::lock(&path.with_extension("json.lock"))
+}
+
 pub fn subscriptions() -> HashMap<String, Vec<String>> {
-    let Ok(text) = fs::read_to_string(subs_path()) else {
-        return HashMap::new();
-    };
-    let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&text) else {
-        return HashMap::new();
-    };
-    data.iter()
-        .filter(|(_, v)| v.is_array())
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                v.as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|t| t.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
+    subscription_records().into_iter().map(|(id, record)| {
+        let mut targets: Vec<_> = record.into_bindings().into_values().flatten().collect();
+        targets.sort();
+        targets.dedup();
+        (id, targets)
+    }).collect()
 }
 
 pub fn subscribe(subscriber: &str, target: &str, remove: bool) -> Result<Vec<String>> {
+    subscribe_for(inbox::Recipient::new(subscriber, ""), target, remove)
+}
+
+pub(crate) fn subscribe_for(recipient: inbox::Recipient<'_>, target: &str, remove: bool) -> Result<Vec<String>> {
+    let subscriber = recipient.id;
     if !valid_sid(subscriber) {
         return Err(EverettError::new(
             2,
@@ -212,32 +236,40 @@ pub fn subscribe(subscriber: &str, target: &str, remove: bool) -> Result<Vec<Str
     if target.is_empty() {
         return Err(EverettError::new(2, "Name a session id, \"project:<name>\", or \"*\"."));
     }
-    // Exclusive lock around the read-modify-write so concurrent subscribers
-    // can't lose each other's changes.
-    let lock_target = subs_path().with_extension("json.lock");
-    if let Some(parent) = lock_target.parent() {
-        let _ = fs::create_dir_all(parent);
+    let _lock = lock_subscriptions()?;
+    let mut subs = subscription_records();
+    let harness = if recipient.harness.is_empty() {
+        recipient.owner()?.unwrap_or_default()
+    } else {
+        recipient.harness.to_owned()
+    };
+    let installation = inbox::Recipient::new(subscriber, &harness).installation(true)?;
+    let key = installation.as_ref().map_or_else(|| harness.clone(), |profile| format!("hermes/{}", profile.as_str()));
+    let mut bindings = subs.remove(subscriber).map(Subscription::into_bindings).unwrap_or_default();
+    let mut current = bindings.remove(&key).unwrap_or_default();
+    if !remove && !key.is_empty()
+        && crate::registry::discovered_inbox_owner(subscriber)
+            .is_ok_and(|owner| owner.as_deref() == Some(harness.as_str()))
+    {
+        for dormant in ["", "hermes"] {
+            if let Some(targets) = bindings.get_mut(dormant) {
+                targets.retain(|old| old != target);
+                if targets.is_empty() {
+                    bindings.remove(dormant);
+                }
+            }
+        }
     }
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&lock_target)
-        .map_err(|e| EverettError::new(2, format!("cannot lock subscriptions: {e}")))?;
-    use fs2::FileExt;
-    lock.lock_exclusive()
-        .map_err(|e| EverettError::new(2, format!("cannot lock subscriptions: {e}")))?;
-    let mut subs = subscriptions();
-    let mut current = subs.get(subscriber).cloned().unwrap_or_default();
     if remove {
         current.retain(|t| t != target);
-    } else if !current.contains(&target.to_string()) {
-        current.push(target.to_string());
+    } else if !current.iter().any(|t| t == target) {
+        current.push(target.to_owned());
     }
-    if current.is_empty() {
-        subs.remove(subscriber);
-    } else {
-        subs.insert(subscriber.to_string(), current.clone());
+    if !current.is_empty() {
+        bindings.insert(key, current.clone());
+    }
+    if !bindings.is_empty() {
+        subs.insert(subscriber.to_owned(), Subscription::Bound(bindings));
     }
     write_json(&subs_path(), &serde_json::to_value(&subs).unwrap_or(Value::Null))?;
     Ok(current)
@@ -302,28 +334,50 @@ pub fn render(event: &Map<String, Value>) -> String {
 
 /// Post the event to every subscribed session's inbox (never to the session it came from).
 pub fn route(event: &Map<String, Value>) -> Vec<String> {
+    route_from(event, None)
+}
+
+fn route_from(
+    event: &Map<String, Value>,
+    source_installation: Option<&crate::adapters::hermes::Installation>,
+) -> Vec<String> {
     let mut delivered = Vec::new();
     let session = event.get("session").and_then(|v| v.as_str()).unwrap_or("");
-    for (subscriber, targets) in subscriptions() {
-        if subscriber == session || !targets.iter().any(|t| matches(t, event)) {
-            continue;
-        }
-        let mut extra = Map::new();
-        extra.insert("event".into(), event.get("id").cloned().unwrap_or(Value::Null));
-        if inbox::post(
-            &subscriber,
-            &render(event),
-            if session.is_empty() { inbox::HUMAN } else { session },
-            "event",
-            "",
-            1,
-            event.get("harness").and_then(|v| v.as_str()).unwrap_or(""),
-            "",
-            Some(extra),
-        )
-        .is_ok()
-        {
-            delivered.push(subscriber);
+    let source_harness = event.get("harness").and_then(Value::as_str).unwrap_or("");
+    for (subscriber, record) in subscription_records() {
+        for (key, targets) in record.into_bindings() {
+            let (harness, installation) = if let Some(profile) = key.strip_prefix("hermes/") {
+                let Some(installation) = crate::adapters::hermes::Installation::parse(profile) else { continue };
+                ("hermes", Some(installation))
+            } else if key.is_empty() || key == "hermes" {
+                continue;
+            } else {
+                (key.as_str(), None)
+            };
+            let same_installation = source_installation.is_none_or(|source| installation.as_ref() == Some(source));
+            if (subscriber == session && same_installation && (source_harness.is_empty() || source_harness == harness))
+                || !targets.iter().any(|t| matches(t, event))
+            {
+                continue;
+            }
+            let mut extra = Map::new();
+            extra.insert("event".into(), event.get("id").cloned().unwrap_or(Value::Null));
+            if let Some(source) = source_installation {
+                extra.insert("from_hermes_profile".into(), json!(source));
+            }
+            if inbox::post_to(
+                inbox::Recipient::new(&subscriber, harness).pinned(installation.as_ref()),
+                &render(event),
+                if session.is_empty() { inbox::HUMAN } else { session },
+                "event",
+                "",
+                1,
+                source_harness,
+                "",
+                Some(extra),
+            ).is_ok() {
+                delivered.push(subscriber.clone());
+            }
         }
     }
     delivered

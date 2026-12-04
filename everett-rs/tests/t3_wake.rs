@@ -160,6 +160,7 @@ fn t3_remote_derived_caller_cannot_ping_or_auto_wake() {
     let home = lib_home();
     plant_thread(&home.path());
     std::env::set_var("EVERETT_T3_BIN", fake_t3(&home.path(), 0));
+    common::claude_inbox_owner(&home.path(), "caller");
     let remote = inbox::post(
         "caller",
         "remote request",
@@ -231,7 +232,7 @@ fn t3_mcp_retry_reuses_the_host_bound_senders_request() {
     plant_thread(&fx.home());
     let fake = fake_t3(&fx.home(), 1);
     let call = |sender, name, args| {
-        mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", sender), ("EVERETT_T3_BIN", fake.to_str().unwrap())], &[(name, args)]).remove(0)
+        mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", sender), ("EVERETT_HARNESS_NAME", "codex"), ("EVERETT_T3_BIN", fake.to_str().unwrap())], &[(name, args)]).remove(0)
     };
     let missing_target = call("caller", "everett_send", json!({"to":"missing-target","text":BODY}));
     assert_eq!(missing_target["isError"], true, "{missing_target}");
@@ -670,7 +671,8 @@ fn t3_retry_reuses_the_original_request_after_dispatch_failure() {
     plant_thread(&fx.home());
     let bin = fake_t3(&fx.home(), 1);
     let run = |args: &[&str], sender| fx.run_stdin(args, "", &[
-        ("EVERETT_SESSION_ID", sender), ("EVERETT_T3_BIN", bin.to_str().unwrap()),
+        ("EVERETT_SESSION_ID", sender), ("EVERETT_HARNESS_NAME", "codex"),
+        ("EVERETT_T3_BIN", bin.to_str().unwrap()),
     ]);
     let peek = || {
         let out = run(&["inbox", "--peek", "--json"], SESSION);
@@ -693,7 +695,7 @@ fn t3_retry_reuses_the_original_request_after_dispatch_failure() {
     let cloned = fixture();
     plant_thread(&cloned.home());
     let clone_retry = fx.run_stdin(&retry, "", &[
-        ("EVERETT_SESSION_ID", "caller"),
+        ("EVERETT_SESSION_ID", "caller"), ("EVERETT_HARNESS_NAME", "codex"),
         ("EVERETT_T3_BIN", bin.to_str().unwrap()),
         ("T3CODE_HOME", cloned.home().join(".t3").to_str().unwrap()),
     ]);
@@ -841,7 +843,8 @@ fn t3_retry_rechecks_pickup_after_waiting_for_projection() {
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .spawn().unwrap();
     wait_for_open_file(&retry, &projection);
-    let pickup = fx.run(&["inbox", "--session", SESSION, "--message", id, "--json"]);
+    let pickup = fx.run_stdin(&["inbox", "--session", SESSION, "--message", id, "--json"],
+        "", &[("CODEX_THREAD_ID", SESSION)]);
     let pickup: Value = serde_json::from_slice(&pickup.stdout).unwrap();
     assert_eq!(pickup["messages"][0]["id"], id);
     db.execute_batch("ROLLBACK").unwrap();
@@ -936,6 +939,7 @@ fn assert_fallback_commands(relative_profile: bool) {
     let recipient_home = fx.home().join("recipient-default-home");
     fs::create_dir_all(&recipient_home).unwrap();
     plant_thread(&profile);
+    common::claude_inbox_owner(&profile, "caller");
     let binary = fx.home().join("Everett executable's binary");
     common::copy_executable(&binary);
     let mut cmd = Command::new(&binary);
@@ -947,6 +951,7 @@ fn assert_fallback_commands(relative_profile: bool) {
         .env("EVERETT_T3_BIN", fake_t3(&fx.home(), 0))
         .env("PATH", common::HERMETIC_PATH)
         .env("EVERETT_SESSION_ID", "caller")
+        .env("EVERETT_HARNESS_NAME", "claude")
         .env("EVERETT_NOTIFY", "none")
         .current_dir(fx.home());
     let out = common::output_retrying_etxtbsy(&mut cmd);

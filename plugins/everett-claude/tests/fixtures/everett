@@ -13,6 +13,7 @@ case "${FAKE_MODE:-}" in
     read) exec /bin/cat "$FAKE_RESPONSE" ;;
 esac
 
-[ "$#" -eq 5 ] && [ "$1" = inbox ] && [ "$2" = --session ] &&
-    [ "$3" = test-session-1 ] && [ "$4" = --peek ] && [ "$5" = --json ] || exit 2
+[ "$#" -eq 7 ] && [ "$1" = inbox ] && [ "$2" = --session ] &&
+    [ "$3" = test-session-1 ] && [ "$4" = --peek ] && [ "$5" = --json ] &&
+    [ "$6" = --snapshot ] && [ -d "$7/.everett/inbox" ] || exit 2
 exec /bin/cat "$FAKE_RESPONSE"

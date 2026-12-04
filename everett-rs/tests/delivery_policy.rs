@@ -58,7 +58,21 @@ fn attached_claude_preview_names_native_transport_without_a_resume_command() {
     })]));
     fx.write(&format!(".everett/inbox/live/{sid}.json"),
         &json!({"pid":std::process::id(),"harness":"claude","ts":everett::session::now()}).to_string());
-    let out = fx.run(&["send", "request", "--to", sid, "--dry-run", "--json"]);
+    use std::os::unix::fs::PermissionsExt;
+    fx.write("agents.json", &json!([{
+        "sessionId":sid, "kind":"background", "state":"done", "status":"busy",
+        "pid":std::process::id(), "cwd":fx.home(),
+    }]).to_string());
+    let claude = fx.write("bin/claude", r#"#!/bin/sh
+case "$1" in
+  --version) echo '2.1.285 (Claude Code)' ;;
+  agents) cat "$HOME/agents.json" ;;
+  *) exit 99 ;;
+esac
+"#);
+    std::fs::set_permissions(claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+    let out = fx.run_stdin(&["send", "request", "--to", sid, "--dry-run", "--json"], "", &[("PATH", &path)]);
     assert!(out.status.success(), "{out:?}");
     let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(preview["transport"], "claude-bg");
@@ -145,7 +159,7 @@ fn explicit_queue_is_truthful_and_mcp_read_clears_it_once() {
     let calls = mcp_calls(
         &fx,
         &[],
-        &[("EVERETT_SESSION_ID", "policy-target")],
+        &[("CLAUDE_SESSION_ID", "policy-target")],
         &[
             ("everett_inbox", json!({"peek":true})),
             ("everett_inbox", json!({})),
@@ -227,7 +241,7 @@ fn explicit_queue_wait_reports_observed_pickup_and_reply() {
         let reply = fx.run_stdin(
             &["reply", mid, "Reviewed"],
             "",
-            &[("EVERETT_SESSION_ID", "policy-target")],
+            &[("CLAUDE_SESSION_ID", "policy-target")],
         );
         assert!(reply.status.success());
         let out = sending.join().unwrap();

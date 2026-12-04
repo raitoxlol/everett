@@ -75,6 +75,11 @@ struct Install {
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     sender: String,
+    #[serde(default)]
+    sender_harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::adapters::hermes::deserialize_stored_installation")]
+    sender_installation: Option<crate::adapters::hermes::Installation>,
     harness: String,
     session: String,
 }
@@ -807,8 +812,9 @@ fn receive(client: &str, request: Request) -> Result<Value> {
     extra.insert("peer_key".into(), json!(idempotency_key));
     extra.insert("peer_digest".into(), json!(digest));
     extra.insert("peer_sender".into(), json!(from.session));
-    let message = inbox::post(
-        &target.id,
+    let recipient = crate::send::local_inbox_target(&target)?;
+    let message = inbox::post_to(
+        recipient,
         &text,
         &format!("{client}/{}/{}", from.harness, from.session),
         "message",
@@ -838,22 +844,22 @@ fn remote_status(client: &str, message_id: &str) -> Result<Value> {
     )
 }
 
-pub fn retain_reply(
+pub(crate) fn retain_reply(
     original: &Map<String, Value>,
     text: &str,
     who: &Map<String, Value>,
+    sender: inbox::Recipient<'_>,
     hops: i64,
 ) -> Result<Map<String, Value>> {
-    let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
     if inbox::external(original)
-        || inbox::relay_context(sender)
+        || inbox::relay_context_for(sender)?
             .as_ref()
             .is_some_and(inbox::external)
     {
         return Err(bad("external/untrusted replies require relay or local inbox; SSH cannot preserve this provenance"));
     }
-    let client = original["peer_client"]
-        .as_str()
+    let client = original.get("peer_client")
+        .and_then(Value::as_str)
         .ok_or_else(|| bad("missing peer client"))?;
     valid(client)?;
     let _guard = delivery_lock()?;
@@ -882,7 +888,7 @@ pub fn retain_reply(
             None,
         )?
     };
-    Ok(serde_json::from_value(json!({"mode":"peer-reply", "message_id":message["id"], "reply_to":mid, "to":original["from"], "pickup":"status polling"})).unwrap())
+    Ok(serde_json::from_value(json!({"mode":"peer-reply", "message_id":message["id"], "reply_to":mid, "to":original.get("from"), "pickup":"status polling"})).unwrap())
 }
 
 pub fn ls(name: &str, hours: f64, all: bool, harness: &str) -> Result<Value> {
@@ -991,24 +997,22 @@ pub fn send_as(
         return crate::relay::send_as(value, text, key, caller, caller_harness);
     }
     let who = send::sender_info_as(caller, caller_harness);
-    let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
-    if inbox::relay_context(sender)
-        .as_ref()
-        .is_some_and(inbox::external)
-    {
+    let sender = inbox::Recipient::sender(&who);
+    let sender_installation = sender.installation(true)?;
+    let sender = sender.pinned(sender_installation.as_ref());
+    sender.require_sender()?;
+    let context = inbox::relay_context_for(sender)?;
+    if context.as_ref().is_some_and(inbox::external) {
         return Err(bad("external/untrusted forwarding requires relay or local inbox; the independent SSH wire cannot preserve this provenance"));
     }
-    let hops = send::caller_hops_for(Some(sender));
-    let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
-    if hops >= cap {
-        return Err(EverettError::new(
-            7,
-            format!("cross-device hop limit reached (maximum {})", cap),
-        ));
-    }
-    let hops = hops.max(0) + 1;
+    let hops = send::remote_hops(sender, context.as_ref())?;
     let generated = uuid::Uuid::new_v4().to_string();
     let key = key.unwrap_or(&generated);
+    // The SSH server deduplicates only by its wire key and sender fields.
+    // Keep reuse of one explicit key inside the same verified installation.
+    let installation_key = sender_installation.as_ref().map(|installation| {
+        format!("hermes-{:x}", Sha256::digest(json!([key, installation]).to_string()))
+    });
     let result = rpc(
         name,
         &Request::Send {
@@ -1016,11 +1020,11 @@ pub fn send_as(
             harness: harness.into(),
             text: text.into(),
             from: Sender {
-                session: sender.into(),
+                session: sender.id.into(),
                 harness: who["from_harness"].as_str().unwrap_or("").into(),
                 card: who["from_card"].as_str().unwrap_or("").into(),
             },
-            idempotency_key: key.into(),
+            idempotency_key: installation_key.as_deref().unwrap_or(key).into(),
             hops,
         },
     )?;
@@ -1028,7 +1032,9 @@ pub fn send_as(
         .as_str()
         .ok_or_else(|| bad("peer did not return a message id"))?;
     let receipt = Receipt {
-        sender: sender.into(),
+        sender: sender.id.into(),
+        sender_harness: who["from_harness"].as_str().unwrap_or("").into(),
+        sender_installation,
         harness: harness.into(),
         session: session.into(),
     };
@@ -1053,6 +1059,17 @@ pub fn status(name: &str, message_id: &str) -> Result<Value> {
     let receipt: Receipt =
         serde_json::from_slice(&fs::read(receipt_path(name, message_id)?).map_err(io_error)?)
             .map_err(|e| bad(format!("invalid outgoing receipt: {e}")))?;
+    if receipt.sender_harness == "hermes" {
+        let identity = crate::host::caller_identity();
+        let caller = inbox::Recipient::caller(&identity);
+        let terminal = caller.id == inbox::HUMAN && caller.harness.is_empty();
+        if !terminal && (caller.id != receipt.sender || caller.harness != "hermes"
+            || receipt.sender_installation.is_none()
+            || caller.installation(true)? != receipt.sender_installation)
+        {
+            return Err(bad("The peer request belongs to another Hermes installation."));
+        }
+    }
     let mut result = rpc(
         name,
         &Request::Status {
@@ -1084,8 +1101,9 @@ pub fn status(name: &str, message_id: &str) -> Result<Value> {
             let mut extra = Map::new();
             extra.insert("peer_reply_id".into(), json!(id));
             extra.insert("peer".into(), json!(name));
-            inbox::post(
-                &receipt.sender,
+            inbox::post_to(
+                inbox::Recipient::new(&receipt.sender, &receipt.sender_harness)
+                    .reply_destination(receipt.sender_installation.as_ref())?,
                 reply
                     .get("text")
                     .and_then(Value::as_str)
@@ -1186,6 +1204,42 @@ pub fn remove(name: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_receive_cannot_switch_generations_after_discovery() {
+        if !crate::test_support::isolated("peer::tests::ssh_receive_cannot_switch_generations_after_discovery") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let database = home.path().join(".hermes/state.db");
+        let replacement = home.path().join("replacement.db");
+        crate::test_support::hermes_database(&database, "same", "original");
+        crate::test_support::hermes_database(&replacement, "same", "replacement");
+
+        // Session discovery invokes ps after reading the Hermes session snapshot.
+        let ps = home.path().join("ps");
+        let quote = |path: &Path| crate::proc::shlex_quote(&path.to_string_lossy());
+        std::fs::write(&ps, format!("#!/bin/sh\nif [ -f {0} ]; then /bin/mv {0} {1}; fi\n",
+            quote(&replacement), quote(&database))).unwrap();
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", home.path());
+        let request = || Request::Send {
+            session: "same".into(), harness: "hermes".into(), text: "for the selected owner".into(),
+            from: Sender { session: "sender".into(), harness: "claude".into(), card: String::new() },
+            idempotency_key: "key".into(), hops: 1,
+        };
+        let result = receive("remote", request());
+        assert!(!replacement.exists(), "discovery fixture did not swap the database");
+        assert_eq!(result.unwrap_err().code, 4);
+        assert!(inbox::read("same").is_empty());
+        receive("remote", request()).unwrap();
+        assert_eq!(inbox::read("same").len(), 1);
+    }
 
     #[test]
     fn shared_alias_lock_serializes_transport_claims() {

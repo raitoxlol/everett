@@ -67,7 +67,7 @@ fn live_session_hop_guard_holds_without_env() {
     fx.write(
         ".everett/inbox/b-live.jsonl",
         &(json!({
-            "id": "m1", "to": "b-live", "from": "a-live", "text": "forward",
+            "id": "m1", "to": "b-live", "to_harness": "claude", "from": "a-live", "text": "forward",
             "ts": now_ts(), "hops": 3, "kind": "message", "reply_to": ""
         })
         .to_string()
@@ -84,7 +84,7 @@ fn live_session_hop_guard_holds_without_env() {
     let out = fx.run_stdin(
         &["send", "onward", "--to", "c-1", "--mode", "inbox", "--json"],
         "",
-        &[("EVERETT_SESSION_ID", "b-live")],
+        &[("EVERETT_SESSION_ID", "b-live"), ("EVERETT_HARNESS_NAME", "claude")],
     );
     assert_eq!(
         out.status.code(),
@@ -94,14 +94,14 @@ fn live_session_hop_guard_holds_without_env() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("Hop limit"));
     // The memory expires: after HOP_MEMORY_SECONDS the session sends again.
-    let live = fx.home().join(".everett/inbox/live/b-live.json");
-    let mut data: Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+    let memory = fx.home().join(".everett/inbox/hops/claude/b-live.json");
+    let mut data: Value = serde_json::from_str(&std::fs::read_to_string(&memory).unwrap()).unwrap();
     data["hops_ts"] = json!(now_ts() - 901.0);
-    std::fs::write(&live, data.to_string()).unwrap();
+    std::fs::write(&memory, data.to_string()).unwrap();
     let out = fx.run_stdin(
         &["send", "onward", "--to", "c-1", "--mode", "inbox", "--json"],
         "",
-        &[("EVERETT_SESSION_ID", "b-live")],
+        &[("EVERETT_SESSION_ID", "b-live"), ("EVERETT_HARNESS_NAME", "claude")],
     );
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
@@ -135,14 +135,14 @@ fn oversized_first_inbox_message_delivers_truncated() {
     fx.write(
         ".everett/inbox/solo.jsonl",
         &(json!({
-            "id": "m1", "to": "solo", "from": "a", "text": big,
+            "id": "m1", "to": "solo", "to_harness": "claude", "from": "a", "text": big,
             "ts": now_ts(), "hops": 1, "kind": "message", "reply_to": ""
         })
         .to_string()
             + "\n"),
     );
     common::native_mcp_account(&fx.home());
-    let out = fx.run_stdin(&["mcp"], &mcp_call_inbox("solo"), &[("EVERETT_SESSION_ID", "solo")]);
+    let out = fx.run_stdin(&["mcp"], &mcp_call_inbox("solo"), &[("EVERETT_SESSION_ID", "solo"), ("EVERETT_HARNESS_NAME", "claude")]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let replies = mcp_replies(&out.stdout);
     let call = replies.iter().find(|r| r["id"] == json!(2)).expect("tools/call reply");
@@ -302,7 +302,7 @@ fn cards_hours_subcommand_flag_is_used() {
 // ---- audit batch 2 ------------------------------------------------------------
 
 fn post_msg(fx: &common::Fixture, sid: &str, id: &str, text: &str, ts: f64) {
-    let line = json!({"id": id, "from": "human", "to": sid, "text": text, "ts": ts,
+    let line = json!({"id": id, "from": "human", "to": sid, "to_harness": "claude", "text": text, "ts": ts,
                       "reply_to": "", "hops": 1, "kind": "message"})
         .to_string()
         + "\n";
@@ -358,13 +358,33 @@ fn inbox_take_is_atomic_and_compacts() {
 #[test]
 fn subscribe_writes_under_lock() {
     let fx = fixture();
-    let out = fx.run(&["subscribe", "atlas", "--as", "s-1"]);
-    assert_eq!(out.status.code(), Some(0), "{}", fx.stdout(&out));
+    let subscribe = || {
+        let out = fx.run(&["subscribe", "atlas", "--as", "s-1"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    let subs = || {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(fx.home().join(".everett/subscriptions.json")).unwrap(),
+        ).unwrap()
+    };
+    let publish = || {
+        let out = fx.run(&["event", "done", "project update", "--project", "atlas", "--session", "sender"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    subscribe();
     assert!(fx.home().join(".everett/subscriptions.json.lock").exists());
-    let subs: Value =
-        serde_json::from_str(&std::fs::read_to_string(fx.home().join(".everett/subscriptions.json")).unwrap())
-            .unwrap();
-    assert_eq!(subs["s-1"], json!(["project:atlas"]));
+    assert_eq!(subs()["s-1"], json!({"":["project:atlas"]}));
+
+    fx.write(".claude/projects/atlas/s-1.jsonl", r#"{"sessionId":"s-1","type":"ai-title","aiTitle":"Subscriber"}"#);
+    publish();
+    let inbox = fx.home().join(".everett/inbox/s-1.jsonl");
+    assert!(!inbox.exists(), "discovery alone must leave the subscription dormant");
+
+    subscribe();
+    assert_eq!(subs()["s-1"], json!({"claude":["project:atlas"]}));
+    publish();
+    let row: Value = serde_json::from_slice(&std::fs::read(inbox).unwrap()).unwrap();
+    assert_eq!(row["to_harness"], "claude");
 }
 
 #[test]

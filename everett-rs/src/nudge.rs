@@ -6,9 +6,10 @@ pub(crate) fn nudge_commands(
     harness: &str,
 ) -> Result<(String, String)> {
     let command = NudgeCommand::resolve()?.prefix();
+    let command = format!("EVERETT_SESSION_ID={session_id} EVERETT_HARNESS_NAME={harness} {command}");
     Ok((
         format!("{command} inbox --session {session_id} --message {message_id}"),
-        format!("EVERETT_SESSION_ID={session_id} EVERETT_HARNESS_NAME={harness} {command} reply {message_id} '<your concise result>'"),
+        format!("{command} reply {message_id} '<your concise result>'"),
     ))
 }
 

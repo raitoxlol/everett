@@ -272,8 +272,9 @@ impl Call {
                 false,
             ),
             Self::Queue { to, text } if super::valid_destination(&to) => {
-                let target = crate::directory::queue_target(&to);
-                crate::send::queue_conversation_inbox(&target, &text, session, harness)
+                let (target, target_harness) = crate::directory::queue_target(&to);
+                let recipient = crate::inbox::Recipient::new(&target, target_harness.as_deref().unwrap_or(""));
+                crate::send::queue_conversation_inbox(recipient, &text, session, harness)
                     .map(|mut data| {
                         if target != to {
                             data.insert("resolved_from".into(), json!(to));

@@ -382,6 +382,22 @@ pub fn read_transcript(path: &Path) -> Option<Session> {
     Some(s)
 }
 
+pub(crate) fn inbox_owner_count(id: &str) -> usize {
+    data_dirs().iter().map(|base| {
+        let database = connect(&base.join("sessions.db")).and_then(|con| {
+            con.query_row(
+                "SELECT MAX(CASE WHEN id COLLATE BINARY = ?1 THEN 1 ELSE 2 END)
+                 FROM sessions WHERE id COLLATE NOCASE = ?1",
+                [id], |row| row.get::<_, Option<usize>>(0),
+            )
+        }).ok().flatten().unwrap_or(0);
+        // The same Devin session may appear in both the database and transcripts.
+        let transcripts = paths::glob(&base.join("transcripts"), "*.json").into_iter()
+            .filter_map(|path| read_transcript(&path).map(|session| session.id));
+        database.max(crate::inbox::owner_count(id, transcripts))
+    }).max().unwrap_or(0)
+}
+
 pub fn scan(since_hours: f64) -> Vec<Session> {
     let cutoff = now() - since_hours * 3600.0;
     let mut by_id: HashMap<String, Session> = HashMap::new();

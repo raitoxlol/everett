@@ -12,6 +12,8 @@ use crate::error::{EverettError, Result};
 /// vendor's key to another vendor's CLI. `EVERETT_*` rides along by prefix below.
 const PASS_ENV: &[&str] = &[
     "PATH",
+    #[cfg(windows)]
+    "PATHEXT",
     "HOME",
     #[cfg(windows)]
     "USERPROFILE",

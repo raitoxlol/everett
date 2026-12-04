@@ -223,6 +223,11 @@ fn escalation_once_after_threshold_with_reason() {
 fn session_and_project_subscribers_get_inbox_events() {
     let h = lib_home();
     let cwd = project(&h);
+    for id in ["watcher", "pm", "other", "s1"] {
+        let transcript = h.path().join(format!(".claude/projects/atlas/{id}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(transcript, common::jsonl(&[json!({"sessionId":id,"type":"ai-title","aiTitle":id})])).unwrap();
+    }
     events::subscribe("watcher", "s1", false).unwrap();
     events::subscribe("pm", "project:atlas", false).unwrap();
     events::subscribe("other", "project:web", false).unwrap();
@@ -299,7 +304,7 @@ fn cli_event_events_subscribe_and_mcp_tools() {
     assert_eq!(fx.run(&["subscribe", "atlas"]).status.code(), Some(2), "no session to subscribe");
     assert_eq!(fx.run(&["subscribe", "atlas", "--as", "me-1"]).status.code(), Some(0));
     let subs: Value = serde_json::from_str(&std::fs::read_to_string(fx.home().join(".everett/subscriptions.json")).unwrap()).unwrap();
-    assert_eq!(subs, json!({"me-1": ["project:atlas"]}));
+    assert_eq!(subs, json!({"me-1": {"": ["project:atlas"]}}));
 
     let input = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "everett_event", "arguments": {"kind": "needs-input", "message": "Ship?"}}}),
@@ -337,4 +342,60 @@ fn event_state_and_subscriptions_are_owner_only_whatever_the_umask() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{rel} readable by others");
     }
+}
+
+
+#[test]
+fn subscription_notifications_keep_the_subscriber_harness_after_an_id_collision() {
+    let fx = fixture();
+    fx.write(".claude/projects/app/x-1.jsonl", &common::jsonl(&[
+        json!({"sessionId":"x-1","type":"ai-title","aiTitle":"Subscriber"}),
+    ]));
+    let subscribed = fx.run_stdin(&["subscribe", "*"], "", &[
+        ("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", "claude")
+    ]);
+    assert!(subscribed.status.success(), "{subscribed:?}");
+    common::plant(&fx, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
+    let event = fx.run(&["event", "done", "private project update", "--session", "sender"]);
+    assert!(event.status.success(), "{event:?}");
+    let read = |harness| {
+        let out = fx.run_stdin(&["inbox", "--json"], "", &[
+            ("EVERETT_SESSION_ID", "x-1"), ("EVERETT_HARNESS_NAME", harness)
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["messages"].clone()
+    };
+    assert_eq!(read("codex"), json!([]));
+    let events = read("claude");
+    assert_eq!(events[0]["to_harness"], "claude");
+    assert!(events[0]["text"].as_str().unwrap().contains("private project update"));
+}
+
+#[test]
+fn legacy_id_only_subscriptions_require_explicit_subscribe() {
+    let fx = fixture();
+    let original = fx.write(".claude/projects/app/x-1.jsonl", r#"{"sessionId":"x-1","type":"ai-title","aiTitle":"Subscriber"}"#);
+    fx.write(".everett/subscriptions.json", r#"{"x-1":["*"],"unknown":["*"]}"#);
+    let event = |text: &str| {
+        let out = fx.run(&["event", "done", text, "--session", "sender"]);
+        assert!(out.status.success(), "{out:?}");
+    };
+    event("first");
+    let inbox = |id| std::fs::read_to_string(fx.home().join(format!(".everett/inbox/{id}.jsonl"))).unwrap_or_default();
+    assert!(inbox("x-1").is_empty());
+    assert!(inbox("unknown").is_empty());
+
+    std::fs::remove_file(original).unwrap();
+    common::plant(&fx, "codex.jsonl", ".codex/archived_sessions/rollout-x.jsonl");
+    fx.write(".claude/projects/app/unknown.jsonl", r#"{"sessionId":"unknown","type":"ai-title","aiTitle":"New session"}"#);
+    event("second");
+    assert!(!inbox("x-1").contains(r#""to_harness":"codex""#), "{}", inbox("x-1"));
+    assert!(inbox("unknown").is_empty());
+
+    let rebind = fx.run_stdin(&["subscribe", "*"], "", &[
+        ("EVERETT_SESSION_ID", "unknown"), ("EVERETT_HARNESS_NAME", "claude"),
+    ]);
+    assert!(rebind.status.success(), "{rebind:?}");
+    event("third");
+    assert!(inbox("unknown").contains("third"));
 }

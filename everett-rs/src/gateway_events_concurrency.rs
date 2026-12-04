@@ -40,6 +40,7 @@ fn p() -> Principal {
     Principal {
         owner: "owner".into(),
         agent: "dot-a".into(),
+        harness: "openai-dot".into(),
         token: None,
     }
 }
@@ -75,7 +76,7 @@ fn slow_verification_and_delivery_do_not_lock_unrelated_operations() {
             writeln!(
                 f,
                 "{}",
-                json!({"id":"fresh","to":"dot-a","ts":now() as f64/1000.})
+                json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64/1000.})
             )
             .unwrap();
         }
@@ -199,7 +200,7 @@ fn late_delivery_cannot_mutate_refreshed_subscription() {
     writeln!(
         f,
         "{}",
-        json!({"id":"fresh","to":"dot-a","ts":now() as f64/1000.})
+        json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64/1000.})
     )
     .unwrap();
     let lease = events.leases().unwrap().remove(0);
@@ -266,7 +267,7 @@ fn acknowledged_event_is_not_replayed_after_subscription_refresh() {
     let inbox = home.path().join(".everett/inbox");
     fs::create_dir_all(&inbox).unwrap();
     writeln!(File::create(inbox.join("dot-a.jsonl")).unwrap(),
-        "{}", json!({"id":"fresh","to":"dot-a","ts":now() as f64 / 1000.0})).unwrap();
+        "{}", json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64 / 1000.0})).unwrap();
     let lease = events.leases().unwrap().remove(0);
     gate.block.store(true, Ordering::SeqCst);
     let slow = events.clone();
@@ -303,7 +304,7 @@ fn webhook_waits_for_the_delivery_claim_to_commit() {
     let inbox = home.path().join(".everett/inbox");
     fs::create_dir_all(&inbox).unwrap();
     writeln!(File::create(inbox.join("dot-a.jsonl")).unwrap(),
-        "{}", json!({"id":"fresh","to":"dot-a","ts":now() as f64 / 1000.0})).unwrap();
+        "{}", json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64 / 1000.0})).unwrap();
     events.db.lock().unwrap().execute_batch(
         "CREATE TABLE claim_parents(id TEXT PRIMARY KEY);
          CREATE TABLE claim_checks(id TEXT REFERENCES claim_parents(id) DEFERRABLE INITIALLY DEFERRED);
@@ -341,7 +342,7 @@ fn acknowledged_event_is_not_replayed_after_a_busy_receipt_write() {
     let inbox = home.path().join(".everett/inbox");
     fs::create_dir_all(&inbox).unwrap();
     writeln!(File::create(inbox.join("dot-a.jsonl")).unwrap(),
-        "{}", json!({"id":"fresh","to":"dot-a","ts":now() as f64 / 1000.0})).unwrap();
+        "{}", json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64 / 1000.0})).unwrap();
     let lease = events.leases().unwrap().remove(0);
     gate.block.store(true, Ordering::SeqCst);
     let slow = events.clone();

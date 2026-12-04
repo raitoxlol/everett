@@ -84,5 +84,14 @@ class ProfileEnvTest(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
 
 
+    def test_child_uses_context_home_when_standalone_names_collide(self):
+        _everett = _everett_module()
+        with mock.patch.dict(os.environ, {"HERMES_HOME": "/tmp/fixture-a"}):
+            with mock.patch.object(_everett, "_active_hermes_home", return_value=Path("/tmp/fixture-b")):
+                env = _everett.build_child_env("shared-session")
+        self.assertEqual(env["HERMES_HOME"], "/tmp/fixture-b")
+        self.assertEqual(env["EVERETT_HERMES_PROFILE"], "default")
+
+
 if __name__ == "__main__":
     unittest.main()

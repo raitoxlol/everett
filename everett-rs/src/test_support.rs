@@ -26,3 +26,12 @@ pub(crate) fn isolated(name: &str) -> bool {
     );
     false
 }
+
+pub(crate) fn hermes_database(path: &std::path::Path, id: &str, title: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, title TEXT, last_activity_at REAL);
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+    db.execute("INSERT INTO sessions VALUES (?1, 'cli', ?2, ?3, ?2)", rusqlite::params![id, crate::session::now(), title]).unwrap();
+    db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
+}

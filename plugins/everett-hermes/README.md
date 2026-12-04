@@ -6,12 +6,12 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
 ## What it adds
 
-- **Per-session bound Everett tools** (`everett` toolset): registers only tools declared in `plugin.yaml`, including `everett_directory` since plugin 0.2.1. It discovers their schemas from `everett mcp --harness hermes` and runs a bounded per-`(session_id, cwd)` stdio pool so shared gateways bind each conversation to its real Hermes session ID.
+- **Per-session bound Everett tools** (`everett` toolset): registers only tools declared in `plugin.yaml`, including `everett_directory` since plugin 0.2.1. It discovers their schemas from `everett mcp --harness hermes` and runs a bounded session-scoped stdio pool so shared gateways bind each conversation to its real Hermes session ID.
 - **Prompt-cache-safe shared core**: registers a bounded `everett` system prompt section frozen once per new session, injecting card guidance and Everett's compact shared core without mutating the cached prompt mid-conversation.
-- **Automatic inbox pickup**: checks a session's Everett inbox with a zero-subprocess `stat` fast path, streams validated `O_NOFOLLOW` + `0600` files directly with per-record bounds, and surfaces only validated message-ID notices in `pre_llm_call`, `transform_tool_result` (preserving JSON object structure), and `pre_verify`. Call `everett_inbox` to read message contents; raw sender text never enters hook nudges.
+- **Automatic inbox pickup**: skips missing inboxes with a `stat` check, verifies the active installation with Everett, streams validated `O_NOFOLLOW` + `0600` files directly with per-record bounds, and surfaces only validated message-ID notices in `pre_llm_call`, `transform_tool_result` (preserving JSON object structure), and `pre_verify`. Call `everett_inbox` to read message contents; raw sender text never enters hook nudges.
 - **Session lifecycle and fallback cards**: binds per-session liveness on `on_session_start` without clobbering sibling Hermes sessions in the same gateway process and keeps live wake active across idle gaps after `on_session_end`. On `/new`, `on_session_reset` tears down the old session and binds the replacement, carrying the route key when available; `on_session_delete` clears session tracking and MCP resources without writing a fallback card, and `on_session_finalize` releases liveness and closes cached MCP processes. An `<!-- everett:auto -->` fallback card is created only when no card exists.
 - **Ping by default**: `everett_send` pings the recipient when `mode` is omitted. Choose `mode: inbox` explicitly to queue a local message without invoking Everett’s owner webhook. Use `reply_to` to answer an inbox message.
-- **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` and `/everett inbox` work from local session state without the `everett` executable; `/everett sent` requires it.
+- **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` works from local state. Inbox notices require the Everett executable. `/everett sent` reads local receipts for the session’s captured generation and works while signed out. The `everett_sent` MCP tool requires a verified Everett account.
 - **Opt-in live inbox wake**: when `live_wake: true` is enabled, a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). Live wake requires a session route key, which Hermes exposes to an in-process plugin only. It is therefore unavailable under `plugins.isolation: host` (see [Live wake under host isolation](#live-wake-under-host-isolation)); the plugin logs one line at load, and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say so. The setting is off by default.
 - **Host isolation**: native tools, session binding, prompt context, and passive inbox hooks are unaffected; unread IDs still surface on ordinary turns. Keep host isolation enabled; `/everett inbox` lists unread message IDs from local session state, then use `everett_inbox` in an ordinary turn to read their contents. Live wake is the one feature that does not work there.
 
@@ -97,7 +97,23 @@ Profile selection follows Hermes's home settings: a non-empty `HERMES_HOME` over
 
 ### Profile scope
 
-The plugin passes the active Hermes profile to every Everett child it starts (`EVERETT_HERMES_PROFILE`). Inside Hermes, `everett ls`, session search, routing and `everett_send` therefore see and resume only the calling profile's `state.db`; a resume aimed at a session in another profile is refused with an error naming both profiles. Cross-profile access is an owner decision: set `hermes.cross_profile = true` in `~/.everett/config.toml`, or start Hermes with `EVERETT_HERMES_CROSS_PROFILE=1`. There is no tool argument for it, so a model cannot widen its own scope. With no profile passed (an `everett` binary run outside Hermes), listing keeps its previous all-profiles behaviour.
+The plugin passes the context-resolved `HERMES_HOME` and `EVERETT_HERMES_PROFILE` to every Everett child it starts. Inside Hermes, `everett ls`, session search, routing and `everett_send` therefore discover sessions in the calling profile's `state.db`. For Hermes targets, use `mode: inbox` to queue against the selected database generation. Cross-profile access is an owner decision: set `hermes.cross_profile = true` in `~/.everett/config.toml`, or start Hermes with `EVERETT_HERMES_CROSS_PROFILE=1`. There is no tool argument for it, so a model cannot widen its own scope. With no profile passed (an `everett` binary run outside Hermes), listing keeps its previous all-profiles behaviour.
+
+Inbox delivery, replies, and notices use the generation recorded in the Hermes
+database. The plugin captures it when the session starts and confirms ownership
+once Hermes persists the session row. Resumed sessions can do both at their
+first pre-LLM hook. A warm MCP child checks that pin for every delivery call,
+including relay sends and control actions that start, send, or wake sessions.
+If the profile could not be verified at startup or the database generation
+changes, reopen the session. Delivery requires a runtime that advertises
+`everettVerifiedRecipientInbox` with `installationGeneration: 2` and a native
+plugin that supplies the pin. Install updates to both before restarting Hermes
+or its gateway.
+
+Pickup waits until Everett can read the profile databases and verify one owner
+for the session ID. Older Hermes rows without a generation binding require a
+direct-terminal rebind if eligible. See [message delivery recovery](../../docs/message-delivery.md#local-send-receipts)
+for legacy rows, restored databases, and relay registration.
 
 ## Portable and manual MCP alternatives
 
@@ -106,13 +122,13 @@ Plugins v1 metadata but not Hermes's native `plugin.yaml` manifest. It launches
 `everett mcp --harness hermes` and provides MCP tools only; it does not register the Python plugin,
 per-session native bridge, hooks, prompt context, skill, `/everett` command, automatic cards, or
 live wake. The MCP server still needs `EVERETT_SESSION_ID`/`HERMES_SESSION_ID` in its environment
-or a detectable Hermes process for session-bound calls; the portable manifest does not create
-that identity for another host.
+or a detectable Hermes process for session-bound calls. Use the native plugin
+for inbox and delivery calls that require a generation pin.
 
 The manual `everett install-mcp --hermes` entry is a separate basic setup for Hermes itself, not
 the portable Agent Plugins fallback. Use it only instead of the native plugin; the printed entry
 does not add the native plugin's per-session bridge, hooks, or commands, and a static session ID
-binds only that one session.
+binds only that one session. Use the native plugin for generation-bound delivery.
 
 ## Settings
 

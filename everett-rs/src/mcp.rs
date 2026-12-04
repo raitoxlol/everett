@@ -40,12 +40,25 @@ const INSTRUCTIONS: &str =
      it returns the one skill that fits, or none.";
 
 pub(crate) const EXACT_DESTINATION_IDS: &str = "everettExactDestinationIds";
+pub(crate) const RECIPIENT_BOUND_INBOX: &str = "everettVerifiedRecipientInbox";
 pub(crate) const EXACT_INBOX_PICKUP: &str = "everettExactInboxPickup";
 const HERMES_QUEUE_ONLY_INBOX: &str = "everettHermesQueueOnlyInbox";
 
 fn hermes_queue_only_inbox(launch: Option<&str>) -> bool {
     launch == Some("hermes")
         && std::env::var("EVERETT_HERMES_QUEUE_ONLY_INBOX").as_deref() == Ok("1")
+}
+
+fn requires_hermes_installation(name: &str, args: &Map<String, Value>) -> bool {
+    let action = args.get("action").and_then(Value::as_str);
+    match name {
+        "everett_inbox" | "everett_send" | "everett_broadcast" | "everett_sent" | "everett_status"
+        | "everett_retry" | "everett_agent_send" | "everett_agent_status" | "everett_event"
+        | "everett_subscribe" => true,
+        "everett_control" => matches!(action, Some("start" | "send" | "wake")),
+        "everett_agent_relay" => matches!(action, Some("expose" | "withdraw")),
+        _ => false,
+    }
 }
 
 fn s(desc: &str) -> Value {
@@ -627,9 +640,9 @@ fn tool_control(
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     use crate::control;
     let action = str_arg(args, "action", true)?;
-    let caller = identity.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let caller = crate::inbox::Recipient::caller(identity);
     // Owner-local only: every action, including listing, refuses remote-derived callers.
-    crate::send::require_local_prompt(caller).map_err(ToolFailure::Tool)?;
+    crate::send::require_local_prompt_for(caller).map_err(ToolFailure::Tool)?;
     let target = str_arg(args, "session", false)?;
     let thread = str_arg(args, "thread", false)?;
     let text = str_arg(args, "text", false)?;
@@ -657,7 +670,7 @@ fn tool_control(
                 str_arg(args, "cwd", false)?, str_arg(args, "title", false)?);
             let (provider, model, worktree, branch) = (str_arg(args, "provider", false)?, str_arg(args, "model", false)?,
                 str_arg(args, "worktree", false)?, str_arg(args, "branch", false)?);
-            control::start(&control::StartRequest {
+            control::start_for(&control::StartRequest {
                 text: &text, harness: &harness, project: &project, cwd: &cwd, title: &title,
                 provider: &provider, model: &model, worktree: &worktree, branch: &branch, wait, timeout,
             }, caller)
@@ -670,7 +683,7 @@ fn tool_control(
                 text
             };
             if is_t3 {
-                control::send_t3(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
+                control::send_t3_for(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
             } else {
                 let s = session.as_ref().ok_or_else(|| ToolFailure::Params("send needs session or thread".into()))?;
                 let mut forward = Map::new();
@@ -682,7 +695,7 @@ fn tool_control(
                 return tool_send(&forward, identity, false, false);
             }
         }
-        "read" => control::read(&thread, session.as_ref(), messages, caller),
+        "read" => control::read_for(&thread, session.as_ref(), messages, caller),
         "stop" => control::stop(&thread, session.as_ref()),
         other => return Err(ToolFailure::Params(format!("unknown action {other:?}"))),
     };
@@ -695,7 +708,7 @@ pub(crate) fn tool_send(
     exact_ids: bool,
     queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
-    use crate::send::{send_for, send_inbox_with_options, spawn_for, InboxOptions};
+    use crate::send::{send_for_recipient, send_inbox_with_options, spawn_for_recipient, InboxOptions};
     let text = str_arg(args, "text", true)?;
     let to = str_arg(args, "to", false)?;
     let hours = hours_arg(args)?;
@@ -843,8 +856,9 @@ pub(crate) fn tool_send(
     } else {
         Some(caller.as_str())
     };
-    crate::send::guard_delivery(&mode, spawn_ok, caller).map_err(ToolFailure::Tool)?;
-    let env = crate::send::hop_env_for(caller).map_err(ToolFailure::Tool)?;
+    let caller_recipient = crate::inbox::Recipient::caller(identity);
+    crate::send::guard_delivery_for(&mode, spawn_ok, caller_recipient).map_err(ToolFailure::Tool)?;
+    let env = crate::send::hop_env_for_recipient(caller_recipient).map_err(ToolFailure::Tool)?;
     let mut decision = Map::new();
     let session;
     if !to.is_empty() {
@@ -861,12 +875,9 @@ pub(crate) fn tool_send(
             match (matches.next(), matches.next()) {
                 (Some(s), None) => Ok(s.clone()),
                 (None, None) => {
-                    let target = crate::directory::queue_target(&to);
-                    if target == to || !caller_bound {
-                        Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id."))
-                    } else {
+                    if let Some((harness, target, _)) = crate::directory::t3_thread(&to).filter(|_| caller_bound) {
                         return crate::send::queue_conversation_inbox(
-                            &target,
+                            crate::inbox::Recipient::new(&target, &harness),
                             &text,
                             caller.unwrap_or(""),
                             caller_harness.unwrap_or(""),
@@ -883,6 +894,7 @@ pub(crate) fn tool_send(
                         })
                         .map_err(ToolFailure::Tool);
                     }
+                    Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id."))
                 }
                 _ => Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id.")),
             }
@@ -954,7 +966,7 @@ pub(crate) fn tool_send(
                     }
                 }
             };
-            let result = spawn_for(&harness, &text, &cwd, timeout, Some(&env), caller)
+            let result = spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient)
                 .map_err(ToolFailure::Tool)?;
             let mut out = decision.clone();
             out.insert("delivered".into(), json!(true));
@@ -985,14 +997,14 @@ pub(crate) fn tool_send(
         session = selected;
     }
     refuse_self(&session, caller).map_err(ToolFailure::Tool)?;
-    let delivery = crate::send::delivery_for(&session, &mode, None, caller)?;
+    let delivery = crate::send::delivery_for(&session, &mode, None, caller_recipient)?;
     if !caller_bound {
         return Err(err2(
             2,
             "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
         ));
     }
-    if let crate::send::Delivery::Ping(binding) = &delivery {
+    if let crate::send::Delivery::Ping { binding, .. } = &delivery {
         let mut out = decision;
         out.extend(crate::send::ping_with_binding(&session, &text, timeout, caller, caller_harness, binding.as_ref()).map_err(ToolFailure::Ping)?);
         out.insert("session".into(), Value::Object(brief(&session)));
@@ -1041,14 +1053,13 @@ pub(crate) fn tool_send(
         out.insert("note".into(), json!(note));
         return Ok(out);
     }
-    crate::send::command_for(&session, &text).map_err(ToolFailure::Tool)?;
-    let result = send_for(
+    let result = send_for_recipient(
         &session,
         &text,
         timeout,
         crate::send::IDLE_WAIT,
         Some(&env),
-        caller,
+        caller_recipient,
     )
     .map_err(ToolFailure::Tool)?;
     let mut out = decision;
@@ -1319,15 +1330,23 @@ pub(crate) fn tool_inbox(
     }
     let message_id = str_arg(args, "message_id", false)?;
     let reply_to = str_arg(args, "reply_to", false)?;
-    let items = crate::inbox::pending_matching(
-        &sid,
+    let home = crate::session::home();
+    let caller = crate::inbox::Recipient::caller(identity);
+    let recipient = if crate::gateway::scoped_worker_enabled() {
+        crate::inbox::Recipient::gateway(caller.id, caller.harness, &home)
+    } else {
+        caller
+    };
+    let selection = crate::inbox::select_pending(
+        recipient,
         args.contains_key("message_id").then_some(message_id.as_str()),
         args.contains_key("reply_to").then_some(reply_to.as_str()),
     )?;
+    let items = &selection.items;
     let overhead = inbox_batch_overhead(&sid);
     let mut size = overhead;
     let mut messages = Vec::new();
-    for m in &items {
+    for m in items {
         let mut msg = Map::new();
         for k in [
             "id",
@@ -1405,8 +1424,8 @@ pub(crate) fn tool_inbox(
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str))
         .collect();
-    if let Some(claimed) = crate::inbox::reveal_pending(&sid, &ids, peek)? {
-        messages.retain(|message| message["id"].as_str().is_some_and(|id| claimed.contains(id)));
+    let claimed = selection.reveal(&ids, peek)?;
+    if !peek {
         if let Some(hops) = items
             .iter()
             .filter(|m| {
@@ -1417,7 +1436,7 @@ pub(crate) fn tool_inbox(
             .filter_map(|m| m.get("hops").and_then(Value::as_i64))
             .max()
         {
-            crate::inbox::record_hops(&sid, hops);
+            crate::inbox::record_hops_for(selection.recipient(), hops);
         }
     }
     Ok(inbox_result(&sid, &messages))
@@ -1438,7 +1457,8 @@ fn tool_retry(
         return Err(err2(2, "External callers are inbox-only."));
     }
     let id = str_arg(args, "message_id", true)?;
-    crate::t3_wake::retry(&sender, &id).map_err(|error| err2(error.code,
+    let sender = crate::inbox::Recipient::caller(identity);
+    crate::t3_wake::retry(sender, &id).map_err(|error| err2(error.code,
         format!("{} Check `everett_status(message_id={id:?})` for the original request.", error.message)))
 }
 
@@ -1454,7 +1474,8 @@ fn tool_sent(
         return Err(err2(2, "Invalid host-bound session ID."));
     }
     let recipient = args.get("to").and_then(Value::as_str);
-    let requests = crate::inbox::recent_sent_requests(&sender, recipient)?;
+    let sender = crate::inbox::Recipient::caller(identity);
+    let requests = crate::inbox::recent_sent_requests(sender, recipient)?;
     Ok(Map::from_iter([("requests".into(), json!(requests))]))
 }
 
@@ -1470,19 +1491,21 @@ fn tool_status(
         return Err(ToolFailure::Params("\"session_id\" is not a valid session id".into()));
     }
     let id = str_arg(args, "message_id", true)?;
-    let status = crate::inbox::sent_status(&sid, &id)?;
+    let recipient = crate::inbox::Recipient::caller(identity);
+    let (status, reply) = crate::inbox::sent_status(recipient, &id)?;
     let mut out = status.as_object().expect("sent_status returns an object").clone();
     if serde_json::to_vec(&tool_result(out.clone(), false))
         .map_or(true, |bytes| bytes.len() > MAX_TOOL_RESULT)
     {
         let binding = format!("EVERETT_SESSION_ID={sid}");
-        let argv = ["env", &binding, "everett", "status", "--", &id].map(str::to_owned);
+        let harness_binding = format!("EVERETT_HARNESS_NAME={}", recipient.harness);
+        let argv = ["env", &binding, &harness_binding, "everett", "status", "--", &id].map(str::to_owned);
         out.insert("reply".into(), Value::Null);
         out.insert("reply_omitted".into(), json!(true));
         out.insert("recovery_command".into(), json!(crate::proc::shlex_join(&argv)));
         out.insert("note".into(), json!("The reply exceeds the MCP response limit. Run the recovery command in the same Everett profile to read it."));
     } else {
-        crate::inbox::reveal_status_reply(&sid, &status)?;
+        crate::inbox::reveal_status_reply(recipient, reply.as_ref())?;
     }
     Ok(out)
 }
@@ -1550,7 +1573,8 @@ fn tool_subscribe(
         ));
     }
     let target = crate::events::resolve_target(&str_arg(args, "target", true)?);
-    let current = crate::events::subscribe(&sid, &target, remove).map_err(ToolFailure::Tool)?;
+    let recipient = crate::inbox::Recipient::new(&sid, identity.get("harness").and_then(Value::as_str).unwrap_or(""));
+    let current = crate::events::subscribe_for(recipient, &target, remove).map_err(ToolFailure::Tool)?;
     let mut out = Map::new();
     out.insert("subscriber".into(), json!(sid));
     out.insert("following".into(), json!(current));
@@ -1881,7 +1905,7 @@ fn call_handler(
                 )?
             }
             "everett_agent_status" => {
-                crate::relay::agent_status(&str_arg(args, "message_id", true)?)?
+                crate::relay::agent_status_for(&str_arg(args, "message_id", true)?, crate::inbox::Recipient::caller(identity))?
             }
             _ => return Err(ToolFailure::Params("unknown agent tool".into())),
         };
@@ -2070,6 +2094,26 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
         }
     }
     let identity = call_identity(params, launch);
+    let caller = crate::inbox::Recipient::caller(&identity);
+    let hermes = launch == Some("hermes") || caller.harness == "hermes";
+    let pin = std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV);
+    if hermes && (requires_hermes_installation(name, &args) || pin.is_some()) {
+        let installation = pin.as_ref().and_then(|value| value.to_str())
+            .and_then(crate::adapters::hermes::Installation::parse);
+        let Some(installation) = installation else {
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(
+                "Upgrade the Everett Hermes plugin and reopen this session to pin its delivery generation."
+            ))]), true));
+        };
+        if caller.harness != "hermes" || std::env::var("EVERETT_SESSION_ID").as_deref() != Ok(caller.id) {
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(
+                "Cannot verify the host binding for this Hermes session. Reopen it from the Everett Hermes plugin."
+            ))]), true));
+        }
+        if let Err(error) = caller.pinned(Some(&installation)).verify_current(true) {
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true));
+        }
+    }
     let started = now();
     let mut log_fields = Map::new();
     log_fields.insert("tool".into(), json!(name));
@@ -2244,10 +2288,12 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
                 capabilities["experimental"] = json!({
                     (EXACT_DESTINATION_IDS): {"enforced": true},
                     (EXACT_INBOX_PICKUP): {"enforced": true},
+                    (RECIPIENT_BOUND_INBOX): {"enforced": true, "installationGeneration": 2},
                 });
             }
             if hermes_queue_only_inbox(launch) {
                 capabilities["experimental"][HERMES_QUEUE_ONLY_INBOX] = json!({"enforced": true});
+                capabilities["experimental"][RECIPIENT_BOUND_INBOX] = json!({"enforced": true, "installationGeneration": 2});
             }
             if crate::gateway::scoped_worker_enabled() {
                 capabilities["experimental"][crate::gateway::WORKER_CAPABILITY] =

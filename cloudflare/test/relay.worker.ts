@@ -713,6 +713,25 @@ describe('Cross-org named inbox and grant allowlist', () => {
     return e;
   }
 
+  it('requires a recipient-device generation for Hermes addresses and resolves the registered value', async () => {
+    const alice = await agent(org(), 'alice', 'admin', 1);
+    const bob = await agent(org(), 'bob', 'admin', 5);
+    const route = { address: 'hermes@example.zone', harness: 'hermes', session: 'inbox-b' };
+    const first = `v2-${'a'.repeat(64)}`;
+    const next = `v2-${'b'.repeat(64)}`;
+    await expect(call(bob.p, 'registerInbox', route)).rejects.toThrow('inbox_generation_required');
+    await expect(call(bob.p, 'registerInbox', { ...route, recipientGeneration: 'invalid' })).rejects.toThrow('invalid_request');
+    await call(bob.p, 'registerInbox', { ...route, recipientGeneration: first });
+    await call(bob.p, 'grantInbox', {
+      address: route.address, senderOwner: namespace(alice.p), senderDeviceId: alice.p.agentId,
+    });
+    expect(await call(alice.p, 'resolveInbox', { address: route.address }))
+      .toMatchObject({ ...route, recipientGeneration: first });
+    await call(bob.p, 'registerInbox', { ...route, recipientGeneration: next });
+    expect(await call(alice.p, 'resolveInbox', { address: route.address }))
+      .toMatchObject({ ...route, recipientGeneration: next });
+  });
+
   it('delivers a private cross-org send-and-reply by provisional address between two accounts', async () => {
     const alice = await agent(org(), 'alice', 'admin', 1);
     const bob = await agent(org(), 'bob', 'admin', 5);

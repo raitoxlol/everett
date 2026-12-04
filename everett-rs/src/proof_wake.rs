@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use wait_timeout::ChildExt;
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{claude_wake, inbox, registry, send};
 use crate::error::{EverettError, Result};
@@ -91,8 +91,7 @@ fn resolve_transport(target: &Session, caller: &str, deadline: Instant) -> Resul
     } else if send::attached(target, None) {
         Ok(Transport::ClaudeBg(claude_wake::prepare_until(target, deadline)?))
     } else {
-        send::command_for(target, "Everett inbox nudge")?;
-        send::require_harness(&target.harness, None)?;
+        send::resume_command(target, "Everett inbox nudge", None)?;
         if !send::wait_idle(target, 0.0, 1.0) {
             return Err(EverettError::new(4, "Resume target is busy. Nothing was queued."));
         }
@@ -131,13 +130,17 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
     send::require_local_prompt(Some(caller))?;
     send::refuse_self(target, Some(caller))?;
     let who = send::sender_info(Some(caller));
-    let sender = who["sender"].as_str().unwrap_or(inbox::HUMAN);
-    let hops = send::caller_hops_for(Some(sender));
+    let sender = inbox::Recipient::sender(&who);
+    let installation = sender.installation(true)?;
+    let sender = sender.pinned(installation.as_ref());
+    let hops = send::caller_hops_for_recipient(sender)?;
     if inbox::hop_limit().is_some_and(|l| hops >= l) {
         return Err(EverettError::new(7, "Hop limit reached; nothing was queued."));
     }
-    let message = inbox::post_with_deadline(&target.id, body, sender, "message", "", hops + 1,
-        who["from_harness"].as_str().unwrap_or(""), who["from_card"].as_str().unwrap_or(""), None, Some(deadline))?;
+    let recipient = send::local_inbox_target(target)?;
+    let metadata = installation.as_ref().map(|binding| Map::from_iter([("from_hermes_profile".into(), json!(binding))]));
+    let message = inbox::post_with_deadline(recipient, body, sender.id, "message", "", hops + 1,
+        sender.harness, who["from_card"].as_str().unwrap_or(""), metadata, Some(deadline))?;
     let mid = message["id"].as_str().unwrap();
     let dispatch = (|| {
         let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
@@ -157,21 +160,24 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
             },
             Transport::Resume => {
                 let nudge = crate::t3_wake::nudge(target, mid)?;
-                let argv = send::command_for(target, &nudge)?;
                 let env = send::hop_env_for(Some(caller))?;
+                let argv = send::resume_command(target, &nudge, Some(&env))?;
                 if Instant::now() >= deadline {
                     return Err(EverettError::new(4, "Proof deadline expired before resume."));
                 }
                 let mut process = Command::new(&argv[0]);
-                process.args(&argv[1..]).current_dir(&target.cwd)
-                    .env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                if !target.cwd.is_empty() {
+                    process.current_dir(&target.cwd);
+                }
+                process.args(&argv[1..]).env_clear().envs(&env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 #[cfg(unix)]
                 process.process_group(0);
+                send::verify_hermes_resume(target, &env)?;
                 let child = process.spawn().map_err(|error| EverettError::new(4, format!("cannot start resume: {error}")))?;
                 (json!({"state":"resume_started", "client_pid":child.id(), "command":argv}), Some(ResumeDispatch(child)))
             }
         };
-        Ok(Dispatch { receipt: json!({"mode":"ping", "message_id":mid, "reply_inbox":sender, "wake":wake}), resume })
+        Ok(Dispatch { receipt: json!({"mode":"ping", "message_id":mid, "reply_inbox":sender.id, "wake":wake}), resume })
     })();
     dispatch.map_err(|error| EverettError::new(error.code, format!(
         "{}. Inbox message {mid} remains recorded and may have been read. Do not blindly retry.", error.message)))
@@ -251,6 +257,8 @@ pub fn run(to: &str, hours: f64, timeout: f64, dry_run: bool) -> Report {
     let mid = receipt.get("message_id").and_then(Value::as_str).unwrap_or("").to_owned();
     let sender = receipt.get("reply_inbox").and_then(Value::as_str).unwrap_or(inbox::HUMAN).to_owned();
     report.dispatched = Some(json!({"at":timestamp(), "message_id":mid, "receipt":receipt}));
+    let who = send::sender_info(Some(&caller));
+    let recipient = inbox::Recipient::new(&sender, who["from_harness"].as_str().unwrap_or(""));
     loop {
         if report.picked_up.is_none() && inbox::done_ids(&target.id).contains(&mid) {
             report.picked_up = Some(json!({"at":timestamp(), "message_id":mid}));
@@ -258,7 +266,7 @@ pub fn run(to: &str, hours: f64, timeout: f64, dry_run: bool) -> Report {
         for reply in inbox::read(&sender) {
             if reply.get("reply_to").and_then(Value::as_str) != Some(mid.as_str())
                 || reply.get("from").and_then(Value::as_str) != Some(target.id.as_str())
-                || reply.get("to").and_then(Value::as_str) != Some(sender.as_str())
+                || !recipient.matches(&reply)
                 || !reply.get("ts").and_then(Value::as_f64).is_some_and(|ts| {
                     ts.is_finite() && ts >= started_ts && ts <= started_ts + timeout
                 })

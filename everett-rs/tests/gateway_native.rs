@@ -56,7 +56,16 @@ fn backend(args: &[String]) {
                     let exact = option(args, "--capability").map(|c| serde_json::from_str(c).unwrap()).unwrap_or(json!({"enforced": true}));
                     capabilities["experimental"] = json!({"everettExactDestinationIds": exact});
                 }
+                if args.iter().any(|a| a == "--previous-pickup") {
+                    capabilities["experimental"]["everettExactInboxPickup"] = json!({"enforced":true});
+                }
+                if args.iter().any(|a| a == "--previous-worker") {
+                    capabilities["experimental"]["everettGatewayWorker"] = json!({"version":1});
+                }
                 json!({"protocolVersion": "2025-06-18", "capabilities": capabilities, "serverInfo": {"name": "synthetic-everett", "version": "0"}})
+            }
+            "everett/gateway/call" if args.iter().any(|a| a == "--previous-worker") => {
+                json!({"everettGatewayResult":{"messages":rows()}})
             }
             "tools/list" => json!({"tools": TOOLS.iter().map(|n| json!({"name": n, "inputSchema": {"type": "object"}})).collect::<Vec<_>>()}),
             "tools/call" => {
@@ -245,6 +254,15 @@ impl Ctx {
         let path = dir.join("dot-one.jsonl");
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         std::fs::write(&path, format!("{}\n", json!({"id": id, "to": to, "from": sender, "text": "Synthetic handoff", "ts": ts}))).unwrap();
+        path
+    }
+
+    fn bound_inbox(&self, sender: &str, from_harness: &str, to: &str, harness: &str, id: &str) -> PathBuf {
+        let path = self.inbox(sender, to, id);
+        let mut row: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        row["to_harness"] = json!(harness);
+        row["from_harness"] = json!(from_harness);
+        std::fs::write(&path, format!("{row}\n")).unwrap();
         path
     }
 
@@ -874,7 +892,8 @@ fn strict_gateway_keeps_conversation_inboxes_separate() {
         let id = identity["session_id"].as_str().unwrap();
         assert_ne!(id, "agent-shared");
         assert!(conversations.iter().all(|previous: &Value| previous["session_id"] != id));
-        let message = json!({"id":format!("request-{index}"),"to":id,"from":"agent-two","text":"Private request",
+        let verified = success(&call("everett_whoami", json!({"identity_handle":identity["identity_handle"]})));
+        let message = json!({"id":format!("request-{index}"),"to":id,"to_harness":verified["harness"],"from":"agent-two","from_harness":"claude","text":"Private request",
             "ts":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()});
         std::fs::write(directory.join(format!("{id}.jsonl")), format!("{message}\n")).unwrap();
         conversations.push(identity);
@@ -1007,9 +1026,13 @@ fn eventually_dead(pid: u64) -> bool {
 fn native_stdio_journey_for_both_external_harnesses() {
     for harness in ["openai-dot", "grok-bot"] {
         let c = ctx();
-        for id in ["agent-two", "dot-one"] {
-            assert!(c.cli(&["external", "add", "--id", id, "--harness", harness]).status.success());
-        }
+        assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", harness]).status.success());
+        let projects = c.home.join(".claude/projects/app");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(projects.join("agent-two.jsonl"), format!("{}\n", json!({
+            "type": "user", "sessionId": "agent-two", "cwd": c.home,
+            "message": {"role": "user", "content": "Native recipient"},
+        }))).unwrap();
         let mut peer = c.peer(&json!({"harness": harness}));
         let tools: Vec<String> = peer.request("tools/list", None)["result"]["tools"].as_array().unwrap()
             .iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
@@ -1024,7 +1047,7 @@ fn native_stdio_journey_for_both_external_harnesses() {
         assert_eq!(identity["capabilities"]["delivery"], "inbox");
         assert_eq!((identity["session_id"].clone(), identity["harness"].clone()), (json!("dot-one"), json!(harness)));
         let incoming = format!("message-{}", harness);
-        c.inbox("agent-two", "dot-one", &incoming);
+        c.bound_inbox("agent-two", "claude", "dot-one", harness, &incoming);
         assert_eq!(success(&peer.call("everett_inbox", json!({"peek": true})))["messages"][0]["id"], json!(incoming));
         assert_eq!(success(&peer.call("everett_inbox", json!({})))["messages"][0]["id"], json!(incoming));
         assert_eq!(success(&peer.call("everett_inbox", json!({})))["messages"], json!([]));
@@ -1032,7 +1055,7 @@ fn native_stdio_journey_for_both_external_harnesses() {
         assert_eq!(reply["to"], "agent-two");
         let direct = success(&peer.call("everett_send", json!({"text": "Synthetic direct", "to": "agent-two"})));
         assert_eq!((direct["session"]["id"].clone(), direct["mode"].clone()), (json!("agent-two"), json!("inbox")));
-        assert_eq!((direct["queued"].clone(), direct["hooked"].clone()), (json!(true), json!(false)));
+        assert_eq!((direct["queued"].clone(), direct["hooked"].clone()), (json!(true), json!(true)));
         let mut recipient = Wire::new({
             let mut command = c.command(&["mcp"]);
             command.env("EVERETT_SESSION_ID", "agent-two").env("EVERETT_HARNESS_NAME", "claude");
@@ -1066,9 +1089,7 @@ fn native_stdio_journey_for_both_external_harnesses() {
         let core = success(&peer.call("everett_core", json!({})));
         assert_eq!(core.as_object().unwrap().keys().collect::<Vec<_>>(), ["core"]);
         drop(peer);
-        for id in ["agent-two", "dot-one"] {
-            assert!(c.cli(&["external", "remove", "--id", id]).status.success());
-        }
+        assert!(c.cli(&["external", "remove", "--id", "dot-one"]).status.success());
     }
 }
 
@@ -1076,6 +1097,7 @@ fn signed_out_gateway_can_use_an_explicit_everett_backend() {
     use std::os::unix::fs::PermissionsExt;
 
     let c = ctx();
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
     let binary = std::env::var_os("EVERETT_VERIFY_BINARY").unwrap_or_else(|| BIN.into());
     let separate = c.home.join("separate-everett");
     std::fs::copy(&binary, &separate).unwrap();
@@ -1088,7 +1110,7 @@ fn signed_out_gateway_can_use_an_explicit_everett_backend() {
         json!([original, "mcp", "--hours", "72"]),
         json!([launcher, original]),
     ] {
-        c.inbox("agent-two", "dot-one", "explicit-pickup");
+        c.bound_inbox("agent-two", "claude", "dot-one", "openai-dot", "explicit-pickup");
         let mut peer = c.peer(&json!({"backend_command": command}));
         let identity = success(&peer.call("everett_whoami", json!({})));
         assert_eq!(identity["session_id"], "dot-one");
@@ -1341,12 +1363,13 @@ fn core_is_an_explicit_grant() {
 
 fn reply_authorization_fails_closed() {
     let c = ctx();
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
     let mut peer = c.peer(&fixture(&[]));
     for (sender, to) in [("foreign", "dot-one"), ("agent-two", "other")] {
-        c.inbox(sender, to, "message-one");
+        c.bound_inbox(sender, "claude", to, "openai-dot", "message-one");
         denied(&peer.call("everett_send", json!({"text": "reply", "reply_to": "message-one"})));
     }
-    let path = c.inbox("agent-two", "dot-one", "message-one");
+    let path = c.bound_inbox("agent-two", "claude", "dot-one", "openai-dot", "message-one");
     let once = std::fs::read_to_string(&path).unwrap();
     for raw in [once.repeat(2), "not json\n".to_string(), " ".repeat(8 * 1024 * 1024 + 1)] {
         std::fs::write(&path, raw).unwrap();
@@ -1378,11 +1401,12 @@ fn reply_rejects_fifo_inbox() {
 
 fn legacy_or_malformed_exact_id_capability_blocks_direct_send_only() {
     let c = ctx();
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
     for options in [vec!["--legacy"], vec!["--capability", "true"], vec!["--capability", r#"{"enforced":"true"}"#],
         vec!["--capability", r#"{"enforced":false}"#]] {
         let mut peer = c.peer(&fixture(&options));
         denied(&peer.call("everett_send", json!({"text": "task", "to": "agent-two"})));
-        c.inbox("agent-two", "dot-one", "message-one");
+        c.bound_inbox("agent-two", "claude", "dot-one", "openai-dot", "message-one");
         let reply = peer.call("everett_send", json!({"text": "reply", "reply_to": "message-one"}));
         if options == ["--capability", "true"] {
             denied(&reply);
@@ -1658,7 +1682,7 @@ fn native_inbox_batches_encoded_results_before_consuming() {
         let count = if text.len() > 240 * 1024 { 1 } else { 10 };
         let path = c.inbox("agent-two", "dot-one", "placeholder");
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let rows: Vec<Value> = (0..count).map(|i| json!({"id":format!("budget-{i}"), "to":"dot-one", "from":"agent-two", "text":text, "ts":ts})).collect();
+        let rows: Vec<Value> = (0..count).map(|i| json!({"id":format!("budget-{i}"), "to":"dot-one", "to_harness":"openai-dot", "from":"agent-two", "text":text, "ts":ts})).collect();
         std::fs::write(path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
         let port = c.http_server(&json!({}));
         let token = bearer(TOKEN);
@@ -1704,6 +1728,7 @@ fn native_inbox_batches_encoded_results_before_consuming() {
     let c = ctx();
     let path = c.inbox("agent-two", "dot-one", "oversized-metadata");
     let mut row: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    row["to_harness"] = json!("openai-dot");
     row["from_card"] = json!("x".repeat(300 * 1024));
     std::fs::write(path, format!("{row}\n")).unwrap();
     let mut peer = c.peer(&json!({}));
@@ -1807,6 +1832,8 @@ const CASES: &[Case] = &[
     ("legacy_backend_directory_keeps_the_old_request_shape", legacy_backend_directory_keeps_the_old_request_shape),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
+    ("fixed_gateway_legacy_pickup_stays_dormant_after_registration", fixed_gateway_legacy_pickup_stays_dormant_after_registration),
+    ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
     ("events_verified_token_lease", events_acceptance::verified_token_lease),
     ("events_introspects_only_for_delivery_work", events_acceptance::introspects_only_for_delivery_work),
@@ -1862,10 +1889,45 @@ const CASES: &[Case] = &[
     ("events_modern_discovery_and_lifecycle", events_acceptance::modern_discovery_and_lifecycle),
 ];
 
+fn fixed_gateway_legacy_pickup_stays_dormant_after_registration() {
+    let c = ctx();
+    c.inbox("agent-two", "dot-one", "legacy-message");
+    let mut dot = c.peer(&json!({}));
+    let mut grok = c.peer(&json!({"harness":"grok-bot"}));
+    let pick = |peer: &mut Wire| {
+        success(&peer.call("everett_inbox", json!({"message_id":"legacy-message"})))["messages"].clone()
+    };
+    for peer in [&mut dot, &mut grok] {
+        assert_eq!(pick(peer), json!([]));
+    }
+    assert!(!c.home.join(".everett/inbox/dot-one.done").exists());
+
+    assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
+    assert_eq!(pick(&mut grok), json!([]));
+    assert_eq!(pick(&mut dot), json!([]));
+    assert!(!c.home.join(".everett/inbox/dot-one.done").exists());
+}
+
+fn gateway_rejects_backends_without_recipient_bound_pickup() {
+    let c = ctx();
+    let path = c.inbox("agent-two", "dot-one", "fixture-message");
+    let mut bound: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    bound["to_harness"] = json!("grok-bot");
+    std::fs::write(&path, format!("{bound}\n")).unwrap();
+    for options in [vec!["--previous-pickup"], vec!["--previous-pickup", "--previous-worker"]] {
+        let mut peer = c.peer(&fixture(&options));
+        for arguments in [json!({}), json!({"message_id":"fixture-message","peek":true})] {
+            denied(&peer.call("everett_inbox", arguments));
+        }
+    }
+    assert!(c.records().is_empty(), "an ID-only backend must not receive a pickup call");
+    assert!(!c.home.join(".everett/inbox/dot-one.done").exists());
+}
+
 fn dot_picks_up_only_the_event_message_and_replies() {
     let c = ctx();
     assert!(c.cli(&["external", "add", "--id", "dot-one", "--harness", "openai-dot"]).status.success());
-    let path = c.inbox("agent-two", "dot-one", "event-message");
+    let path = c.bound_inbox("agent-two", "claude", "dot-one", "openai-dot", "event-message");
     let event = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, event.replace("event-message", "unrelated") + &event).unwrap();
     let port = c.http_server(&json!({"events":true}));
@@ -1915,7 +1977,7 @@ fn private_dot_picks_up_and_replies_to_its_event() {
     let handle = &dot["identity_handle"];
     let from = other["session_id"].as_str().unwrap();
     let port = c.spawn_http(c.oauth_command(&with(config, json!({"destinations":[from]}))));
-    let path = c.inbox(from, dot_id, "requested-work");
+    let path = c.bound_inbox(from, "openai-dot", dot_id, "openai-dot", "requested-work");
     let row = std::fs::read_to_string(&path).unwrap();
     std::fs::rename(path, c.home.join(format!(".everett/inbox/{dot_id}.jsonl"))).unwrap();
     std::fs::write(c.home.join(format!(".everett/inbox/{from}.jsonl")), row

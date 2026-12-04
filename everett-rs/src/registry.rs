@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use crate::adapters::{external, t3code};
+use crate::adapters::{external, hermes, t3code};
 use crate::error::{EverettError, Result};
 use crate::proc::ps_commands;
 use crate::session::{now, Session};
@@ -7,6 +7,8 @@ use crate::{cards, events};
 
 pub const LIVE_WINDOW: f64 = 600.0;
 pub const CAP: usize = 40;
+pub const DEFAULT_HOURS: f64 = 72.0;
+pub(crate) const LOCAL_TARGET_PREFIX: &str = "local:";
 pub const AUTO_PREFIXES: &[&str] = &["You are ", "Automation:"];
 
 pub fn is_auto(s: &Session, spawned: &HashSet<String>) -> bool {
@@ -82,6 +84,98 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
     sessions
 }
 
+/// Resolve an inbox across every owner source, including sessions outside the
+/// send window. Live and T3 records corroborate ownership by harness and ID.
+pub(crate) fn inbox_owner(id: &str, claimed: Option<&str>) -> Result<Option<String>> {
+    inbox_binding(id, claimed).map(|owner| owner.map(|owner| owner.harness))
+}
+
+pub(crate) fn discovered_inbox_owner(id: &str) -> Result<Option<String>> {
+    resolve_inbox_owner(id, None, false).map(|owner| owner.map(|owner| owner.harness))
+}
+
+pub(crate) struct InboxOwner {
+    pub(crate) harness: String,
+    pub(crate) hermes_profile: Option<hermes::InboxProfile>,
+}
+
+pub(crate) fn inbox_binding(id: &str, claimed: Option<&str>) -> Result<Option<InboxOwner>> {
+    resolve_inbox_owner(id, claimed, true)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_INBOX_OWNER_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::default();
+}
+
+fn resolve_inbox_owner(id: &str, claimed: Option<&str>, include_live: bool) -> Result<Option<InboxOwner>> {
+    use crate::inbox::{self, same_name};
+
+    let conflict = || inbox::owner_conflict(id);
+    let mut owner = claimed.map(str::to_owned);
+    let mut add = |harness: &str, session: &str| {
+        if session != id || owner.as_deref().is_some_and(|current| current != harness) {
+            return Err(conflict());
+        }
+        if owner.is_none() {
+            owner = Some(harness.into());
+        }
+        Ok(())
+    };
+
+    if include_live {
+        for path in crate::paths::glob(&inbox::inbox_dir().join("live"), "*.json") {
+            if let Some(session) = path.file_stem().and_then(|stem| stem.to_str()).filter(|session| same_name(session, id)) {
+                if let Some(record) = inbox::live(session) {
+                    if let Some(harness) = record.get("harness").and_then(serde_json::Value::as_str).filter(|harness| !harness.is_empty()) {
+                        add(harness, session)?;
+                    }
+                }
+            }
+        }
+    }
+    for (harness, session) in t3code::inbox_owners(id) {
+        add(&harness, &session)?;
+    }
+    let registrations = external::records();
+    let mut registered = registrations.iter().filter(|session| same_name(&session.id, id));
+    if let Some(session) = registered.next() {
+        add(&session.harness, &session.id)?;
+        if registered.next().is_some() {
+            return Err(conflict());
+        }
+    }
+    let mut hermes_profile = None;
+    for name in crate::harness::NATIVE {
+        if *name == "hermes" {
+            hermes_profile = hermes::inbox_profile(id)?;
+            if hermes_profile.is_some() {
+                add(name, id)?;
+            }
+            continue;
+        }
+        match crate::adapters::inbox_owner_count(name, id)? {
+            0 => {}
+            1 => add(name, id)?,
+            _ => return Err(conflict()),
+        }
+    }
+    #[cfg(test)]
+    if let Some(after_scan) = AFTER_INBOX_OWNER_SCAN.with(|hook| hook.take()) {
+        after_scan();
+    }
+    Ok(owner.map(|harness| InboxOwner { harness, hermes_profile }))
+}
+
+pub(crate) fn validate_inbox_owner(harness: &str, id: &str) -> Result<()> {
+    inbox_owner(id, Some(harness)).map(|_| ())
+}
+
+/// Resolve an explicit local inbox ID for a terminal caller outside a harness.
+pub(crate) fn inbox_harness(id: &str) -> Option<String> {
+    inbox_owner(id, None).ok().flatten()
+}
+
 fn name(s: &Session) -> String {
     let text = if !s.card.is_empty() { s.card.clone() } else { s.title.clone() };
     let text = text.split("What:").last().unwrap_or("").trim().to_string();
@@ -97,9 +191,25 @@ pub fn find(target: &str, sessions: &[Session]) -> Result<Session> {
     find_target(target, sessions, false)
 }
 
-/// Resolve a local CLI target, additionally accepting a unique Hermes profile name.
+/// Resolve a local CLI target, including qualified exact IDs and unique Hermes profile names.
 pub fn find_cli_target(target: &str, sessions: &[Session]) -> Result<Session> {
-    find_target(target, sessions, true)
+    let Some(local) = target.strip_prefix(LOCAL_TARGET_PREFIX) else {
+        return find_target(target, sessions, true);
+    };
+    let (harness, id) = local
+        .split_once('/')
+        .filter(|(harness, id)| !harness.is_empty() && !id.is_empty() && !id.contains('/'))
+        .ok_or_else(|| EverettError::new(2, "Use local:HARNESS/SESSION for an exact local target."))?;
+    let mut matches = sessions.iter().filter(|s| s.harness == harness && s.id == id);
+    match (matches.next(), matches.next()) {
+        (Some(session), None) => Ok(session.clone()),
+        (Some(_), Some(_)) => Err(EverettError::new(2, format!(
+            "Local target {target:?} matches multiple sessions."
+        ))),
+        _ => Err(EverettError::new(2, format!(
+            "No session matches {target:?} in the look-back window (try --hours)."
+        ))),
+    }
 }
 
 fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -> Result<Session> {

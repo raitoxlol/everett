@@ -152,13 +152,26 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
     Some(s)
 }
 
-pub fn scan(since_hours: f64) -> Vec<Session> {
+pub(crate) fn inbox_owner_count(id: &str) -> usize {
+    let Ok(root) = discovery_root() else { return 0 };
+    let paths = paths::glob(&root.join("sessions"), "*/*/*/*.jsonl");
+    let archived = paths::glob(&root.join("archived_sessions"), "*.jsonl");
+    let names = HashMap::new();
+    crate::inbox::owner_count(id, paths.into_iter().chain(archived).filter_map(|path| {
+        parse(&path, &names).map(|session| session.id)
+    }))
+}
+
+fn discovery_root() -> std::io::Result<PathBuf> {
     let home = data_home();
     #[cfg(windows)]
-    let root = crate::windows_profile::discovery_path(&home);
+    { crate::windows_profile::discovery_path(&home) }
     #[cfg(not(windows))]
-    let root = resolve_profile(&home);
-    let Ok(root) = root else {
+    { resolve_profile(&home) }
+}
+
+pub fn scan(since_hours: f64) -> Vec<Session> {
+    let Ok(root) = discovery_root() else {
         return Vec::new();
     };
     let names = thread_names_in(&root);

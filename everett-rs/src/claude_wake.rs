@@ -243,18 +243,34 @@ pub(crate) fn prepare_until(session: &Session, deadline: Instant) -> Result<Prep
     prepare_with(session, &BudgetWakeRunner { deadline })
 }
 
+pub(crate) fn preflight(session: &Session) -> Result<()> {
+    validate_target(session)?;
+    verify_background_agent(session, &SystemWakeRunner).map(|_| ())
+}
+
 pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<PreparedWake> {
     validate_target(session)?;
     let lock = wake_lock(&session.id)?;
+    let (binary, cwd, target_pid) = verify_background_agent(session, runner)?;
+    Ok(PreparedWake {
+        binary,
+        session_id: session.id.clone(),
+        cwd,
+        target_pid,
+        _lock: lock,
+    })
+}
+
+fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String, u32)> {
     let path = std::env::var("PATH").unwrap_or_default();
     #[cfg(unix)]
     let binary = which("claude", &path).ok_or_else(|| reject("Claude Code is not on PATH."))?;
     #[cfg(windows)]
     let binary = which("claude.exe", &path)
         .ok_or_else(|| reject("Native claude.exe is not on PATH. Windows terminal wake requires the installed executable."))?;
-    let cwd = fs::canonicalize(&session.cwd)
+    let expected_cwd = fs::canonicalize(&session.cwd)
         .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
-    let cwd = cwd.to_string_lossy().to_string();
+    let cwd = expected_cwd.to_string_lossy().into_owned();
 
     let version = checked_capture(runner, &[binary.clone(), "--version".into()], &cwd)?;
     let version_text = version.stdout.trim();
@@ -274,21 +290,13 @@ pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<Prepar
             "`claude agents --json` failed; background session state is unknown.",
         ));
     }
-    let expected_cwd = fs::canonicalize(&session.cwd)
-        .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
     let target_pid = matching_background_pid(&agents.stdout, &session.id, &expected_cwd)?;
     if !pid_alive(target_pid) {
         return Err(reject(
             "Claude reported a background session PID that is not alive.",
         ));
     }
-    Ok(PreparedWake {
-        binary,
-        session_id: session.id.clone(),
-        cwd,
-        target_pid,
-        _lock: lock,
-    })
+    Ok((binary, cwd, target_pid))
 }
 
 fn wake_lock(session_id: &str) -> Result<File> {

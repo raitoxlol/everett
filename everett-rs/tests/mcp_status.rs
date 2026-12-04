@@ -14,8 +14,9 @@ fn local_mcp_sender_can_follow_pickup_and_recover_a_consumed_reply() {
             "message": {"role": "user", "content": "Review upload retries"}
         })]),
     );
+    common::claude_inbox_owner(&fx.home(), "sender");
     let sender = [("EVERETT_SESSION_ID", "sender")];
-    let worker = [("EVERETT_SESSION_ID", "worker")];
+    let worker = [("CLAUDE_SESSION_ID", "worker")];
     let call = |identity: &[(&str, &str)], name, args| {
         mcp_calls(&fx, &[], identity, &[(name, args)]).remove(0)
     };
@@ -65,7 +66,7 @@ fn local_mcp_sender_can_follow_pickup_and_recover_a_consumed_reply() {
     let sent = call(&sender, "everett_send", json!({"to": "worker", "text": "Send the build output", "mode": "inbox"}));
     let receipt = tool_json(&sent);
     let id = receipt["message_id"].as_str().unwrap();
-    fx.write(".everett/inbox/relay-context/worker.json", &json!({
+    fx.write(".everett/inbox/relay-context/claude/worker.json", &json!({
         "relay_message_id": "upstream", "external": true, "hops": 1
     }).to_string());
     let reply = "abc\\\n".repeat(24_000);
@@ -76,7 +77,7 @@ fn local_mcp_sender_can_follow_pickup_and_recover_a_consumed_reply() {
     assert_eq!(status["picked_up"], true);
     assert_eq!(status["reply_omitted"], true);
     assert!(status["reply"].is_null());
-    let context = fx.home().join(".everett/inbox/relay-context/sender.json");
+    let context = fx.home().join(".everett/inbox/relay-context/claude/sender.json");
     assert!(!context.exists());
 
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_everett")).parent().unwrap();

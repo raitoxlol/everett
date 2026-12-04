@@ -128,7 +128,7 @@ fn status_fixture(posted: bool, state: &str, expired: bool) -> (common::Fixture,
     let envelope = a.seal(&b.device, "status-request", &Payload::Inbox {
         session:"recipient".into(),harness:"codex".into(),text:"status check".into(),
         from:"sender".into(),from_harness:"claude".into(),from_card:String::new(),
-        reply_to:String::new(),hops:1,external_untrusted:false,
+        reply_to:String::new(),hops:1,external_untrusted:false, recipient_generation: None,
     }, if expired { now - 7200000 } else { now }, 3600000, None, None).unwrap();
     let mid = envelope.message_id.clone();
     put(&f.home(), ".everett/relay-cloudflare/outgoing/status.json", &json!({
@@ -292,6 +292,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                     reply_to: String::new(),
                     hops: 1,
                     external_untrusted: false,
+                    recipient_generation: None,
                 },
                 now,
                 3600000,
@@ -332,6 +333,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
         put(&b_home, "gateway.json", &json!({"agent_id":"x-1","harness":"grok-bot",
             "cwd":b_home,"project":"audit","destinations":[],"allow_shared_core":false}));
         for args in [vec!["mcp"], vec!["gateway", "--config", gateway_config.to_str().unwrap()]] {
+            let wrong_harness = args[0] == "gateway";
             let mut child = Command::new(env!("CARGO_BIN_EXE_everett"))
                 .args(args).env("HOME", &b_home).env("EVERETT_HOME", &b_home)
                 .env("EVERETT_NOTIFY", "none").env("EVERETT_ROUTER", "local").env("CI", "1")
@@ -349,7 +351,12 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
             let responses = String::from_utf8(output.stdout).unwrap();
             let response: Value = serde_json::from_str(responses.lines().last().unwrap()).unwrap();
             assert_ne!(response["result"]["isError"], true, "{response}");
-            let incoming = &response["result"]["structuredContent"]["messages"][0];
+            let messages = &response["result"]["structuredContent"]["messages"];
+            if wrong_harness {
+                assert_eq!(messages, &json!([]), "{response}");
+                continue;
+            }
+            let incoming = &messages[0];
             assert_eq!(incoming["external"] == true, external, "{response}");
             assert_eq!(incoming["text"].as_str().unwrap().starts_with("[EXTERNAL / UNTRUSTED"), external);
             if external {
@@ -357,15 +364,21 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                 assert_eq!(incoming["instruction_source"], "agent-data");
             }
         }
-        let consumed = inbox::take("x-1");
+        let pickup = |session_id, harness| everett::hooks_common::deliver_output(
+            &json!({"session_id":session_id,"hook_event_name":"PostToolUse"}).to_string(), harness,
+        );
+        let consumed = pickup("x-1", "codex");
         assert!(consumed.contains("private request"));
         assert_eq!(consumed.contains("[EXTERNAL / UNTRUSTED"), external);
-        assert!(inbox::take("x-1").is_empty());
+        assert!(pickup("x-1", "codex").is_empty());
         assert!(inbox::done_ids("x-1").contains(&local_id));
-        let context = inbox::relay_context("x-1").unwrap();
+        let context = inbox::relay_context("x-1").unwrap().unwrap();
         assert_eq!(context["relay_message_id"], request.message_id);
         assert_eq!(inbox::external(&context), external);
         if external {
+            let transcript = inbox::inbox_dir().join("../../.claude/projects/fixture/local-child.jsonl");
+            fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            fs::write(&transcript, r#"{"sessionId":"local-child","type":"ai-title","aiTitle":"Child"}"#).unwrap();
             let local = inbox::post(
                 "local-child",
                 "forwarded untrusted body",
@@ -381,7 +394,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
             assert!(inbox::external(&local));
             assert!(inbox::take("local-child").contains("[EXTERNAL / UNTRUSTED"));
             assert!(inbox::external(
-                &inbox::relay_context("local-child").unwrap()
+                &inbox::relay_context("local-child").unwrap().unwrap()
             ));
         }
         // v2 never treats legacy encrypted receipts as delivery evidence.
@@ -415,7 +428,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                     reply_to: request.message_id.clone(),
                     // A local intermediate delivery consumed the second hop.
                     hops: 3,
-                    external_untrusted: external,
+                    external_untrusted: external, recipient_generation: None,
                 },
                 now,
                 3600000,
@@ -437,7 +450,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["reply_to"], request.message_id);
         assert_eq!(inbox::external(&pending[0]), external);
-        assert!(inbox::take("c-1").contains("private reply"));
+        assert!(pickup("c-1", "claude").contains("private reply"));
         let mut tampered = reply.clone();
         tampered.ciphertext.replace_range(
             0..2,
@@ -467,7 +480,7 @@ fn same_and_cross_org_offline_encrypted_inbox_pickup_reply_and_provenance_withou
                     from_card: String::new(),
                     reply_to: request.message_id.clone(),
                     hops: 2,
-                    external_untrusted: external,
+                    external_untrusted: external, recipient_generation: None,
                 },
                 now,
                 3600000,
@@ -537,7 +550,10 @@ fn provenance_worker_process() {
 fn provenance_threads_and_processes_preserve_external_taint_and_maximum_hops() {
     use std::process::Command;
     use std::sync::{Arc, Barrier};
-    let _home = common::lib_home();
+    let home = common::lib_home();
+    let transcript = home.path().join(".claude/projects/fixture/concurrent.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, r#"{"sessionId":"concurrent","type":"ai-title","aiTitle":"Concurrent"}"#).unwrap();
     let ids: Vec<_> = [(true, 1), (false, 2), (false, 3)].into_iter().map(|(external, hops)| {
         let extra = serde_json::from_value(json!({"external":external,"untrusted":external,"relay_message_id":format!("remote-{hops}"),"relay_sender_owner":"synthetic-owner"})).unwrap();
         inbox::post("concurrent", "synthetic", "remote", "message", "", hops, "codex", "", Some(extra)).unwrap()["id"].as_str().unwrap().to_string()
@@ -571,23 +587,23 @@ fn provenance_threads_and_processes_preserve_external_taint_and_maximum_hops() {
     for process in &mut processes {
         assert!(process.wait().unwrap().success());
     }
-    let context = inbox::relay_context("concurrent").unwrap();
+    let context = inbox::relay_context("concurrent").unwrap().unwrap();
     assert!(inbox::external(&context));
     assert_eq!(context["hops"], 3);
     assert_eq!(context["relay_message_id"], "remote-3");
     // A subsequent low-hop trusted write cannot reduce either component.
     inbox::persist_relay_context("concurrent", &[&ids[1]]).unwrap();
-    let context = inbox::relay_context("concurrent").unwrap();
+    let context = inbox::relay_context("concurrent").unwrap().unwrap();
     assert!(inbox::external(&context));
     assert_eq!(context["hops"], 3);
     // take() holds the inbox lock and must not recursively acquire it while
     // persisting lineage. An independently locked context cannot deadlock.
     assert!(inbox::take("concurrent").contains("synthetic"));
     std::env::set_var("EVERETT_SESSION_ID", "concurrent");
-    let live = inbox::live_path("concurrent");
-    fs::write(live, json!({"ts":0,"hops":3}).to_string()).unwrap();
+    let memory = inbox::inbox_dir().join("hops/claude/concurrent.json");
+    fs::write(memory, json!({"hops_ts":0,"hops":3}).to_string()).unwrap();
     assert_eq!(inbox::session_hops("concurrent"), 0);
-    assert_eq!(everett::send::caller_hops(), 3);
+    assert_eq!(everett::send::caller_hops().unwrap(), 3);
     assert!(everett::send::hop_env().is_err());
     assert!(everett::peer::send("unpaired/codex/target", "synthetic", Some("test"), None).is_err());
 }

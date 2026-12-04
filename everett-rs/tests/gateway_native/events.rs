@@ -25,8 +25,8 @@ fn seed_oauth_delivery_lease(db: &Connection, issuer: &FakeIssuer, at: i64) {
     let key = "whsec_BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
     // Use a URL rejected locally by the webhook transport. Delivery attempts remain observable in SQLite.
     db.execute(
-        "INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified)
-         VALUES('fixture',?,'agent-a',?,'https://127.0.0.1/',?,0,?,?,?)",
+        "INSERT INTO subscriptions(id,owner,agent,harness,token,url,secret,rotation_until,created,expires,verified)
+         VALUES('fixture',?,'agent-a','openai-dot',?,'https://127.0.0.1/',?,0,?,?,?)",
         params![owner, credentials, key, at - 1000, at + 60_000, at],
     ).unwrap();
 }
@@ -44,11 +44,17 @@ pub(super) fn introspects_only_for_delivery_work() {
     ).unwrap();
     let inbox = c.home.join(".everett/inbox/agent-a.jsonl");
     std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
-    let message = |id: &str| {
-        json!({"id":id,"to":"agent-a","ts":chrono::Utc::now().timestamp_millis() as f64 / 1000.0})
+    let message = |id: &str, harness: &str| {
+        json!({
+            "id": id,
+            "to": "agent-a",
+            "to_harness": harness,
+            "ts": chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+        })
     };
     let mut inbox = std::fs::OpenOptions::new().create_new(true).append(true).open(inbox).unwrap();
-    writeln!(inbox, "{}", message("historic")).unwrap();
+    writeln!(inbox, "{}", message("historic", "openai-dot")).unwrap();
+    writeln!(inbox, "{}", message("other-harness", "grok-bot")).unwrap();
     let calls = || *issuer.calls.lock().unwrap();
     let attempts = |id: &str| {
         db.query_row(
@@ -67,7 +73,7 @@ pub(super) fn introspects_only_for_delivery_work() {
     db.execute("UPDATE deliveries SET next=0 WHERE message='retry'", []).unwrap();
     await_condition(|| attempts("retry") == 8);
     let after_retry = calls();
-    writeln!(inbox, "{}", message("new")).unwrap();
+    writeln!(inbox, "{}", message("new", "openai-dot")).unwrap();
     await_condition(|| attempts("new") == 1);
 
     assert_eq!(
@@ -239,7 +245,7 @@ pub(super) fn modern_discovery_and_lifecycle() {
     let id = format!("sub_{}", hex::encode(Sha256::digest(json!([owner, "dot-one", "message.created", url]).to_string())));
     let at = chrono::Utc::now().timestamp_millis();
     db.execute(
-        "INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified) VALUES(?,?,'dot-one',?,?,?,0,?,?,?)",
+        "INSERT INTO subscriptions(id,owner,agent,harness,token,url,secret,rotation_until,created,expires,verified) VALUES(?,?,'dot-one','openai-dot',?,?,?,0,?,?,?)",
         params![id, owner, json!({"access":null,"handle":null}).to_string(), url, key, at, at + 60_000, at],
     ).unwrap();
     let mut params = json!({"name":"message.created","arguments":{},"delivery":{"mode":"webhook","url":url,"secret":key}});
@@ -320,14 +326,14 @@ pub(super) fn identity_and_lifetime() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        db.execute("INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified) VALUES('fixture',?,?,?,'https://127.0.0.1/','unused-synthetic',0,?,?,?)",params![owner,identity["session_id"].as_str().unwrap(),credentials('b'),at,at+60000,at]).unwrap();
+        db.execute("INSERT INTO subscriptions(id,owner,agent,harness,token,url,secret,rotation_until,created,expires,verified) VALUES('fixture',?,?,'openai-dot',?,'https://127.0.0.1/','unused-synthetic',0,?,?,?)",params![owner,identity["session_id"].as_str().unwrap(),credentials('b'),at,at+60000,at]).unwrap();
     };
     seed();
     // The strict gateway must leave this legacy lease and its pending delivery
     // alone even after its stored OAuth token is revoked.
     db.execute(
-        "INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified)
-         SELECT 'legacy',owner,'agent-a',?,url,secret,rotation_until,created,expires,verified
+        "INSERT INTO subscriptions(id,owner,agent,harness,token,url,secret,rotation_until,created,expires,verified)
+         SELECT 'legacy',owner,'agent-a',NULL,?,url,secret,rotation_until,created,expires,verified
          FROM subscriptions WHERE id='fixture'",
         [json!({"access":access('a'),"handle":null}).to_string()],
     )
@@ -464,7 +470,7 @@ pub(super) fn verified_token_lease() {
         let id=format!("sub_{}",hex::encode(Sha256::digest(json!([owner,"agent-a","message.created",url]).to_string().as_bytes())));
         let key="whsec_BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
         let credentials=json!({"access":access('a'),"handle":null}).to_string();
-        db.execute("INSERT INTO subscriptions(id,owner,agent,token,url,secret,rotation_until,created,expires,verified) VALUES(?,?,'agent-a',?,?,?,0,?,?,?)",params![id,owner,credentials,url,key,at as i64*1000-1000,(at+86400) as i64*1000,at as i64*1000]).unwrap();
+        db.execute("INSERT INTO subscriptions(id,owner,agent,harness,token,url,secret,rotation_until,created,expires,verified) VALUES(?,?,'agent-a','openai-dot',?,?,?,0,?,?,?)",params![id,owner,credentials,url,key,at as i64*1000-1000,(at+86400) as i64*1000,at as i64*1000]).unwrap();
         db.execute("INSERT INTO deliveries(subscription,message,event,body,done) VALUES(?,'historic','evt_historic','{}',1)",[&id]).unwrap();
         let mut args=json!({"name":"message.created","arguments":{"session_id":"agent-a"},"delivery":{"mode":"webhook","url":url,"secret":key},"exp":at+999999});
         if let Some(ttl)=requested {args["ttlMs"]=json!(ttl);}

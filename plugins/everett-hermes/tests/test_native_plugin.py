@@ -1,9 +1,12 @@
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,6 +18,7 @@ from unittest.mock import patch
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_TOKEN = "evt_" + "b" * 64
+FIXTURE_INSTALLATION = "v2-" + "1" * 64
 
 
 def _load_plugin_package():
@@ -140,6 +144,7 @@ def _write_private_inbox(
     *,
     done_ids: list[str] | None = None,
     root_mode: int = 0o700,
+    bound: bool = False,
 ) -> Path:
     root = home / ".everett"
     inbox = root / "inbox"
@@ -148,6 +153,8 @@ def _write_private_inbox(
     inbox.mkdir(mode=0o700, exist_ok=True)
     os.chmod(inbox, 0o700)
     target = inbox / f"{session_id}.jsonl"
+    if bound:
+        records = [{"to_harness": "hermes", "to_hermes_profile": FIXTURE_INSTALLATION, **r} for r in records]
     content = "".join(json.dumps(r) + "\n" for r in records).encode("utf-8")
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as stream:
@@ -166,6 +173,7 @@ def _write_fake_everett(
     crash_first_call: bool = False,
     slow_delay: float = 0.0,
     queue_only_inbox: bool = False,
+    verified_recipient_inbox: bool = True,
     version: str = "2.4.0-fake",
 ) -> Path:
     marker = directory / "crashed-once"
@@ -178,6 +186,9 @@ from pathlib import Path
 args = sys.argv[1:]
 if args == ["--version"]:
     print("everett " + {version!r})
+    raise SystemExit(0)
+if args[:2] == ["inbox", "--recipient-installation"]:
+    print(json.dumps({{"installation": {FIXTURE_INSTALLATION!r}}}))
     raise SystemExit(0)
 if args[:2] == ["whoami", "--json"]:
     print(json.dumps({{"signed_in": True, "owner": "fake-owner", "device_name": "fake-box"}}))
@@ -213,8 +224,11 @@ if args[:1] == ["mcp"]:
         req_id = msg.get("id")
         if method == "initialize":
             capabilities = {{"tools": {{}}}}
+            experimental = capabilities.setdefault("experimental", {{}})
             if {queue_only_inbox!r} and os.environ.get("EVERETT_HERMES_QUEUE_ONLY_INBOX") == "1":
-                capabilities["experimental"] = {{"everettHermesQueueOnlyInbox": {{"enforced": True}}}}
+                experimental["everettHermesQueueOnlyInbox"] = {{"enforced": True}}
+            if {verified_recipient_inbox!r}:
+                experimental["everettVerifiedRecipientInbox"] = {{"enforced": True, "installationGeneration": 2}}
             print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05", "capabilities": capabilities}}}}), flush=True)
         elif method == "tools/list":
             tools = [
@@ -236,6 +250,7 @@ if args[:1] == ["mcp"]:
                 "session_id": os.environ.get("EVERETT_SESSION_ID"),
                 "harness": os.environ.get("EVERETT_HARNESS_NAME"),
                 "foreign_claude": os.environ.get("CLAUDE_SESSION_ID"),
+                "hermes_home": os.environ.get("HERMES_HOME"),
                 "cwd": os.getcwd(),
                 "args": msg["params"].get("arguments", {{}}),
             }}
@@ -314,10 +329,11 @@ class NativePluginUnitTests(unittest.TestCase):
                 root = Path(tmp)
                 binary = _write_fake_everett(root, version="2.5.0", queue_only_inbox=capable)
                 pool = EVERETT_MOD.McpPool(lambda: str(binary))
+                home = EVERETT_MOD.resolved_hermes_home()
                 try:
                     for name, target in cases:
                         args = {"text": "fixture send", "mode": "inbox", **target}
-                        result = json.loads(pool.call_tool(name, args, session_id="hermes-test"))
+                        result = json.loads(pool.call_tool(name, args, session_id="hermes-test", recipient=(home, FIXTURE_INSTALLATION)))
                         if capable:
                             self.assertEqual(result["tool"], name)
                             self.assertEqual(result["args"], args)
@@ -326,10 +342,50 @@ class NativePluginUnitTests(unittest.TestCase):
                             self.assertIn("lacks Hermes queue-only inbox support", result["error"])
 
                     reply = {"text": "fixture reply", "mode": "inbox", "reply_to": "m0123456789"}
-                    result = json.loads(pool.call_tool("everett_send", reply, session_id="hermes-test"))
+                    result = json.loads(pool.call_tool("everett_send", reply, session_id="hermes-test", recipient=(home, FIXTURE_INSTALLATION)))
                     self.assertEqual(result["args"], reply)
                 finally:
                     pool.close_all()
+
+    def test_older_runtime_cannot_read_inbox_or_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = _write_fake_everett(Path(tmp), version="2.5.0", queue_only_inbox=True, verified_recipient_inbox=False)
+            pool = EVERETT_MOD.McpPool(lambda: str(binary))
+            self.addCleanup(pool.close_all)
+            for name, args in (
+                ("everett_inbox", {"peek": True}),
+                ("everett_send", {"reply_to": "m0123456789", "text": "answer"}),
+            ):
+                result = json.loads(pool.call_tool(name, args, session_id="hermes-test"))
+                self.assertTrue(result.get("isError"), result)
+                self.assertIn("lacks verified Hermes inbox support", result["error"])
+
+    def test_relay_and_control_delivery_require_capability_and_pin(self):
+        cases = (
+            ("everett_agent_send", {"agent": "other", "harness": "pi", "session": "s",
+                                    "text": "send", "idempotency_key": "example"}),
+            ("everett_control", {"action": "start", "project": "p", "text": "start"}),
+            ("everett_control", {"action": "send", "thread": "t", "text": "send"}),
+            ("everett_control", {"action": "wake", "thread": "t"}),
+        )
+        for capable in (False, True):
+            with self.subTest(capable=capable), tempfile.TemporaryDirectory() as tmp:
+                binary = _write_fake_everett(Path(tmp), version="2.5.0", verified_recipient_inbox=capable)
+                pool = EVERETT_MOD.McpPool(lambda: str(binary))
+                self.addCleanup(pool.close_all)
+                pinned = (EVERETT_MOD.resolved_hermes_home(), FIXTURE_INSTALLATION)
+                for name, args in cases:
+                    with self.subTest(name=name, args=args):
+                        result = json.loads(pool.call_tool(
+                            name, args, session_id="hermes-test", recipient=None if capable else pinned,
+                        ))
+                        self.assertTrue(result.get("isError"), result)
+                        self.assertIn("Cannot verify" if capable else "lacks verified Hermes inbox support", result["error"])
+                        if capable:
+                            result = json.loads(pool.call_tool(name, args, session_id="hermes-test", recipient=pinned))
+                            self.assertEqual(result["args"], args)
+                result = json.loads(pool.call_tool("everett_control", {"action": "threads"}, session_id="hermes-test"))
+                self.assertEqual(result["args"], {"action": "threads"})
 
     def test_read_only_recovers_after_crash_but_mutating_send_does_not_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,7 +399,8 @@ class NativePluginUnitTests(unittest.TestCase):
             self.assertEqual(ok["session_id"], "hermes-ro")
 
             (root / "crashed-once").unlink()
-            err = json.loads(ctx.tools["everett_send"]["handler"]({"text": "hi"}, session_id="hermes-mut"))
+            with patch.dict(os.environ, {"HERMES_HOME": str(root / "hermes")}):
+                err = json.loads(ctx.tools["everett_send"]["handler"]({"text": "hi"}, session_id="hermes-mut"))
             self.assertTrue(err["isError"])
             self.assertIn("check everett_status", err["error"])
 
@@ -359,7 +416,10 @@ class NativePluginUnitTests(unittest.TestCase):
 
             def run_slow():
                 started.set()
-                results["a"] = json.loads(pool.call_tool("everett_send", {"text": "slow"}, session_id="hermes-a"))
+                results["a"] = json.loads(pool.call_tool(
+                    "everett_send", {"text": "slow"}, session_id="hermes-a",
+                    recipient=(EVERETT_MOD.resolved_hermes_home(), FIXTURE_INSTALLATION),
+                ))
 
             t_a = threading.Thread(target=run_slow)
             t_a.start()
@@ -477,9 +537,9 @@ class NativePluginUnitTests(unittest.TestCase):
                 {"id": "m1001", "to": sid, "from": "peer-a", "text": poison, "ts": now},
                 {"id": "--evil-flag", "to": sid, "from": "peer-a", "text": poison, "ts": now},
                 {"id": "m2002", "to": "other-session", "from": "peer-a", "text": poison, "ts": now},
-            ])
+            ], bound=True)
             ctx = FakeContext(settings={"binary": str(fake_bin)})
-            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_HOME": str(root / "hermes")}, clear=False):
                 os.environ.pop("EVERETT_SEND", None)
                 PLUGIN.register(ctx)
                 self.addCleanup(ctx.unload)
@@ -498,7 +558,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 _write_private_inbox(root, sid, [
                     {"id": "m1001", "to": sid, "from": "peer-a", "text": poison, "ts": now},
                     {"id": "m1002", "to": sid, "from": "peer-b", "text": poison, "ts": now},
-                ])
+                ], bound=True)
                 xform = ctx.hooks["transform_tool_result"][0]
                 self.assertIsNone(xform(tool_name="everett_inbox", result='{"messages":[]}', session_id=sid))
                 # Non-object JSON array and objects already carrying everett_inbox_notice are left untouched
@@ -520,7 +580,7 @@ class NativePluginUnitTests(unittest.TestCase):
                     {"id": "m1001", "to": sid, "ts": now},
                     {"id": "m1002", "to": sid, "ts": now},
                     {"id": "m1003", "to": sid, "ts": now},
-                ])
+                ], bound=True)
                 plain_out = xform(tool_name="plain_tool", result="plain text output", session_id=sid)
                 self.assertIsNotNone(plain_out)
                 self.assertTrue(plain_out.startswith("plain text output\n\n"))
@@ -532,7 +592,7 @@ class NativePluginUnitTests(unittest.TestCase):
                     {"id": "m1002", "to": sid, "ts": now},
                     {"id": "m1003", "to": sid, "ts": now},
                     {"id": "m1004", "to": sid, "ts": now},
-                ])
+                ], bound=True)
                 verdict = ctx.hooks["pre_verify"][0](session_id=sid)
                 self.assertEqual(verdict["action"], "continue")
                 self.assertIn("m1004", verdict["message"])
@@ -657,7 +717,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 {"id": "mpeerrep01", "to": sid, "from": "peer-box", "peer_reply_id": "m0", "text": "remote rep", "ts": now},
                 {"id": "relay-" + "a" * 64, "to": sid, "from": "id:remote/peer", "relay_message_id": "r1", "text": "remote", "ts": now},
                 {"id": "mlocal0001", "to": sid, "from": "local-peer", "text": "secret prompt", "ts": now},
-            ])
+            ], bound=True)
 
             # S2 + S11: Simulate Hermes's public gateway.session_context accessor: a value bound in
             # this context (including an explicit "") wins over os.environ, which is only the
@@ -681,7 +741,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 os.environ,
                 {
                     "EVERETT_HOME": str(root),
-                    "HOME": str(root),
+                    "HOME": str(root), "HERMES_HOME": str(root / "hermes"),
                     "HERMES_SESSION_ID": sid,
                     "HERMES_SESSION_KEY": "agent:other:ambient",
                 },
@@ -714,9 +774,12 @@ class NativePluginUnitTests(unittest.TestCase):
                 # After turn end, live binding AND watcher tracking must still be active for idle wake.
                 self.assertTrue(live_file.is_file())
 
-                watcher = WAKE_MOD.InboxWakeWatcher(ctx, poll_seconds=60.0)
+                watcher = WAKE_MOD.InboxWakeWatcher(
+                    ctx, poll_seconds=60.0,
+                    profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION),
+                )
                 self.addCleanup(watcher.stop)
-                watcher.track(sid, session_key=PLUGIN._session_route_key(ctx, sid), platform="telegram")
+                watcher.track(sid, session_key=PLUGIN._session_route_key(ctx, sid), platform="telegram", profile_home=root / "hermes")
                 self.assertEqual(watcher.poll_once(), 1)
                 self.assertEqual(watcher.poll_once(), 0)
 
@@ -798,19 +861,22 @@ class NativePluginUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sid = "hermes-shared"
-            _write_private_inbox(root, sid, [{"id": "m601", "to": sid, "from": "local", "text": "hi", "ts": time.time()}])
+            _write_private_inbox(root, sid, [{"id": "m601", "to": sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
             ctx = FakeContext(inject_return=False)
             with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
-                watcher = WAKE_MOD.InboxWakeWatcher(ctx, poll_seconds=60.0)
+                watcher = WAKE_MOD.InboxWakeWatcher(
+                    ctx, poll_seconds=60.0,
+                    profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION),
+                )
                 self.addCleanup(watcher.stop)
 
                 # S11: Shared host (telegram/tui/unknown) without session_key must NOT call inject_message.
-                watcher.track(sid, session_key=None, platform="telegram")
+                watcher.track(sid, session_key=None, platform="telegram", profile_home=root / "hermes")
                 self.assertEqual(watcher.poll_once(), 0)
                 self.assertEqual(ctx.injected, [])
 
                 # Once route key arrives, explicit rejection (False) keeps ID eligible for retry.
-                watcher.track(sid, session_key="agent:main:telegram:dm:7", platform="telegram")
+                watcher.track(sid, session_key="agent:main:telegram:dm:7", platform="telegram", profile_home=root / "hermes")
                 self.assertEqual(watcher.poll_once(), 0)
                 self.assertEqual(len(ctx.injected), 1)
 
@@ -823,15 +889,15 @@ class NativePluginUnitTests(unittest.TestCase):
 
                 # Classic single-session CLI REPL is allowed to wake without a gateway session_key.
                 cli_sid = "hermes-cli-solo"
-                _write_private_inbox(root, cli_sid, [{"id": "m602", "to": cli_sid, "from": "local", "text": "hi", "ts": time.time()}])
-                watcher.track(cli_sid, session_key=None, platform="cli")
+                _write_private_inbox(root, cli_sid, [{"id": "m602", "to": cli_sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
+                watcher.track(cli_sid, session_key=None, platform="cli", profile_home=root / "hermes")
                 self.assertEqual(watcher.poll_once(), 1)
                 self.assertIn("m602", ctx.injected[-1]["content"])
 
                 # S11: Once untrack() returns, a concurrent poll cannot inject into that session.
                 race_sid = "hermes-untrack-race"
-                _write_private_inbox(root, race_sid, [{"id": "m603", "to": race_sid, "from": "local", "text": "hi", "ts": time.time()}])
-                watcher.track(race_sid, session_key="agent:main:telegram:dm:9", platform="telegram")
+                _write_private_inbox(root, race_sid, [{"id": "m603", "to": race_sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
+                watcher.track(race_sid, session_key="agent:main:telegram:dm:9", platform="telegram", profile_home=root / "hermes")
                 before = len(ctx.injected)
                 watcher.untrack(race_sid)
                 self.assertEqual(watcher.poll_once(), 0)
@@ -848,14 +914,14 @@ class NativePluginUnitTests(unittest.TestCase):
             root = Path(tmp)
             fake_bin = _write_fake_everett(root)
             sid = "hermes-host-iso"
-            _write_private_inbox(root, sid, [{"id": "m801", "to": sid, "from": "local", "text": "hi", "ts": time.time()}])
+            _write_private_inbox(root, sid, [{"id": "m801", "to": sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
             ctx = FakeContext(
                 settings={"binary": str(fake_bin), "live_wake": True, "wake_poll_seconds": 60.0},
                 cwd=str(root),
             )
             with patch.dict(
                 os.environ,
-                {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_PLUGIN_HOST_PROCESS": "1"},
+                {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_HOME": str(root / "hermes"), "HERMES_PLUGIN_HOST_PROCESS": "1"},
                 clear=False,
             ):
                 os.environ.pop("EVERETT_SEND", None)
@@ -914,9 +980,9 @@ class NativePluginUnitTests(unittest.TestCase):
             root = Path(tmp)
             fake_bin = _write_fake_everett(root)
             sid = "hermes-cmd"
-            _write_private_inbox(root, sid, [{"id": "m701", "to": sid, "text": "do work", "ts": time.time()}])
+            _write_private_inbox(root, sid, [{"id": "m701", "to": sid, "text": "do work", "ts": time.time()}], bound=True)
             ctx = FakeContext(settings={"binary": str(fake_bin)}, cwd=str(root))
-            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_HOME": str(root / "hermes")}, clear=False):
                 os.environ.pop("EVERETT_SEND", None)
                 PLUGIN.register(ctx)
                 self.addCleanup(ctx.unload)
@@ -932,6 +998,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 self.assertIn("always verify hooks", rendered)
                 self.assertNotIn("run `everett learn", rendered)
 
+                ctx.hooks["on_session_start"][0](session_id=sid, platform="tui")
                 cmd = ctx.commands["everett"]["handler"]
                 status = cmd("status", session_id=sid, platform="tui")
                 self.assertIn("fake-owner", status)
@@ -957,7 +1024,7 @@ class NativePluginUnitTests(unittest.TestCase):
             cards_dir.mkdir(mode=0o700, parents=True)
             (cards_dir / "hermes-offline.md").write_text("What: Offline card check\nState: Ok\nNext: Done\n", encoding="utf-8")
             offline_ctx = FakeContext(settings={"binary": "/nonexistent/everett"}, cwd=str(root))
-            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_HOME": str(root / "hermes")}, clear=False):
                 PLUGIN.register(offline_ctx)
                 self.addCleanup(offline_ctx.unload)
                 self.assertIn("Offline card check", offline_ctx.commands["everett"]["handler"]("card", session_id="hermes-offline"))
@@ -982,7 +1049,7 @@ class NativePluginUnitTests(unittest.TestCase):
             # S4: Temporary permission error on inbox directory must not wipe claims, and a
             # continuously capped inbox (>64 unread) still prunes acknowledged IDs from `.done`.
             sid_p = "hermes-prune-race"
-            inbox_path = _write_private_inbox(root, sid_p, [{"id": "mclaim1", "to": sid_p, "text": "a", "ts": now}])
+            inbox_path = _write_private_inbox(root, sid_p, [{"id": "mclaim1", "to": sid_p, "text": "a", "ts": now}], bound=True)
             tracker = INBOX_MOD.InboxTracker(max_seen_per_session=10)
             self.assertEqual(tracker.claim_new_ids(sid_p, home=root), ["mclaim1"])
             os.chmod(inbox_path, 0o644)
@@ -1023,7 +1090,7 @@ class NativePluginUnitTests(unittest.TestCase):
             # S11: Records without `ts` stay claimed past INBOX_TTL_SECONDS instead of resurfacing.
             sid_nots = "hermes-no-ts"
             nots_tracker = INBOX_MOD.InboxTracker(max_seen_per_session=10)
-            _write_private_inbox(root, sid_nots, [{"id": "mnots1", "to": sid_nots, "text": "x"}])
+            _write_private_inbox(root, sid_nots, [{"id": "mnots1", "to": sid_nots, "text": "x"}], bound=True)
             with patch.object(INBOX_MOD.time, "time", return_value=now):
                 self.assertEqual(nots_tracker.claim_new_ids(sid_nots, home=root), ["mnots1"])
             with patch.object(INBOX_MOD.time, "time", return_value=now + INBOX_MOD.INBOX_TTL_SECONDS + 3600.0):
@@ -1043,7 +1110,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 return entries, capped, done_ids
 
             tracker2 = INBOX_MOD.InboxTracker(max_seen_per_session=10)
-            _write_private_inbox(root, sid_p, [{"id": "mclaim1", "to": sid_p, "text": "a", "ts": now}])
+            _write_private_inbox(root, sid_p, [{"id": "mclaim1", "to": sid_p, "text": "a", "ts": now}], bound=True)
             with patch.object(INBOX_MOD, "_read_unread_entries", slow_first_read):
                 t_old = threading.Thread(target=lambda: tracker2.unseen_ids(sid_p, home=root))
                 t_old.start()
@@ -1051,7 +1118,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 _write_private_inbox(root, sid_p, [
                     {"id": "mclaim1", "to": sid_p, "text": "a", "ts": now},
                     {"id": "mclaim2", "to": sid_p, "text": "b", "ts": now},
-                ])
+                ], bound=True)
                 claimed_fast = tracker2.claim_new_ids(sid_p, home=root)
                 self.assertEqual(claimed_fast, ["mclaim1", "mclaim2"])
                 scan_release.set()
@@ -1061,7 +1128,7 @@ class NativePluginUnitTests(unittest.TestCase):
             # S1 + S2: Finalize-then-reset carries verified route key to the new session for live wake,
             # and a paused on_session_end cannot write an auto-card after on_session_delete.
             ctx = FakeContext(settings={"binary": str(fake_bin), "live_wake": True, "wake_poll_seconds": 60.0}, cwd=str(root))
-            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root), "HERMES_HOME": str(root / "hermes")}, clear=False):
                 os.environ.pop("EVERETT_SEND", None)
                 PLUGIN.register(ctx)
                 self.addCleanup(ctx.unload)
@@ -1082,7 +1149,7 @@ class NativePluginUnitTests(unittest.TestCase):
                 ]
                 self.assertTrue(watchers)
                 self.assertEqual(watchers[0].tracked_session_key("hermes-r-new"), "tg:room:9")
-                _write_private_inbox(root, "hermes-r-new", [{"id": "mreset1", "to": "hermes-r-new", "text": "wake", "ts": now}])
+                _write_private_inbox(root, "hermes-r-new", [{"id": "mreset1", "to": "hermes-r-new", "text": "wake", "ts": now}], bound=True)
                 self.assertEqual(watchers[0].poll_once(), 1)
                 self.assertEqual(ctx.injected[-1]["session_key"], "tg:room:9")
                 self.assertIn("mreset1", ctx.injected[-1]["content"])
@@ -1238,6 +1305,228 @@ class ChildEnvTests(unittest.TestCase):
     def test_declared_secret_is_empty_without_a_hermes_host(self):
         with patch.dict(sys.modules, {"agent": None, "agent.secret_scope": None}):
             self.assertEqual(EVERETT_MOD._declared_secret("TYPESAFE_API_KEY"), "")
+
+
+class InstallationPoolTest(unittest.TestCase):
+    def test_pool_uses_distinct_children_for_equal_session_ids_and_profile_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = _write_fake_everett(root)
+            pool = EVERETT_MOD.McpPool(lambda: str(binary))
+            self.addCleanup(pool.close_all)
+            for home in (root / "home-a", root / "home-b", root / "home-a"):
+                with patch.object(EVERETT_MOD, "_active_hermes_home", return_value=home):
+                    result = json.loads(pool.call_tool("everett_whoami", {}, session_id="shared"))
+                    self.assertEqual(result["hermes_home"], str(home))
+            self.assertEqual(pool.cached_count, 2)
+
+
+class InstallationNoticeTest(unittest.TestCase):
+    def test_notices_and_wake_use_the_authorized_installation(self):
+        binary = _real_everett_binary()
+        if not binary:
+            self.skipTest("requires built Everett")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b = root / "a", root / "b"
+            sid = "shared-session"
+            env = {"HOME": tmp, "EVERETT_HOME": tmp, "PATH": "/usr/bin:/bin"}
+            for profile, body in ((a, "for A"), (b, "for B")):
+                profile.mkdir()
+                with closing(sqlite3.connect(profile / "state.db")) as db, db:
+                    db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, last_activity_at REAL)")
+                    db.execute("INSERT INTO sessions VALUES (?, 'cli', ?, ?)", (sid, time.time(), time.time()))
+                    db.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", (("a" if profile == a else "b") * 32,))
+                result = subprocess.run(
+                    [binary, "send", body, "--to", sid, "--mode", "inbox", "--json"],
+                    env={**env, "HERMES_HOME": str(profile)}, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if profile == a:
+                    id_a = json.loads(result.stdout)["message_id"]
+                else:
+                    id_b = json.loads(result.stdout)["message_id"]
+            ctx = FakeContext(settings={"binary": binary, "live_wake": True, "wake_poll_seconds": 60.0})
+            with patch.dict(os.environ, {**env, "HERMES_HOME": str(a)}, clear=True):
+                PLUGIN.register(ctx)
+                self.addCleanup(ctx.unload)
+                start = ctx.hooks["on_session_start"][0]
+                notice = ctx.hooks["pre_verify"][0]
+                start(session_id=sid, platform="telegram", session_key="route:a")
+                watchers = [cell.cell_contents for cell in (ctx.unload_callbacks[0].__closure__ or ())
+                            if isinstance(cell.cell_contents, WAKE_MOD.InboxWakeWatcher)]
+                self.assertEqual(len(watchers), 1)
+                with patch.object(EVERETT_MOD, "_active_hermes_home", return_value=b):
+                    self.assertEqual(watchers[0].poll_once(), 1)
+                    self.assertEqual(ctx.injected[0]["session_key"], "route:a")
+                    self.assertIn(id_a, ctx.injected[0]["content"])
+                    self.assertNotIn(id_b, ctx.injected[0]["content"])
+                    self.assertIsNone(notice(session_id=sid))
+                message = notice(session_id=sid)["message"]
+                self.assertIn(id_a, message)
+                self.assertNotIn(id_b, message)
+
+    def test_start_can_confirm_a_late_session_row_only_in_the_captured_generation(self):
+        binary = _real_everett_binary()
+        if not binary:
+            self.skipTest("requires built Everett")
+        for swap in (False, True):
+            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                active = root / "active"
+                active.mkdir()
+                profile = active / "state.db"
+                replacement = root / "replacement.db"
+                sid = "late-session"
+                env = {"HOME": tmp, "EVERETT_HOME": tmp, "PATH": "/usr/bin:/bin", "HERMES_HOME": str(active)}
+                for path, stamp in ((profile, "a" * 32), (replacement, "b" * 32)):
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, last_activity_at REAL)")
+                        db.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                        db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", (stamp,))
+                ctx = FakeContext(settings={"binary": binary})
+                with patch.dict(os.environ, env, clear=True):
+                    PLUGIN.register(ctx)
+                    try:
+                        ctx.hooks["on_session_start"][0](session_id=sid)
+                        notice = ctx.hooks["pre_llm_call"][0]
+                        self.assertIsNone(notice(session_id=sid))
+                        if swap:
+                            os.replace(replacement, profile)
+                        with closing(sqlite3.connect(profile)) as db, db:
+                            db.execute("INSERT INTO sessions VALUES (?, 'cli', ?, ?)", (sid, time.time(), time.time()))
+                        sent = subprocess.run([binary, "send", "late", "--to", sid, "--mode", "inbox", "--json"],
+                                              capture_output=True, text=True)
+                        self.assertEqual(sent.returncode, 0, sent.stderr)
+                        message = notice(session_id=sid)
+                        if swap:
+                            self.assertIsNone(message)
+                        else:
+                            self.assertIsNotNone(message)
+                            self.assertIn(json.loads(sent.stdout)["message_id"], message["context"])
+                    finally:
+                        ctx.unload()
+
+    def test_warm_session_refuses_atomic_database_replacement(self):
+        binary = _real_everett_binary()
+        if not binary:
+            self.skipTest("requires built Everett")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackIssuer)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=3)))
+        issuer = f"http://127.0.0.1:{server.server_port}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            active, replacement = root / "active", root / "replacement"
+            sid = "shared-session"
+            env = {"HOME": tmp, "EVERETT_HOME": tmp, "PATH": "/usr/bin:/bin",
+                   "EVERETT_AUTH_PROVIDER": "cloudflare", "EVERETT_AUTH_BASE_URL": issuer}
+            requests = []
+            for profile, label in ((active, "first conversation"), (replacement, "second conversation")):
+                profile.mkdir()
+                with closing(sqlite3.connect(profile / "state.db")) as db, db:
+                    db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, title TEXT, last_activity_at REAL)")
+                    db.execute("INSERT INTO sessions VALUES (?, 'cli', ?, ?, ?)", (sid, time.time(), label, time.time()))
+                    db.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    generation = ("a" if profile == active else "b") * 32
+                    db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", (generation,))
+                queued = subprocess.run(
+                    [binary, "send", label, "--to", sid, "--mode", "inbox", "--json"],
+                    env={**env, "HERMES_HOME": str(profile)}, capture_output=True, text=True,
+                )
+                self.assertEqual(queued.returncode, 0, queued.stderr)
+                target = f"{profile.name}-target"
+                transcript = root / ".claude" / "projects" / "app" / f"{target}.jsonl"
+                transcript.parent.mkdir(parents=True, exist_ok=True)
+                transcript.write_text(json.dumps({"sessionId": target, "type": "ai-title", "aiTitle": target}) + "\n")
+                request = subprocess.run(
+                    [binary, "send", label, "--to", target, "--mode", "inbox", "--json"],
+                    env={**env, "HERMES_HOME": str(profile),
+                         "EVERETT_SESSION_ID": sid, "EVERETT_HARNESS_NAME": "hermes"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(request.returncode, 0, request.stderr)
+                requests.append(f"{json.loads(request.stdout)['message_id']} -> {target}")
+            ctx = FakeContext(settings={"binary": binary})
+            with patch.dict(os.environ, {**env, "HERMES_HOME": str(active)}, clear=True), \
+                    closing(sqlite3.connect(active / "state.db")) as old_db:
+                PLUGIN.register(ctx)
+                self.addCleanup(ctx.unload)
+                ctx.hooks["on_session_start"][0](session_id=sid)
+                cli_sent = subprocess.run(
+                    [binary, "sent", "--json"],
+                    env={**env, "HERMES_HOME": str(active),
+                         "EVERETT_SESSION_ID": sid, "EVERETT_HARNESS_NAME": "hermes"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(cli_sent.returncode, 0, cli_sent.stderr)
+                local_request = json.loads(cli_sent.stdout)["requests"][0]
+                self.assertEqual(f"{local_request['message_id']} -> {local_request['to']}", requests[0])
+                sent = ctx.commands["everett"]["handler"]
+                self.assertIn(requests[0], sent("sent", session_id=sid))
+                mcp_sent = ctx.tools["everett_sent"]["handler"]
+                self.assertTrue(json.loads(mcp_sent({}, session_id=sid)).get("isError"))
+                creds = root / ".everett" / "cloudflare-auth.json"
+                with os.fdopen(os.open(creds, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+                    json.dump({
+                        "issuer": issuer, "owner": "test-owner", "agent_id": "test-device",
+                        "device_name": "Hermes test", "token": FIXTURE_TOKEN,
+                        "expires_at": int(time.time() * 1000) + 120_000,
+                    }, stream)
+                inbox = ctx.tools["everett_inbox"]["handler"]
+                before = json.loads(inbox({"peek": True}, session_id=sid))
+                self.assertIn("messages", before)
+                self.assertEqual([item["text"] for item in before["messages"]], ["first conversation"])
+                legacy = EVERETT_MOD.EverettMcpClient(binary, session_id=sid, profile_home=active)
+                self.addCleanup(legacy.close)
+                legacy.initialize()
+                legacy.call_tool("everett_whoami", {}, timeout=10)
+                os.replace(replacement / "state.db", active / "state.db")
+                self.assertEqual(old_db.execute("SELECT title FROM sessions").fetchone(), ("first conversation",))
+                stale_sent = sent("sent", session_id=sid)
+                self.assertNotIn(requests[1], stale_sent)
+                self.assertIn("Could not read sent Everett requests", stale_sent)
+                after = json.loads(inbox({"peek": True}, session_id=sid))
+                self.assertTrue(after.get("isError"), after)
+                self.assertIsNone(ctx.hooks["pre_verify"][0](session_id=sid))
+                ctx.hooks["on_session_finalize"][0](session_id=sid)
+                ctx.hooks["on_session_start"][0](session_id=sid)
+                legacy_result = EVERETT_MOD.normalize_tool_result(
+                    "everett_inbox", legacy.call_tool("everett_inbox", {"peek": True}, timeout=10),
+                )
+                legacy_result = json.loads(legacy_result)
+                self.assertTrue(legacy_result.get("isError"), legacy_result)
+                self.assertIn("Upgrade the Everett Hermes plugin", legacy_result["error"])
+                restarted = json.loads(inbox({"peek": True}, session_id=sid))
+                self.assertIn("messages", restarted)
+                self.assertEqual([item["text"] for item in restarted["messages"]], ["second conversation"])
+                self.assertIn(requests[1], sent("sent", session_id=sid))
+
+    def test_hooks_keep_unverified_installation_rows_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / ".everett" / "inbox"
+            inbox.parent.mkdir(mode=0o700)
+            inbox.mkdir(mode=0o700)
+            row = inbox / "shared-session.jsonl"
+            row.write_text(json.dumps({
+                "id": "m012345abcd", "to": "shared-session", "to_harness": "hermes",
+                "to_hermes_profile": "old-or-unknown-binding", "text": "body", "ts": time.time(),
+            }) + "\n")
+            row.chmod(0o600)
+            ctx = FakeContext()
+            with patch.dict(os.environ, {"HOME": tmp, "EVERETT_HOME": tmp, "HERMES_HOME": str(root / "b")}, clear=True), \
+                 patch.object(PLUGIN, "find_binary", return_value=None), \
+                 patch.object(PLUGIN, "discover_tools", return_value=[]):
+                PLUGIN.register(ctx)
+                try:
+                    notice = ctx.hooks["pre_verify"][0](session_id="shared-session")
+                    self.assertIsNone(notice)
+                finally:
+                    ctx.unload()
 
 
 if __name__ == "__main__":

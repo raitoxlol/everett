@@ -86,12 +86,13 @@ struct Score {
 fn run(cases: &[Case]) -> Score {
     let fx = fixture();
     let t3 = fake_t3(&fx);
+    common::claude_inbox_owner(&fx.home(), "caller");
     let mut score = Score::default();
     for case in cases {
         let _ = fs::remove_dir_all(fx.home().join("t3-log"));
-        let relay = fx.home().join(".everett/inbox/relay-context/caller.json");
+        let relay = fx.home().join(".everett/inbox/relay-context/claude/caller.json");
         if case.remote {
-            fx.write(".everett/inbox/relay-context/caller.json", &json!({"hops":1}).to_string());
+            fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops":1}).to_string());
         } else {
             let _ = fs::remove_file(&relay);
         }

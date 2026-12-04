@@ -24,6 +24,7 @@ fn principal(
     Ok(Principal {
         owner,
         agent: selected,
+        harness: binding.harness,
         token: Some(
             json!({"access":if agent.is_some() { token } else { None },"handle":handle})
                 .to_string(),
@@ -244,6 +245,10 @@ pub(super) async fn pump(state: HttpBoundary) {
             .for_each_concurrent(state.gateway.binding.max_workers, |lease| {
                 let state = &state;
                 async move {
+                    let harness = &state.gateway.binding.harness;
+                    if lease.principal.harness != *harness {
+                        return;
+                    }
                     let credentials = lease
                         .principal
                         .token
@@ -264,9 +269,11 @@ pub(super) async fn pump(state: HttpBoundary) {
                             };
                             let store = events.clone();
                             let candidate = lease.clone();
-                            let Ok(Ok(Some(work))) =
-                                tokio::task::spawn_blocking(move || store.prepare_delivery(&candidate))
-                                    .await
+                            let candidate_harness = harness.clone();
+                            let Ok(Ok(Some(work))) = tokio::task::spawn_blocking(move || {
+                                store.prepare_delivery(&candidate, &candidate_harness)
+                            })
+                            .await
                             else {
                                 return;
                             };
@@ -297,12 +304,14 @@ pub(super) async fn pump(state: HttpBoundary) {
                     let store = events.clone();
                     if !expected.is_ok_and(|p| {
                         p.owner == lease.principal.owner && p.agent == lease.principal.agent
+                            && p.harness == lease.principal.harness
                     }) {
                         let _ = tokio::task::spawn_blocking(move || store.revoke(&lease)).await;
                         return;
                     }
+                    let harness = harness.clone();
                     let _ = tokio::task::spawn_blocking(move || match work {
-                        DeliveryWork::StageInbox => store.deliver(&lease),
+                        DeliveryWork::StageInbox => store.deliver_for(&lease, &harness),
                         DeliveryWork::DeliverDue => store.deliver_due(&lease),
                     })
                     .await;

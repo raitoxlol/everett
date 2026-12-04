@@ -44,15 +44,18 @@ pub fn assistant_text(d: &Map<String, Value>, raw: bool) -> String {
     if raw { text } else { clean(&text, 200) }
 }
 
+fn session_id<'a>(path: &Path, mut rows: impl Iterator<Item = &'a Map<String, Value>>) -> String {
+    rows
+        .find_map(|d| d.get("sessionId").and_then(|v| v.as_str()))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string())
+}
+
 pub fn parse(path: &Path) -> Option<Session> {
     let (head, tail) = read_edges(path);
     let rows: Vec<&Map<String, Value>> = head.iter().chain(tail.iter()).collect();
     let cwd = rows.iter().find_map(|d| d.get("cwd").and_then(|v| v.as_str())).unwrap_or("").to_string();
-    let sid = rows
-        .iter()
-        .find_map(|d| d.get("sessionId").and_then(|v| v.as_str()))
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
+    let sid = session_id(path, rows.iter().copied());
     let started = head.iter().find_map(|d| d.get("timestamp").and_then(|v| v.as_str())).unwrap_or("").to_string();
     let (first, last) = request_ends(&head, &tail, |d| user_text(d, true));
     let titles: Vec<&str> = rows
@@ -80,4 +83,13 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
         }
     }
     out
+}
+
+pub(crate) fn inbox_owner_count(id: &str) -> usize {
+    let root = home().join(".claude").join("projects");
+    let ids = paths::glob(&root, "*/*.jsonl").into_iter().map(|path| {
+        let (head, tail) = read_edges(&path);
+        session_id(&path, head.iter().chain(&tail))
+    });
+    crate::inbox::owner_count(id, ids)
 }

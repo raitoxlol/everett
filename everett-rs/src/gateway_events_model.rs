@@ -40,7 +40,7 @@ impl Webhook for Gate {
 }
 
 fn principal(token: Option<&str>) -> Principal {
-    Principal { owner: "owner".into(), agent: "dot-a".into(), token: token.map(Into::into) }
+    Principal { owner: "owner".into(), agent: "dot-a".into(), harness: "openai-dot".into(), token: token.map(Into::into) }
 }
 
 fn args() -> Value {
@@ -143,7 +143,7 @@ fn delivery_outcomes_match_the_spec_under_every_interference() {
                 writeln!(
                     File::create(inbox.join("dot-a.jsonl")).unwrap(),
                     "{}",
-                    json!({"id":"fresh","to":"dot-a","ts":now() as f64 / 1000.0})
+                    json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64 / 1000.0})
                 )
                 .unwrap();
 
@@ -220,7 +220,7 @@ fn a_claim_that_cannot_commit_posts_nothing() {
     writeln!(
         File::create(inbox.join("dot-a.jsonl")).unwrap(),
         "{}",
-        json!({"id":"fresh","to":"dot-a","ts":now() as f64 / 1000.0})
+        json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64 / 1000.0})
     )
     .unwrap();
     events

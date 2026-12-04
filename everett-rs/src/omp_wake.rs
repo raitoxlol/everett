@@ -87,7 +87,7 @@ pub fn nudged_ids(session_id: &str) -> HashSet<String> {
 
 /// Return IDs only. Remote-derived and external messages retain passive pickup.
 pub fn pending_ids(session_id: &str) -> Vec<String> {
-    let Ok(pending) = inbox::read_pending(session_id) else {
+    let Ok(pending) = inbox::read_pending_for(inbox::Recipient::new(session_id, "omp")) else {
         return Vec::new();
     };
     let nudged = nudged_ids(session_id);
@@ -97,7 +97,11 @@ pub fn pending_ids(session_id: &str) -> Vec<String> {
             !inbox::external(m)
                 && !m.contains_key("relay_message_id")
                 && !m.contains_key("relay_lineage")
-                && m.get("from").and_then(Value::as_str).and_then(inbox::relay_context).is_none()
+                && m.get("from").and_then(Value::as_str).is_none_or(|id| {
+                    let harness = m.get("from_harness").and_then(Value::as_str).unwrap_or("");
+                    inbox::relay_context_for(inbox::Recipient::new(id, harness))
+                        .is_ok_and(|context| context.is_none())
+                })
                 && m.get("to").and_then(Value::as_str) == Some(session_id)
         })
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
@@ -158,8 +162,6 @@ mod tests {
             assert!(heartbeat.join().unwrap().is_some());
             if let Some(writer) = writer { writer.join().unwrap(); }
             let live: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(live["hops"], 3, "heartbeat must not restore its old hop snapshot");
-            assert!(live["hops_ts"].as_f64().unwrap() > 0.0);
             assert_eq!(live["state"], if activity { "idle" } else { "turn" });
             assert_eq!(inbox::session_hops(sid), 3);
             assert!(serialized, "heartbeat must hold the shared live-record lock after reading");

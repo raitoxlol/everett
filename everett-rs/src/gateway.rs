@@ -375,7 +375,8 @@ impl Binding {
                 matches.push(message);
             }
         }
-        if matches.len() != 1 || matches[0]["to"] != self.agent_id {
+        let recipient = crate::inbox::Recipient::gateway(&self.agent_id, &self.harness, &self.home);
+        if matches.len() != 1 || !matches[0].as_object().is_some_and(|message| recipient.matches(message)) {
             return Err("reply message is not uniquely addressed to this agent".into());
         }
         let sender = matches[0]["from"]
@@ -765,6 +766,18 @@ impl Gateway {
                 ))
                 .await
                 .map_err(|_| BACKEND_ERROR)?;
+            if name == "everett_inbox" {
+                let enforced = peer.peer_info().is_some_and(|info| {
+                    info.capabilities.experimental.as_ref()
+                        .and_then(|caps| caps.get(crate::mcp::RECIPIENT_BOUND_INBOX))
+                        .and_then(|cap| cap.get("enforced"))
+                        .and_then(Value::as_bool) == Some(true)
+                });
+                if !enforced {
+                    peer.cancellation_token().cancel();
+                    return Err("backend lacks recipient-bound pickup; update the Everett backend or use the gateway's built-in worker".into());
+                }
+            }
             let supports_worker = peer.peer_info().is_some_and(|info| {
                 info.capabilities.experimental.as_ref()
                     .and_then(|caps| caps.get(WORKER_CAPABILITY))
@@ -1756,7 +1769,13 @@ mod tests {
         let folder = home.path().join(".everett/inbox");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("dot-one.jsonl");
-        let own = json!({"id":"one","to":"dot-one","from":"agent-two"}).to_string() + "\n";
+        let legacy = json!({"id":"one","to":"dot-one","from":"agent-two"}).to_string() + "\n";
+        std::fs::write(&path, &legacy).unwrap();
+        assert!(b.reply_message("one").is_err());
+        crate::adapters::external::Store::new(home.path())
+            .register(&b.agent_id, &b.harness, "", "", None, false).unwrap();
+        assert!(b.reply_message("one").is_err());
+        let own = json!({"id":"one","to":"dot-one","to_harness":b.harness,"from":"agent-two"}).to_string() + "\n";
         std::fs::write(&path, &own).unwrap();
         assert_eq!(b.reply_message("one").unwrap()["from"], "agent-two");
         for invalid in [

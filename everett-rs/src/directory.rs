@@ -44,7 +44,7 @@ fn normalized(name: &str) -> String {
 pub(crate) const SCAN_HOURS: f64 = 24.0 * 30.0;
 
 /// The T3 thread a bare thread ID drives: (harness, provider session, title).
-fn t3_thread(id: &str) -> Option<(String, String, String)> {
+pub(crate) fn t3_thread(id: &str) -> Option<(String, String, String)> {
     t3code::threads(&t3code::db_path())
         .into_iter()
         .find(|(_, (thread, _))| thread == id)
@@ -53,10 +53,11 @@ fn t3_thread(id: &str) -> Option<(String, String, String)> {
 
 /// The local inbox a `to` address reaches. A bare T3 thread ID reaches its
 /// provider session's inbox; anything else already names an inbox.
-pub(crate) fn queue_target(to: &str) -> String {
-    t3_thread(to)
-        .map(|(_, sid, _)| sid)
-        .unwrap_or_else(|| to.to_string())
+pub(crate) fn queue_target(to: &str) -> (String, Option<String>) {
+    if let Some((harness, sid, _)) = t3_thread(to) {
+        return (sid, Some(harness));
+    }
+    (to.to_string(), None)
 }
 
 /// A readable label: the title, else the card's What line, else the request.
@@ -175,10 +176,13 @@ fn resolve_one(id: &str, sessions: &[Session], conversation: bool) -> Value {
         if conversation {
             e.insert("kind".into(), json!("inbox"));
             e.insert("state".into(), json!("inactive"));
-            e.insert("actions".into(), json!(["send"]));
-            e.insert("note".into(), json!(
-                "a bare local inbox address; no known session binds it, so nothing picks messages up until one does"
-            ));
+            if let Ok(Some(harness)) = crate::registry::inbox_owner(id, None) {
+                e.insert("harness".into(), json!(harness));
+                e.insert("actions".into(), json!(["send"]));
+            } else {
+                e.insert("actions".into(), json!([]));
+                e.insert("note".into(), json!("sending requires a verified local inbox owner"));
+            }
         } else {
             e.insert("kind".into(), json!("unknown"));
             e.insert("state".into(), json!("unknown"));

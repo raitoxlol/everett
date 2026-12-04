@@ -92,6 +92,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 home = Path(os.environ.get("EVERETT_HOME", os.environ["HOME"]))
+installation = "v2-" + "1" * 64
 if args == ["--version"]:
     print("everett 2.4.0-fake")
     raise SystemExit(0)
@@ -106,24 +107,29 @@ if args[:2] == ["hook", "hermes_release"]:
     live = home / ".everett" / "inbox" / "live" / f"{sid}.json"
     live.unlink(missing_ok=True)
     raise SystemExit(0)
-if args[:1] == ["sent"] and "--json" in args:
-    sid = os.environ.get("EVERETT_SESSION_ID", "")
-    print(json.dumps({
-        "session": sid,
-        "requests": [
-            {"message_id": "mreq101", "to": "peer-codex-1", "ts": 1700000000.0},
-        ],
-    }))
+if args[:2] == ["inbox", "--recipient-installation"]:
+    print(json.dumps({"installation": installation}))
+    raise SystemExit(0)
+if args == ["sent", "--json"]:
+    assert os.environ["EVERETT_SESSION_ID"] == "hermes-cmd-extra"
+    assert os.environ["EVERETT_HERMES_INSTALLATION"] == installation
+    print(json.dumps({"requests": [{"message_id": "mreq101", "to": "peer-codex-1", "ts": 1700000000.0}]}))
     raise SystemExit(0)
 if args[:1] == ["mcp"]:
     for raw in sys.stdin:
         msg = json.loads(raw)
         method, req_id = msg.get("method"), msg.get("id")
         if method == "initialize":
-            print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}), flush=True)
+            capabilities = {"tools": {}, "experimental": {
+                "everettVerifiedRecipientInbox": {"enforced": True, "installationGeneration": 2},
+            }}
+            print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {
+                "protocolVersion": "2024-11-05", "capabilities": capabilities,
+            }}), flush=True)
         elif method == "tools/list":
             print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [
                 {"name": "everett_whoami", "description": "whoami", "inputSchema": {"type": "object", "properties": {}}},
+                {"name": "everett_sent", "description": "sent", "inputSchema": {"type": "object", "properties": {}}},
             ]}}), flush=True)
         elif method == "tools/call":
             payload = {"session_id": os.environ.get("EVERETT_SESSION_ID"), "harness": "hermes"}
@@ -235,10 +241,13 @@ class HermesPluginImprovementSpecs(unittest.TestCase):
                 encoding="utf-8",
             )
             ctx = _FakeCtx(settings={"binary": str(fake_bin)}, cwd=str(root))
-            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+            with patch.dict(os.environ, {
+                "EVERETT_HOME": str(root), "HOME": str(root), "HERMES_HOME": str(root / "hermes"),
+            }, clear=False):
                 os.environ.pop("EVERETT_SEND", None)
                 PLUGIN.register(ctx)
                 self.addCleanup(ctx.unload)
+                ctx.hooks["on_session_start"][0](session_id=sid)
 
                 cmd = ctx.commands["everett"]["handler"]
                 help_out = cmd("help")
@@ -258,14 +267,17 @@ class HermesPluginImprovementSpecs(unittest.TestCase):
             root = Path(tmp)
             fake_bin = _write_fake_everett(root)
             ctx = _FakeCtx(settings={"binary": str(fake_bin), "auto_cards": False}, cwd=str(root))
-            watcher = WAKE_MOD.InboxWakeWatcher(ctx, poll_seconds=60.0)
+            watcher = WAKE_MOD.InboxWakeWatcher(
+                ctx, poll_seconds=60.0,
+                profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: "v2-" + "1" * 64),
+            )
             self.addCleanup(watcher.stop)
             pool = EVERETT_MOD.McpPool(lambda: str(fake_bin), max_clients=4)
             self.addCleanup(pool.close_all)
 
             for i in range(600):
                 sid = f"hermes-churn-{i}"
-                watcher.track(sid, session_key=f"tg:{i}", platform="telegram")
+                watcher.track(sid, session_key=f"tg:{i}", platform="telegram", profile_home=root / "hermes")
                 watcher.untrack(sid)
                 pool.close_session(sid)
 

@@ -1058,7 +1058,9 @@ fn policy_named_claude_inbox_admits_a_gateway_message_without_waking() {
     let _nuc_relay = listen(&nuc);
     let deadline = Instant::now() + Duration::from_secs(10);
     let received = loop {
-        let inbox = success(&nuc, &["inbox", "--session", session, "--peek", "--json"]);
+        let out = nuc.run_stdin(&["inbox", "--peek", "--json"], "", &[("CLAUDE_SESSION_ID", session)]);
+        assert!(out.status.success(), "{out:?}");
+        let inbox: Value = serde_json::from_slice(&out.stdout).unwrap();
         if inbox.to_string().contains("policy-admit-marker") {
             break inbox;
         }

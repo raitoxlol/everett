@@ -6,8 +6,9 @@ use std::fs;
 
 fn assert_hook_retries_failed_acknowledgment(args: &[&str], stdin: &str) {
     let fx = fixture();
+    let harness = if args[1] == "omp_inbox" { "omp" } else { "claude" };
     fx.write(".everett/inbox/worker.jsonl", &jsonl(&[json!({
-        "id": "request", "kind": "message", "from": "caller", "to": "worker",
+        "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": harness,
         "text": "Check the build", "ts": everett::session::now()
     })]));
     let done = fx.home().join(".everett/inbox/worker.done");
@@ -56,8 +57,8 @@ fn omp_hook_retries_failed_acknowledgment() {
 fn pi_hook_preserves_acknowledgments_while_queue_is_absent() {
     let fx = fixture();
     let queue = fx.write(".everett/inbox/worker.jsonl", &jsonl(&[
-        json!({"id":"claimed","text":"Already delivered","ts":everett::session::now()}),
-        json!({"id":"pending","text":"Still waiting","ts":everett::session::now()}),
+        json!({"id":"claimed","to":"worker","to_harness":"pi","text":"Already delivered","ts":everett::session::now()}),
+        json!({"id":"pending","to":"worker","to_harness":"pi","text":"Still waiting","ts":everett::session::now()}),
     ]));
     let done = fx.write(".everett/inbox/worker.done", "claimed\n");
     let backup = queue.with_extension("backup");
@@ -122,8 +123,8 @@ fn claude_hook_preserves_queue_and_acknowledgments_when_queue_read_fails() {
 
     let fx = fixture();
     let queue = jsonl(&[
-        json!({"id":"claimed","text":"Already delivered","ts":everett::session::now()}),
-        json!({"id":"pending","text":"Still waiting","ts":everett::session::now()}),
+        json!({"id":"claimed","to":"worker","to_harness":"claude","text":"Already delivered","ts":everett::session::now()}),
+        json!({"id":"pending","to":"worker","to_harness":"claude","text":"Still waiting","ts":everett::session::now()}),
     ]);
     let backing = fx.write("backing.jsonl", &queue);
     let done = fx.write(".everett/inbox/worker.done", "claimed\n");
@@ -153,7 +154,7 @@ fn claude_hook_preserves_queue_and_acknowledgments_when_ack_read_fails() {
 
     let fx = fixture();
     let queue = jsonl(&[json!({
-        "id":"expired", "text":"Already delivered",
+        "id":"expired", "to":"worker","to_harness":"claude","text":"Already delivered",
         "ts":everett::session::now() - everett::inbox::TTL - 60.0
     })]);
     let inbox = fx.write(".everett/inbox/worker.jsonl", &queue);
@@ -176,7 +177,7 @@ fn claude_hook_compaction_keeps_inbox_files_private() {
         let inbox = ".everett/inbox/worker.jsonl";
         let done = ".everett/inbox/worker.done";
         fx.write(inbox, &jsonl(&[json!({
-            "id": "request", "kind": "message", "from": "caller", "to": "worker",
+            "id": "request", "kind": "message", "from": "caller", "to": "worker", "to_harness": "claude",
             "text": "Check the build", "ts": everett::session::now()
         })]));
         fx.write(done, "retired\n");

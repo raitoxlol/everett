@@ -162,6 +162,8 @@ pub struct Session {
     pub(crate) t3_thread_id: Option<String>,
     #[serde(skip)]
     pub(crate) codex_home: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) hermes_installation: Option<crate::adapters::hermes::Installation>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
@@ -193,6 +195,7 @@ impl Session {
             source: String::new(),
             t3_thread_id: None,
             codex_home: None,
+            hermes_installation: None,
             state: String::new(),
             state_kind: String::new(),
         }

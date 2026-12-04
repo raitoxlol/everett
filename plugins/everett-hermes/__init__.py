@@ -21,10 +21,13 @@ from ._everett import (
     discover_tools,
     find_binary,
     release_live_session,
+    recipient_installation,
+    resolved_hermes_home,
+    run_cli,
     session_start_prompt_context,
     write_fallback_auto_card,
 )
-from ._inbox import InboxTracker, format_inbox_notice, valid_session_id
+from ._inbox import ProfileInboxTrackers, format_inbox_notice, valid_session_id
 from ._wake import LIVE_WAKE_REASON, LIVE_WAKE_UNAVAILABLE, InboxWakeWatcher, host_isolated
 
 
@@ -120,7 +123,33 @@ def register(ctx: Any) -> None:
 
     max_clients = _setting(ctx, "max_cached_clients", 16)
     pool = McpPool(resolve_binary, max_clients=max_clients)
-    inbox_tracker = InboxTracker()
+    def verify_installation(session_id: str, profile_home: Path) -> str | None:
+        return recipient_installation(resolve_binary(), session_id, profile_home)
+
+    inbox_tracker = ProfileInboxTrackers(verify_installation)
+
+    def pinned_recipient(session_id: str) -> tuple[Path, str] | None:
+        with session_meta_lock:
+            meta = session_meta.get(session_id, {})
+            installation = meta.get("installation")
+            home = meta.get("hermes_home")
+        return (Path(home), installation) if home and installation else None
+
+    def notice_tracker(session_id: str):
+        recipient = pinned_recipient(session_id)
+        if recipient is None or recipient[0] != resolved_hermes_home():
+            return None
+        home, installation = recipient
+        return inbox_tracker.for_session(session_id, home, expected_installation=installation)
+
+    def claim_inbox_ids(session_id: str) -> list[str]:
+        tracker = notice_tracker(session_id)
+        return tracker.claim_new_ids(session_id) if tracker else []
+
+    def peek_inbox_ids(session_id: str) -> list[str]:
+        tracker = notice_tracker(session_id)
+        return tracker.peek_ids(session_id) if tracker else []
+
     session_meta_lock = threading.Lock()
     session_meta: dict[str, dict[str, str]] = {}
     last_live_bind: dict[str, float] = {}
@@ -129,7 +158,7 @@ def register(ctx: Any) -> None:
     session_gen_pins: dict[str, int] = {}
     deleted_sessions: OrderedDict[str, None] = OrderedDict()
     # Short-lived verified route handoff for gateway `/new` (Hermes finalizes old_sid before reset).
-    recent_routes: OrderedDict[str, tuple[float, str, str, str]] = OrderedDict()
+    recent_routes: OrderedDict[str, tuple[float, str, str, str, str]] = OrderedDict()
     live_bind_locks: dict[str, list[Any]] = {}
 
     @contextmanager
@@ -214,6 +243,7 @@ def register(ctx: Any) -> None:
             wake_watcher = InboxWakeWatcher(
                 ctx,
                 poll_seconds=_setting(ctx, "wake_poll_seconds", 5.0),
+                profile_trackers=ProfileInboxTrackers(verify_installation, max_seen_per_session=10_000),
             )
 
     def _live_wake_note() -> str:
@@ -228,11 +258,19 @@ def register(ctx: Any) -> None:
         expected_gen: int | None = None,
     ) -> bool:
         resolved_key = _session_route_key(ctx, session_id, session_key or "")
+        profile_home = resolved_hermes_home()
+        profile_key = str(profile_home) if profile_home is not None else ""
         with _live_bind_lock(session_id):
             with session_meta_lock:
                 if expected_gen is not None and _current_session_gen_locked(session_id) != expected_gen:
                     return False
                 meta = session_meta.setdefault(session_id, {})
+                existing_home = meta.get("hermes_home")
+                if existing_home is not None and existing_home != profile_key:
+                    return False
+                needs_capture = "profile_generation" not in meta
+                if needs_capture:
+                    meta["hermes_home"] = profile_key
                 if cwd:
                     meta["cwd"] = cwd
                 if platform:
@@ -241,8 +279,28 @@ def register(ctx: Any) -> None:
                     meta["session_key"] = resolved_key
                 effective_key = meta.get("session_key") or None
                 effective_platform = meta.get("platform") or ""
-            if wake_watcher is not None:
-                wake_watcher.track(session_id, session_key=effective_key, platform=effective_platform)
+            if needs_capture:
+                generation = None
+                if profile_home is not None:
+                    generation = recipient_installation(
+                        resolve_binary(), session_id, profile_home, require_session=False,
+                    )
+                with session_meta_lock:
+                    meta["profile_generation"] = generation or ""
+            installation = meta.get("installation")
+            captured = meta["profile_generation"]
+            # Hermes can create the session row after on_session_start.
+            if installation is None and captured:
+                verified = inbox_tracker.installation(session_id, profile_home)
+                if verified == captured:
+                    installation = verified
+                    with session_meta_lock:
+                        meta["installation"] = verified
+            if wake_watcher is not None and installation:
+                wake_watcher.track(
+                    session_id, session_key=effective_key, platform=effective_platform,
+                    profile_home=profile_home, installation=installation,
+                )
             return True
 
     def _ensure_live_bound(
@@ -266,6 +324,25 @@ def register(ctx: Any) -> None:
             bind_live_session(resolve_binary(), session_id, cwd=cwd or None)
 
     # 1. Register Everett MCP tools as first-class native Hermes tools with per-session identity.
+    def call_session_tool(name: str, args: Mapping[str, Any], session_id: str | None) -> str:
+        if not valid_session_id(session_id):
+            return pool.call_tool(name, args, session_id=session_id)
+        sid = str(session_id)
+        with _pin_session_generation(sid) as gen, pool.pin_generation(sid) as ticket:
+            if ticket is None or _session_generation(sid) != gen:
+                return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
+            cwd = _session_cwd(ctx)
+            if not _remember_session(sid, cwd=cwd, expected_gen=gen):
+                return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
+            return pool.call_tool(
+                name,
+                args,
+                session_id=sid,
+                cwd=cwd or None,
+                generation_ticket=ticket,
+                recipient=pinned_recipient(sid),
+            )
+
     tools = discover_tools(resolve_binary())
     for tool in tools:
         tool_name = str(tool["name"])
@@ -277,22 +354,7 @@ def register(ctx: Any) -> None:
         def _make_handler(name: str):
             def _handler(args: Mapping[str, Any] | None = None, session_id: str | None = None, **_kw: Any) -> str:
                 clean_args = dict(args) if isinstance(args, Mapping) else {}
-                if not valid_session_id(session_id):
-                    return pool.call_tool(name, clean_args, session_id=session_id)
-                sid = str(session_id)
-                with _pin_session_generation(sid) as gen, pool.pin_generation(sid) as ticket:
-                    if ticket is None or _session_generation(sid) != gen:
-                        return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
-                    cwd = _session_cwd(ctx)
-                    if not _remember_session(sid, cwd=cwd, expected_gen=gen):
-                        return json.dumps({"error": "Everett MCP session was closed.", "isError": True})
-                    return pool.call_tool(
-                        name,
-                        clean_args,
-                        session_id=sid,
-                        cwd=cwd or None,
-                        generation_ticket=ticket,
-                    )
+                return call_session_tool(name, clean_args, session_id)
 
             return _handler
 
@@ -332,7 +394,8 @@ def register(ctx: Any) -> None:
             deleted_sessions.pop(session_id, None)
         with _pin_session_generation(session_id) as gen:
             cwd = _session_cwd(ctx)
-            _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen)
+            if not _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen):
+                return
             _ensure_live_bound(session_id, cwd=cwd, force=True, expected_gen=gen)
 
     def _turn_state(completed: bool | None, failed: bool | None, interrupted: bool | None) -> str:
@@ -407,6 +470,7 @@ def register(ctx: Any) -> None:
                         meta["session_key"],
                         meta.get("cwd", ""),
                         meta.get("platform", ""),
+                        meta.get("hermes_home", ""),
                     )
                     recent_routes.move_to_end(session_id)
                     while len(recent_routes) > 64:
@@ -465,9 +529,15 @@ def register(ctx: Any) -> None:
         carried_cwd = ""
         carried_platform = str(platform or "")
         if valid_session_id(old_sid):
+            profile_home = resolved_hermes_home()
+            profile_key = str(profile_home) if profile_home is not None else ""
             with session_meta_lock:
                 old_meta = dict(session_meta.get(old_sid, {}))
                 stashed = recent_routes.pop(old_sid, None)
+            if old_meta.get("hermes_home") != profile_key:
+                old_meta = {}
+            if stashed is not None and stashed[4] != profile_key:
+                stashed = None
             if not carried_key:
                 if old_meta.get("session_key"):
                     carried_key = old_meta["session_key"]
@@ -514,13 +584,14 @@ def register(ctx: Any) -> None:
         for sid in targets:
             _teardown_session(sid, write_card=False, retain_route=False, mark_deleted=True)
 
-    # 4. Safe inbox pickup hooks (constant-template ID-only nudges; zero subprocesses).
+    # 4. Authorize inbox notices before reading IDs from the bounded local scan.
     def _pre_llm_call(session_id: str = "", platform: str = "", session_key: str = "", **_kw: Any) -> Any:
         if _in_everett_send() or not valid_session_id(session_id):
             return None
         with _pin_session_generation(session_id) as gen:
             cwd = _session_cwd(ctx)
-            _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen)
+            if not _remember_session(session_id, cwd=cwd, platform=str(platform or ""), session_key=session_key, expected_gen=gen):
+                return None
             # Resumed Hermes sessions reuse their saved prompt and skip on_session_start,
             # so restore/refresh Everett live binding here as well.
             _ensure_live_bound(session_id, cwd=cwd, expected_gen=gen)
@@ -529,7 +600,7 @@ def register(ctx: Any) -> None:
             with _live_bind_lock(session_id):
                 if _session_generation(session_id) != gen:
                     return None
-                fresh = inbox_tracker.claim_new_ids(session_id)
+                fresh = claim_inbox_ids(session_id)
             if not fresh:
                 return None
             notice = format_inbox_notice(session_id, fresh)
@@ -558,7 +629,8 @@ def register(ctx: Any) -> None:
         except json.JSONDecodeError:
             is_plain_text = True
 
-        fresh = inbox_tracker.claim_new_ids(session_id)
+        with _live_bind_lock(session_id):
+            fresh = claim_inbox_ids(session_id)
         if not fresh:
             return None
         notice = format_inbox_notice(session_id, fresh)
@@ -575,7 +647,8 @@ def register(ctx: Any) -> None:
     def _pre_verify(session_id: str = "", **_kw: Any) -> Any:
         if _in_everett_send() or not valid_session_id(session_id) or not _setting(ctx, "inbox_hooks", True):
             return None
-        fresh = inbox_tracker.claim_new_ids(session_id)
+        with _live_bind_lock(session_id):
+            fresh = claim_inbox_ids(session_id)
         if not fresh:
             return None
         notice = format_inbox_notice(session_id, fresh)
@@ -605,6 +678,18 @@ def register(ctx: Any) -> None:
     ctx.register_hook("transform_tool_result", _transform_tool_result)
     ctx.register_hook("pre_verify", _pre_verify)
 
+    def read_sent_requests(session_id: str) -> str | None:
+        with _live_bind_lock(session_id):
+            recipient = pinned_recipient(session_id)
+            if recipient is None or recipient[0] != resolved_hermes_home():
+                return None
+            home, installation = recipient
+            result = run_cli(
+                resolve_binary(), ["sent", "--json"], session_id=session_id,
+                profile_home=home, installation=installation,
+            )
+            return result.stdout if result is not None and result.returncode == 0 else None
+
     # 5. Native /everett slash command across CLI, TUI, Desktop, and gateway.
     if hasattr(ctx, "register_command"):
         ctx.register_command(
@@ -614,7 +699,8 @@ def register(ctx: Any) -> None:
                 cwd_resolver=lambda: _session_cwd(ctx),
                 live_wake_enabled=lambda: wake_watcher is not None,
                 live_wake_note=_live_wake_note,
-                inbox_tracker=inbox_tracker,
+                peek_inbox_ids=peek_inbox_ids,
+                sent_requests=read_sent_requests,
                 on_session_key=lambda sid, key: _remember_session(sid, session_key=key),
             ),
             description="Inspect Everett status, local sessions, inbox, card, sent requests, and shared core.",

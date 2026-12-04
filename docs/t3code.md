@@ -105,13 +105,13 @@ If sign-in is missing, stop and obtain authorization before running `everett log
    {
      "command": "/absolute/path/to/everett",
      "args": ["mcp"],
-     "env": {"EVERETT_SESSION_ID": "EXACT_PROVIDER_SESSION_ID"}
+     "env": {"EVERETT_SESSION_ID": "EXACT_PROVIDER_SESSION_ID", "EVERETT_HARNESS_NAME": "PROVIDER_HARNESS"}
    }
    ```
 
    For a launcher that accepts command and arguments instead of an `env` object,
-   the equivalent launch is `/usr/bin/env EVERETT_SESSION_ID=EXACT_PROVIDER_SESSION_ID /absolute/path/to/everett mcp`.
-   The variable must reach the MCP subprocess. Exporting it in an unrelated shell
+   the equivalent launch is `/usr/bin/env EVERETT_SESSION_ID=EXACT_PROVIDER_SESSION_ID EVERETT_HARNESS_NAME=PROVIDER_HARNESS /absolute/path/to/everett mcp`.
+   Use the native harness name, such as `codex` or `claude`. Both variables must reach the MCP subprocess. Exporting it in an unrelated shell
    or passing a `session_id` tool argument does not configure a running MCP server.
    Never put one thread's static ID in a shared registration used by other threads.
 4. Restart or rebind that thread's MCP process and call `everett_whoami()` again.

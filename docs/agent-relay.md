@@ -26,6 +26,22 @@ Manual SSH pairing remains separate.
 
 ## Cross-account addressed inboxes
 
+Register Hermes addresses on the recipient device with the intended `HERMES_HOME`.
+The address publishes an opaque generation scoped to the session. New Cloudflare
+relay requests to Hermes use a registered address so the sender can bind the
+generation before enqueueing. For an exposed remote Hermes card, use
+`everett send "Your message" --to ADDRESS --mode inbox` with the recipient's
+registered address. After a generation change, register the address again.
+For delivery to the new generation, ask the sender to send a fresh request.
+The listener parks a bound request when its session is absent or belongs to a
+different generation. It checks locally for the original generation, backing
+off to five minutes between checks, and resumes delivery when that generation
+and inbox ownership are verified. Stages without a verifiable original
+generation stay parked. Restart the listener to reconsider legacy stages after
+recovering the original signed publication evidence. Parked stages do not
+schedule backend retries or keep polling at its busy interval. A failed
+publication does not count as polling activity.
+
 Cross-account delivery is available through a private `LOCAL@SCOPE` inbox and an explicit
 grant from the receiving inbox device or an account admin. Each account enrolls and uses its
 own Cloudflare device credentials. The recipient registers an address against one device and

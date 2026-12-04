@@ -31,13 +31,13 @@ fn historical_inbox_over_eight_mib_still_delivers_fresh_message() {
     let home=tempfile::tempdir().unwrap();
     let transport=Arc::new(Echo(Mutex::new(vec![])));
     let events=Events::with_db(Connection::open_in_memory().unwrap(),home.path().into(),transport.clone()).unwrap();
-    let p=Principal{owner:"owner".into(),agent:"dot-a".into(),token:None};
+    let p=Principal{owner:"owner".into(),agent:"dot-a".into(),harness:"openai-dot".into(),token:None};
     let args=json!({"name":"message.created","arguments":{"session_id":"dot-a"},"delivery":{"mode":"webhook","url":"https://callback.example/","secret":format!("whsec_{}",STANDARD.encode([7;32]))}});
     events.subscribe(&p,&args).unwrap();
     fs::create_dir_all(home.path().join(".everett/inbox")).unwrap();
     let mut file=File::create(home.path().join(".everett/inbox/dot-a.jsonl")).unwrap();
-    for n in 0..600 { writeln!(file,"{}",json!({"id":format!("old{n}"),"to":"dot-a","ts":1,"text":"x".repeat(16000)})).unwrap(); }
-    writeln!(file,"{}",json!({"id":"fresh","to":"dot-a","ts":now() as f64/1000.})).unwrap();
+    for n in 0..600 { writeln!(file,"{}",json!({"id":format!("old{n}"),"to":"dot-a","to_harness":"openai-dot","ts":1,"text":"x".repeat(16000)})).unwrap(); }
+    writeln!(file,"{}",json!({"id":"fresh","to":"dot-a","to_harness":"openai-dot","ts":now() as f64/1000.})).unwrap();
     events.deliver(&events.leases().unwrap()[0]).unwrap();
     assert_eq!(transport.0.lock().unwrap()[1]["data"]["message_id"],"fresh");
 }
@@ -54,7 +54,7 @@ fn due_delivery_lookup_uses_partial_index() {
     }
     let transport=Arc::new(Echo);
     let events=Events::with_db(Connection::open_in_memory().unwrap(),home.path().into(),transport).unwrap();
-    let principal=Principal{owner:"owner".into(),agent:"dot-a".into(),token:None};
+    let principal=Principal{owner:"owner".into(),agent:"dot-a".into(),harness:"openai-dot".into(),token:None};
     let args=json!({"name":"message.created","arguments":{"session_id":"dot-a"},"delivery":{"mode":"webhook","url":"https://callback.example/","secret":format!("whsec_{}",STANDARD.encode([7;32]))}});
     events.subscribe(&principal,&args).unwrap();
     let lease=events.leases().unwrap().remove(0);

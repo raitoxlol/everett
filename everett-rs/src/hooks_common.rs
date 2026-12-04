@@ -332,14 +332,19 @@ pub fn deliver_output(raw: &str, harness: &str) -> String {
     if !crate::inbox::valid_id(session_id) {
         return String::new();
     }
-    crate::inbox::touch_live(session_id, if is_grok { "grok" } else { harness }, "turn");
+    let harness = if harness.is_empty() && is_grok { "grok" } else { harness };
+    if is_grok && event == "UserPromptSubmit" && harness != "grok" {
+        return String::new();
+    }
+    crate::inbox::touch_live(session_id, harness, "turn");
     crate::events::maybe_escalate(None);
     if is_grok && event == "UserPromptSubmit" {
         return String::new();
     }
     let mut parts = Vec::new();
     if crate::inbox::path(session_id).map(|p| p.exists()).unwrap_or(false) {
-        parts.push(crate::inbox::take(session_id));
+        let recipient = crate::inbox::Recipient::new(session_id, harness);
+        parts.push(crate::inbox::take_for(recipient, &Default::default()));
     }
     if let (true, Some(prompt)) = (event == "UserPromptSubmit", map.get("prompt").and_then(Value::as_str)) {
         let cwd = map
@@ -466,7 +471,8 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
             if let Some(sid) = args.first() {
                 if crate::inbox::valid_id(sid) {
                     crate::inbox::touch_live(sid, "pi", "turn");
-                    let text = crate::inbox::take(sid);
+                    let recipient = crate::inbox::Recipient::new(sid, "pi");
+                    let text = crate::inbox::take_for(recipient, &Default::default());
                     if !text.is_empty() {
                         emit(&text);
                     }
@@ -487,7 +493,8 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
             if let Some(sid) = args.first() {
                 if crate::inbox::valid_id(sid) {
                     crate::inbox::touch_live(sid, "omp", "turn");
-                    let text = crate::inbox::take_excluding(sid, &crate::omp_wake::nudged_ids(sid));
+                    let recipient = crate::inbox::Recipient::new(sid, "omp");
+                    let text = crate::inbox::take_for(recipient, &crate::omp_wake::nudged_ids(sid));
                     if !text.is_empty() {
                         emit(&text);
                     }
@@ -562,6 +569,13 @@ mod tests {
         std::env::remove_var("EVERETT_SEND");
         let sid_a = "hermes-session-a";
         let sid_b = "hermes-session-b";
+        let profile = home.path().join(".hermes");
+        fs::create_dir_all(&profile).unwrap();
+        let db = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+        db.execute_batch("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
+        db.execute("INSERT INTO sessions VALUES (?), (?)", [sid_a, sid_b]).unwrap();
         assert_eq!(hook_main("hermes_bind", &[sid_a.to_string()]), 0);
         assert_eq!(hook_main("hermes_bind", &[sid_b.to_string()]), 0);
         assert_eq!(
@@ -578,16 +592,17 @@ mod tests {
         assert!(crate::inbox::live(sid_b).is_some());
 
         // Releasing session A drops only session A's liveness, preserves sibling B, and keeps unexpired hop memory.
-        crate::inbox::record_hops(sid_a, 7);
+        let recipient = crate::inbox::Recipient::new(sid_a, "hermes");
+        crate::inbox::record_hops_for(recipient, 7);
         assert_eq!(hook_main("hermes_release", &[sid_a.to_string()]), 0);
         assert!(crate::inbox::live(sid_a).is_none());
-        assert_eq!(crate::inbox::session_hops(sid_a), 7);
+        assert_eq!(crate::inbox::session_hops_for(recipient), 7);
         assert!(crate::inbox::live(sid_b).is_some());
 
         // Reopening session A preserves the 7-hop count.
         assert_eq!(hook_main("hermes_bind", &[sid_a.to_string()]), 0);
         assert!(crate::inbox::live(sid_a).is_some());
-        assert_eq!(crate::inbox::session_hops(sid_a), 7);
+        assert_eq!(crate::inbox::session_hops_for(recipient), 7);
 
         let ctx = session_start_context(sid_b, &home.path().to_string_lossy());
         assert!(ctx.contains(&format!("{sid_b}.md")), "expected card path in context: {ctx}");
