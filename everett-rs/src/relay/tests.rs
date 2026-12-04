@@ -82,7 +82,6 @@ fn local_activity_brings_idle_poll_forward_without_postponing_a_due_poll() {
 }
 
 thread_local! {
-    pub(super) static FAIL_STAGE_DELETE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static RELAY_NOW_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     static RECEIVER_INBOX_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static AFTER_RECEIVER_INBOX_READ: std::cell::Cell<Option<fn(&receiver_wake::Job)>> = const { std::cell::Cell::new(None) };
@@ -3011,7 +3010,7 @@ fn receiver_refreshes_sixth_wake_after_inbox_append_during_preparation() {
     healthy.imported.expires_at = expires_at;
     write(&healthy_path, &healthy).unwrap();
     let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
-    let unrelated = json!({"id": "unrelated", "text": "Unrelated message", "ts": session::now()});
+    let unrelated = json!({"id": "unrelated", "ts": session::now()});
     fake_receiver_claude_with_agents_hook(
         home.path(),
         &[HEALTHY_WAKE_SESSION],
@@ -4124,7 +4123,7 @@ fn fake_receiver_claude(home: &Path, sessions: &[&str]) {
 #[cfg(unix)]
 fn fake_receiver_claude_appending_to_inbox(home: &Path, sessions: &[&str], session_id: &str) {
     let queue = inbox::path(session_id).unwrap();
-    let unrelated = json!({"id": "unrelated", "text": "Unrelated message", "ts": session::now()});
+    let unrelated = json!({"id": "unrelated", "ts": session::now()});
     fake_receiver_claude_with_agents_hook(
         home, sessions, &format!("printf '%s\\n' '{unrelated}' >> '{}'", queue.display()),
     );

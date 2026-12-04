@@ -761,10 +761,11 @@ fn inspect_inbox_line(
     line_number: usize,
     strict: bool,
 ) -> Result<Option<Map<String, Value>>> {
+    let malformed = || inbox_read_error(session_id, format!("malformed record on line {line_number}"));
     let Some(line) = decode_inbox_line(bytes)
         .map_err(|error| invalid_utf8_error(session_id, line_number, error))?
     else {
-        return Ok(None);
+        return if strict { Err(malformed()) } else { Ok(None) };
     };
     if line.trim().is_empty() {
         return Ok(None);
@@ -774,10 +775,7 @@ fn inspect_inbox_line(
             row.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
         }) => Ok(Some(row)),
         Err(error) if !strict && !bytes.ends_with(b"\n") && error.is_eof() => Ok(None),
-        _ => Err(inbox_read_error(
-            session_id,
-            format!("malformed record on line {line_number}"),
-        )),
+        _ => Err(malformed()),
     }
 }
 
@@ -821,6 +819,7 @@ pub(crate) fn read_pending_for(recipient: Recipient<'_>) -> Result<Vec<Map<Strin
 }
 
 pub(crate) struct InboxSnapshot {
+    pub(crate) corrupt_row: Option<EverettError>,
     pub(crate) messages: Option<Vec<Map<String, Value>>>,
     pub(crate) acknowledged: HashSet<String>,
 }
@@ -832,7 +831,8 @@ pub(crate) fn read_inbox_snapshot(session_id: &str, strict: bool) -> Result<Inbo
     if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
         after_read(session_id);
     }
-    Ok(InboxSnapshot { messages: messages.map(|inbox| inbox.rows), acknowledged })
+    let (messages, corrupt_row) = messages.map_or((None, None), |inbox| (Some(inbox.rows), inbox.corrupt_row));
+    Ok(InboxSnapshot { messages, acknowledged, corrupt_row })
 }
 
 #[derive(Clone, PartialEq, Eq)]

@@ -2824,10 +2824,13 @@ fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInb
     use ReceiverInboxStatus::{MissingQueue, NotPending, Pending, UnverifiedRecipient};
 
     let imported = &job.imported;
-    let snapshot = inbox::read_inbox_snapshot(&imported.session_id, true);
+    let snapshot = inbox::read_inbox_snapshot(&imported.session_id, false);
     #[cfg(test)]
     tests::observe_receiver_inbox_read(job);
     let snapshot = snapshot?;
+    if let Some(error) = snapshot.corrupt_row {
+        eprintln!("everett relay: receiver wake skipped an inbox row: {}", error.message);
+    }
     if snapshot.acknowledged.contains(&imported.local_id) {
         return Ok(NotPending);
     }

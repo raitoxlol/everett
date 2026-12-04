@@ -111,6 +111,7 @@ reported `.jsonl` file, then remove only the reported corrupt line. Keep the
 session's `.done` file so previously delivered messages stay acknowledged.
 Resume pickup and retry the failed send or reply. The daemon retries its
 retained stage automatically.
+
 A cross-owner delivery can commit on the sender before the recipient commit
 finishes. The daemon retains the stage on an ambiguous expiry response from
 an older relay. Once the recipient expires, it uses a dedicated RPC to check
