@@ -10,6 +10,8 @@ static NATIVE_DEVICE_CALLS: Mutex<Vec<String>> = Mutex::new(vec![]);
 static NATIVE_DENY_DEVICE_RECHECK: Mutex<Vec<&'static str>> = Mutex::new(vec![]);
 static ON_NATIVE_DEVICE_RECHECK: Mutex<Option<fn()>> = Mutex::new(None);
 
+static ON_NATIVE_WHOAMI: Mutex<Option<fn()>> = Mutex::new(None);
+
 fn configure(keys: &Keys, devices: Vec<Device>) {
     *NATIVE_DEVICES.lock().unwrap() = devices;
     NATIVE_SCRIPT.lock().unwrap().clear();
@@ -17,6 +19,7 @@ fn configure(keys: &Keys, devices: Vec<Device>) {
     NATIVE_DEVICE_CALLS.lock().unwrap().clear();
     NATIVE_DENY_DEVICE_RECHECK.lock().unwrap().clear();
     *ON_NATIVE_DEVICE_RECHECK.lock().unwrap() = None;
+    *ON_NATIVE_WHOAMI.lock().unwrap() = None;
     crate::storage::private_dir(crate::cloudflare_auth::credential_path().parent().unwrap()).unwrap();
     write(&crate::cloudflare_auth::credential_path(), &json!({
         "issuer":"https://relay.example", "agent_id":keys.device.device_id,
@@ -609,9 +612,17 @@ impl TestClient {
     }
 
     pub async fn call(&mut self, name: &str, value: Value) -> Result<Value> {
+        self.call_with_origin(name, value).await.map(|(result, _)| result)
+    }
+
+    pub async fn call_with_origin(&mut self, name: &str, value: Value) -> Result<(Value, String)> {
         if let Some(stored) = &self.native {
+            let origin = stored.relay_origin()?;
             if name == "relay:whoami" {
-                return Ok(json!({"owner":stored.owner,"deviceId":stored.agent_id}));
+                if let Some(callback) = *ON_NATIVE_WHOAMI.lock().unwrap() {
+                    callback();
+                }
+                return Ok((json!({"owner":stored.owner,"deviceId":stored.agent_id}), origin));
             }
             if name == "relay:device" {
                 let device = value["deviceId"].as_str().unwrap();
@@ -628,13 +639,20 @@ impl TestClient {
                         on_recheck();
                     }
                 }
+                if origin == "https://alternate-relay.example" {
+                    let device = NATIVE_DEVICES.lock().unwrap().iter()
+                        .find(|device| value["deviceId"] == device.device_id).cloned().unwrap();
+                    let alternate = Keys::new(device.owner, device.device_id, [51; 32], [52; 32]);
+                    return Ok((json!(alternate.device), origin));
+                }
                 let scripted = NATIVE_SCRIPT
                     .lock()
                     .unwrap()
                     .front()
                     .is_some_and(|(next, _)| *next == name);
                 if !scripted {
-                    return Ok(json!(NATIVE_DEVICES.lock().unwrap().iter().find(|d| value["deviceId"] == d.device_id)));
+                    let device = json!(NATIVE_DEVICES.lock().unwrap().iter().find(|d| value["deviceId"] == d.device_id));
+                    return Ok((device, origin));
                 }
             }
             let (expected, result) = NATIVE_SCRIPT
@@ -644,7 +662,7 @@ impl TestClient {
                 .unwrap_or_else(|| panic!("unexpected native fixture request: {name}"));
             assert_eq!(name, expected);
             NATIVE_CALLS.lock().unwrap().push((name.to_string(), value));
-            return result.map_err(|e| EverettError::new(1, e));
+            return result.map(|result| (result, origin)).map_err(|e| EverettError::new(1, e));
         }
         if let Some(callback) = self.before_response.take() {
             callback(name);
@@ -652,7 +670,7 @@ impl TestClient {
         let (expected, result) = self.responses.pop_front().expect("unexpected relay request");
         assert_eq!(name, expected);
         self.calls.push((name.to_string(), value));
-        result.map_err(|e| EverettError::new(1, e))
+        result.map(|result| (result, String::new())).map_err(|e| EverettError::new(1, e))
     }
 }
 
@@ -1850,6 +1868,153 @@ fn receiver_final_validation_rechecks_identity_after_final_trust_lookup() {
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id]);
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+}
+
+#[test]
+fn round19_receiver_rejects_sender_result_from_transient_origin() {
+    if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_sender_result_from_transient_origin") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    *ON_NATIVE_WHOAMI.lock().unwrap() = Some(|| {
+        if NATIVE_DEVICE_CALLS.lock().unwrap().len() == 1 {
+            crate::config::set_value("auth.base_url", "https://alternate-relay.example").unwrap();
+        }
+    });
+    *ON_NATIVE_DEVICE_RECHECK.lock().unwrap() = Some(|| {
+        assert_eq!(deployment().unwrap(), "https://alternate-relay.example");
+        crate::config::set_value("auth.base_url", "https://relay.example").unwrap();
+    });
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert_eq!(deployment().unwrap(), "https://relay.example");
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let job: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(job.state, receiver_wake::State::Deferred { ref reason, .. }
+        if reason == RECEIVER_WAKE_AUTH_CHANGED), "{:?}", job.state);
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+}
+
+#[test]
+fn round19_receiver_rejects_exited_pid_before_final_trust() {
+    if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_exited_pid_before_final_trust") {
+        return;
+    }
+    receiver_rejects_stale_pid_at_claude_check(2, 1);
+}
+
+#[test]
+fn round19_receiver_rejects_exited_pid_before_publishing_attempt() {
+    if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_exited_pid_before_publishing_attempt") {
+        return;
+    }
+    receiver_rejects_stale_pid_at_claude_check(3, 2);
+}
+
+fn receiver_rejects_stale_pid_at_claude_check(check: usize, expected_lookups: usize) {
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    let mut target = std::process::Command::new("/bin/sleep").arg("20").spawn().unwrap();
+    let pid = target.id();
+    let reaped = home.path().join("target-reaped");
+    let waiter = std::thread::spawn(move || {
+        assert!(!target.wait().unwrap().success());
+        fs::write(reaped, []).unwrap();
+    });
+    let hook = format!(
+        r#"count=0
+[ ! -f agents-count ] || read -r count < agents-count
+echo "$((count + 1))" > agents-count
+if [ "$((count + 1))" = {check} ]; then
+    kill -TERM {pid} || exit 1
+    while [ ! -f target-reaped ]; do /bin/sleep 0.01; done
+fi"#
+    );
+    fake_receiver_claude_with_agents_hook(home.path(), &[HEALTHY_WAKE_SESSION], &hook);
+    let path = home.path().join("claude");
+    let script = fs::read_to_string(&path).unwrap()
+        .replace(&format!(r#""pid":{}"#, std::process::id()), &format!(r#""pid":{pid}"#));
+    fs::write(path, script).unwrap();
+    AFTER_RECEIVER_ATTACHMENT_TRANSITION.set(Some(|_| {
+        fs::write(session::home().join("attempt-published"), []).unwrap();
+    }));
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+    waiter.join().unwrap();
+
+    let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
+    let published = home.path().join("attempt-published").exists();
+    assert_eq!((lookups.len(), published), (expected_lookups, false));
+    assert!(receiver_wake_reason(&healthy_id).contains("PID is no longer alive"));
+    assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id]);
+}
+
+#[test]
+fn round19_receiver_retries_after_failed_pty_allocation() {
+    if !crate::test_support::isolated("relay::tests::round19_receiver_retries_after_failed_pty_allocation") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    crate::claude_wake::FAIL_PTY_ALLOCATION.set(true);
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert_receiver_launch_failure_retries(home.path(), &receiver, &healthy_id, "injected openpty failure");
+}
+
+#[test]
+fn round19_receiver_retries_after_failed_connector_exec() {
+    if !crate::test_support::isolated("relay::tests::round19_receiver_retries_after_failed_connector_exec") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    AFTER_RECEIVER_ATTACHMENT_TRANSITION.set(Some(|_| {
+        fs::remove_file(session::home().join("claude")).unwrap();
+    }));
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert_receiver_launch_failure_retries(home.path(), &receiver, &healthy_id, "No such file or directory");
+}
+
+#[test]
+fn round19_receiver_suppresses_retry_after_connector_runs_without_receipt() {
+    if !crate::test_support::isolated("relay::tests::round19_receiver_suppresses_retry_after_connector_runs_without_receipt") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    let claude = home.path().join("claude");
+    let script = fs::read_to_string(&claude).unwrap()
+        .replace("Sent your prompt to the background session", "No confirmation for the session");
+    fs::write(claude, script).unwrap();
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let job: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(job.state, receiver_wake::State::Uncertain { .. }), "{:?}", job.state);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n--resume\n");
+    assert_eq!(read::<receiver_wake::Job>(&path).unwrap(), job);
+}
+
+fn assert_receiver_launch_failure_retries(home: &Path, receiver: &Keys, id: &str, detail: &str) {
+    let path = root().join("receiver-wake/jobs").join(format!("{id}.json"));
+    let failed: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(failed.state, receiver_wake::State::Deferred { ref reason, .. }
+        if reason.contains(detail)), "{:?}", failed.state);
+    assert_eq!(fs::read_to_string(home.join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
+
+    fake_receiver_claude(home, &[HEALTHY_WAKE_SESSION]);
+    drain_receiver_wakes(receiver, &mut ReceiverWakeDrain::default()).unwrap();
+    let retried: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(retried.state, receiver_wake::State::PromptSent { .. }), "{:?}", retried.state);
 }
 
 #[test]

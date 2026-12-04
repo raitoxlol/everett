@@ -256,6 +256,7 @@ pub fn pending(root: &Path, now: i64) -> Result<Vec<Job>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
+    let _guard = crate::storage::lock(&dir.join("ledger.lock"))?;
     let mut jobs = Vec::new();
     for path in crate::paths::glob(&dir, "relay-*.json") {
         let mut job: Job = read(&path)?;
@@ -292,16 +293,26 @@ pub fn defer(root: &Path, local_id: &str, reason: &str, now: i64) -> Result<()> 
 }
 
 pub fn begin_attempt(root: &Path, local_id: &str, now: i64) -> Result<bool> {
-    let mut claimed = false;
-    update(root, local_id, |job| match job.state {
-        State::Deferred { .. } if job.imported.expires_at > now => {
-            job.state = State::Attempting { started_at: now };
-            claimed = true;
-            Ok(())
+    let dir = jobs_path(root);
+    let _guard = crate::storage::lock(&dir.join("ledger.lock"))?;
+    let path = dir.join(format!("{local_id}.json"));
+    let mut job = read(&path)?;
+    if !matches!(job.state, State::Deferred { .. }) || job.imported.expires_at <= now {
+        return Ok(false);
+    }
+
+    let deferred = std::mem::replace(&mut job.state, State::Attempting { started_at: now });
+    save_job(&path, &job)?;
+    if let Err(sync_error) = sync_dir(&dir) {
+        // The rename is visible even though its durability is unconfirmed.
+        // Restore the original state before recovery can read the ledger.
+        job.state = deferred;
+        if let Err(restore_error) = write(&path, &job) {
+            return Err(bad(format!("{sync_error}; could not restore deferred wake: {restore_error}")));
         }
-        _ => Ok(()),
-    })?;
-    Ok(claimed)
+        return Err(sync_error);
+    }
+    Ok(true)
 }
 
 pub fn finish(root: &Path, local_id: &str, state: State) -> Result<()> {
@@ -391,14 +402,32 @@ fn read(path: &Path) -> Result<Job> {
 }
 
 fn write(path: &Path, job: &Job) -> Result<()> {
-    crate::storage::save(path, &serde_json::to_vec_pretty(job).map_err(bad)?)?;
+    save_job(path, job)?;
     sync_dir(
         path.parent()
             .ok_or_else(|| bad("missing ledger directory"))?,
     )
 }
 
+fn save_job(path: &Path, job: &Job) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_LEDGER_SAVE.replace(false) {
+        return Err(bad("injected failure before ledger rename"));
+    }
+    crate::storage::save(path, &serde_json::to_vec_pretty(job).map_err(bad)?)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_LEDGER_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_LEDGER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_LEDGER_SYNC.replace(false) {
+        return Err(bad("injected ledger directory sync failure"));
+    }
     fs::File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(bad)
@@ -528,6 +557,92 @@ mod tests {
             &serde_json::to_vec(&bad_rule).unwrap(),
         );
         assert!(load_policy(temp.path()).is_err());
+    }
+
+    #[test]
+    fn round19_failed_attempt_directory_sync_keeps_wake_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let imported = fixture(temp.path());
+        let path = jobs_path(temp.path()).join(format!("{}.json", imported.local_id));
+        assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
+        let original = read(&path).unwrap();
+
+        FAIL_LEDGER_SYNC.set(true);
+        let error = attempt(
+            temp.path(),
+            &imported.local_id,
+            || 11,
+            || Ok(()),
+            |(), _| panic!("connector must not run after failed directory sync"),
+        )
+        .unwrap_err();
+
+        assert!(error.message.contains("injected ledger directory sync failure"), "{error}");
+        let restarted = pending(temp.path(), 12).unwrap();
+        let stored = read(&path).unwrap();
+        assert_eq!(stored, original);
+        assert_eq!(restarted, [original]);
+        assert!(begin_attempt(temp.path(), &imported.local_id, 13).unwrap());
+    }
+
+    #[test]
+    fn round19_failed_attempt_save_before_rename_keeps_wake_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let imported = fixture(temp.path());
+        assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
+
+        FAIL_LEDGER_SAVE.set(true);
+        let error = attempt(
+            temp.path(),
+            &imported.local_id,
+            || 11,
+            || Ok(()),
+            |(), _| panic!("connector must not run after an attempt write fails"),
+        )
+        .unwrap_err();
+
+        assert!(error.message.contains("injected failure before ledger rename"), "{error}");
+        assert_eq!(pending(temp.path(), 12).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn round19_failed_outcome_publication_recovers_visible_ledger_state() {
+        for deferred in [false, true] {
+            for before_rename in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let imported = fixture(temp.path());
+                let path = jobs_path(temp.path()).join(format!("{}.json", imported.local_id));
+                assert!(schedule(temp.path(), imported.clone(), 10).unwrap());
+
+                attempt(temp.path(), &imported.local_id, || 11, || Ok(()), |(), _| {
+                    assert!(matches!(read(&path).unwrap().state, State::Attempting { .. }));
+                    if before_rename {
+                        FAIL_LEDGER_SAVE.set(true);
+                    } else {
+                        FAIL_LEDGER_SYNC.set(true);
+                    }
+                    if deferred {
+                        AttemptOutcome::Deferred("connector did not start".into())
+                    } else {
+                        AttemptOutcome::PromptSent { client_pid: 123, target_pid: 456 }
+                    }
+                })
+                .unwrap_err();
+
+                let restarted = pending(temp.path(), 12).unwrap();
+                let state = read(&path).unwrap().state;
+                if before_rename {
+                    assert!(restarted.is_empty());
+                    assert!(matches!(state, State::Uncertain { .. }), "{state:?}");
+                } else if deferred {
+                    assert_eq!(restarted.len(), 1);
+                    assert!(matches!(state, State::Deferred { .. }), "{state:?}");
+                } else {
+                    assert!(restarted.is_empty());
+                    assert!(matches!(state, State::PromptSent { .. }), "{state:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -390,13 +390,13 @@ fn same_owner_device(selector: &str, owner: &str, by_name: bool) -> Result<Paire
         } else {
             selector
         };
-        let device = active_same_owner_device(&mut client, &owner, &id).await?;
+        let (device, deployment) = active_same_owner_device(&mut client, &owner, &id).await?;
         if device.device_id == relay_account()?.agent {
             return Err(bad("cannot relay to this device; use the local inbox"));
         }
         Ok(Paired {
             device,
-            deployment: deployment()?,
+            deployment,
             grant_id: None,
         })
     })
@@ -543,22 +543,26 @@ async fn query(client: &mut RelayClient, name: &str, value: Value) -> Result<Val
 /// The presentation directory is bounded. Existence, key pinning, and
 /// rotation recovery must use the owner-authorized exact-device query instead.
 async fn exact_device(client: &mut RelayClient, device_id: &str) -> Result<Device> {
+    exact_device_with_origin(client, device_id).await.map(|(device, _)| device)
+}
+
+async fn exact_device_with_origin(client: &mut RelayClient, device_id: &str) -> Result<(Device, String)> {
     valid(device_id)?;
-    serde_json::from_value(query(client, "relay:device", json!({"deviceId":device_id})).await?)
-        .map_err(bad)
+    let (result, origin) = client.call_with_origin("relay:device", json!({"deviceId":device_id})).await?;
+    Ok((serde_json::from_value(result).map_err(bad)?, origin))
 }
 
 async fn active_same_owner_device(
     client: &mut RelayClient,
     owner: &str,
     device_id: &str,
-) -> Result<Device> {
-    let device = exact_device(client, device_id).await?;
+) -> Result<(Device, String)> {
+    let (device, origin) = exact_device_with_origin(client, device_id).await?;
     device.verify()?;
     if device.owner != owner || device.device_id != device_id {
         return Err(bad("device owner or identifier mismatch"));
     }
-    Ok(device)
+    Ok((device, origin))
 }
 
 async fn commit_rotation(
@@ -2648,7 +2652,7 @@ async fn reconcile(client: &mut RelayClient, keys: &Keys, rejected: &mut Rejecte
                     Err(error) => Err(error),
                 }
             } else if out.envelope.recipient_owner == keys.device.owner && out.envelope.grant_id.is_none() {
-                active_same_owner_device(client, &keys.device.owner, &out.envelope.to_device).await.map(|device| (device, None))
+                active_same_owner_device(client, &keys.device.owner, &out.envelope.to_device).await.map(|(device, _)| (device, None))
             } else {
                 paired(&out.peer, &keys.device.owner).map(|pin| (pin.device, pin.grant_id))
             };

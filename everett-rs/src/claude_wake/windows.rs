@@ -26,7 +26,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::PtyOutput;
+use super::{PtyError, PtyOutput};
 
 struct Console(HPCON);
 
@@ -237,19 +237,16 @@ pub(super) fn run(
     receipt: &str,
     target_pid: u32,
     proof_deadline: Option<Instant>,
-) -> io::Result<PtyOutput> {
+) -> Result<PtyOutput, PtyError> {
     if argv.is_empty() || receipt.is_empty() || !timeout.is_finite() || timeout <= 0.0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid PTY command or timeout",
-        ));
+        return Err(PtyError::before_launch("invalid PTY command or timeout"));
     }
     let _exclusive = ATTACH
         .try_lock()
-        .map_err(|_| io::Error::other("another Claude connector is active"))?;
-    let _handler = CancelHandler::install()?;
-    let (input_read, mut input) = pipe()?;
-    let (mut output, output_write) = pipe()?;
+        .map_err(|_| PtyError::before_launch("another Claude connector is active"))?;
+    let _handler = CancelHandler::install().map_err(PtyError::before_launch)?;
+    let (input_read, mut input) = pipe().map_err(PtyError::before_launch)?;
+    let (mut output, output_write) = pipe().map_err(PtyError::before_launch)?;
     let mut handle = 0;
     let result = unsafe {
         CreatePseudoConsole(
@@ -261,7 +258,7 @@ pub(super) fn run(
         )
     };
     if result < 0 {
-        return Err(io::Error::other(format!(
+        return Err(PtyError::before_launch(format!(
             "could not create the Windows pseudoconsole ({result:#x})"
         )));
     }
@@ -271,18 +268,20 @@ pub(super) fn run(
 
     let received = Arc::new(Mutex::new(Vec::new()));
     let buffer = Arc::clone(&received);
-    let reader = std::thread::spawn(move || {
-        let mut chunk = [0; 4096];
-        while let Ok(count @ 1..) = output.read(&mut chunk) {
-            let mut bytes = buffer.lock().unwrap();
-            let remaining = 131_072usize.saturating_sub(bytes.len());
-            bytes.extend_from_slice(&chunk[..count.min(remaining)]);
-        }
-    });
-    let (connector, client_pid) = spawn(argv, cwd, &console)?;
+    let reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(count @ 1..) = output.read(&mut chunk) {
+                let mut bytes = buffer.lock().unwrap();
+                let remaining = 131_072usize.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+            }
+        })
+        .map_err(PtyError::before_launch)?;
+    let (connector, client_pid) = spawn(argv, cwd, &console).map_err(PtyError::before_launch)?;
     if client_pid == target_pid {
         // A newly created process cannot own the existing daemon's handle.
-        return Err(io::Error::other("connector PID matched the target daemon"));
+        return Err(PtyError::after_launch("connector PID matched the target daemon"));
     }
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs_f64(timeout.min(300.0));
@@ -291,7 +290,7 @@ pub(super) fn run(
     }
     let mut detach = false;
     let (code, timed_out, cancelled) = loop {
-        if let Some(code) = connector.status()? {
+        if let Some(code) = connector.status().map_err(PtyError::after_launch)? {
             break (code, false, false);
         }
         if CANCELLED.load(Ordering::Relaxed) {

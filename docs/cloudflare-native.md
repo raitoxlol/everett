@@ -103,14 +103,19 @@ Cross-owner grants, external content, T3 sessions,
 replies and SSH inboxes cannot enable wake. Import and durable inbox write happen first.
 An active, missing or blocked Claude session remains deferred until message expiry.
 A restart can retry a wake interrupted during validation, including the sender trust lookup.
-After the relay records that attachment is about to begin, an interrupted wake stays
-uncertain and restart suppresses automatic retry.
+If the directory sync fails after the attempt rename, the relay tries to restore the
+previous deferred state under the ledger lock. A confirmed connector launch failure
+also returns the wake to deferred when the ledger write succeeds. A crash or storage
+failure can leave the attempt record visible and delivery uncertain.
+Recovery suppresses automatic retry of those attempts. It also suppresses a retry if
+the connector ran and the relay could not confirm delivery.
 
-The relay rechecks Claude after the final sender lookup, then verifies the pending
-inbox row and local authorization. It compares their revisions again after recording
-the attempt. Claude, the inbox, and local authorization can still change independently
-between their last checks and attachment. The relay has no atomic operation that checks
-them together and attaches.
+The relay checks the origin that answered the final sender lookup, then rechecks Claude's
+state and PID liveness before verifying the pending inbox row and local authorization.
+It compares the inbox and authorization revisions again after recording the attempt.
+Claude, the inbox, and local authorization can change independently between their last
+checks and attachment. The relay checks PID liveness again at attachment, and those
+external checks and attachment run as separate operations.
 Prompt receipt still does not prove a model reply. The Mac-to-NUC acceptance boundary is
 the correlated reply arriving in the Mac sender session's inbox; the physical acceptance
 commands remain a separate device check.
