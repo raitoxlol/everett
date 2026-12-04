@@ -395,6 +395,33 @@ fn hermes_headless_send_ignores_broken_siblings_but_inbox_checks_them() {
 }
 
 #[test]
+fn hermes_headless_send_refuses_a_copied_profile_pointing_at_the_original() {
+    let f = fixture();
+    let home = f.home();
+    let cwd = home.to_str().unwrap();
+    let at = now() - 600.0;
+    let original = home.join(".hermes/profiles/a/state.db");
+    make_db(&original, &[("copied-session", "cli", at, cwd, "Original", Some("a"), None, 0, at)], &[]);
+    let copy = home.join(".hermes/profiles/b");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::copy(&original, copy.join("state.db")).unwrap();
+    let hermes = f.write("bin/hermes", "#!/bin/sh\nprintf '%s\\n' \"$*\" | tee hermes-invocation\n");
+    std::fs::set_permissions(&hermes, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for mode in ["resume", "ping", "auto"] {
+        let out = common::fixture_command(&home)
+            .env("HERMES_HOME", &copy)
+            .env("PATH", format!("{}:{}", home.join("bin").display(), common::HERMETIC_PATH))
+            .args(["send", "hello", "--to", "copied-session", "--mode", mode, "--json"])
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(4), "{mode}: {}", String::from_utf8_lossy(&out.stdout));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("Cannot verify the Hermes installation selected"), "{error}");
+        assert!(!home.join("hermes-invocation").exists());
+    }
+}
+
+#[test]
 fn hermes_resume_commands_and_chat_sessions_refused() {
     let h = lib_home();
     let db = hermes_home(&h.path());

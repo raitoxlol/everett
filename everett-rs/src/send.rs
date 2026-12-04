@@ -216,9 +216,13 @@ pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<
     let database = hermes::resume_database(hermes_resume_profile(session), Path::new(&session.cwd), env);
     let profile = hermes::inbox_profile_at(&database, &session.id)
         .map_err(|error| EverettError::new(4, error.message))?;
-    let current = profile.as_ref().map(hermes::InboxProfile::installation).transpose()?;
-    if current.is_some() && current == session.hermes_installation {
-        return Ok(());
+    if let Some(profile) = profile {
+        let current = profile.installation()?;
+        if Some(current) == session.hermes_installation
+            && Path::new(&session.path).canonicalize().is_ok_and(|path| path == profile.database())
+        {
+            return Ok(());
+        }
     }
     Err(EverettError::new(4, format!(
         "Cannot verify the Hermes installation selected for {:?}. Select the current session again or use --mode inbox for generation-bound delivery.",
@@ -291,7 +295,7 @@ fn send_with_for(
 ) -> Result<SendResult> {
     require_local_prompt_for(caller)?;
     let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let mut command = resume_command(session, text, Some(&child))?;
+    let command = resume_command(session, text, Some(&child))?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
@@ -343,13 +347,23 @@ fn send_with_for(
             format!("{} exited with status {}.", session.harness, result.code),
         ));
     }
-    if session.harness == "codex" {
-        // Keep the Codex receipt's command name after launching the resolved executable.
-        command[0] = session.harness.clone();
-    }
-    Ok(SendResult { command, reply: result.stdout.trim().to_string() })
+    Ok(SendResult {
+        command: display_resume_command(session, command),
+        reply: result.stdout.trim().to_string(),
+    })
 }
 
+fn display_resume_command(session: &Session, mut command: Vec<String>) -> Vec<String> {
+    if session.harness == "codex" {
+        command[0] = session.harness.clone();
+    }
+    command
+}
+
+fn resume_preview(session: &Session, text: &str) -> Result<Option<Vec<String>>> {
+    let command = resume_command(session, text, None)?;
+    Ok(Some(display_resume_command(session, command)))
+}
 
 pub struct SpawnResult {
     pub command: Vec<String>,
@@ -631,7 +645,7 @@ impl PingTransport {
 
     pub(crate) fn preview_command(self, session: &Session, text: &str) -> Result<Option<Vec<String>>> {
         match self {
-            Self::Headless => resume_command(session, text, None).map(Some),
+            Self::Headless => resume_preview(session, text),
             Self::Attached => {
                 crate::claude_wake::preflight(session)?;
                 Ok(None)
@@ -691,7 +705,7 @@ impl Delivery {
         match self {
             Self::Inbox => Ok(None),
             Self::Ping { transport, .. } => transport.preview_command(session, text),
-            Self::Resume => resume_command(session, text, None).map(Some),
+            Self::Resume => resume_preview(session, text),
         }
     }
 }

@@ -761,6 +761,15 @@ fn headless_codex_resume_keeps_relative_home_after_chdir() {
         ],
     );
     let send: Value = serde_json::from_str(&output).unwrap();
+    for mode in ["resume", "ping", "auto"] {
+        let preview = run(
+            &fx,
+            Some(Path::new(CUSTOM_ROOT)),
+            &["send", "--to", CUSTOM_ID, "ship it", "--mode", mode, "--dry-run", "--json"],
+        );
+        let preview: Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(preview["command"], send["command"], "{mode}");
+    }
     assert_eq!(
         send["command"],
         json!(["codex", "exec", "resume", CUSTOM_ID, "ship it"])
