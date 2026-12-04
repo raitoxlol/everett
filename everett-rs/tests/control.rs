@@ -216,6 +216,24 @@ fn remote_derived_caller_is_refused_for_every_action() {
 }
 
 #[test]
+fn remote_derived_caller_is_authorized_before_preflight_or_capability_data() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 0);
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
+    for args in [
+        json!({"action":"start","harness":"codex","cwd":"/","text":"x","model":"gpt"}),
+        json!({"action":"capabilities"}),
+    ] {
+        let r = call(&fx, &t3, args);
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.to_string().contains("Remote-derived"), "{r}");
+        assert!(!r.to_string().contains("unsupported_selection"), "{r}");
+        assert!(!r.to_string().contains("harnesses"), "{r}");
+    }
+}
+
+#[test]
 fn t3_send_carries_hops_to_the_receiving_session() {
     let fx = fixture();
     let t3 = fake_t3(&fx, 0);
