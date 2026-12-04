@@ -317,7 +317,7 @@ pub(crate) fn read_pending_snapshot(session_id: &str) -> Result<PendingInbox> {
     })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingRevision {
     queue: Option<FileRevision>,
     done: Option<FileRevision>,

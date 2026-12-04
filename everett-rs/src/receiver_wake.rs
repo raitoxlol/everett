@@ -108,6 +108,11 @@ pub enum AttemptOutcome {
     Cancelled,
 }
 
+pub(crate) enum ValidationFailure {
+    Deferred(String),
+    Skipped(String),
+}
+
 fn bad(message: impl ToString) -> EverettError {
     EverettError::new(2, format!("receiver wake: {}", message.to_string()))
 }
@@ -257,7 +262,7 @@ pub fn pending(root: &Path, now: i64) -> Result<Vec<Job>> {
         if let State::Attempting { started_at } = job.state {
             job.state = State::Uncertain {
                 at: started_at,
-                reason: "relay stopped during attach; automatic retry suppressed".into(),
+                reason: "relay stopped after recording an attach attempt; automatic retry suppressed".into(),
             };
             write(&path, &job)?;
         }
@@ -325,18 +330,25 @@ pub fn skip(root: &Path, local_id: &str, reason: &str, now: i64) -> Result<()> {
     })
 }
 
-pub fn attempt<P>(
+pub(crate) fn attempt<P>(
     root: &Path,
     local_id: &str,
-    now: i64,
-    prepare: impl FnOnce() -> std::result::Result<P, String>,
+    now: impl FnOnce() -> i64,
+    validate: impl FnOnce() -> std::result::Result<P, ValidationFailure>,
     attach: impl FnOnce(P, &str) -> AttemptOutcome,
 ) -> Result<Option<AttemptOutcome>> {
-    let prepared = match prepare() {
+    // Validation can block. Keep the wake retryable until an attach is imminent.
+    let validated = validate();
+    let now = now();
+    let prepared = match validated {
         Ok(prepared) => prepared,
-        Err(reason) => {
+        Err(ValidationFailure::Deferred(reason)) => {
             defer(root, local_id, &reason, now)?;
-            return Ok(None);
+            return Ok(Some(AttemptOutcome::Deferred(reason)));
+        }
+        Err(ValidationFailure::Skipped(reason)) => {
+            skip(root, local_id, &reason, now)?;
+            return Ok(Some(AttemptOutcome::Skipped(reason)));
         }
     };
     if !begin_attempt(root, local_id, now)? {
@@ -556,17 +568,17 @@ mod tests {
         let busy: Option<AttemptOutcome> = attempt(
             temp.path(),
             &imported.local_id,
-            11,
-            || Err::<(), String>("Claude background session is active".into()),
+            || 11,
+            || Err::<(), _>(ValidationFailure::Deferred("Claude background session is active".into())),
             |_, _| panic!("busy fake Claude must not attach"),
         )
         .unwrap();
-        assert_eq!(busy, None);
+        assert_eq!(busy, Some(AttemptOutcome::Deferred("Claude background session is active".into())));
         assert!(matches!(pending(temp.path(), 11).unwrap()[0].state, State::Deferred { .. }));
         let attached = attempt(
             temp.path(),
             &imported.local_id,
-            12,
+            || 12,
             || Ok(()),
             |(), message_id| {
                 attaches += 1;
@@ -580,7 +592,7 @@ mod tests {
         let duplicate = attempt(
             temp.path(),
             &imported.local_id,
-            13,
+            || 13,
             || Ok(()),
             |(), _| { attaches += 1; AttemptOutcome::PromptSent { client_pid: 21, target_pid: 10 } },
         )

@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path, time::SystemTime};
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileRevision {
     kind: fs::FileType,
     len: u64,

@@ -102,7 +102,15 @@ Use the actual session UUID and cwd reported by `claude agents --json`. An optio
 Cross-owner grants, external content, T3 sessions,
 replies and SSH inboxes cannot enable wake. Import and durable inbox write happen first.
 An active, missing or blocked Claude session remains deferred until message expiry.
-After an attach may have sent the nudge, restart does not retry that import automatically.
+A restart can retry a wake interrupted during validation, including the sender trust lookup.
+After the relay records that attachment is about to begin, an interrupted wake stays
+uncertain and restart suppresses automatic retry.
+
+The relay rechecks Claude after the final sender lookup, then verifies the pending
+inbox row and local authorization. It compares their revisions again after recording
+the attempt. Claude, the inbox, and local authorization can still change independently
+between their last checks and attachment. The relay has no atomic operation that checks
+them together and attaches.
 Prompt receipt still does not prove a model reply. The Mac-to-NUC acceptance boundary is
 the correlated reply arriving in the Mac sender session's inbox; the physical acceptance
 commands remain a separate device check.
