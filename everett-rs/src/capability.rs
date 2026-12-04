@@ -566,6 +566,87 @@ fn validate_token(kind: &str, value: &str, harness: &str) -> std::result::Result
     ))
 }
 
+fn model_validation(harness: &str) -> (&'static str, &'static str) {
+    match harness {
+        "codex" => ("catalog", "exact ids and per-model efforts come from codex's CLI-maintained models_cache.json"),
+        "omp" | "pi" => ("unsupported", "the CLI fuzzy-matches model selectors, so Everett cannot prove the exact model before launch"),
+        "claude" | "hermes" | "grok" | "devin" | "muse" => ("unsupported", "no local exact-model catalog or verified strict pre-launch rejection exists"),
+        "t3" => ("strict_cli", "t3 validates provider-instance/model pairs before launching a run"),
+        _ => ("unsupported", "unknown harness"),
+    }
+}
+
+fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, ControlError> {
+    let path = crate::adapters::codex::data_home().join("models_cache.json");
+    let error = |message: String, accepted: Vec<String>| {
+        ControlError::new(
+            ControlCode::UnsupportedSelection,
+            "codex",
+            Op::Create,
+            message,
+            accepted,
+        )
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        error(
+            format!("codex model selection requires the CLI-maintained catalog at {}; run codex once, or omit model", path.display()),
+            Vec::new(),
+        )
+    })?;
+    let catalog: Value = serde_json::from_str(&raw).map_err(|_| {
+        error(
+            format!(
+                "codex model catalog at {} is not valid JSON",
+                path.display()
+            ),
+            Vec::new(),
+        )
+    })?;
+    let models = catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let accepted: Vec<String> = models
+        .iter()
+        .filter(|m| {
+            m.get("supported_in_api")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })
+        .filter_map(|m| m.get("slug").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let Some(entry) = models.iter().find(|m| {
+        m.get("slug").and_then(Value::as_str) == Some(model)
+            && m.get("supported_in_api")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+    }) else {
+        return Err(error(
+            format!("model {model:?} is not in codex's local exact-model catalog"),
+            accepted,
+        ));
+    };
+    let efforts = entry
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| level.get("effort").and_then(Value::as_str))
+                .filter_map(Effort::parse)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if efforts.is_empty() {
+        return Err(error(
+            format!("codex catalog lists no Everett-supported effort values for {model}"),
+            Vec::new(),
+        ));
+    }
+    Ok(efforts)
+}
+
 /// Validate a create-time selection before a command path, process, session or
 /// receipt exists. `provider` is deliberately rejected for headless CLIs: their
 /// provider-like flags do not identify T3 provider instances and are outside this surface.
@@ -596,23 +677,51 @@ pub fn validate(
         ));
     }
     let mut argv = Vec::new();
+    let mut catalog_efforts = None;
     let model = if let Some(model) = &selection.model {
         validate_token("model", model, harness)?;
-        let Some(flag) = spec.model_flag else {
+        if harness != "codex" {
+            let (_, reason) = model_validation(harness);
             return Err(ControlError::new(
                 ControlCode::UnsupportedSelection,
                 harness,
                 Op::Create,
-                format!("model selection is not supported for {harness}"),
+                format!("model selection is not supported for {harness}: {reason}"),
                 Vec::new(),
             ));
-        };
+        }
+        catalog_efforts = Some(codex_catalog_efforts(model)?);
+        let flag = spec.model_flag.expect("codex has a model flag");
         argv.extend([flag.to_string(), model.clone()]);
         Some(model.clone())
     } else {
         None
     };
     let effort = if let Some(effort) = selection.effort {
+        if harness == "codex" {
+            let Some(model_efforts) = catalog_efforts.as_deref() else {
+                return Err(ControlError::invalid_request(
+                    harness,
+                    Op::Create,
+                    "codex effort requires an explicit catalog-validated model because the default model is unobserved",
+                ));
+            };
+            if !model_efforts.contains(&effort) {
+                return Err(ControlError::new(
+                    ControlCode::UnsupportedSelection,
+                    harness,
+                    Op::Create,
+                    format!(
+                        "effort {:?} is not supported for {} on {}; accepted values: {}",
+                        effort.as_str(),
+                        selection.model.as_deref().unwrap_or("the selected model"),
+                        harness,
+                        Effort::names(model_efforts).join(", ")
+                    ),
+                    Effort::names(model_efforts),
+                ));
+            }
+        }
         match spec.effort {
             EffortCapability::Args { kind, accepted } if accepted.contains(&effort) => {
                 match kind {
@@ -670,7 +779,11 @@ pub fn validate_t3(selection: &Selection) -> std::result::Result<(), ControlErro
         validate_token("model", model, "t3")?;
     }
     if selection.provider.is_some() && selection.model.is_none() {
-        return Err(ControlError::invalid_request("t3", Op::Create, "provider requires model"));
+        return Err(ControlError::invalid_request(
+            "t3",
+            Op::Create,
+            "provider requires model",
+        ));
     }
     if selection.effort.is_some() {
         let reason = match T3.effort {
@@ -709,7 +822,18 @@ fn effort_json(spec: &HarnessSpec) -> Value {
 fn row(spec: &HarnessSpec) -> Value {
     let mut ops = Map::new();
     for op in Op::ALL {
-        ops.insert(op.as_str().into(), spec.ops.get(*op).json());
+        let mut cell = spec.ops.get(*op).json();
+        if let Some(object) = cell.as_object_mut() {
+            object.insert("surface".into(), json!(match op {
+                Op::Create => "everett_control action=start",
+                Op::Resume | Op::Steer => "everett_control action=send / everett_send",
+                Op::Cancel => "capability report only; no stop action exists",
+                Op::Wake => "everett_control action=wake (T3 only); harness-specific wake behavior in everett_send is separate",
+                Op::Inbox => "everett_send mode=inbox",
+                Op::Read => "everett_control action=read",
+            }));
+        }
+        ops.insert(op.as_str().into(), cell);
     }
     json!({
         "harness": spec.harness,
@@ -721,14 +845,26 @@ fn row(spec: &HarnessSpec) -> Value {
                 json!({"state":"impossible","reason":"provider-instance selection exists only for T3 starts","applies_to":[]})
             },
             "model": if let Some(flag) = spec.model_flag {
-                json!({"state":"supported","reason":Value::Null,"argument":flag,"applies_to":["create"]})
+                let (source, reason) = model_validation(spec.harness);
+                json!({
+                    "state": if source == "unsupported" { "unsupported" } else { "supported" },
+                    "reason": if source == "unsupported" { json!(reason) } else { Value::Null },
+                    "argument": flag,
+                    "applies_to": if source == "unsupported" { json!([]) } else { json!(["create"]) },
+                    "validation": {"source": source, "detail": reason},
+                })
             } else {
-                json!({"state":"impossible","reason":"no model selection flag","applies_to":[]})
+                json!({"state":"impossible","reason":"no model selection flag","applies_to":[],"validation":{"source":"unsupported","detail":"no model selection flag"}})
             },
             "effort": effort_json(spec),
         },
         "hooked": spec.hooked,
         "verified": spec.verified,
+        "launcher": if spec.harness == "t3" {
+            crate::adapters::t3_cli::launcher_status_in(&crate::adapters::t3code::data_home())
+        } else {
+            Value::Null
+        },
     })
 }
 
@@ -802,7 +938,14 @@ pub fn markdown() -> String {
         };
         let model = spec
             .model_flag
-            .map(|flag| format!("supported<br>`{flag}`"))
+            .map(|flag| {
+                let (source, reason) = model_validation(spec.harness);
+                if source == "unsupported" {
+                    format!("unsupported<br>{reason}")
+                } else {
+                    format!("supported<br>`{flag}`<br>validation: {source}")
+                }
+            })
             .unwrap_or_else(|| "impossible".to_string());
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
@@ -830,18 +973,42 @@ mod tests {
 
     #[test]
     fn validation_builds_documented_selection_argv() {
-        let claude = validate("claude", &selection(Some("sonnet"), Some(Effort::High))).unwrap();
-        assert_eq!(claude.argv, ["--model", "sonnet", "--effort", "high"]);
-        let codex = validate("codex", &selection(Some("gpt"), Some(Effort::Xhigh))).unwrap();
+        let claude = validate("claude", &selection(None, Some(Effort::High))).unwrap();
+        assert_eq!(claude.argv, ["--effort", "high"]);
+        assert!(validate("claude", &selection(Some("sonnet"), None)).is_err());
+        let grok = validate("grok", &selection(None, Some(Effort::Low))).unwrap();
+        assert_eq!(grok.argv, ["--reasoning-effort", "low"]);
+
+        if !crate::test_support::isolated(
+            "capability::tests::validation_builds_documented_selection_argv",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("CODEX_HOME", home.path());
+        std::fs::write(
+            home.path().join("models_cache.json"),
+            serde_json::json!({"models":[{"slug":"gpt-6.2-sol","supported_in_api":true,
+                "supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]}]})
+            .to_string(),
+        )
+        .unwrap();
+        let codex = validate(
+            "codex",
+            &selection(Some("gpt-6.2-sol"), Some(Effort::Xhigh)),
+        )
+        .unwrap();
         assert_eq!(
             codex.argv,
-            ["-m", "gpt", "-c", "model_reasoning_effort=xhigh"]
+            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"]
         );
-        let grok = validate("grok", &selection(Some("grok-4"), Some(Effort::Low))).unwrap();
-        assert_eq!(
-            grok.argv,
-            ["--model", "grok-4", "--reasoning-effort", "low"]
-        );
+        let ultra = validate(
+            "codex",
+            &selection(Some("gpt-6.2-sol"), Some(Effort::Ultra)),
+        )
+        .unwrap_err();
+        assert_eq!(ultra.code, ControlCode::UnsupportedSelection);
+        std::env::remove_var("CODEX_HOME");
     }
 
     #[test]

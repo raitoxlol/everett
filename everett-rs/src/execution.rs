@@ -69,13 +69,17 @@ fn passes_to_child(name: &str) -> bool {
 pub type ChildEnv = HashMap<String, OsString>;
 
 fn inherited_os_env() -> ChildEnv {
-    let vars = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
+    let vars =
+        std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
     #[cfg(windows)]
     let vars = vars.map(|(name, value)| (name.to_ascii_uppercase(), value));
     let mut env: ChildEnv = vars.filter(|(name, _)| passes_to_child(name)).collect();
     if env.remove("EVERETT_GATEWAY_OWNER_AGENT").is_some() {
-        for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
+        for key in [
+            "EVERETT_SESSION_ID",
+            "EVERETT_HARNESS_NAME",
+            "EVERETT_GATEWAY_WORKER",
+        ] {
             env.remove(key);
         }
     }
@@ -97,14 +101,26 @@ pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
         env.insert(k.clone(), v.into());
     }
     if let Some(path) = env.get_mut("CODEX_HOME").filter(|path| !path.is_empty()) {
-        *path = crate::adapters::codex::absolute_home(PathBuf::from(path.as_os_str())).into_os_string();
+        *path =
+            crate::adapters::codex::absolute_home(PathBuf::from(path.as_os_str())).into_os_string();
     }
     env
 }
 
 /// Headless command that starts a NEW session with this request.
-pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Vec<String>> {
-    spawn_command_with_selection(harness, text, session_id, out_file, &crate::capability::Selection::default())
+pub fn spawn_command(
+    harness: &str,
+    text: &str,
+    session_id: &str,
+    out_file: &str,
+) -> Result<Vec<String>> {
+    spawn_command_with_selection(
+        harness,
+        text,
+        session_id,
+        out_file,
+        &crate::capability::Selection::default(),
+    )
 }
 
 /// Headless start argv. Base flags live here; every provider/model/effort flag
@@ -125,44 +141,61 @@ pub fn spawn_command_with_selection(
     if text.trim().is_empty() {
         return Err(EverettError::new(2, "The request must not be empty."));
     }
-    let validated = crate::capability::validate(harness, selection).map_err(|error| error.everett())?;
-    let mut cmd = match harness {
-        "claude" => if session_id.is_empty() {
-            vec!["claude".into(), "--print".into(), text.into()]
-        } else {
-            vec!["claude".into(), "--session-id".into(), session_id.into(), "--print".into(), text.into()]
-        },
+    let validated =
+        crate::capability::validate(harness, selection).map_err(|error| error.everett())?;
+    let (mut cmd, prompt_switch): (Vec<String>, Option<&str>) = match harness {
+        "claude" => {
+            let base = if session_id.is_empty() {
+                vec!["claude".into()]
+            } else {
+                vec!["claude".into(), "--session-id".into(), session_id.into()]
+            };
+            (base, Some("--print"))
+        }
         "codex" => {
-            let mut cmd = vec!["codex".into(), "exec".into(), "--skip-git-repo-check".into()];
+            let mut cmd = vec![
+                "codex".into(),
+                "exec".into(),
+                "--skip-git-repo-check".into(),
+            ];
             if !out_file.is_empty() {
                 cmd.push("-o".into());
                 cmd.push(out_file.into());
             }
-            cmd.push(text.into());
-            cmd
+            (cmd, None)
         }
-        "omp" => vec!["omp".into(), "-p".into(), text.into()],
-        "pi" => vec!["pi".into(), "-p".into(), text.into()],
-        "hermes" => vec!["hermes".into(), "chat".into(), "-Q".into(), "-q".into(), text.into()],
-        "grok" => if session_id.is_empty() {
-            vec!["grok".into(), "-p".into(), text.into()]
-        } else {
-            vec!["grok".into(), "--session-id".into(), session_id.into(), "-p".into(), text.into()]
-        },
-        "devin" => vec!["devin".into(), "-p".into(), text.into()],
-        "muse" => vec!["muse".into(), "exec".into(), text.into()],
-        other => return Err(EverettError::new(
-            2,
-            format!("Cannot spawn harness {:?}; choose one of {}.", other, crate::harness::SPAWNABLE.join(", ")),
-        )),
+        "omp" => (vec!["omp".into()], Some("-p")),
+        "pi" => (vec!["pi".into()], Some("-p")),
+        "hermes" => (
+            vec!["hermes".into(), "chat".into(), "-Q".into()],
+            Some("-q"),
+        ),
+        "grok" => {
+            let base = if session_id.is_empty() {
+                vec!["grok".into()]
+            } else {
+                vec!["grok".into(), "--session-id".into(), session_id.into()]
+            };
+            (base, Some("-p"))
+        }
+        "devin" => (vec!["devin".into()], Some("-p")),
+        "muse" => (vec!["muse".into(), "exec".into()], None),
+        other => {
+            return Err(EverettError::new(
+                2,
+                format!(
+                    "Cannot spawn harness {:?}; choose one of {}.",
+                    other,
+                    crate::harness::SPAWNABLE.join(", ")
+                ),
+            ))
+        }
     };
-    if !validated.argv.is_empty() {
-        let prompt = cmd.pop();
-        cmd.extend(validated.argv);
-        if let Some(prompt) = prompt {
-            cmd.push(prompt);
-        }
+    cmd.extend(validated.argv);
+    if let Some(switch) = prompt_switch {
+        cmd.push(switch.into());
     }
+    cmd.push(text.into());
     Ok(cmd)
 }
 
@@ -173,7 +206,13 @@ pub(crate) struct HeadlessCommand {
 
 impl HeadlessCommand {
     pub fn new(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Self> {
-        Self::new_with_selection(harness, text, session_id, out_file, &crate::capability::Selection::default())
+        Self::new_with_selection(
+            harness,
+            text,
+            session_id,
+            out_file,
+            &crate::capability::Selection::default(),
+        )
     }
 
     pub fn new_with_selection(
@@ -191,7 +230,10 @@ impl HeadlessCommand {
     }
 
     pub fn output(&self) -> Option<String> {
-        self.output.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| !text.is_empty())
+        self.output
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .filter(|text| !text.is_empty())
     }
 }
 
@@ -215,10 +257,17 @@ mod tests {
 
     #[test]
     fn spawned_child_gets_the_allowlist_and_never_a_provider_key() {
-        if !crate::test_support::isolated("execution::tests::spawned_child_gets_the_allowlist_and_never_a_provider_key") {
+        if !crate::test_support::isolated(
+            "execution::tests::spawned_child_gets_the_allowlist_and_never_a_provider_key",
+        ) {
             return;
         }
-        let secrets = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TYPESAFE_API_KEY", "AWS_SECRET_ACCESS_KEY"];
+        let secrets = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "TYPESAFE_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ];
         for name in secrets {
             std::env::set_var(name, "sk-parent-only");
         }
@@ -248,19 +297,65 @@ mod tests {
 
     #[test]
     fn inherited_env_keeps_everett_and_hermes_profile_names() {
-        if !crate::test_support::isolated("execution::tests::inherited_env_keeps_everett_and_hermes_profile_names") {
+        if !crate::test_support::isolated(
+            "execution::tests::inherited_env_keeps_everett_and_hermes_profile_names",
+        ) {
             return;
         }
         std::env::set_var("EVERETT_HOME", "/tmp/everett-home-test");
         std::env::set_var("HERMES_HOME", "/tmp/hermes-home-test");
         let env = inherited_env();
-        assert_eq!(env.get("EVERETT_HOME").map(String::as_str), Some("/tmp/everett-home-test"));
-        assert_eq!(env.get("HERMES_HOME").map(String::as_str), Some("/tmp/hermes-home-test"));
+        assert_eq!(
+            env.get("EVERETT_HOME").map(String::as_str),
+            Some("/tmp/everett-home-test")
+        );
+        assert_eq!(
+            env.get("HERMES_HOME").map(String::as_str),
+            Some("/tmp/hermes-home-test")
+        );
         // A relocated harness home must reach the harness, or its CLI cannot find its data.
         std::env::set_var("T3CODE_HOME", "/tmp/t3-home-test");
-        assert_eq!(inherited_env().get("T3CODE_HOME").map(String::as_str), Some("/tmp/t3-home-test"));
+        assert_eq!(
+            inherited_env().get("T3CODE_HOME").map(String::as_str),
+            Some("/tmp/t3-home-test")
+        );
         std::env::remove_var("T3CODE_HOME");
         std::env::remove_var("EVERETT_HOME");
         std::env::remove_var("HERMES_HOME");
+    }
+
+    #[test]
+    fn spawn_full_argv_is_exact_for_every_headless_harness() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "claude",
+                &["claude", "--session-id", "sid", "--print", "hello"],
+            ),
+            (
+                "codex",
+                &[
+                    "codex",
+                    "exec",
+                    "--skip-git-repo-check",
+                    "-o",
+                    "out.txt",
+                    "hello",
+                ],
+            ),
+            ("omp", &["omp", "-p", "hello"]),
+            ("pi", &["pi", "-p", "hello"]),
+            ("hermes", &["hermes", "chat", "-Q", "-q", "hello"]),
+            ("grok", &["grok", "--session-id", "sid", "-p", "hello"]),
+            ("devin", &["devin", "-p", "hello"]),
+            ("muse", &["muse", "exec", "hello"]),
+        ];
+        for (harness, expected) in cases {
+            let argv = spawn_command(harness, "hello", "sid", "out.txt").unwrap();
+            assert_eq!(
+                argv,
+                expected.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "{harness}"
+            );
+        }
     }
 }
