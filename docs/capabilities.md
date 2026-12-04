@@ -22,12 +22,12 @@ Selection applies only when starting a new session. Everett does not infer effec
 
 | Harness | Provider | Model | Effort | Verified CLI |
 | --- | --- | --- | --- | --- |
-| t3 | supported | supported<br>`--model` | unsupported<br>t3 exposes --option id=value, but option ids and accepted values depend on the selected provider instance and model; Everett has no deterministic safe mapping | t3 v0.1.12-nightly.20261124.5191: thread start/send/show help |
-| claude | impossible<br>only T3 starts accept provider | supported<br>`--model` | supported<br>low, medium, high, xhigh, max | claude 2.1.336: --help |
-| codex | impossible<br>only T3 starts accept provider | supported<br>`-m` | supported<br>low, medium, high, xhigh, max, ultra | codex-cli 0.174.0: exec --help and bundled model catalog |
-| omp | impossible<br>only T3 starts accept provider | supported<br>`--model` | supported<br>minimal, low, medium, high, xhigh, max | omp 19.4.3: --help |
-| pi | impossible<br>only T3 starts accept provider | supported<br>`--model` | supported<br>minimal, low, medium, high, xhigh, max | pi 1.8.0: --help |
-| hermes | impossible<br>only T3 starts accept provider | supported<br>`--model` | supported<br>minimal, low, medium, high, xhigh, max, ultra | Hermes Agent 0.23.3: chat --help |
-| grok | impossible<br>only T3 starts accept provider | supported<br>`--model` | supported<br>minimal, low, medium, high, xhigh, max | grok 1.0.100: --help plus local CLI validation text |
-| devin | impossible<br>only T3 starts accept provider | supported<br>`--model` | impossible<br>the devin CLI has no effort flag | devin 3000.16.16: --help |
-| muse | impossible<br>only T3 starts accept provider | supported<br>`--model` | supported<br>minimal, low, medium, high, xhigh, max, ultra | Muse Code 1.4.25: --help, exec --help, resume --help |
+| t3 | supported | supported<br>`--model`<br>validation: strict_cli | unsupported<br>t3 exposes --option id=value, but option ids and accepted values depend on the selected provider instance and model; Everett has no deterministic safe mapping | t3 v0.1.12-nightly.20261124.5191: thread start/send/show help |
+| claude | impossible<br>only T3 starts accept provider | unsupported<br>no local exact-model catalog or verified strict pre-launch rejection exists | supported<br>low, medium, high, xhigh, max | claude 2.1.336: --help |
+| codex | impossible<br>only T3 starts accept provider | supported<br>`-m`<br>validation: catalog | supported<br>low, medium, high, xhigh, max, ultra | codex-cli 0.174.0: exec --help and bundled model catalog |
+| omp | impossible<br>only T3 starts accept provider | unsupported<br>the CLI fuzzy-matches model selectors, so Everett cannot prove the exact model before launch | supported<br>minimal, low, medium, high, xhigh, max | omp 19.4.3: --help |
+| pi | impossible<br>only T3 starts accept provider | unsupported<br>the CLI fuzzy-matches model selectors, so Everett cannot prove the exact model before launch | supported<br>minimal, low, medium, high, xhigh, max | pi 1.8.0: --help |
+| hermes | impossible<br>only T3 starts accept provider | unsupported<br>no local exact-model catalog or verified strict pre-launch rejection exists | supported<br>minimal, low, medium, high, xhigh, max, ultra | Hermes Agent 0.23.3: chat --help |
+| grok | impossible<br>only T3 starts accept provider | unsupported<br>no local exact-model catalog or verified strict pre-launch rejection exists | supported<br>minimal, low, medium, high, xhigh, max | grok 1.0.100: --help plus local CLI validation text |
+| devin | impossible<br>only T3 starts accept provider | unsupported<br>no local exact-model catalog or verified strict pre-launch rejection exists | impossible<br>the devin CLI has no effort flag | devin 3000.16.16: --help |
+| muse | impossible<br>only T3 starts accept provider | unsupported<br>no local exact-model catalog or verified strict pre-launch rejection exists | supported<br>minimal, low, medium, high, xhigh, max, ultra | Muse Code 1.4.25: --help, exec --help, resume --help |
