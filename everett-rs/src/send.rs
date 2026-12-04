@@ -746,7 +746,7 @@ pub enum PingTransport {
 pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport {
     if external::is_external(&session.harness) {
         PingTransport::InboxOnly
-    } else if session.source == "t3code" {
+    } else if crate::capability::session_is_t3_bound(session) {
         PingTransport::T3
     } else if session.harness == "hermes"
         && (session.hermes_installation.is_none()

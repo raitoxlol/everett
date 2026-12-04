@@ -2299,16 +2299,55 @@ fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
         model,
         effort,
     };
-    if action == "start" && args.get("text").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
-        return Some(typed_error_data(crate::capability::ControlError::invalid_request(
-            if harness.is_empty() { "unknown" } else { harness },
-            crate::capability::Op::Create,
-            "text must not be empty",
-        )));
+    if action == "start"
+        && args
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
+        return Some(typed_error_data(
+            crate::capability::ControlError::invalid_request(
+                if harness.is_empty() {
+                    "unknown"
+                } else {
+                    harness
+                },
+                crate::capability::Op::Create,
+                "text must not be empty",
+            ),
+        ));
     }
     let project = args.get("project").and_then(Value::as_str).unwrap_or("");
+    let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or("");
+    if args
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .is_some_and(|timeout| !timeout.is_finite() || timeout <= 0.0)
+    {
+        return Some(typed_error_data(
+            crate::capability::ControlError::invalid_request(
+                if harness.is_empty() {
+                    "unknown"
+                } else {
+                    harness
+                },
+                crate::capability::Op::Create,
+                "timeout must be a finite number greater than zero",
+            ),
+        ));
+    }
     let result = if crate::capability::t3_start_destination(harness, project) {
-        crate::capability::validate_t3(&selection)
+        if project.is_empty() && cwd.is_empty() {
+            Err(crate::capability::ControlError::invalid_request(
+                "t3",
+                crate::capability::Op::Create,
+                "T3 start needs project or cwd",
+            ))
+        } else {
+            crate::capability::validate_t3(&selection)
+        }
     } else if harness.is_empty() {
         Err(crate::capability::ControlError::invalid_request(
             "unknown",

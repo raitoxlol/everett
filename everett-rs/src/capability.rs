@@ -10,6 +10,10 @@
 //! CLI diagnostic names none, minimal, low, medium, high, xhigh and max.
 //! Everett's public effort enum intentionally omits CLI-only off/none states.
 
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -211,39 +215,7 @@ pub struct HarnessSpec {
     pub verified: &'static str,
 }
 
-const CLAUDE_EFFORTS: &[Effort] = &[
-    Effort::Low,
-    Effort::Medium,
-    Effort::High,
-    Effort::Xhigh,
-    Effort::Max,
-];
 const CODEX_EFFORTS: &[Effort] = &[
-    Effort::Low,
-    Effort::Medium,
-    Effort::High,
-    Effort::Xhigh,
-    Effort::Max,
-    Effort::Ultra,
-];
-const THINKING_EFFORTS: &[Effort] = &[
-    Effort::Minimal,
-    Effort::Low,
-    Effort::Medium,
-    Effort::High,
-    Effort::Xhigh,
-    Effort::Max,
-];
-const GROK_EFFORTS: &[Effort] = &[
-    Effort::Minimal,
-    Effort::Low,
-    Effort::Medium,
-    Effort::High,
-    Effort::Xhigh,
-    Effort::Max,
-];
-const FULL_EFFORTS: &[Effort] = &[
-    Effort::Minimal,
     Effort::Low,
     Effort::Medium,
     Effort::High,
@@ -309,7 +281,7 @@ const CLAUDE: HarnessSpec = HarnessSpec {
     harness: "claude",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Args { kind: EffortArgs::Flag("--effort"), accepted: CLAUDE_EFFORTS },
+    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
     ops: ops_with(
         Support::Supported,
         NO_HEADLESS_STEER,
@@ -338,10 +310,7 @@ const OMP: HarnessSpec = HarnessSpec {
     harness: "omp",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Args {
-        kind: EffortArgs::Flag("--thinking"),
-        accepted: THINKING_EFFORTS,
-    },
+    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
     ops: ops_with(
         Support::Supported,
         Support::Partial(
@@ -375,10 +344,7 @@ const HERMES: HarnessSpec = HarnessSpec {
     harness: "hermes",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Args {
-        kind: EffortArgs::Flag("--reasoning"),
-        accepted: FULL_EFFORTS,
-    },
+    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
     ops: ops_with(
         Support::Partial(
             "only verified CLI sessions in the selected Hermes installation/profile resume",
@@ -396,10 +362,7 @@ const GROK: HarnessSpec = HarnessSpec {
     harness: "grok",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Args {
-        kind: EffortArgs::Flag("--reasoning-effort"),
-        accepted: GROK_EFFORTS,
-    },
+    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
     ops: OPS_NORMAL,
     hooked: true,
     verified: "grok 1.0.100: --help plus local CLI validation text",
@@ -409,7 +372,7 @@ const DEVIN: HarnessSpec = HarnessSpec {
     harness: "devin",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Impossible("the devin CLI has no effort flag"),
+    effort: EffortCapability::Unsupported("the devin CLI has no exact effort selection surface"),
     ops: ops_with(
         Support::Supported,
         NO_HEADLESS_STEER,
@@ -425,7 +388,7 @@ const MUSE: HarnessSpec = HarnessSpec {
     harness: "muse",
     model_flag: Some("--model"),
     provider_flag: None,
-    effort: EffortCapability::Args { kind: EffortArgs::Flag("--reasoning-effort"), accepted: FULL_EFFORTS },
+    effort: EffortCapability::Unsupported("the CLI clamps or substitutes effort by model, and Everett has no per-model catalog to validate the exact effective level"),
     ops: ops_with(
         Support::Impossible("muse exec --session-id only assigns a session id; muse resume is interactive and accepts no prompt"),
         NO_HEADLESS_STEER,
@@ -437,7 +400,6 @@ const MUSE: HarnessSpec = HarnessSpec {
     verified: "Muse Code 1.4.25: --help, exec --help, resume --help",
 };
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeTransportKind {
     T3Binding,
@@ -448,6 +410,10 @@ pub enum WakeTransportKind {
 
 /// The only harness-specific immediate wake transport a harness can ever use.
 /// Whether it is available for a particular session is dynamic and remains a dispatch decision.
+pub fn session_is_t3_bound(session: &crate::session::Session) -> bool {
+    session.source == "t3code"
+}
+
 pub fn wake_transport_kind(harness: &str) -> WakeTransportKind {
     match harness {
         "t3" => WakeTransportKind::T3Binding,
@@ -475,10 +441,10 @@ pub fn send_ping_wake_support(harness: &str) -> Support {
             "everett_send mode=ping can nudge a verified local T3 binding; consumption is unconfirmed",
         ),
         WakeTransportKind::ClaudeNative => Support::Partial(
-            "native PTY wake is available only for an exact verified attached Claude background session; consumption is unconfirmed",
+            "supported when the session is T3-bound; otherwise native PTY wake is available only for an exact verified attached Claude background session; consumption is unconfirmed",
         ),
         WakeTransportKind::OmpWatcher => Support::Partial(
-            "a live Everett OMP watcher extension can accept a nudge; consumption is unconfirmed",
+            "supported when the session is T3-bound; otherwise a live Everett OMP watcher extension can accept a nudge; consumption is unconfirmed",
         ),
         WakeTransportKind::None => Support::Partial(
             "supported when the session is T3-bound; otherwise there is no harness-specific immediate wake surface",
@@ -617,7 +583,7 @@ fn validate_token(kind: &str, value: &str, harness: &str) -> std::result::Result
 
 fn model_validation(harness: &str) -> (&'static str, &'static str) {
     match harness {
-        "codex" => ("catalog", "exact ids and per-model efforts come from codex's CLI-maintained catalog when it matches CLI 0.174.0 and is no older than 14 days"),
+        "codex" => ("catalog", "exact ids and per-model efforts come from the catalog loaded by the spawned codex CLI when it matches that executable and is no older than 14 days"),
         "omp" | "pi" => ("unsupported", "the CLI fuzzy-matches model selectors, so Everett cannot prove the exact model before launch"),
         "claude" | "hermes" | "grok" | "devin" | "muse" => ("unsupported", "no local exact-model catalog or verified strict pre-launch rejection exists"),
         "t3" => ("unsupported", "the protocol-4 local runtime does not reject unknown exact models before thread creation; use the attested T3 MCP gateway path instead"),
@@ -625,17 +591,134 @@ fn model_validation(harness: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, ControlError> {
-    let path = std::env::var("model_catalog_json").or_else(|_| std::env::var("CODEX_MODEL_CATALOG_JSON")).map(std::path::PathBuf::from).unwrap_or_else(|_| crate::adapters::codex::data_home().join("models_cache.json"));
-    let error = |message: String, accepted: Vec<String>| {
-        ControlError::new(
-            ControlCode::UnsupportedSelection,
-            "codex",
-            Op::Create,
-            message,
-            accepted,
+fn codex_control_error(message: String, accepted: Vec<String>) -> ControlError {
+    ControlError::new(
+        ControlCode::UnsupportedSelection,
+        "codex",
+        Op::Create,
+        message,
+        accepted,
+    )
+}
+
+fn codex_cli_version() -> std::result::Result<String, ControlError> {
+    let path = std::env::var("PATH").unwrap_or_else(|_| ":/bin:/usr/bin".into());
+    let Some(binary) = crate::proc::which("codex", &path) else {
+        return Err(codex_control_error(
+            "codex model selection requires the codex executable Everett would spawn to be on PATH"
+                .into(),
+            Vec::new(),
+        ));
+    };
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    if let Some(version) = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&binary).cloned())
+    {
+        return Ok(version);
+    }
+    let output = Command::new(&binary)
+        .arg("--version")
+        .env_clear()
+        .envs(crate::execution::child_env(&HashMap::new()))
+        .output()
+        .map_err(|error| {
+            codex_control_error(
+                format!(
+                    "could not run the codex executable Everett would spawn for --version: {error}"
+                ),
+                Vec::new(),
+            )
+        })?;
+    if !output.status.success() {
+        return Err(codex_control_error(
+            format!(
+                "the codex executable Everett would spawn exited {} for --version",
+                output.status
+            ),
+            Vec::new(),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout
+        .split_whitespace()
+        .filter_map(|token| semver::Version::parse(token).ok())
+        .map(|version| version.to_string())
+        .next()
+        .ok_or_else(|| {
+            codex_control_error(
+                format!(
+                    "could not parse codex --version output from the spawned executable: {}",
+                    stdout.trim()
+                ),
+                Vec::new(),
+            )
+        })?;
+    if let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        cache.insert(binary, version.clone());
+    }
+    Ok(version)
+}
+
+fn nested_toml_key(value: &toml::Value, key: &str) -> bool {
+    match value {
+        toml::Value::Table(table) => table
+            .iter()
+            .any(|(name, child)| (name == key) || nested_toml_key(child, key)),
+        toml::Value::Array(items) => items.iter().any(|item| nested_toml_key(item, key)),
+        _ => false,
+    }
+}
+
+fn codex_catalog_path() -> std::result::Result<std::path::PathBuf, ControlError> {
+    let home = crate::adapters::codex::data_home();
+    let config_path = home.join("config.toml");
+    let unresolved = || {
+        codex_control_error(
+            "codex config uses a profile or catalog override Everett cannot fully resolve; use a top-level model_catalog_json path or refresh the default catalog".into(),
+            Vec::new(),
         )
     };
+    if let Ok(config_text) = std::fs::read_to_string(&config_path) {
+        let config: toml::Value = config_text.parse().map_err(|_| {
+            codex_control_error(
+                format!("codex config at {} is not valid TOML; cannot resolve the effective model catalog", config_path.display()),
+                Vec::new(),
+            )
+        })?;
+        let table = config.as_table().cloned().unwrap_or_default();
+        let mut nested = table.clone();
+        let top_override = nested.remove("model_catalog_json");
+        if table.contains_key("profile")
+            || nested_toml_key(&toml::Value::Table(nested), "model_catalog_json")
+        {
+            return Err(unresolved());
+        }
+        if let Some(value) = top_override {
+            let Some(path) = value.as_str() else {
+                return Err(unresolved());
+            };
+            let path = if let Some(rest) = path.strip_prefix("~/") {
+                crate::session::home().join(rest)
+            } else {
+                let path = std::path::PathBuf::from(path);
+                if path.is_absolute() {
+                    path
+                } else {
+                    home.join(path)
+                }
+            };
+            return Ok(path);
+        }
+    }
+    Ok(home.join("models_cache.json"))
+}
+
+fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, ControlError> {
+    let path = codex_catalog_path()?;
+    let error = |message: String, accepted: Vec<String>| codex_control_error(message, accepted);
     let raw = std::fs::read_to_string(&path).map_err(|_| {
         error(
             format!("codex model selection requires the CLI-maintained catalog at {}; run codex once, or omit model", path.display()),
@@ -651,21 +734,39 @@ fn codex_catalog_efforts(model: &str) -> std::result::Result<Vec<Effort>, Contro
             Vec::new(),
         )
     })?;
-    let client_version = catalog.get("client_version").and_then(Value::as_str).unwrap_or("");
-    if client_version != "0.174.0" {
+    let cli_version = codex_cli_version()?;
+    let client_version = catalog
+        .get("client_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if client_version != cli_version {
         return Err(error(
             "codex model catalog was written by a different CLI version; run codex once to refresh its model catalog".to_string(),
             Vec::new(),
         ));
     }
-    let fresh = catalog
+    let fetched = catalog
         .get("fetched_at")
         .and_then(Value::as_str)
         .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .is_some_and(|at| chrono::Utc::now().signed_duration_since(at.with_timezone(&chrono::Utc)).num_days() <= 14);
-    if !fresh {
+        .map(|at| at.with_timezone(&chrono::Utc));
+    let Some(fetched) = fetched else {
         return Err(error(
-            "codex model catalog is missing or older than 14 days; run codex once to refresh its model catalog".to_string(),
+            "codex model catalog has no valid fetched_at timestamp; run codex once to refresh its model catalog".to_string(),
+            Vec::new(),
+        ));
+    };
+    let age = chrono::Utc::now().signed_duration_since(fetched);
+    if age < chrono::Duration::zero() {
+        return Err(error(
+            "codex model catalog is future-dated; run codex once to refresh its model catalog"
+                .to_string(),
+            Vec::new(),
+        ));
+    }
+    if age > chrono::Duration::days(14) {
+        return Err(error(
+            "codex model catalog is older than 14 days; run codex once to refresh its model catalog".to_string(),
             Vec::new(),
         ));
     }
@@ -844,7 +945,11 @@ pub fn t3_start_destination(harness: &str, project: &str) -> bool {
 /// `--option id=value` passthrough, with ids and values dependent on the model.
 pub fn validate_t3(selection: &Selection) -> std::result::Result<(), ControlError> {
     if selection.provider.is_some() && selection.model.is_none() {
-        return Err(ControlError::invalid_request("t3", Op::Create, "provider requires model"));
+        return Err(ControlError::invalid_request(
+            "t3",
+            Op::Create,
+            "provider requires model",
+        ));
     }
     if selection.provider.is_some() || selection.model.is_some() || selection.effort.is_some() {
         return Err(ControlError::new(
@@ -876,6 +981,50 @@ fn effort_json(spec: &HarnessSpec) -> Value {
     }
 }
 
+fn provider_json(spec: &HarnessSpec) -> Value {
+    if spec.harness == "t3" {
+        json!({"state":"unsupported","reason":"the protocol-4 local runtime does not validate exact provider instances before thread creation; use the attested T3 MCP gateway path instead","argument":spec.provider_flag,"applies_to":[]})
+    } else if spec.provider_flag.is_some() {
+        json!({"state":"supported","reason":Value::Null,"argument":spec.provider_flag,"applies_to":["create"]})
+    } else {
+        json!({"state":"impossible","reason":"provider-instance selection exists only for T3 starts","applies_to":[]})
+    }
+}
+
+fn model_json(spec: &HarnessSpec) -> Value {
+    if let Some(flag) = spec.model_flag {
+        let (source, reason) = model_validation(spec.harness);
+        json!({
+            "state": if source == "unsupported" { "unsupported" } else { "supported" },
+            "reason": if source == "unsupported" { json!(reason) } else { Value::Null },
+            "argument": flag,
+            "applies_to": if source == "unsupported" { json!([]) } else { json!(["create"]) },
+            "validation": {"source": source, "detail": reason},
+        })
+    } else {
+        json!({"state":"impossible","reason":"no model selection flag","applies_to":[],"validation":{"source":"unsupported","detail":"no model selection flag"}})
+    }
+}
+
+fn selection_md(value: &Value) -> String {
+    let state = value["state"].as_str().unwrap_or("unknown");
+    let reason = value["reason"].as_str().unwrap_or("");
+    let mut text = if reason.is_empty() {
+        state.to_string()
+    } else {
+        format!("{state}<br>{reason}")
+    };
+    if state == "supported" {
+        if let Some(argument) = value["argument"].as_str() {
+            text.push_str(&format!("<br>`{argument}`"));
+        }
+        if let Some(source) = value["validation"]["source"].as_str() {
+            text.push_str(&format!("<br>validation: {source}"));
+        }
+    }
+    text
+}
+
 fn row(spec: &HarnessSpec) -> Value {
     let mut ops = Map::new();
     for op in Op::ALL {
@@ -886,14 +1035,17 @@ fn row(spec: &HarnessSpec) -> Value {
         };
         let mut cell = support.json();
         if let Some(object) = cell.as_object_mut() {
-            object.insert("surface".into(), json!(match op {
-                Op::Create => "everett_control action=start",
-                Op::Resume | Op::Steer => "everett_control action=send / everett_send",
-                Op::Cancel => "capability report only; no stop action exists",
-                Op::Wake => "everett_control action=wake",
-                Op::Inbox => "everett_send mode=inbox",
-                Op::Read => "everett_control action=read",
-            }));
+            object.insert(
+                "surface".into(),
+                json!(match op {
+                    Op::Create => "everett_control action=start",
+                    Op::Resume | Op::Steer => "everett_control action=send / everett_send",
+                    Op::Cancel => "capability report only; no stop action exists",
+                    Op::Wake => "everett_control action=wake",
+                    Op::Inbox => "everett_send mode=inbox",
+                    Op::Read => "everett_control action=read",
+                }),
+            );
             if *op == Op::Wake {
                 object.insert(
                     "entry_points".into(),
@@ -910,25 +1062,8 @@ fn row(spec: &HarnessSpec) -> Value {
         "harness": spec.harness,
         "ops": Value::Object(ops),
         "selection": {
-            "provider": if spec.harness == "t3" {
-                json!({"state":"unsupported","reason":"the protocol-4 local runtime does not validate exact provider instances before thread creation; use the attested T3 MCP gateway path instead","argument":spec.provider_flag,"applies_to":[]})
-            } else if let Some(flag) = spec.provider_flag {
-                json!({"state":"supported","reason":Value::Null,"argument":flag,"applies_to":["create"]})
-            } else {
-                json!({"state":"impossible","reason":"provider-instance selection exists only for T3 starts","applies_to":[]})
-            },
-            "model": if let Some(flag) = spec.model_flag {
-                let (source, reason) = model_validation(spec.harness);
-                json!({
-                    "state": if source == "unsupported" { "unsupported" } else { "supported" },
-                    "reason": if source == "unsupported" { json!(reason) } else { Value::Null },
-                    "argument": flag,
-                    "applies_to": if source == "unsupported" { json!([]) } else { json!(["create"]) },
-                    "validation": {"source": source, "detail": reason},
-                })
-            } else {
-                json!({"state":"impossible","reason":"no model selection flag","applies_to":[],"validation":{"source":"unsupported","detail":"no model selection flag"}})
-            },
+            "provider": provider_json(spec),
+            "model": model_json(spec),
             "effort": effort_json(spec),
         },
         "hooked": spec.hooked,
@@ -989,7 +1124,11 @@ pub fn markdown() -> String {
             md_escape(&cell(spec.ops.resume)),
             md_escape(&cell(spec.ops.steer)),
             md_escape(&cell(spec.ops.cancel)),
-            md_escape(&cell(control_wake_support(spec.harness))),
+            md_escape(&format!(
+                "everett_control: {}<br>everett_send mode=ping: {}",
+                cell(control_wake_support(spec.harness)),
+                cell(send_ping_wake_support(spec.harness))
+            )),
             md_escape(&cell(spec.ops.inbox)),
             md_escape(&cell(spec.ops.read)),
             spec.hooked,
@@ -998,33 +1137,13 @@ pub fn markdown() -> String {
     out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n");
     out.push_str("\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
     for spec in specs() {
-        let effort = match spec.effort {
-            EffortCapability::Args { accepted, .. } => {
-                format!("supported<br>{}", Effort::names(accepted).join(", "))
-            }
-            EffortCapability::Unsupported(reason) => format!("unsupported<br>{reason}"),
-            EffortCapability::Impossible(reason) => format!("impossible<br>{reason}"),
-        };
-        let provider = if spec.provider_flag.is_some() {
-            "supported"
-        } else {
-            "impossible<br>only T3 starts accept provider"
-        };
-        let model = spec
-            .model_flag
-            .map(|flag| {
-                let (source, reason) = model_validation(spec.harness);
-                if source == "unsupported" {
-                    format!("unsupported<br>{reason}")
-                } else {
-                    format!("supported<br>`{flag}`<br>validation: {source}")
-                }
-            })
-            .unwrap_or_else(|| "impossible".to_string());
+        let provider = selection_md(&provider_json(spec));
+        let model = selection_md(&model_json(spec));
+        let effort = selection_md(&effort_json(spec));
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
             spec.harness,
-            md_escape(provider),
+            md_escape(&provider),
             md_escape(&model),
             md_escape(&effort),
             md_escape(spec.verified),
@@ -1047,11 +1166,11 @@ mod tests {
 
     #[test]
     fn validation_builds_documented_selection_argv() {
-        let claude = validate("claude", &selection(None, Some(Effort::High))).unwrap();
-        assert_eq!(claude.argv, ["--effort", "high"]);
+        let claude = validate("claude", &selection(None, Some(Effort::High))).unwrap_err();
+        assert_eq!(claude.code, ControlCode::UnsupportedSelection);
         assert!(validate("claude", &selection(Some("sonnet"), None)).is_err());
-        let grok = validate("grok", &selection(None, Some(Effort::Low))).unwrap();
-        assert_eq!(grok.argv, ["--reasoning-effort", "low"]);
+        let grok = validate("grok", &selection(None, Some(Effort::Low))).unwrap_err();
+        assert_eq!(grok.code, ControlCode::UnsupportedSelection);
 
         if !crate::test_support::isolated(
             "capability::tests::validation_builds_documented_selection_argv",
@@ -1059,6 +1178,19 @@ mod tests {
             return;
         }
         let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let codex_bin = bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh
+echo 'codex-cli 0.174.0'
+").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
         std::env::set_var("CODEX_HOME", home.path());
         std::fs::write(
             home.path().join("models_cache.json"),
@@ -1083,6 +1215,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(ultra.code, ControlCode::UnsupportedSelection);
         std::env::remove_var("CODEX_HOME");
+        std::env::set_var("PATH", path);
     }
 
     #[test]
@@ -1100,7 +1233,7 @@ mod tests {
         assert_eq!(devin.code, ControlCode::UnsupportedSelection);
         let outside = validate("claude", &selection(None, Some(Effort::Minimal))).unwrap_err();
         assert_eq!(outside.code, ControlCode::UnsupportedSelection);
-        assert_eq!(outside.accepted, ["low", "medium", "high", "xhigh", "max"]);
+        assert!(outside.accepted.is_empty());
         let dashed = validate("claude", &selection(Some("--print"), None)).unwrap_err();
         assert_eq!(dashed.code, ControlCode::InvalidRequest);
     }
