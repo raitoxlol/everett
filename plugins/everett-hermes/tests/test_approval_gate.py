@@ -154,6 +154,23 @@ class ApprovalHookTests(unittest.TestCase):
                     self.assertIn("t3-thread-1", verdict["message"])
                     self.assertIn(APPROVAL_MOD.DEFAULT_WAKE_TEXT, verdict["message"])
 
+
+    def test_control_start_preview_includes_requested_effort(self):
+        hook = _hook(self._registered())
+        verdict = hook(tool_name="everett_control", args={
+            "action": "start", "harness": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "text": "build",
+        })
+        self.assertEqual(verdict["action"], "approve")
+        self.assertIn("effort xhigh", verdict["message"])
+
+    def test_non_t3_control_wake_needs_no_run_approval(self):
+        hook = _hook(self._registered())
+        self.assertIsNone(hook(tool_name="everett_control", args={
+            "action": "wake", "harness": "claude", "session": "claude-1",
+        }))
+        verdict = hook(tool_name="everett_control", args={"action": "wake", "harness": "t3", "thread": "t3-1"})
+        self.assertEqual(verdict["action"], "approve")
+
     def test_broadcast_resume_or_spawn_requires_approval(self):
         ctx = self._registered()
         hook = _hook(ctx)
