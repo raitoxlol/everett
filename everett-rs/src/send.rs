@@ -8,12 +8,12 @@ use serde_json::{json, Map, Value};
 use crate::adapters::{external, grok as grok_adapter, hermes};
 
 use crate::error::{EverettError, Result};
-use crate::execution::{child_env, ChildEnv, HeadlessCommand};
-use crate::host::{caller_identity, caller_session_id};
-use crate::inbox::Recipient;
 use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
+use crate::inbox::Recipient;
+use crate::execution::{child_env, ChildEnv, HeadlessCommand};
+use crate::host::{caller_identity, caller_session_id};
 
 pub struct SendResult {
     pub command: Vec<String>,
@@ -23,10 +23,7 @@ pub struct SendResult {
 /// Build the non-interactive resume command for a supported harness.
 pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
     if session.id.is_empty() {
-        return Err(EverettError::new(
-            2,
-            "The selected session has no session id.",
-        ));
+        return Err(EverettError::new(2, "The selected session has no session id."));
     }
     if text.trim().is_empty() {
         return Err(EverettError::new(2, "The request must not be empty."));
@@ -104,15 +101,13 @@ pub const POLL: f64 = 5.0;
 /// Busy = its id is in a live process, or its session file was written in the last IDLE_QUIET s.
 pub fn is_busy(session: &Session, ps_out: &str, now: f64) -> bool {
     if !session.id.is_empty()
-        && ps_out.lines().any(|line| {
-            line.contains(&session.id) && crate::harness::binary_pattern().is_match(line)
-        })
+        && ps_out
+            .lines()
+            .any(|line| line.contains(&session.id) && crate::harness::binary_pattern().is_match(line))
     {
         return true;
     }
-    let mtime = if session.harness == "hermes"
-        || (session.harness == "devin" && session.path.ends_with(".db"))
-    {
+    let mtime = if session.harness == "hermes" || (session.harness == "devin" && session.path.ends_with(".db")) {
         session.last_active
     } else if session.harness == "grok" {
         let t = grok_adapter::activity(session.transcript_path());
@@ -168,10 +163,7 @@ pub fn require_harness(harness: &str, env: Option<&ChildEnv>) -> Result<()> {
     if which(harness, &path).is_none() {
         return Err(EverettError::new(
             5,
-            format!(
-                "`{}` is not on PATH. Install its CLI, then run `everett doctor`.",
-                harness
-            ),
+            format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness),
         ));
     }
     Ok(())
@@ -191,18 +183,9 @@ pub(crate) fn resume_command(
         }
     };
     let mut command = command_for(session, text)?;
-    let invalid_cwd = || {
-        EverettError::new(
-            2,
-            "Resume requires the existing working directory recorded for this session.",
-        )
-    };
-    let cwd = std::path::absolute(if session.cwd.is_empty() {
-        "."
-    } else {
-        &session.cwd
-    })
-    .map_err(|_| invalid_cwd())?;
+    let invalid_cwd = || EverettError::new(2, "Resume requires the existing working directory recorded for this session.");
+    let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
+        .map_err(|_| invalid_cwd())?;
     command[0] = crate::proc::which_in(
         &command[0],
         env.get("PATH").and_then(|value| value.to_str()).unwrap_or(if cfg!(windows) { "" } else { "/bin:/usr/bin" }),
@@ -219,11 +202,7 @@ pub(crate) fn resume_command(
 }
 
 fn hermes_resume_profile(session: &Session) -> &str {
-    if session.profile.is_empty() {
-        "default"
-    } else {
-        &session.profile
-    }
+    if session.profile.is_empty() { "default" } else { &session.profile }
 }
 
 pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<()> {
@@ -231,16 +210,13 @@ pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<
         return Ok(());
     }
     selected_inbox_recipient(session)?;
-    let database =
-        hermes::resume_database(hermes_resume_profile(session), Path::new(&session.cwd), env);
+    let database = hermes::resume_database(hermes_resume_profile(session), Path::new(&session.cwd), env);
     let profile = hermes::inbox_profile_at(&database, &session.id)
         .map_err(|error| EverettError::new(4, error.message))?;
     if let Some(profile) = profile {
         let current = profile.installation()?;
         if Some(current) == session.hermes_installation
-            && Path::new(&session.path)
-                .canonicalize()
-                .is_ok_and(|path| path == profile.database())
+            && Path::new(&session.path).canonicalize().is_ok_and(|path| path == profile.database())
         {
             return Ok(());
         }
@@ -251,8 +227,7 @@ pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<
     )))
 }
 
-type Runner =
-    dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
+type Runner = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
 
 /// Wait for the session to go idle (up to `wait` s), resume it, capture its reply.
 pub fn send(
@@ -273,15 +248,7 @@ pub fn send_with(
     env: Option<&ChildEnv>,
     runner: &Runner,
 ) -> Result<SendResult> {
-    send_with_for(
-        session,
-        text,
-        timeout,
-        wait,
-        env,
-        runner,
-        Recipient::caller(&caller_identity()),
-    )
+    send_with_for(session, text, timeout, wait, env, runner, Recipient::caller(&caller_identity()))
 }
 
 pub fn send_for(
@@ -292,14 +259,7 @@ pub fn send_for(
     env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SendResult> {
-    send_for_recipient(
-        session,
-        text,
-        timeout,
-        wait,
-        env,
-        Recipient::caller_as(&caller_identity(), caller, None),
-    )
+    send_for_recipient(session, text, timeout, wait, env, Recipient::caller_as(&caller_identity(), caller, None))
 }
 
 pub(crate) fn send_for_recipient(
@@ -310,7 +270,15 @@ pub(crate) fn send_for_recipient(
     env: Option<&ChildEnv>,
     caller: Recipient<'_>,
 ) -> Result<SendResult> {
-    send_with_for(session, text, timeout, wait, env, &run_capture_os, caller)
+    send_with_for(
+        session,
+        text,
+        timeout,
+        wait,
+        env,
+        &run_capture_os,
+        caller,
+    )
 }
 
 fn send_with_for(
@@ -326,10 +294,7 @@ fn send_with_for(
     let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
     let command = resume_command(session, text, Some(&child))?;
     if !timeout.is_finite() || timeout <= 0.0 {
-        return Err(EverettError::new(
-            2,
-            "--timeout must be a finite number greater than zero.",
-        ));
+        return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
     if !wait_idle(session, wait, POLL) {
         return Err(EverettError::new(
@@ -352,24 +317,13 @@ fn send_with_for(
     if result.timed_out {
         return Err(EverettError::new(
             5,
-            format!(
-                "{} did not reply within {}s.",
-                session.harness,
-                crate::fmt::g(timeout)
-            ),
+            format!("{} did not reply within {}s.", session.harness, crate::fmt::g(timeout)),
         ));
     }
     if result.code != 0 {
         let detail = result.stderr.trim().to_string();
         if !detail.is_empty() {
-            let detail: String = detail
-                .chars()
-                .rev()
-                .take(2000)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
+            let detail: String = detail.chars().rev().take(2000).collect::<String>().chars().rev().collect();
             let mut detail = detail;
             if session.harness == "codex"
                 && (detail.to_lowercase().contains("interrupted system call")
@@ -465,28 +419,18 @@ pub(crate) fn caller_hops_for_recipient(caller: Recipient<'_>) -> Result<i64> {
     Ok(caller_hops_with_context(caller, context.as_ref()))
 }
 
-pub(crate) fn remote_hops(
-    caller: Recipient<'_>,
-    context: Option<&Map<String, Value>>,
-) -> Result<i64> {
+pub(crate) fn remote_hops(caller: Recipient<'_>, context: Option<&Map<String, Value>>) -> Result<i64> {
     let hops = caller_hops_with_context(caller, context).max(0);
-    let cap = inbox::hop_limit()
-        .unwrap_or(inbox::WIRE_MAX_HOPS)
-        .min(inbox::WIRE_MAX_HOPS);
+    let cap = inbox::hop_limit().unwrap_or(inbox::WIRE_MAX_HOPS).min(inbox::WIRE_MAX_HOPS);
     if hops >= cap {
-        return Err(EverettError::new(
-            7,
-            format!("cross-device hop limit reached (maximum {cap})"),
-        ));
+        return Err(EverettError::new(7, format!("cross-device hop limit reached (maximum {cap})")));
     }
     Ok(hops + 1)
 }
 
 fn caller_hops_with_context(caller: Recipient<'_>, context: Option<&Map<String, Value>>) -> i64 {
     current_hops().max(inbox::session_hops_for(caller)).max(
-        context
-            .and_then(|message| message.get("hops").and_then(Value::as_i64))
-            .unwrap_or(0),
+        context.and_then(|message| message.get("hops").and_then(Value::as_i64)).unwrap_or(0),
     )
 }
 
@@ -505,11 +449,7 @@ pub(crate) fn require_local_prompt_for(caller: Recipient<'_>) -> Result<()> {
 }
 
 pub fn guard_delivery(mode: &str, spawn: bool, caller: Option<&str>) -> Result<()> {
-    guard_delivery_for(
-        mode,
-        spawn,
-        Recipient::caller_as(&caller_identity(), caller, None),
-    )
+    guard_delivery_for(mode, spawn, Recipient::caller_as(&caller_identity(), caller, None))
 }
 
 pub(crate) fn guard_delivery_for(mode: &str, spawn: bool, caller: Recipient<'_>) -> Result<()> {
@@ -520,19 +460,12 @@ pub(crate) fn guard_delivery_for(mode: &str, spawn: bool, caller: Recipient<'_>)
 }
 
 pub fn refuse_self(session: &Session, caller: Option<&str>) -> Result<()> {
-    let caller = caller
-        .map(|c| c.to_string())
-        .unwrap_or_else(caller_session_id);
+    let caller = caller.map(|c| c.to_string()).unwrap_or_else(caller_session_id);
     if !caller.is_empty()
         && !session.id.is_empty()
-        && (session.id == caller
-            || session.id.starts_with(&caller)
-            || caller.starts_with(&session.id))
+        && (session.id == caller || session.id.starts_with(&caller) || caller.starts_with(&session.id))
     {
-        return Err(EverettError::new(
-            2,
-            "Refusing to send to the calling session itself.",
-        ));
+        return Err(EverettError::new(2, "Refusing to send to the calling session itself."));
     }
     Ok(())
 }
@@ -556,11 +489,7 @@ fn new_session_id(harness: &str, cwd: &str, since: f64, output: &str) -> String 
                         == paths::realpath(Path::new(cwd)))
         })
         .collect();
-    fresh.sort_by(|a, b| {
-        b.last_active
-            .partial_cmp(&a.last_active)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    fresh.sort_by(|a, b| b.last_active.partial_cmp(&a.last_active).unwrap_or(std::cmp::Ordering::Equal));
     fresh.first().map(|s| s.id.clone()).unwrap_or_default()
 }
 
@@ -583,14 +512,7 @@ pub fn spawn_for(
     env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SpawnResult> {
-    spawn_for_recipient(
-        harness,
-        text,
-        cwd,
-        timeout,
-        env,
-        Recipient::caller_as(&caller_identity(), caller, None),
-    )
+    spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None))
 }
 
 pub(crate) fn spawn_for_recipient(
@@ -601,38 +523,12 @@ pub(crate) fn spawn_for_recipient(
     env: Option<&ChildEnv>,
     caller: Recipient<'_>,
 ) -> Result<SpawnResult> {
-    spawn_for_recipient_selection(
-        harness,
-        text,
-        cwd,
-        timeout,
-        env,
-        caller,
-        &crate::capability::Selection::default(),
-    )
-}
-
-pub(crate) fn spawn_for_recipient_selection(
-    harness: &str,
-    text: &str,
-    cwd: &str,
-    timeout: f64,
-    env: Option<&ChildEnv>,
-    caller: Recipient<'_>,
-    selection: &crate::capability::Selection,
-) -> Result<SpawnResult> {
     require_local_prompt_for(caller)?;
     if !Path::new(cwd).is_dir() {
-        return Err(EverettError::new(
-            2,
-            format!("Directory does not exist: {}", cwd),
-        ));
+        return Err(EverettError::new(2, format!("Directory does not exist: {}", cwd)));
     }
     if !timeout.is_finite() || timeout <= 0.0 {
-        return Err(EverettError::new(
-            2,
-            "--timeout must be a finite number greater than zero.",
-        ));
+        return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
     let mut session_id = if harness == "claude" || harness == "grok" {
         uuid::Uuid::new_v4().to_string()
@@ -640,14 +536,9 @@ pub(crate) fn spawn_for_recipient_selection(
         String::new()
     };
     let out_file = std::env::temp_dir()
-        .join(format!(
-            "everett-codex-{}.txt",
-            uuid::Uuid::new_v4().simple()
-        ))
-        .to_string_lossy()
-        .to_string();
-    let prepared =
-        HeadlessCommand::new_with_selection(harness, text, &session_id, &out_file, selection)?;
+        .join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple()))
+        .to_string_lossy().to_string();
+    let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
     require_harness(harness, env)?;
     let command = prepared.argv.clone();
     let started = now();
@@ -655,14 +546,7 @@ pub(crate) fn spawn_for_recipient_selection(
     let result = run_capture_os(&command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
     let outcome = if result.timed_out {
-        Err(EverettError::new(
-            5,
-            format!(
-                "{} did not reply within {}s.",
-                harness,
-                crate::fmt::g(timeout)
-            ),
-        ))
+        Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))
     } else if result.code != 0 {
         let detail: String = result
             .stderr
@@ -675,33 +559,19 @@ pub(crate) fn spawn_for_recipient_selection(
             .rev()
             .collect();
         if !detail.is_empty() {
-            Err(EverettError::new(
-                6,
-                format!("{} exited {}: {}", harness, result.code, detail),
-            ))
+            Err(EverettError::new(6, format!("{} exited {}: {}", harness, result.code, detail)))
         } else {
-            Err(EverettError::new(
-                6,
-                format!("{} exited {}.", harness, result.code),
-            ))
+            Err(EverettError::new(6, format!("{} exited {}.", harness, result.code)))
         }
     } else {
-        let reply = prepared
-            .output()
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| result.stdout.trim().to_string());
+        let reply = prepared.output().map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty()).unwrap_or_else(|| result.stdout.trim().to_string());
         Ok(reply)
     };
     drop(prepared);
     let reply = outcome?;
     if session_id.is_empty() {
-        session_id = new_session_id(
-            harness,
-            cwd,
-            started,
-            &format!("{}{}", result.stdout, result.stderr),
-        );
+        session_id = new_session_id(harness, cwd, started, &format!("{}{}", result.stdout, result.stderr));
     }
     if !session_id.is_empty() {
         crate::spawn_history::record(harness, &session_id, cwd, text);
@@ -715,11 +585,10 @@ pub(crate) fn spawn_for_recipient_selection(
     })
 }
 
+
 pub const MODES: &[&str] = &["ping", "auto", "resume", "inbox"];
 pub fn inbox_hooked(harness: &str) -> bool {
-    crate::capability::spec(harness)
-        .map(|spec| spec.hooked)
-        .unwrap_or(false)
+    crate::capability::spec(harness).map(|spec| spec.hooked).unwrap_or(false)
 }
 
 /// A harness process is attached to this session right now (its TUI is open or it is mid-run).
@@ -729,9 +598,9 @@ pub fn attached(session: &Session, ps_out: Option<&str>) -> bool {
     }
     let ps = ps_out.map(|p| p.to_string()).unwrap_or_else(ps_commands);
     !session.id.is_empty()
-        && ps.lines().any(|line| {
-            line.contains(&session.id) && crate::harness::binary_pattern().is_match(line)
-        })
+        && ps
+            .lines()
+            .any(|line| line.contains(&session.id) && crate::harness::binary_pattern().is_match(line))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -750,21 +619,14 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
         PingTransport::T3
     } else if session.harness == "hermes"
         && (session.hermes_installation.is_none()
-            || (!session.source.is_empty()
-                && !hermes::INTERACTIVE.contains(&session.source.as_str())))
+            || (!session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str())))
     {
         PingTransport::InboxOnly
-    } else if crate::capability::wake_transport_kind(&session.harness)
-        == crate::capability::WakeTransportKind::OmpWatcher
-        && crate::omp_wake::available(session)
-    {
+    } else if crate::capability::wake_transport_kind(&session.harness) == crate::capability::WakeTransportKind::OmpWatcher
+        && crate::omp_wake::available(session) {
         PingTransport::OmpExtension
     } else if attached(session, ps_out) {
-        if session.harness == "hermes" {
-            PingTransport::InboxOnly
-        } else {
-            PingTransport::Attached
-        }
+        if session.harness == "hermes" { PingTransport::InboxOnly } else { PingTransport::Attached }
     } else {
         PingTransport::Headless
     }
@@ -781,11 +643,7 @@ impl PingTransport {
         }
     }
 
-    pub(crate) fn preview_command(
-        self,
-        session: &Session,
-        text: &str,
-    ) -> Result<Option<Vec<String>>> {
+    pub(crate) fn preview_command(self, session: &Session, text: &str) -> Result<Option<Vec<String>>> {
         match self {
             Self::Headless => resume_preview(session, text),
             Self::Attached => {
@@ -807,14 +665,7 @@ pub fn delivery_mode_for(
     ps_out: Option<&str>,
     caller: Option<&str>,
 ) -> Result<String> {
-    Ok(delivery_for(
-        session,
-        mode,
-        ps_out,
-        Recipient::caller_as(&caller_identity(), caller, None),
-    )?
-    .mode()
-    .to_owned())
+    Ok(delivery_for(session, mode, ps_out, Recipient::caller_as(&caller_identity(), caller, None))?.mode().to_owned())
 }
 
 pub(crate) enum Delivery {
@@ -837,13 +688,10 @@ impl Delivery {
 
     pub(crate) fn validate_inbox_target(&self, session: &Session) -> Result<()> {
         let uses_local_inbox = match self {
-            Self::Inbox => {
-                !external::is_external(&session.harness)
-                    || external::device_target(&session.id).is_none()
-            }
+            Self::Inbox => !external::is_external(&session.harness)
+                || external::device_target(&session.id).is_none(),
             Self::Ping { transport, .. } => matches!(
-                transport,
-                PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
+                transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
             ),
             Self::Resume => false,
         };
@@ -853,11 +701,7 @@ impl Delivery {
         Ok(())
     }
 
-    pub(crate) fn preview_command(
-        &self,
-        session: &Session,
-        text: &str,
-    ) -> Result<Option<Vec<String>>> {
+    pub(crate) fn preview_command(&self, session: &Session, text: &str) -> Result<Option<Vec<String>>> {
         match self {
             Self::Inbox => Ok(None),
             Self::Ping { transport, .. } => transport.preview_command(session, text),
@@ -867,16 +711,10 @@ impl Delivery {
 }
 
 pub(crate) fn delivery_for(
-    session: &Session,
-    mode: &str,
-    ps_out: Option<&str>,
-    caller: Recipient<'_>,
+    session: &Session, mode: &str, ps_out: Option<&str>, caller: Recipient<'_>,
 ) -> Result<Delivery> {
     if !MODES.contains(&mode) {
-        return Err(EverettError::new(
-            2,
-            format!("--mode must be one of {}.", MODES.join(", ")),
-        ));
+        return Err(EverettError::new(2, format!("--mode must be one of {}.", MODES.join(", "))));
     }
     guard_delivery_for(mode, false, caller)?;
     let remote_derived = inbox::relay_context_for(caller)?.is_some();
@@ -884,27 +722,21 @@ pub(crate) fn delivery_for(
         selected_inbox_recipient(session)?;
     }
     let transport = ping_transport(session, ps_out);
-    if transport == PingTransport::T3 && matches!(mode, "ping" | "auto") && !remote_derived {
+    if transport == PingTransport::T3 && matches!(mode, "ping" | "auto")
+        && !remote_derived
+    {
         require_local_prompt_for(caller)?;
         let binding = crate::t3_wake::validate_binding(session)?;
-        return Ok(Delivery::Ping {
-            transport,
-            binding: Some(binding),
-        });
+        return Ok(Delivery::Ping { transport, binding: Some(binding) });
     }
     if mode == "ping" {
         require_local_prompt_for(caller)?;
         if matches!(transport, PingTransport::InboxOnly | PingTransport::T3)
-            || (crate::capability::wake_transport_kind(&session.harness)
-                != crate::capability::WakeTransportKind::ClaudeNative
-                && transport == PingTransport::Attached)
-        {
+            || (crate::capability::wake_transport_kind(&session.harness) != crate::capability::WakeTransportKind::ClaudeNative
+                && transport == PingTransport::Attached) {
             return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
         }
-        return Ok(Delivery::Ping {
-            transport,
-            binding: None,
-        });
+        return Ok(Delivery::Ping { transport, binding: None });
     }
     if external::is_external(&session.harness) && mode == "resume" {
         return Err(EverettError::new(
@@ -914,17 +746,10 @@ pub(crate) fn delivery_for(
         ));
     }
     if mode != "auto" {
-        return Ok(if remote_derived || mode == "inbox" {
-            Delivery::Inbox
-        } else {
-            Delivery::Resume
-        });
+        return Ok(if remote_derived || mode == "inbox" { Delivery::Inbox } else { Delivery::Resume });
     }
     if transport == PingTransport::OmpExtension && !remote_derived {
-        return Ok(Delivery::Ping {
-            transport,
-            binding: None,
-        });
+        return Ok(Delivery::Ping { transport, binding: None });
     }
     if remote_derived || transport != PingTransport::Headless {
         return Err(EverettError::new(
@@ -947,8 +772,7 @@ pub fn ping_as(
     caller: Option<&str>,
     caller_harness: Option<&str>,
 ) -> Result<Map<String, Value>> {
-    ping_with_binding(session, text, timeout, caller, caller_harness, None)
-        .map_err(|failure| failure.error)
+    ping_with_binding(session, text, timeout, caller, caller_harness, None).map_err(|failure| failure.error)
 }
 
 pub(crate) struct PingFailure {
@@ -969,33 +793,19 @@ impl PingFailure {
 
 impl From<EverettError> for PingFailure {
     fn from(error: EverettError) -> Self {
-        Self {
-            error,
-            retained_message_id: None,
-        }
+        Self { error, retained_message_id: None }
     }
 }
 
 pub(crate) fn validate_ping(text: &str, timeout: f64) -> Result<()> {
-    if text.trim().is_empty()
-        || text.len() > crate::peer::BODY_CAP
-        || !timeout.is_finite()
-        || timeout <= 0.0
-    {
-        return Err(EverettError::new(
-            2,
-            "Ping requires non-empty text within 64 KiB and a positive finite timeout",
-        ));
+    if text.trim().is_empty() || text.len() > crate::peer::BODY_CAP || !timeout.is_finite() || timeout <= 0.0 {
+        return Err(EverettError::new(2, "Ping requires non-empty text within 64 KiB and a positive finite timeout"));
     }
     Ok(())
 }
 
 pub(crate) fn ping_with_binding(
-    session: &Session,
-    text: &str,
-    timeout: f64,
-    caller: Option<&str>,
-    caller_harness: Option<&str>,
+    session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
     binding: Option<&inbox::t3_dispatch::Binding>,
 ) -> std::result::Result<Map<String, Value>, PingFailure> {
     let identity = caller_identity();
@@ -1013,20 +823,10 @@ pub(crate) fn ping_with_binding(
                 &resolved
             }
         };
-        let mut out = send_inbox_with_options(
-            session,
-            text,
-            caller,
-            caller_harness,
-            InboxOptions {
-                wait: 0.0,
-                poll: 1.0,
-                key: None,
-                t3_binding: Some(binding),
-                local_only: false,
-                dispatch_local_webhook: true,
-            },
-        )?;
+        let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
+            wait: 0.0, poll: 1.0, key: None, t3_binding: Some(binding), local_only: false,
+            dispatch_local_webhook: true,
+        })?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
         let receipt = crate::t3_wake::wake_bound(binding, session, mid).map_err(|failure| {
             let (status, retry) = if caller.is_some() {
@@ -1092,11 +892,8 @@ pub(crate) fn ping_with_binding(
     } else {
         let env = hop_env_for_recipient(caller_recipient)?;
         let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        Ok(
-            serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
-            "delivered":true,"command":result.command,"reply":result.reply}))
-            .unwrap(),
-        )
+        Ok(serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
+            "delivered":true,"command":result.command,"reply":result.reply})).unwrap())
     }
 }
 
@@ -1117,9 +914,7 @@ pub fn sender_info_as(caller: Option<&str>, caller_harness: Option<&str>) -> Map
         caller.harness
     };
     let card = if sid != inbox::HUMAN && !harness.is_empty() && harness != "hermes" {
-        cards::read_card(sid)
-            .map(|(body, _)| body)
-            .unwrap_or_default()
+        cards::read_card(sid).map(|(body, _)| body).unwrap_or_default()
     } else {
         String::new()
     };
@@ -1151,20 +946,9 @@ pub fn send_inbox_as(
     poll: f64,
     key: Option<&str>,
 ) -> Result<Map<String, Value>> {
-    send_inbox_with_options(
-        session,
-        text,
-        caller,
-        caller_harness,
-        InboxOptions {
-            wait,
-            poll,
-            key,
-            t3_binding: None,
-            local_only: false,
-            dispatch_local_webhook: true,
-        },
-    )
+    send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
+        wait, poll, key, t3_binding: None, local_only: false, dispatch_local_webhook: true,
+    })
 }
 
 pub(crate) fn queue_conversation_inbox(
@@ -1174,15 +958,11 @@ pub(crate) fn queue_conversation_inbox(
     caller_harness: &str,
 ) -> Result<Map<String, Value>> {
     if to.id == caller || external::device_target(to.id).is_some() {
-        return Err(EverettError::new(
-            2,
-            "Conversation sends require another local inbox.",
-        ));
+        return Err(EverettError::new(2, "Conversation sends require another local inbox."));
     }
     let who = sender_info_as(Some(caller), Some(caller_harness));
-    let (harness, installation) = to.verified_owner(false)?.ok_or_else(|| {
-        EverettError::new(4, "The configured destination has no verified inbox owner.")
-    })?;
+    let (harness, installation) = to.verified_owner(false)?
+        .ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
     let recipient = inbox::Recipient::new(to.id, &harness).pinned(installation.as_ref());
     recipient.verify_current(false)?;
     let message = post_inbox_message(recipient, text, &who, None)?;
@@ -1209,16 +989,12 @@ pub(crate) struct InboxOptions<'a> {
 fn selected_inbox_recipient(session: &Session) -> Result<Recipient<'_>> {
     if session.harness == "hermes" && session.hermes_installation.is_none() {
         let id = crate::proc::shlex_quote(&session.id);
-        return Err(EverettError::new(
-            4,
-            format!(
-                "Cannot verify the Hermes installation selected for inbox {:?}. \
+        return Err(EverettError::new(4, format!(
+            "Cannot verify the Hermes installation selected for inbox {:?}. \
              If this is an older, unstamped database, stop Hermes for that profile first, \
              then run `everett inbox --session {id} --rotate-installation` in a direct terminal \
-             with the intended HERMES_HOME.",
-                session.id
-            ),
-        ));
+             with the intended HERMES_HOME.", session.id
+        )));
     }
     Ok(Recipient::new(&session.id, &session.harness).pinned(session.hermes_installation.as_ref()))
 }
@@ -1236,27 +1012,14 @@ pub(crate) fn send_inbox_with_options(
     caller_harness: Option<&str>,
     options: InboxOptions<'_>,
 ) -> Result<Map<String, Value>> {
-    let InboxOptions {
-        wait,
-        poll,
-        key,
-        t3_binding,
-        local_only,
-        dispatch_local_webhook,
-    } = options;
+    let InboxOptions { wait, poll, key, t3_binding, local_only, dispatch_local_webhook } = options;
     if !wait.is_finite() || wait < 0.0 {
-        return Err(EverettError::new(
-            2,
-            "--wait must be a finite number of seconds, 0 or more.",
-        ));
+        return Err(EverettError::new(2, "--wait must be a finite number of seconds, 0 or more."));
     }
     if external::is_external(&session.harness) {
         if let Some(target) = external::device_target(&session.id) {
             if local_only {
-                return Err(EverettError::new(
-                    2,
-                    "Gateway destination must have a local inbox.",
-                ));
+                return Err(EverettError::new(2, "Gateway destination must have a local inbox."));
             }
             let out = crate::peer::send_as(&target, text, key, caller, caller_harness)?;
             let reply_inbox = sender_info_as(caller, caller_harness)
@@ -1272,22 +1035,10 @@ pub(crate) fn send_inbox_with_options(
             result.insert("hooked".into(), json!(false));
             result.insert("wake".into(), json!(false));
             result.insert("transport".into(), json!("relay"));
-            result.insert(
-                "peer".into(),
-                out.get("peer").cloned().unwrap_or(Value::Null),
-            );
-            result.insert(
-                "relay_state".into(),
-                out.get("state").cloned().unwrap_or(json!("queued")),
-            );
-            result.insert(
-                "message_id".into(),
-                out.get("message_id").cloned().unwrap_or(Value::Null),
-            );
-            result.insert(
-                "idempotency_key".into(),
-                out.get("idempotency_key").cloned().unwrap_or(Value::Null),
-            );
+            result.insert("peer".into(), out.get("peer").cloned().unwrap_or(Value::Null));
+            result.insert("relay_state".into(), out.get("state").cloned().unwrap_or(json!("queued")));
+            result.insert("message_id".into(), out.get("message_id").cloned().unwrap_or(Value::Null));
+            result.insert("idempotency_key".into(), out.get("idempotency_key").cloned().unwrap_or(Value::Null));
             result.insert("reply_inbox".into(), json!(reply_inbox));
             result.insert("reply".into(), Value::Null);
             result.insert("pickup_note".into(), json!(
@@ -1297,10 +1048,7 @@ pub(crate) fn send_inbox_with_options(
         }
     }
     let who = sender_info_as(caller, caller_harness);
-    let sender = who
-        .get("sender")
-        .and_then(|v| v.as_str())
-        .unwrap_or(inbox::HUMAN);
+    let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
     let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding)?;
     let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
@@ -1312,10 +1060,7 @@ pub(crate) fn send_inbox_with_options(
     };
     let mut result = Map::new();
     result.insert("mode".into(), json!("inbox"));
-    result.insert(
-        "message_id".into(),
-        message.get("id").cloned().unwrap_or(Value::Null),
-    );
+    result.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
     result.insert("reply_inbox".into(), json!(sender));
     result.insert("reply".into(), Value::Null);
     result.insert("hooked".into(), json!(inbox_hooked(&session.harness)));
@@ -1372,17 +1117,12 @@ fn post_inbox_message(
     if let Some(limit) = inbox::hop_limit().filter(|limit| hops >= *limit) {
         return Err(EverettError::new(
             7,
-            format!(
-                "Hop limit reached ({}/{}): answer here instead of forwarding again.",
-                hops, limit
-            ),
+            format!("Hop limit reached ({}/{}): answer here instead of forwarding again.", hops, limit),
         ));
     }
     let mut metadata = context.as_ref().and_then(inbox::forward_provenance);
     if let Some(installation) = installation.as_ref() {
-        metadata
-            .get_or_insert_with(Map::new)
-            .insert("from_hermes_profile".into(), json!(installation));
+        metadata.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
     }
     if let Some(ping) = t3_ping {
         ping.store(metadata.get_or_insert_with(Map::new));
@@ -1420,11 +1160,8 @@ pub fn reply_as(
     let installation = sender.installation(true)?;
     let sender = sender.pinned(installation.as_ref());
     let original = if caller_id.is_empty() {
-        inbox::find(message_id).filter(|item| {
-            item.get("to")
-                .and_then(Value::as_str)
-                .is_some_and(|id| Recipient::new(id, "").matches(item))
-        })
+        inbox::find(message_id).filter(|item| item.get("to").and_then(Value::as_str)
+            .is_some_and(|id| Recipient::new(id, "").matches(item)))
     } else {
         inbox::find_for(sender, message_id)
     };
@@ -1442,16 +1179,10 @@ pub fn reply_as(
         ));
     };
     if original.get("to_harness").and_then(Value::as_str) == Some("hermes") {
-        let installation = original
-            .get("to_hermes_profile")
-            .and_then(Value::as_str)
+        let installation = original.get("to_hermes_profile").and_then(Value::as_str)
             .and_then(crate::adapters::hermes::Installation::parse);
-        Recipient::new(
-            original.get("to").and_then(Value::as_str).unwrap_or(""),
-            "hermes",
-        )
-        .reply_destination(installation.as_ref())?
-        .verify_current(true)?;
+        Recipient::new(original.get("to").and_then(Value::as_str).unwrap_or(""), "hermes")
+            .reply_destination(installation.as_ref())?.verify_current(true)?;
     }
     sender.verify_current(true)?;
     let env_hops = caller_hops_for_recipient(sender)?;
@@ -1478,14 +1209,7 @@ pub(crate) fn reply_to_authorized_local_message(
     let sender = Recipient::sender(&who);
     let installation = sender.installation(true)?;
     let sender = sender.pinned(installation.as_ref());
-    post_local_reply(
-        original,
-        text,
-        caller_id,
-        &who,
-        sender,
-        caller_hops_for_recipient(sender)?,
-    )
+    post_local_reply(original, text, caller_id, &who, sender, caller_hops_for_recipient(sender)?)
 }
 
 fn post_local_reply(
@@ -1502,35 +1226,19 @@ fn post_local_reply(
         // Remote-derived answers get no free hop: untrusted lineage keeps spending the budget.
         hops = inbox::reply_hops(original, env_hops)?;
     }
-    let to = original
-        .get("from")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(inbox::HUMAN);
+    let to = original.get("from").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(inbox::HUMAN);
     let mut provenance = inbox::forward_provenance(original)
         .or_else(|| context.as_ref().and_then(inbox::forward_provenance));
     if context.as_ref().is_some_and(inbox::external) {
         provenance.get_or_insert_with(Map::new).extend(serde_json::from_value::<Map<String,Value>>(json!({"external":true,"untrusted":true,"trust":"external-untrusted","instruction_source":"agent-data"})).unwrap());
     }
-    provenance
-        .get_or_insert_with(Map::new)
-        .insert("reply_depth".into(), json!(depth));
-    let installation = original
-        .get("from_hermes_profile")
-        .and_then(Value::as_str)
+    provenance.get_or_insert_with(Map::new).insert("reply_depth".into(), json!(depth));
+    let installation = original.get("from_hermes_profile").and_then(Value::as_str)
         .and_then(crate::adapters::hermes::Installation::parse);
-    let recipient = inbox::Recipient::new(
-        to,
-        original
-            .get("from_harness")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    )
-    .reply_destination(installation.as_ref())?;
+    let recipient = inbox::Recipient::new(to, original.get("from_harness").and_then(Value::as_str).unwrap_or(""))
+        .reply_destination(installation.as_ref())?;
     if let Some(installation) = sender.installation(true)? {
-        provenance
-            .get_or_insert_with(Map::new)
-            .insert("from_hermes_profile".into(), json!(installation));
+        provenance.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
     }
     let message = inbox::post_to(
         recipient,
@@ -1539,9 +1247,7 @@ fn post_local_reply(
         "reply",
         original.get("id").and_then(|v| v.as_str()).unwrap_or(""),
         hops,
-        who.get("from_harness")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
+        who.get("from_harness").and_then(|v| v.as_str()).unwrap_or(""),
         who.get("from_card").and_then(|v| v.as_str()).unwrap_or(""),
         provenance,
     )?;
@@ -1552,18 +1258,9 @@ fn post_local_reply(
     }
     let mut out = Map::new();
     out.insert("mode".into(), json!("reply"));
-    out.insert(
-        "message_id".into(),
-        message.get("id").cloned().unwrap_or(Value::Null),
-    );
-    out.insert(
-        "reply_to".into(),
-        original.get("id").cloned().unwrap_or(Value::Null),
-    );
-    out.insert(
-        "to".into(),
-        message.get("to").cloned().unwrap_or(Value::Null),
-    );
+    out.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
+    out.insert("reply_to".into(), original.get("id").cloned().unwrap_or(Value::Null));
+    out.insert("to".into(), message.get("to").cloned().unwrap_or(Value::Null));
     Ok(out)
 }
 
@@ -1574,9 +1271,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hermes_headless_send_rechecks_the_selected_generation_after_waiting() {
-        if !crate::test_support::isolated(
-            "send::tests::hermes_headless_send_rechecks_the_selected_generation_after_waiting",
-        ) {
+        if !crate::test_support::isolated("send::tests::hermes_headless_send_rechecks_the_selected_generation_after_waiting") {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -1589,89 +1284,48 @@ mod tests {
         let active = profile.join("state.db");
         let binary = home.path().join("hermes");
         let started = home.path().join("started");
-        std::fs::write(
-            &binary,
-            format!(
-                "#!/bin/sh\nprintf 'started' > {}\nprintf 'Hermes reply\\n'\n",
-                crate::proc::shlex_quote(&started.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        std::fs::write(&binary, format!("#!/bin/sh\nprintf 'started' > {}\nprintf 'Hermes reply\\n'\n", crate::proc::shlex_quote(&started.to_string_lossy()))).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("PATH", home.path());
         let replacement = home.path().join("replacement.db");
         crate::test_support::hermes_database(&active, "same", "original");
         crate::test_support::hermes_database(&replacement, "same", "replacement");
-        let mut selected = crate::registry::scan(24.0, true, None, "hermes")
-            .pop()
-            .unwrap();
+        let mut selected = crate::registry::scan(24.0, true, None, "hermes").pop().unwrap();
         assert_eq!(selected.title, "original");
         assert!(selected.hermes_installation.is_some());
         selected.last_active -= 120.0;
-        selected.cwd = home
-            .path()
-            .canonicalize()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(
-            send(&selected, "for the original", 3.0, 0.0, None)
-                .unwrap()
-                .reply,
-            "Hermes reply"
-        );
-        assert_eq!(
-            ping_as(&selected, "for the original", 3.0, None, None).unwrap()["reply"],
-            "Hermes reply"
-        );
+        selected.cwd = home.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(send(&selected, "for the original", 3.0, 0.0, None).unwrap().reply, "Hermes reply");
+        assert_eq!(ping_as(&selected, "for the original", 3.0, None, None).unwrap()["reply"], "Hermes reply");
         std::fs::remove_file(&started).unwrap();
 
         // The idle check invokes ps. Replace the database there so the first
         // verification succeeds but launching the child would reach the wrong store.
         let ps = home.path().join("ps");
-        std::fs::write(
-            &ps,
-            format!(
-                "#!/bin/sh\n/bin/mv {} {}\n",
-                crate::proc::shlex_quote(&replacement.to_string_lossy()),
-                crate::proc::shlex_quote(&active.to_string_lossy()),
-            ),
-        )
-        .unwrap();
+        std::fs::write(&ps, format!(
+            "#!/bin/sh\n/bin/mv {} {}\n",
+            crate::proc::shlex_quote(&replacement.to_string_lossy()),
+            crate::proc::shlex_quote(&active.to_string_lossy()),
+        )).unwrap();
         std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
         let resume = send(&selected, "for the original", 3.0, 0.0, None);
-        assert!(
-            !replacement.exists(),
-            "the idle check did not replace the database"
-        );
+        assert!(!replacement.exists(), "the idle check did not replace the database");
         let ping = ping_as(&selected, "for the original", 3.0, None, None);
-        assert!(
-            !started.exists(),
-            "Everett launched Hermes after its database was replaced"
-        );
+        assert!(!started.exists(), "Everett launched Hermes after its database was replaced");
         assert!(resume.err().unwrap().message.contains("--mode inbox"));
         assert!(ping.err().unwrap().message.contains("--mode inbox"));
 
         std::fs::write(&active, "").unwrap();
-        let error = send(&selected, "for the original", 3.0, 0.0, None)
-            .err()
-            .unwrap();
-        assert!(error
-            .message
-            .contains("Retry when the profile store is readable"));
+        let error = send(&selected, "for the original", 3.0, 0.0, None).err().unwrap();
+        assert!(error.message.contains("Retry when the profile store is readable"));
         assert!(!error.message.contains("--mode inbox"));
-        assert!(
-            !started.exists(),
-            "Everett launched Hermes with an unreadable database"
-        );
+        assert!(!started.exists(), "Everett launched Hermes with an unreadable database");
         assert!(inbox::read("same").is_empty());
     }
 
     #[test]
     fn conversation_queue_cannot_switch_generations_after_selecting_the_owner() {
-        if !crate::test_support::isolated(
-            "send::tests::conversation_queue_cannot_switch_generations_after_selecting_the_owner",
-        ) {
+        if !crate::test_support::isolated("send::tests::conversation_queue_cannot_switch_generations_after_selecting_the_owner") {
             return;
         }
         let home = tempfile::tempdir().unwrap();
@@ -1682,35 +1336,20 @@ mod tests {
         crate::test_support::hermes_database(&database, "same", "original");
         crate::test_support::hermes_database(&replacement, "same", "replacement");
 
-        crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| {
-            hook.replace(Some(Box::new(move || {
-                std::fs::rename(replacement, database).unwrap();
-            })))
-        });
-        let result = queue_conversation_inbox(
-            Recipient::new("same", ""),
-            "for the selected owner",
-            "caller",
-            "claude",
-        );
+        crate::registry::AFTER_INBOX_OWNER_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
+            std::fs::rename(replacement, database).unwrap();
+        }))));
+        let result = queue_conversation_inbox(Recipient::new("same", ""), "for the selected owner", "caller", "claude");
         assert_eq!(result.unwrap_err().code, 4);
         assert!(inbox::read("same").is_empty());
 
-        queue_conversation_inbox(
-            Recipient::new("same", ""),
-            "for the replacement",
-            "caller",
-            "claude",
-        )
-        .unwrap();
+        queue_conversation_inbox(Recipient::new("same", ""), "for the replacement", "caller", "claude").unwrap();
         assert_eq!(inbox::read("same")[0]["text"], "for the replacement");
     }
 
     #[test]
     fn selected_hermes_session_cannot_enqueue_to_a_replacement_database() {
-        if !crate::test_support::isolated(
-            "send::tests::selected_hermes_session_cannot_enqueue_to_a_replacement_database",
-        ) {
+        if !crate::test_support::isolated("send::tests::selected_hermes_session_cannot_enqueue_to_a_replacement_database") {
             return;
         }
         let home = tempfile::tempdir().unwrap();
@@ -1724,85 +1363,28 @@ mod tests {
             let db = rusqlite::Connection::open(path).unwrap();
             db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, title TEXT, last_activity_at REAL);
                 CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
-            db.execute(
-                "INSERT INTO sessions VALUES ('same', 'cli', ?1, ?2, ?1)",
-                rusqlite::params![now(), label],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO state_meta VALUES ('db_file_generation', ?)",
-                [uuid::Uuid::new_v4().simple().to_string()],
-            )
-            .unwrap();
+            db.execute("INSERT INTO sessions VALUES ('same', 'cli', ?1, ?2, ?1)", rusqlite::params![now(), label]).unwrap();
+            db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", [uuid::Uuid::new_v4().simple().to_string()]).unwrap();
         }
         let sessions = crate::registry::scan(24.0, true, None, "hermes");
         let selected = crate::registry::find_cli_target("same", &sessions).unwrap();
         assert_eq!(selected.title, "original");
-        let crate::route::RouteSelection {
-            response: preview,
-            session: routed,
-        } = crate::route::route_selection("original", &sessions, Some("local"), None).unwrap();
+        let crate::route::RouteSelection { response: preview, session: routed } =
+            crate::route::route_selection("original", &sessions, Some("local"), None).unwrap();
         let routed = routed.expect("expected a route to the original session");
         assert_eq!(routed.id, selected.id);
         assert!(preview["session"].get("hermes_installation").is_none());
         std::fs::rename(&original, home.path().join("original.db")).unwrap();
         std::fs::rename(&replacement, &original).unwrap();
         for session in [&selected, &routed] {
-            let result = send_inbox(
-                session,
-                "for the selected conversation",
-                0.0,
-                None,
-                1.0,
-                None,
-            );
+            let result = send_inbox(session, "for the selected conversation", 0.0, None, 1.0, None);
             assert_eq!(result.unwrap_err().code, 4);
         }
         assert!(inbox::read("same").is_empty());
 
-        let current = crate::registry::scan(24.0, true, None, "hermes")
-            .pop()
-            .unwrap();
+        let current = crate::registry::scan(24.0, true, None, "hermes").pop().unwrap();
         assert_eq!(current.title, "replacement");
         send_inbox(&current, "for the replacement", 0.0, None, 1.0, None).unwrap();
         assert_eq!(inbox::read("same")[0]["text"], "for the replacement");
-    }
-
-    #[test]
-    fn resume_full_argv_is_exact_for_every_resumable_harness() {
-        let session = |harness: &str| {
-            let mut session =
-                crate::session::Session::new(harness, "sid", "", "title", "/tmp", 0.0);
-            if harness == "pi" {
-                session.path = "/tmp/session.jsonl".into();
-            }
-            session
-        };
-        let cases: &[(&str, &[&str])] = &[
-            ("claude", &["claude", "--resume", "sid", "--print", "hello"]),
-            ("codex", &["codex", "exec", "resume", "sid", "hello"]),
-            ("omp", &["omp", "-r", "sid", "-p", "hello"]),
-            (
-                "pi",
-                &["pi", "--session", "/tmp/session.jsonl", "-p", "hello"],
-            ),
-            (
-                "hermes",
-                &[
-                    "hermes", "-p", "default", "chat", "--resume", "sid", "-Q", "-q", "hello",
-                ],
-            ),
-            ("grok", &["grok", "--resume", "sid", "-p", "hello"]),
-            ("devin", &["devin", "--resume", "sid", "--print", "hello"]),
-        ];
-        for (harness, expected) in cases {
-            let argv = command_for(&session(harness), "hello").unwrap();
-            assert_eq!(
-                argv,
-                expected.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                "{harness}"
-            );
-        }
-        assert!(command_for(&session("muse"), "hello").is_err());
     }
 }

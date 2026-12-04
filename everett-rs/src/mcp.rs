@@ -52,15 +52,8 @@ fn hermes_queue_only_inbox(launch: Option<&str>) -> bool {
 fn requires_hermes_installation(name: &str, args: &Map<String, Value>) -> bool {
     let action = args.get("action").and_then(Value::as_str);
     match name {
-        "everett_inbox"
-        | "everett_send"
-        | "everett_broadcast"
-        | "everett_sent"
-        | "everett_status"
-        | "everett_retry"
-        | "everett_agent_send"
-        | "everett_agent_status"
-        | "everett_event"
+        "everett_inbox" | "everett_send" | "everett_broadcast" | "everett_sent" | "everett_status"
+        | "everett_retry" | "everett_agent_send" | "everett_agent_status" | "everett_event"
         | "everett_subscribe" => true,
         "everett_control" => matches!(action, Some("start" | "send" | "wake")),
         "everett_agent_relay" => matches!(action, Some("expose" | "withdraw")),
@@ -235,7 +228,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_control",
-                "description": "Owner-local control. threads lists T3 threads. capabilities returns the operation and selection matrix. start opens a T3 thread or headless session after validating provider/model/effort before any side effect; those selections are currently unsupported for every harness because Everett cannot verify them before launch. send continues a T3 thread or pings another session. wake is only a T3 thread nudge. read returns recent T3 or transcript messages. wait=true blocks where supported. Remote-derived callers are refused.",
+                "description": "Owner-local control. capabilities reports the operation matrix. start opens a T3 thread or headless session after rejecting unverifiable selections before side effects. send continues a T3 thread or pings another session. wake is only a T3 thread nudge. read returns transcript messages. Remote-derived callers are refused.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["threads", "capabilities", "start", "send", "wake", "read", "stop"]},
                     "session": s("Everett session id or unique prefix (any harness)."),
@@ -245,9 +238,9 @@ pub fn tools() -> &'static Vec<Value> {
                     "project": s("T3 project id or a path inside it (threads/start)."),
                     "cwd": s("Working directory for a headless start."),
                     "title": s("T3 thread title."),
-                    "provider": s("Create-time provider selection. Currently unsupported for every harness: Everett cannot verify this selection before launch; <harness> may substitute or clamp it."),
-                    "model": s("Create-time model selection. Currently unsupported for every harness: Everett cannot verify this selection before launch; <harness> may substitute or clamp it."),
-                    "effort": {"type": "string", "description": "Create-time effort selection: minimal, low, medium, high, xhigh, max or ultra. Currently unsupported for every harness: Everett cannot verify this selection before launch; <harness> may substitute or clamp it."},
+                    "provider": s("Create-time provider selection; unsupported for every harness: <harness> may substitute or clamp it."),
+                    "model": s("Create-time model selection; unsupported for every harness: <harness> may substitute or clamp it."),
+                    "effort": {"type": "string", "description": "Create-time effort selection; unsupported for every harness: <harness> may substitute or clamp it."},
                     "worktree": s("T3: start in a new worktree based on this ref."),
                     "branch": s("T3: branch name for that worktree."),
                     "wait": {"type": "boolean", "description": "Wait for the reply (T3 start/send). Headless starts always wait."},
@@ -305,12 +298,12 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_broadcast",
-                "description": "Send the same request to several explicit session targets at once (max 16), sequentially. Each target goes through the normal everett_send path, so routing rules, caller identity, hop limits, and per-target errors are unchanged; results are reported per target, one failure does not stop the rest, and a later failure does not roll back earlier deliveries. For a routed single send use everett_send instead.",
+                "description": "Send one request to explicit session targets (max 16), sequentially through everett_send. Results are per target; one failure does not stop the rest and does not roll back earlier deliveries. Use everett_send for a routed single send.",
                 "inputSchema": {"type": "object", "properties": {
                     "text": {"type": "string", "description": "The request, sent verbatim to every target.", "maxLength": 65536},
                     "targets": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string", "maxLength": 256}, "description": "Exact session ids, T3 thread ids, titles, cards, or peer/harness/session targets — same values everett_send accepts for `to`."},
                     "mode": {"type": "string", "enum": crate::send::MODES, "description": "Delivery mode passed to each send (default ping)."},
-                    "timeout": {"type": "number", "minimum": 1, "maximum": 1800, "description": "Per-target reply wait in seconds (default 300). Sends run sequentially; an early failure does not roll back earlier deliveries."},
+                    "timeout": {"type": "number", "minimum": 1, "maximum": 1800, "description": "Per-target reply wait in seconds (default 300)."},
                     "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Explicit inbox mode: seconds to wait per target (default 0)."},
                     "hours": hours_prop(),
                 }, "required": ["text", "targets"], "additionalProperties": false},
@@ -357,6 +350,7 @@ impl ToolFailure {
     }
 }
 
+
 fn log(event: &str, fields: Map<String, Value>) {
     let mut doc = Map::new();
     doc.insert(
@@ -381,6 +375,7 @@ fn log(event: &str, fields: Map<String, Value>) {
         let _ = f.write_all((serde_json::to_string(&doc).unwrap_or_default() + "\n").as_bytes());
     }
 }
+
 
 fn brief(s: &Session) -> Map<String, Value> {
     let mut b = Map::new();
@@ -519,10 +514,7 @@ fn call_identity(params: &Map<String, Value>, launch: Option<&str>) -> Map<Strin
 
 /// Why this caller has no session, and how to fix it, in one readable sentence.
 fn unbound_message(identity: &Map<String, Value>) -> String {
-    let harness = identity
-        .get("harness")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let harness = identity.get("harness").and_then(Value::as_str).unwrap_or("");
     let reason = identity
         .get("unbound")
         .and_then(Value::as_str)
@@ -557,10 +549,7 @@ fn caller_session(
     if !requested.is_empty() {
         return Err(ToolFailure::Tool(EverettError::new(
             2,
-            format!(
-                "\"session_id\" cannot establish identity. {}",
-                unbound_message(identity)
-            ),
+            format!("\"session_id\" cannot establish identity. {}", unbound_message(identity)),
         )));
     }
     Ok((String::new(), false))
@@ -658,6 +647,37 @@ fn optional_string(
     }
 }
 
+fn control_error(
+    code: crate::capability::ControlCode,
+    harness: &str,
+    op: crate::capability::Op,
+    message: impl Into<String>,
+    accepted: Vec<String>,
+) -> ToolFailure {
+    ToolFailure::Tool(crate::capability::ControlError::new(code, harness, op, message, accepted).everett())
+}
+
+fn parse_selection(
+    args: &Map<String, Value>,
+    harness: &str,
+) -> std::result::Result<crate::capability::Selection, ToolFailure> {
+    let provider = optional_string(args, "provider")?;
+    let model = optional_string(args, "model")?;
+    let effort = match optional_string(args, "effort")? {
+        Some(raw) => Some(crate::capability::Effort::parse(&raw).ok_or_else(|| {
+            control_error(
+                crate::capability::ControlCode::InvalidRequest,
+                harness,
+                crate::capability::Op::Create,
+                format!("unknown effort {raw:?}"),
+                crate::capability::Effort::names(crate::capability::Effort::ALL),
+            )
+        })?),
+        None => None,
+    };
+    Ok(crate::capability::Selection { provider, model, effort })
+}
+
 fn tool_control(
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
@@ -665,7 +685,6 @@ fn tool_control(
     use crate::control;
     let action = str_arg(args, "action", true)?;
     let caller = crate::inbox::Recipient::caller(identity);
-    // Owner-local only: every action, including listing, refuses remote-derived callers.
     crate::send::require_local_prompt_for(caller).map_err(ToolFailure::Tool)?;
     let target = str_arg(args, "session", false)?;
     let thread = str_arg(args, "thread", false)?;
@@ -681,58 +700,37 @@ fn tool_control(
         _ => return Err(ToolFailure::Params("\"timeout\" must be a number".into())),
     };
     let messages = args.get("messages").and_then(Value::as_u64).unwrap_or(10) as usize;
-    if action != "start"
-        && ["provider", "model", "effort"]
-            .iter()
-            .any(|key| args.get(*key).is_some_and(|v| !v.is_null()))
-    {
-        return Err(ToolFailure::Tool(crate::capability::ControlError::invalid_request(
-            str_arg(args, "harness", false).unwrap_or_else(|_| "unknown".into()),
+    let harness_arg = str_arg(args, "harness", false)?;
+    let selected = ["provider", "model", "effort"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
+    if action != "start" && selected {
+        return Err(control_error(
+            crate::capability::ControlCode::InvalidRequest,
+            if harness_arg.is_empty() { "unknown" } else { &harness_arg },
             crate::capability::Op::Create,
             "provider/model/effort are create-only selection fields; omit them from non-start actions",
-        ).everett()));
+            Vec::new(),
+        ));
     }
     if action == "stop" {
-        return Err(ToolFailure::Tool(crate::capability::ControlError::unsupported_operation(
-            str_arg(args, "harness", false).unwrap_or_else(|_| "unknown".into()),
+        return Err(control_error(
+            crate::capability::ControlCode::UnsupportedOperation,
+            if harness_arg.is_empty() { "unknown" } else { &harness_arg },
             crate::capability::Op::Cancel,
             "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
-        ).everett()));
+            Vec::new(),
+        ));
     }
-    let session = if target.is_empty() {
-        None
-    } else {
-        Some(control::resolve_session(&target, 168.0).map_err(ToolFailure::Tool)?)
-    };
-    let is_t3 = !thread.is_empty()
-        || session
-            .as_ref()
-            .and_then(crate::adapters::t3code::thread_id)
-            .is_some();
+    let session = if target.is_empty() { None } else { Some(control::resolve_session(&target, 168.0).map_err(ToolFailure::Tool)?) };
+    let is_t3 = !thread.is_empty() || session.as_ref().and_then(crate::adapters::t3code::thread_id).is_some();
     let value = match action.as_str() {
         "threads" => control::threads(&str_arg(args, "project", false)?),
-        "capabilities" => control::capabilities(&str_arg(args, "harness", false)?),
+        "capabilities" => control::capabilities(&harness_arg),
         "start" => {
-            let (harness, project, cwd, title) = (str_arg(args, "harness", false)?, str_arg(args, "project", false)?,
-                str_arg(args, "cwd", false)?, str_arg(args, "title", false)?);
+            let (project, cwd, title) = (str_arg(args, "project", false)?, str_arg(args, "cwd", false)?, str_arg(args, "title", false)?);
             let (worktree, branch) = (str_arg(args, "worktree", false)?, str_arg(args, "branch", false)?);
-            let provider = optional_string(args, "provider")?;
-            let model = optional_string(args, "model")?;
-            let effort = match optional_string(args, "effort")? {
-                Some(raw) => Some(crate::capability::Effort::parse(&raw).ok_or_else(|| {
-                    ToolFailure::Tool(crate::capability::ControlError::new(
-                        crate::capability::ControlCode::InvalidRequest,
-                        &harness,
-                        crate::capability::Op::Create,
-                        format!("unknown effort {raw:?}"),
-                        crate::capability::Effort::names(crate::capability::Effort::ALL),
-                    ).everett())
-                })?),
-                None => None,
-            };
-            let selection = crate::capability::Selection { provider, model, effort };
+            let selection = parse_selection(args, &harness_arg)?;
             control::start_for(&control::StartRequest {
-                text: &text, harness: &harness, project: &project, cwd: &cwd, title: &title,
+                text: &text, harness: &harness_arg, project: &project, cwd: &cwd, title: &title,
                 selection: &selection, worktree: &worktree, branch: &branch, wait, timeout,
             }, caller)
         }
@@ -746,36 +744,29 @@ fn tool_control(
                 forward.insert("text".into(), json!(text));
                 forward.insert("timeout".into(), json!(timeout));
                 forward.insert("to".into(), json!(s.id));
-                // resolve_session looked back a week; keep tool_send's lookup window the same.
                 forward.insert("hours".into(), json!(168.0));
                 return tool_send(&forward, identity, false, false);
             }
         }
         "wake" => {
-            let harness = session.as_ref().map(|s| s.harness.as_str()).unwrap_or("unknown");
-            let control_harness = if is_t3 { "t3" } else { harness };
-            let wake_support = crate::capability::control_wake_support(control_harness);
-            if wake_support.state() != "supported" {
-                return Err(ToolFailure::Tool(crate::capability::ControlError::unsupported_operation(
+            let harness = if is_t3 { "t3" } else { session.as_ref().map(|s| s.harness.as_str()).unwrap_or("unknown") };
+            let support = crate::capability::control_wake_support(harness);
+            if support.state() != "supported" {
+                return Err(control_error(
+                    crate::capability::ControlCode::UnsupportedOperation,
                     harness,
                     crate::capability::Op::Wake,
-                    wake_support.reason().unwrap_or("wake is only a T3 thread nudge"),
-                ).everett()));
+                    support.reason().unwrap_or("wake is only a T3 thread nudge"),
+                    Vec::new(),
+                ));
             }
             let timeout = control::clamp_timeout(timeout, wait).map_err(ToolFailure::Tool)?;
             let text = if text.trim().is_empty() {
                 "Check your Everett inbox with everett_inbox and act on pending messages.".to_string()
-            } else {
-                text
-            };
+            } else { text };
             control::send_t3_for(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
         }
         "read" => control::read_for(&thread, session.as_ref(), messages, caller),
-        "stop" => Err(crate::capability::ControlError::unsupported_operation(
-            session.as_ref().map(|s| s.harness.as_str()).unwrap_or("unknown"),
-            crate::capability::Op::Cancel,
-            "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
-        ).into()),
         other => return Err(ToolFailure::Params(format!("unknown action {other:?}"))),
     };
     value.map(control::as_map).map_err(ToolFailure::Tool)
@@ -787,9 +778,7 @@ pub(crate) fn tool_send(
     exact_ids: bool,
     queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
-    use crate::send::{
-        send_for_recipient, send_inbox_with_options, spawn_for_recipient, InboxOptions,
-    };
+    use crate::send::{send_for_recipient, send_inbox_with_options, spawn_for_recipient, InboxOptions};
     let text = str_arg(args, "text", true)?;
     let to = str_arg(args, "to", false)?;
     let hours = hours_arg(args)?;
@@ -938,8 +927,7 @@ pub(crate) fn tool_send(
         Some(caller.as_str())
     };
     let caller_recipient = crate::inbox::Recipient::caller(identity);
-    crate::send::guard_delivery_for(&mode, spawn_ok, caller_recipient)
-        .map_err(ToolFailure::Tool)?;
+    crate::send::guard_delivery_for(&mode, spawn_ok, caller_recipient).map_err(ToolFailure::Tool)?;
     let env = crate::send::hop_env_for_recipient(caller_recipient).map_err(ToolFailure::Tool)?;
     let mut decision = Map::new();
     let session;
@@ -999,11 +987,8 @@ pub(crate) fn tool_send(
         decision.insert("confidence".into(), json!(1.0));
     } else {
         let sessions = crate::registry::scan(hours, false, Some(crate::registry::CAP), "");
-        let crate::route::RouteSelection {
-            response: r,
-            session: selected,
-        } = crate::route::route_selection(&text, &sessions, None, caller)
-            .map_err(ToolFailure::Tool)?;
+        let crate::route::RouteSelection { response: r, session: selected } =
+            crate::route::route_selection(&text, &sessions, None, caller).map_err(ToolFailure::Tool)?;
         decision.insert(
             "decision".into(),
             r.get("decision").cloned().unwrap_or(Value::Null),
@@ -1035,11 +1020,7 @@ pub(crate) fn tool_send(
                 return Ok(out);
             }
             let harness = str_arg(args, "harness", false)?;
-            let harness = if harness.is_empty() {
-                crate::route::default_harness()
-            } else {
-                harness
-            };
+            let harness = if harness.is_empty() { crate::route::default_harness() } else { harness };
             let cwd = match args.get("dir").and_then(|v| v.as_str()) {
                 Some(d) => crate::paths::realpath(&crate::paths::expanduser(d))
                     .to_string_lossy()
@@ -1055,9 +1036,8 @@ pub(crate) fn tool_send(
                     }
                 }
             };
-            let result =
-                spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient)
-                    .map_err(ToolFailure::Tool)?;
+            let result = spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient)
+                .map_err(ToolFailure::Tool)?;
             let mut out = decision.clone();
             out.insert("delivered".into(), json!(true));
             out.insert("spawned".into(), json!(true));
@@ -1096,17 +1076,7 @@ pub(crate) fn tool_send(
     }
     if let crate::send::Delivery::Ping { binding, .. } = &delivery {
         let mut out = decision;
-        out.extend(
-            crate::send::ping_with_binding(
-                &session,
-                &text,
-                timeout,
-                caller,
-                caller_harness,
-                binding.as_ref(),
-            )
-            .map_err(ToolFailure::Ping)?,
-        );
+        out.extend(crate::send::ping_with_binding(&session, &text, timeout, caller, caller_harness, binding.as_ref()).map_err(ToolFailure::Ping)?);
         out.insert("session".into(), Value::Object(brief(&session)));
         return Ok(out);
     }
@@ -1119,8 +1089,7 @@ pub(crate) fn tool_send(
             InboxOptions {
                 wait: if exact_ids { 0.0 } else { wait },
                 poll: 1.0,
-                key: (!exact_ids && !idempotency_key.is_empty())
-                    .then_some(idempotency_key.as_str()),
+                key: (!exact_ids && !idempotency_key.is_empty()).then_some(idempotency_key.as_str()),
                 t3_binding: None,
                 local_only: exact_ids,
                 dispatch_local_webhook: !(queue_only_inbox && mode == "inbox"),
@@ -1176,16 +1145,8 @@ fn tool_learn(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
     let scope = str_arg(args, "scope", false)?;
     let ttl_seconds = match args.get("ttl_seconds") {
         None => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .filter(|ttl| (1..=crate::core::MAX_TTL_SECONDS).contains(ttl))
-                .ok_or_else(|| {
-                    ToolFailure::Params(
-                        "ttl_seconds must be an integer between 1 and 31536000".into(),
-                    )
-                })?,
-        ),
+        Some(value) => Some(value.as_u64().filter(|ttl| (1..=crate::core::MAX_TTL_SECONDS).contains(ttl))
+            .ok_or_else(|| ToolFailure::Params("ttl_seconds must be an integer between 1 and 31536000".into()))?),
     };
     let key = str_arg(args, "key", false)?;
     let entry = crate::core::learn_keyed(
@@ -1205,10 +1166,7 @@ fn tool_learn(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
     out.insert("learned".into(), json!(true));
     out.insert("stored".into(), json!(true));
     out.insert("pending".into(), json!(ttl_seconds.is_none()));
-    out.insert(
-        "expires_at".into(),
-        entry.get("expires_at").cloned().unwrap_or(Value::Null),
-    );
+    out.insert("expires_at".into(), entry.get("expires_at").cloned().unwrap_or(Value::Null));
     out.insert("id".into(), entry.get("id").cloned().unwrap_or(Value::Null));
     out.insert(
         "scope".into(),
@@ -1236,24 +1194,13 @@ fn tool_recall(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
     let scope = str_arg(args, "scope", false)?;
     let limit = match args.get("limit") {
         None => 5,
-        Some(value) => value
-            .as_u64()
-            .filter(|limit| (1..=50).contains(limit))
-            .ok_or_else(|| {
-                ToolFailure::Params("limit must be an integer between 1 and 50".into())
-            })? as usize,
+        Some(value) => value.as_u64().filter(|limit| (1..=50).contains(limit))
+            .ok_or_else(|| ToolFailure::Params("limit must be an integer between 1 and 50".into()))? as usize,
     };
-    let explain = args
-        .get("explain")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let explain = args.get("explain").and_then(Value::as_bool).unwrap_or(false);
     crate::memory::recall(
         &query,
-        if project.is_empty() {
-            None
-        } else {
-            Some(&project)
-        },
+        if project.is_empty() { None } else { Some(&project) },
         if scope.is_empty() { None } else { Some(&scope) },
         limit,
         explain,
@@ -1261,76 +1208,45 @@ fn tool_recall(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
     .map_err(ToolFailure::Tool)
 }
 
-pub(crate) fn tool_core(
-    args: &Map<String, Value>,
-) -> std::result::Result<Map<String, Value>, ToolFailure> {
+pub(crate) fn tool_core(args: &Map<String, Value>) -> std::result::Result<Map<String, Value>, ToolFailure> {
     let project = str_arg(args, "project", false)?;
     let action = str_arg(args, "action", false)?;
     if action == "search" {
         if args.contains_key("fact") || args.contains_key("replacement") {
-            return Err(ToolFailure::Params(
-                "fact and replacement are not search arguments".into(),
-            ));
+            return Err(ToolFailure::Params("fact and replacement are not search arguments".into()));
         }
         let query = str_arg(args, "query", true)?;
         let scope = str_arg(args, "scope", false)?;
         let limit = match args.get("limit") {
             None => 5,
-            Some(value) => value
-                .as_u64()
-                .filter(|limit| (1..=20).contains(limit))
-                .ok_or_else(|| {
-                    ToolFailure::Params("limit must be an integer between 1 and 20".into())
-                })? as usize,
+            Some(value) => value.as_u64().filter(|limit| (1..=20).contains(limit))
+                .ok_or_else(|| ToolFailure::Params("limit must be an integer between 1 and 20".into()))? as usize,
         };
         return crate::core::search(
-            &query,
-            if project.is_empty() {
-                None
-            } else {
-                Some(&project)
-            },
+            &query, if project.is_empty() { None } else { Some(&project) },
             if scope.is_empty() { None } else { Some(&scope) },
             limit,
-        )
-        .map_err(ToolFailure::Tool);
+        ).map_err(ToolFailure::Tool);
     }
     if args.contains_key("query") || args.contains_key("limit") {
-        return Err(ToolFailure::Params(
-            "query and limit require action search".into(),
-        ));
+        return Err(ToolFailure::Params("query and limit require action search".into()));
     }
     if action == "forget" || action == "correct" {
         let fact = str_arg(args, "fact", true)?;
         let replacement = str_arg(args, "replacement", action == "correct")?;
         if action == "forget" && args.contains_key("replacement") {
-            return Err(ToolFailure::Params(
-                "replacement is only allowed for correct".into(),
-            ));
+            return Err(ToolFailure::Params("replacement is only allowed for correct".into()));
         }
         let scope = str_arg(args, "scope", false)?;
         return crate::core::change(
-            if action == "forget" {
-                crate::core::CoreChange::Forget { fact: &fact }
-            } else {
-                crate::core::CoreChange::Correct {
-                    fact: &fact,
-                    replacement: &replacement,
-                }
-            },
-            if project.is_empty() {
-                None
-            } else {
-                Some(&project)
-            },
+            if action == "forget" { crate::core::CoreChange::Forget { fact: &fact } }
+            else { crate::core::CoreChange::Correct { fact: &fact, replacement: &replacement } },
+            if project.is_empty() { None } else { Some(&project) },
             if scope.is_empty() { None } else { Some(&scope) },
-        )
-        .map_err(ToolFailure::Tool);
+        ).map_err(ToolFailure::Tool);
     }
     if args.contains_key("fact") || args.contains_key("replacement") || args.contains_key("scope") {
-        return Err(ToolFailure::Params(
-            "fact, replacement and scope require action forget or correct".into(),
-        ));
+        return Err(ToolFailure::Params("fact, replacement and scope require action forget or correct".into()));
     }
     let text = if !project.is_empty() {
         [
@@ -1380,10 +1296,7 @@ pub(crate) fn tool_card(
     }
     let (sid, _) = caller_session(args, identity)?;
     if sid.is_empty() {
-        return Err(ToolFailure::Tool(EverettError::new(
-            2,
-            unbound_message(identity),
-        )));
+        return Err(ToolFailure::Tool(EverettError::new(2, unbound_message(identity))));
     }
     if !crate::inbox::valid_id(&sid) {
         return Err(ToolFailure::Params(
@@ -1429,11 +1342,7 @@ fn tool_skill(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
     match action.as_str() {
         "" | "list" => {
             let query = str_arg(args, "query", false)?;
-            Ok(crate::skills::list_result(if query.is_empty() {
-                None
-            } else {
-                Some(query.as_str())
-            }))
+            Ok(crate::skills::list_result(if query.is_empty() { None } else { Some(query.as_str()) }))
         }
         "get" => {
             let name = str_arg(args, "name", true)?;
@@ -1444,21 +1353,13 @@ fn tool_skill(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
             }
             Ok(result)
         }
-        "match" => Ok(crate::skill_match::match_result(
-            &str_arg(args, "task", true)?,
-            &cwd,
-        )),
-        _ => Err(ToolFailure::Params(
-            "action must be match, get or list".to_string(),
-        )),
+        "match" => Ok(crate::skill_match::match_result(&str_arg(args, "task", true)?, &cwd)),
+        _ => Err(ToolFailure::Params("action must be match, get or list".to_string())),
     }
 }
 
 fn inbox_result(session: &str, messages: &[Value]) -> Map<String, Value> {
-    Map::from_iter([
-        ("session".into(), json!(session)),
-        ("messages".into(), json!(messages)),
-    ])
+    Map::from_iter([("session".into(), json!(session)), ("messages".into(), json!(messages))])
 }
 
 fn encoded_inbox_size(session: &str, messages: &[Value]) -> usize {
@@ -1480,10 +1381,7 @@ pub(crate) fn tool_inbox(
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     let (sid, _) = caller_session(args, identity)?;
     if sid.is_empty() {
-        return Err(ToolFailure::Tool(EverettError::new(
-            2,
-            unbound_message(identity),
-        )));
+        return Err(ToolFailure::Tool(EverettError::new(2, unbound_message(identity))));
     }
     if !crate::inbox::valid_id(&sid) {
         return Err(ToolFailure::Params(
@@ -1511,8 +1409,7 @@ pub(crate) fn tool_inbox(
     };
     let selection = crate::inbox::select_pending(
         recipient,
-        args.contains_key("message_id")
-            .then_some(message_id.as_str()),
+        args.contains_key("message_id").then_some(message_id.as_str()),
         args.contains_key("reply_to").then_some(reply_to.as_str()),
     )?;
     let items = &selection.items;
@@ -1586,10 +1483,7 @@ pub(crate) fn tool_inbox(
                     break;
                 }
                 if keep == 0 {
-                    return Err(ToolFailure::Tool(EverettError::new(
-                        2,
-                        "Inbox message metadata exceeds the response limit. Nothing was consumed.",
-                    )));
+                    return Err(ToolFailure::Tool(EverettError::new(2, "Inbox message metadata exceeds the response limit. Nothing was consumed.")));
                 }
                 keep = keep * 9 / 10;
             }
@@ -1629,24 +1523,13 @@ fn tool_retry(
     if !crate::inbox::valid_id(&sender) {
         return Err(err2(2, "Invalid host-bound session ID."));
     }
-    if identity
-        .get("harness")
-        .and_then(Value::as_str)
-        .is_some_and(crate::adapters::external::is_external)
-    {
+    if identity.get("harness").and_then(Value::as_str).is_some_and(crate::adapters::external::is_external) {
         return Err(err2(2, "External callers are inbox-only."));
     }
     let id = str_arg(args, "message_id", true)?;
     let sender = crate::inbox::Recipient::caller(identity);
-    crate::t3_wake::retry(sender, &id).map_err(|error| {
-        err2(
-            error.code,
-            format!(
-                "{} Check `everett_status(message_id={id:?})` for the original request.",
-                error.message
-            ),
-        )
-    })
+    crate::t3_wake::retry(sender, &id).map_err(|error| err2(error.code,
+        format!("{} Check `everett_status(message_id={id:?})` for the original request.", error.message)))
 }
 
 fn tool_sent(
@@ -1675,38 +1558,21 @@ fn tool_status(
         return Err(err2(2, unbound_message(identity)));
     }
     if !crate::inbox::valid_id(&sid) {
-        return Err(ToolFailure::Params(
-            "\"session_id\" is not a valid session id".into(),
-        ));
+        return Err(ToolFailure::Params("\"session_id\" is not a valid session id".into()));
     }
     let id = str_arg(args, "message_id", true)?;
     let recipient = crate::inbox::Recipient::caller(identity);
     let (status, reply) = crate::inbox::sent_status(recipient, &id)?;
-    let mut out = status
-        .as_object()
-        .expect("sent_status returns an object")
-        .clone();
+    let mut out = status.as_object().expect("sent_status returns an object").clone();
     if serde_json::to_vec(&tool_result(out.clone(), false))
         .map_or(true, |bytes| bytes.len() > MAX_TOOL_RESULT)
     {
         let binding = format!("EVERETT_SESSION_ID={sid}");
         let harness_binding = format!("EVERETT_HARNESS_NAME={}", recipient.harness);
-        let argv = [
-            "env",
-            &binding,
-            &harness_binding,
-            "everett",
-            "status",
-            "--",
-            &id,
-        ]
-        .map(str::to_owned);
+        let argv = ["env", &binding, &harness_binding, "everett", "status", "--", &id].map(str::to_owned);
         out.insert("reply".into(), Value::Null);
         out.insert("reply_omitted".into(), json!(true));
-        out.insert(
-            "recovery_command".into(),
-            json!(crate::proc::shlex_join(&argv)),
-        );
+        out.insert("recovery_command".into(), json!(crate::proc::shlex_join(&argv)));
         out.insert("note".into(), json!("The reply exceeds the MCP response limit. Run the recovery command in the same Everett profile to read it."));
     } else {
         crate::inbox::reveal_status_reply(recipient, reply.as_ref())?;
@@ -1751,10 +1617,7 @@ fn tool_event(
     if sid.is_empty() {
         out.insert(
             "note".into(),
-            json!(format!(
-                "The event is logged but not attached to a card. {}",
-                unbound_message(identity)
-            )),
+            json!(format!("The event is logged but not attached to a card. {}", unbound_message(identity))),
         );
     }
     Ok(out)
@@ -1780,15 +1643,8 @@ fn tool_subscribe(
         ));
     }
     let target = crate::events::resolve_target(&str_arg(args, "target", true)?);
-    let recipient = crate::inbox::Recipient::new(
-        &sid,
-        identity
-            .get("harness")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    );
-    let current =
-        crate::events::subscribe_for(recipient, &target, remove).map_err(ToolFailure::Tool)?;
+    let recipient = crate::inbox::Recipient::new(&sid, identity.get("harness").and_then(Value::as_str).unwrap_or(""));
+    let current = crate::events::subscribe_for(recipient, &target, remove).map_err(ToolFailure::Tool)?;
     let mut out = Map::new();
     out.insert("subscriber".into(), json!(sid));
     out.insert("following".into(), json!(current));
@@ -1826,10 +1682,7 @@ pub(crate) fn tool_whoami(
     } else {
         "unknown"
     };
-    let session_id = ident
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+    let session_id = ident.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
     out.insert("identity".into(), json!({
         "account": {"status":"unknown", "issuer":null, "subject":null, "subject_redacted":false},
         "client": {"kind":"native_harness", "status":"unknown", "id":null, "name":ident.get("harness")},
@@ -1839,11 +1692,7 @@ pub(crate) fn tool_whoami(
     }));
     out.insert(
         "note".into(),
-        json!(if has_session {
-            String::new()
-        } else {
-            unbound_message(ident)
-        }),
+        json!(if has_session { String::new() } else { unbound_message(ident) }),
     );
     Ok(out)
 }
@@ -1914,10 +1763,7 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
             let field_tokens: Vec<(f64, std::collections::HashSet<String>)> = fields
                 .iter()
                 .map(|(text, weight)| {
-                    (
-                        *weight,
-                        crate::search_terms::tokens(text).into_iter().collect(),
-                    )
+                    (*weight, crate::search_terms::tokens(text).into_iter().collect())
                 })
                 .collect();
             let mut score = 0.0;
@@ -1937,10 +1783,7 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
             (score > 0.0).then_some((score, s, matched))
         })
         .collect();
-    scored.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then(b.1.last_active.total_cmp(&a.1.last_active))
-    });
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.last_active.total_cmp(&a.1.last_active)));
     let results: Vec<Value> = scored
         .into_iter()
         .take(limit)
@@ -1956,11 +1799,7 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
 
 fn tool_peers(args: &Map<String, Value>) -> std::result::Result<Map<String, Value>, ToolFailure> {
     let action = str_arg(args, "action", false)?;
-    let action = if action.is_empty() {
-        "list"
-    } else {
-        action.as_str()
-    };
+    let action = if action.is_empty() { "list" } else { action.as_str() };
     match action {
         "list" => Ok(Map::from_iter([(
             "peers".into(),
@@ -1990,9 +1829,7 @@ fn tool_broadcast(
     let targets = args
         .get("targets")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ToolFailure::Params("\"targets\" must be a list of destination strings".to_string())
-        })?;
+        .ok_or_else(|| ToolFailure::Params("\"targets\" must be a list of destination strings".to_string()))?;
     if targets.is_empty() || targets.len() > 16 {
         return Err(ToolFailure::Params(
             "\"targets\" must contain 1 to 16 destinations".to_string(),
@@ -2004,9 +1841,7 @@ fn tool_broadcast(
             t.as_str()
                 .filter(|s| !s.trim().is_empty() && s.len() <= 256)
                 .ok_or_else(|| {
-                    ToolFailure::Params(
-                        "each \"targets\" entry must be a non-empty string".to_string(),
-                    )
+                    ToolFailure::Params("each \"targets\" entry must be a non-empty string".to_string())
                 })?
                 .to_string(),
         );
@@ -2052,10 +1887,7 @@ fn tool_broadcast(
         ("sent".into(), json!(sent)),
         ("failed".into(), json!(results.len() - sent)),
         ("delivery".into(), json!("sequential")),
-        (
-            "partial_delivery_possible".into(),
-            json!(sent > 0 && results.len() != sent),
-        ),
+        ("partial_delivery_possible".into(), json!(sent > 0 && results.len() != sent)),
         ("results".into(), json!(results)),
     ]))
 }
@@ -2065,19 +1897,14 @@ fn tool_tasks(
     identity: &Map<String, Value>,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     let action = str_arg(args, "action", false)?;
-    let action = if action.is_empty() {
-        "list"
-    } else {
-        action.as_str()
-    };
+    let action = if action.is_empty() { "list" } else { action.as_str() };
     let id = str_arg(args, "id", false)?;
     let title = str_arg(args, "title", false)?;
     let (caller, _) = caller_session(args, identity)?;
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let value =
-        crate::tasks::call(action, &cwd, &id, &title, &caller).map_err(ToolFailure::Tool)?;
+    let value = crate::tasks::call(action, &cwd, &id, &title, &caller).map_err(ToolFailure::Tool)?;
     Ok(value.as_object().cloned().unwrap_or_default())
 }
 
@@ -2104,16 +1931,8 @@ fn call_handler(
                     "directory" | "devices" => crate::relay::devices()?,
                     "expose" | "withdraw" => {
                         let (caller, bound) = caller_session(args, identity)?;
-                        if !bound {
-                            return Err(ToolFailure::Params(
-                                "Session exposure requires a host-bound MCP caller".into(),
-                            ));
-                        }
-                        crate::messaging::expose_id(
-                            &caller,
-                            identity.get("harness").and_then(Value::as_str),
-                            action == "withdraw",
-                        )?
+                        if !bound { return Err(ToolFailure::Params("Session exposure requires a host-bound MCP caller".into())); }
+                        crate::messaging::expose_id(&caller, identity.get("harness").and_then(Value::as_str), action == "withdraw")?
                     }
                     "names" => json!({"text":crate::relay::device_names()?}),
                     "credentials" => {
@@ -2166,10 +1985,9 @@ fn call_handler(
                     identity.get("harness").and_then(Value::as_str),
                 )?
             }
-            "everett_agent_status" => crate::relay::agent_status_for(
-                &str_arg(args, "message_id", true)?,
-                crate::inbox::Recipient::caller(identity),
-            )?,
+            "everett_agent_status" => {
+                crate::relay::agent_status_for(&str_arg(args, "message_id", true)?, crate::inbox::Recipient::caller(identity))?
+            }
             _ => return Err(ToolFailure::Params("unknown agent tool".into())),
         };
         return serde_json::from_value(if value.is_object() {
@@ -2183,9 +2001,7 @@ fn call_handler(
         "everett_ls" => tool_ls(args, identity),
         "everett_route" => tool_route(args, identity),
         "everett_send" => tool_send(
-            args,
-            identity,
-            std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1"),
+            args, identity, std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1"),
             queue_only_inbox,
         ),
         "everett_learn" => tool_learn(args),
@@ -2205,9 +2021,7 @@ fn call_handler(
         "everett_search" => tool_search(args),
         "everett_peers" => tool_peers(args),
         "everett_broadcast" => tool_broadcast(
-            args,
-            identity,
-            std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1"),
+            args, identity, std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1"),
             queue_only_inbox,
         ),
         "everett_tasks" => tool_tasks(args, identity),
@@ -2237,143 +2051,105 @@ fn error_data(message: &str) -> Map<String, Value> {
 }
 
 fn typed_error_data(error: crate::capability::ControlError) -> Map<String, Value> {
-    serde_json::to_value(error)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+    serde_json::to_value(error).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default()
 }
 
-/// Validate everett_control create-time input before the per-call log write.
+fn control_type_error(
+    code: crate::capability::ControlCode,
+    harness: &str,
+    op: crate::capability::Op,
+    message: impl Into<String>,
+    accepted: Vec<String>,
+) -> Map<String, Value> {
+    typed_error_data(crate::capability::ControlError::new(code, harness, op, message, accepted))
+}
+
+/// Validate everett_control input before the per-call log write or dispatch probe.
 fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
     let action = args.get("action").and_then(Value::as_str)?;
-    let selected = ["provider", "model", "effort"]
-        .iter()
-        .any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
+    let harness = args.get("harness").and_then(Value::as_str).unwrap_or("");
+    let harness = if harness.is_empty() { "unknown" } else { harness };
+    let selected = ["provider", "model", "effort"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
     if action != "start" && selected {
-        return Some(typed_error_data(crate::capability::ControlError::invalid_request(
-            args.get("harness").and_then(Value::as_str).unwrap_or("unknown"),
+        return Some(control_type_error(
+            crate::capability::ControlCode::InvalidRequest,
+            harness,
             crate::capability::Op::Create,
             "provider/model/effort are create-only selection fields; omit them from non-start actions",
-        )));
+            Vec::new(),
+        ));
     }
     if action == "stop" {
-        return Some(typed_error_data(crate::capability::ControlError::unsupported_operation(
-            args.get("harness").and_then(Value::as_str).unwrap_or("unknown"),
+        return Some(control_type_error(
+            crate::capability::ControlCode::UnsupportedOperation,
+            harness,
             crate::capability::Op::Cancel,
             "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
-        )));
+            Vec::new(),
+        ));
     }
     if action != "start" {
         return None;
     }
-    let harness = args.get("harness").and_then(Value::as_str).unwrap_or("");
-    let provider = args
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let model = args
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let effort = match args.get("effort").and_then(Value::as_str) {
         Some(raw) => match crate::capability::Effort::parse(raw) {
             Some(effort) => Some(effort),
-            None => {
-                return Some(typed_error_data(crate::capability::ControlError::new(
-                    crate::capability::ControlCode::InvalidRequest,
-                    if harness.is_empty() {
-                        "unknown"
-                    } else {
-                        harness
-                    },
-                    crate::capability::Op::Create,
-                    format!("unknown effort {raw:?}"),
-                    crate::capability::Effort::names(crate::capability::Effort::ALL),
-                )))
-            }
+            None => return Some(control_type_error(
+                crate::capability::ControlCode::InvalidRequest,
+                harness,
+                crate::capability::Op::Create,
+                format!("unknown effort {raw:?}"),
+                crate::capability::Effort::names(crate::capability::Effort::ALL),
+            )),
         },
         None => None,
     };
     let selection = crate::capability::Selection {
-        provider,
-        model,
+        provider: args.get("provider").and_then(Value::as_str).map(str::to_string),
+        model: args.get("model").and_then(Value::as_str).map(str::to_string),
         effort,
     };
-    if action == "start"
-        && args
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-    {
-        return Some(typed_error_data(
-            crate::capability::ControlError::invalid_request(
-                if harness.is_empty() {
-                    "unknown"
-                } else {
-                    harness
-                },
-                crate::capability::Op::Create,
-                "text must not be empty",
-            ),
+    if args.get("text").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
+        return Some(control_type_error(
+            crate::capability::ControlCode::InvalidRequest,
+            harness,
+            crate::capability::Op::Create,
+            "text must not be empty",
+            Vec::new(),
+        ));
+    }
+    if args.get("timeout").and_then(Value::as_f64).is_some_and(|timeout| !timeout.is_finite() || timeout <= 0.0) {
+        return Some(control_type_error(
+            crate::capability::ControlCode::InvalidRequest,
+            harness,
+            crate::capability::Op::Create,
+            "timeout must be a finite number greater than zero",
+            Vec::new(),
         ));
     }
     let project = args.get("project").and_then(Value::as_str).unwrap_or("");
     let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or("");
-    if args
-        .get("timeout")
-        .and_then(Value::as_f64)
-        .is_some_and(|timeout| !timeout.is_finite() || timeout <= 0.0)
-    {
-        return Some(typed_error_data(
-            crate::capability::ControlError::invalid_request(
-                if harness.is_empty() {
-                    "unknown"
-                } else {
-                    harness
-                },
-                crate::capability::Op::Create,
-                "timeout must be a finite number greater than zero",
-            ),
-        ));
-    }
-    let result = if crate::capability::t3_start_destination(harness, project) {
+    let actual = args.get("harness").and_then(Value::as_str).unwrap_or("");
+    let result = if crate::capability::t3_start_destination(actual, project) {
         if project.is_empty() && cwd.is_empty() {
-            Err(crate::capability::ControlError::invalid_request(
-                "t3",
-                crate::capability::Op::Create,
-                "T3 start needs project or cwd",
-            ))
+            Err(crate::capability::ControlError::invalid_request("t3", crate::capability::Op::Create, "T3 start needs project or cwd"))
         } else {
             crate::capability::validate_t3(&selection)
         }
-    } else if harness.is_empty() {
-        Err(crate::capability::ControlError::invalid_request(
-            "unknown",
-            crate::capability::Op::Create,
-            "start needs harness or a T3 project",
-        ))
+    } else if actual.is_empty() {
+        Err(crate::capability::ControlError::invalid_request("unknown", crate::capability::Op::Create, "start needs harness or a T3 project"))
     } else {
-        crate::capability::validate(harness, &selection).map(|_| ())
+        crate::capability::validate(actual, &selection)
     };
     result.err().map(typed_error_data)
 }
 
-fn call_tool(
-    params: &Map<String, Value>,
-    launch: Option<&str>,
-) -> std::result::Result<Map<String, Value>, Value> {
+fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::Result<Map<String, Value>, Value> {
     // Reload and verify per call so an already-running server observes login,
     // logout, expiration and issuer revocation on the next request.
     let account = match verify_native_account() {
         Ok(account) => account,
-        Err(error) => {
-            return Ok(tool_result(
-                Map::from_iter([("error".into(), json!(error.message))]),
-                true,
-            ))
-        }
+        Err(error) => return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true)),
     };
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if std::env::var("EVERETT_MCP_PANIC_TEST").as_deref() == Ok("1") && name == "everett_ls" {
@@ -2422,9 +2198,7 @@ fn call_tool(
         if key == "session_id" && !properties.contains_key(key) {
             // Deprecated: identity comes from the host. Still accepted when it matches the binding.
             if !value.is_string() {
-                return Err(
-                    json!({"code": INVALID_PARAMS, "message": "\"session_id\" must be a string"}),
-                );
+                return Err(json!({"code": INVALID_PARAMS, "message": "\"session_id\" must be a string"}));
             }
             continue;
         }
@@ -2511,27 +2285,20 @@ fn call_tool(
     let hermes = launch == Some("hermes") || caller.harness == "hermes";
     let pin = std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV);
     if hermes && (requires_hermes_installation(name, &args) || pin.is_some()) {
-        let installation = pin
-            .as_ref()
-            .and_then(|value| value.to_str())
+        let installation = pin.as_ref().and_then(|value| value.to_str())
             .and_then(crate::adapters::hermes::Installation::parse);
         let Some(installation) = installation else {
             return Ok(tool_result(Map::from_iter([("error".into(), json!(
                 "Upgrade the Everett Hermes plugin and reopen this session to pin its delivery generation."
             ))]), true));
         };
-        if caller.harness != "hermes"
-            || std::env::var("EVERETT_SESSION_ID").as_deref() != Ok(caller.id)
-        {
+        if caller.harness != "hermes" || std::env::var("EVERETT_SESSION_ID").as_deref() != Ok(caller.id) {
             return Ok(tool_result(Map::from_iter([("error".into(), json!(
                 "Cannot verify the host binding for this Hermes session. Reopen it from the Everett Hermes plugin."
             ))]), true));
         }
         if let Err(error) = caller.pinned(Some(&installation)).verify_current(true) {
-            return Ok(tool_result(
-                Map::from_iter([("error".into(), json!(error.message))]),
-                true,
-            ));
+            return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true));
         }
     }
     let started = now();
@@ -2553,33 +2320,29 @@ fn call_tool(
         }
     }
     log("call", log_fields);
-    let (data, is_error) =
-        match call_handler(name, &args, &identity, hermes_queue_only_inbox(launch)) {
-            Ok(mut data) => {
-                if name == "everett_whoami" {
-                    let identity = data.get_mut("identity").expect("whoami returns identity");
-                    identity["account"] = json!({
-                        "status":"verified", "issuer":account["issuer"],
-                        "subject":null, "subject_redacted":true
-                    });
-                    identity["client"] = json!({
-                        "kind":"native_device", "status":"verified",
-                        "id":account["agent_id"], "name":account["device_name"]
-                    });
-                }
-                (data, false)
+    let (data, is_error) = match call_handler(name, &args, &identity, hermes_queue_only_inbox(launch)) {
+        Ok(mut data) => {
+            if name == "everett_whoami" {
+                let identity = data.get_mut("identity").expect("whoami returns identity");
+                identity["account"] = json!({
+                    "status":"verified", "issuer":account["issuer"],
+                    "subject":null, "subject_redacted":true
+                });
+                identity["client"] = json!({
+                    "kind":"native_device", "status":"verified",
+                    "id":account["agent_id"], "name":account["device_name"]
+                });
             }
-            Err(ToolFailure::Tool(e)) => (error_data(&e.message), true),
-            Err(ToolFailure::Ping(failure)) => {
-                let data = failure
-                    .recovery_receipt()
-                    .unwrap_or_else(|| error_data(&failure.error.message));
-                (data, true)
-            }
-            Err(ToolFailure::Params(m)) => {
-                return Err(json!({"code": INVALID_PARAMS, "message": m}))
-            }
-        };
+            (data, false)
+        },
+        Err(ToolFailure::Tool(e)) => (error_data(&e.message), true),
+        Err(ToolFailure::Ping(failure)) => {
+            let data = failure.recovery_receipt()
+                .unwrap_or_else(|| error_data(&failure.error.message));
+            (data, true)
+        }
+        Err(ToolFailure::Params(m)) => return Err(json!({"code": INVALID_PARAMS, "message": m})),
+    };
     let mut done = Map::new();
     done.insert("tool".into(), json!(name));
     done.insert("ok".into(), json!(!is_error));
@@ -2597,12 +2360,8 @@ fn is_control_error(data: &Map<String, Value>) -> bool {
 
 fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let text = if is_error {
-        data.get("error")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                serde_json::to_string_pretty(&Value::Object(data.clone())).unwrap_or_default()
-            })
+        data.get("error").and_then(|v| v.as_str()).map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string_pretty(&Value::Object(data.clone())).unwrap_or_default())
     } else {
         serde_json::to_string_pretty(&Value::Object(data.clone())).unwrap_or_default()
     };
@@ -2639,11 +2398,7 @@ fn prompt_get(params: &Map<String, Value>) -> std::result::Result<Value, String>
     let Some(skill) = crate::skills::prompt_skill(name) else {
         return Err(format!(
             "unknown prompt: {}",
-            if name.is_empty() {
-                Value::Null.to_string()
-            } else {
-                name.to_string()
-            }
+            if name.is_empty() { Value::Null.to_string() } else { name.to_string() }
         ));
     };
     crate::skill_match::record_use(&std::env::current_dir().unwrap_or_default(), &skill.name);
@@ -2681,10 +2436,7 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         return Some(error(&id, INVALID_REQUEST, "Invalid Request"));
     };
-    if map
-        .get("id")
-        .is_some_and(|id| !id.is_null() && !id.is_string() && !id.is_number())
-    {
+    if map.get("id").is_some_and(|id| !id.is_null() && !id.is_string() && !id.is_number()) {
         return Some(error(&Value::Null, INVALID_REQUEST, "Invalid Request"));
     }
     if map.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
@@ -2728,8 +2480,7 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
             let mut f = Map::new();
             f.insert("version".into(), json!(version));
             log("initialize", f);
-            let mut capabilities =
-                json!({"tools": {"listChanged": false}, "prompts": {"listChanged": false}});
+            let mut capabilities = json!({"tools": {"listChanged": false}, "prompts": {"listChanged": false}});
             if std::env::var("EVERETT_GATEWAY_EXACT_IDS").as_deref() == Ok("1") {
                 capabilities["experimental"] = json!({
                     (EXACT_DESTINATION_IDS): {"enforced": true},
@@ -2739,8 +2490,7 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
             }
             if hermes_queue_only_inbox(launch) {
                 capabilities["experimental"][HERMES_QUEUE_ONLY_INBOX] = json!({"enforced": true});
-                capabilities["experimental"][RECIPIENT_BOUND_INBOX] =
-                    json!({"enforced": true, "installationGeneration": 2});
+                capabilities["experimental"][RECIPIENT_BOUND_INBOX] = json!({"enforced": true, "installationGeneration": 2});
             }
             if crate::gateway::scoped_worker_enabled() {
                 capabilities["experimental"][crate::gateway::WORKER_CAPABILITY] =
@@ -2782,9 +2532,8 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                call_tool(params, launch)
-            }));
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(params, launch)));
             match outcome {
                 Ok(Ok(out)) => Some(result(&msg_id, Value::Object(out))),
                 Ok(Err(e)) => Some(error(
@@ -2857,10 +2606,7 @@ pub fn serve(launch: Option<&str>) -> i32 {
                 let _ = out.flush();
                 continue;
             }
-            let responses: Vec<Value> = batch
-                .iter()
-                .filter_map(|message| handle(message, launch))
-                .collect();
+            let responses: Vec<Value> = batch.iter().filter_map(|message| handle(message, launch)).collect();
             if !responses.is_empty() {
                 let _ = writeln!(out, "{}", serde_json::to_string(&responses).unwrap());
                 let _ = out.flush();
@@ -2899,8 +2645,7 @@ mod inbox_size_properties {
                         let messages = [a.clone(), b.clone(), c.clone()];
                         let mut size = overhead;
                         for (i, message) in messages.iter().enumerate() {
-                            size += encoded_inbox_size(session, std::slice::from_ref(message))
-                                - overhead;
+                            size += encoded_inbox_size(session, std::slice::from_ref(message)) - overhead;
                             assert_eq!(size, encoded_inbox_size(session, &messages[..=i]));
                         }
                     }

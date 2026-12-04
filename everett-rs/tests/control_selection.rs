@@ -11,7 +11,7 @@ fn fake_harness(fx: &common::Fixture, name: &str) -> PathBuf {
     let bin = fx.home().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.174.0'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"$HOME/{name}-argv\"\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n"
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/{name}-argv\"\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n"
     );
     let path = bin.join(name);
     fs::write(&path, script).unwrap();
@@ -88,8 +88,8 @@ fn invalid_headless_selection_fails_before_any_spawn_side_effect() {
         (
             "claude",
             json!({"model": "--print"}),
-            "invalid_request",
-            "model",
+            "unsupported_selection",
+            "substitute or clamp",
         ),
     ];
     for (harness, selection, code, needle) in cases {

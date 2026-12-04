@@ -8,8 +8,8 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::adapters::t3_cli;
 use crate::error::{EverettError, Result};
+use crate::adapters::t3_cli;
 use crate::session::Session;
 
 /// Upper bound for a `--wait` T3 turn or a headless start.
@@ -24,49 +24,20 @@ fn t3_bin() -> Result<String> {
 }
 
 /// Run `t3 <args> --json` and parse its stdout. T3 writes diagnostics to stderr.
-fn t3_json(
-    args: &[&str],
-    timeout: f64,
-    dispatch: Option<(t3_cli::Dispatch<'_>, bool)>,
-) -> Result<Value> {
+fn t3_json(args: &[&str], timeout: f64, dispatch: Option<(t3_cli::Dispatch<'_>, bool)>) -> Result<Value> {
     let captured = t3_cli::capture(&t3_bin()?, args, timeout)
         .map_err(|e| EverettError::new(4, format!("t3 failed to start: {e}")))?;
     let out = captured.output;
-    let uncertain = if dispatch.is_some() {
-        format!(" {}", t3_cli::UNCONFIRMED)
-    } else {
-        String::new()
-    };
+    let uncertain = if dispatch.is_some() { format!(" {}", t3_cli::UNCONFIRMED) } else { String::new() };
     if out.timed_out {
         let command = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
-        return Err(EverettError::new(
-            4,
-            format!("t3 {command} timed out after {timeout}s.{uncertain}"),
-        ));
+        return Err(EverettError::new(4, format!("t3 {command} timed out after {timeout}s.{uncertain}")));
     }
     let stdout = out.stdout.trim();
     if out.code != 0 && out.code != 2 {
-        let detail = if stdout.is_empty() {
-            out.stderr.trim()
-        } else {
-            stdout
-        };
-        let detail: String = detail
-            .chars()
-            .rev()
-            .take(400)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        return Err(EverettError::new(
-            4,
-            format!(
-                "t3 {} exited {}: {detail}.{uncertain}",
-                args.first().unwrap_or(&""),
-                out.code
-            ),
-        ));
+        let detail = if stdout.is_empty() { out.stderr.trim() } else { stdout };
+        let detail: String = detail.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(EverettError::new(4, format!("t3 {} exited {}: {detail}.{uncertain}", args.first().unwrap_or(&""), out.code)));
     }
     let mut value = captured.receipt.ok_or_else(|| EverettError::new(4,
         format!("t3 returned no valid JSON receipt (exit {}). Check that the selected CLI supports thread commands. Dispatch is unconfirmed; do not blindly retry.", out.code)))?;
@@ -85,10 +56,7 @@ fn t3_json(
 pub(crate) fn clamp_timeout(timeout: Option<f64>, wait: bool) -> Result<f64> {
     let t = timeout.unwrap_or(if wait { 600.0 } else { QUICK });
     if !t.is_finite() || t <= 0.0 {
-        return Err(EverettError::new(
-            2,
-            "timeout must be a finite number greater than zero.",
-        ));
+        return Err(EverettError::new(2, "timeout must be a finite number greater than zero."));
     }
     Ok(t.min(MAX_WAIT))
 }
@@ -130,10 +98,7 @@ pub struct StartRequest<'a> {
 
 pub fn start(req: &StartRequest, caller: Option<&str>) -> Result<Value> {
     let identity = crate::host::caller_identity();
-    start_for(
-        req,
-        crate::inbox::Recipient::caller_as(&identity, caller, None),
-    )
+    start_for(req, crate::inbox::Recipient::caller_as(&identity, caller, None))
 }
 
 pub(crate) fn start_for(req: &StartRequest, caller: crate::inbox::Recipient<'_>) -> Result<Value> {
@@ -142,117 +107,52 @@ pub(crate) fn start_for(req: &StartRequest, caller: crate::inbox::Recipient<'_>)
     if req.text.trim().is_empty() {
         return Err(EverettError::new(2, "text must not be empty."));
     }
-    let selection = req.selection;
     if crate::capability::t3_start_destination(req.harness, req.project) {
-        crate::capability::validate_t3(selection).map_err(|error| error.everett())?;
-        let project = if req.project.is_empty() {
-            req.cwd
-        } else {
-            req.project
-        };
+        crate::capability::validate_t3(req.selection).map_err(|error| error.everett())?;
+        let project = if req.project.is_empty() { req.cwd } else { req.project };
         if project.is_empty() {
-            return Err(EverettError::new(
-                2,
-                "A T3 start needs project (a T3 project id or a path inside it).",
-            ));
+            return Err(EverettError::new(2, "A T3 start needs project (a T3 project id or a path inside it)."));
         }
-        let empty = String::new();
-        let provider = selection.provider.as_ref().unwrap_or(&empty);
-        let model = selection.model.as_ref().unwrap_or(&empty);
         let mut args: Vec<&str> = vec!["thread", "start", "--json"];
-        let mut applied = Vec::new();
-        for (flag, value) in [
-            ("--title", req.title),
-            ("--provider", provider),
-            ("--model", model),
-            ("--worktree", req.worktree),
-            ("--branch", req.branch),
-        ] {
+        for (flag, value) in [("--title", req.title), ("--worktree", req.worktree), ("--branch", req.branch)] {
             if !value.is_empty() {
                 args.extend([flag, value]);
-                if matches!(flag, "--provider" | "--model") {
-                    applied.push(json!(flag));
-                    applied.push(json!(value));
-                }
             }
         }
         if req.wait {
             args.push("--wait");
         }
         args.extend([project, req.text]);
-        let result = t3_json(
-            &args,
-            clamp_timeout(req.timeout, req.wait)?,
-            Some((t3_cli::Dispatch::Start, req.wait)),
-        )?;
-        return Ok(
-            json!({"via": "t3", "started": true, "waited": req.wait, "result": result,
-            "selection": {"requested": selection.requested_json(), "applied": applied,
-                          "effective": null, "effective_source": "unobserved"}}),
-        );
+        let result = t3_json(&args, clamp_timeout(req.timeout, req.wait)?, Some((t3_cli::Dispatch::Start, req.wait)))?;
+        return Ok(json!({"via": "t3", "started": true, "waited": req.wait, "result": result}));
     }
     if req.harness.is_empty() {
         return Err(EverettError::new(2, "start needs harness (claude, codex, omp, pi, hermes, grok, devin, muse or t3) or a T3 project."));
     }
-    let validated =
-        crate::capability::validate(req.harness, selection).map_err(|error| error.everett())?;
+    crate::capability::validate(req.harness, req.selection).map_err(|error| error.everett())?;
     let cwd = if req.cwd.is_empty() { "." } else { req.cwd };
     let timeout = clamp_timeout(req.timeout, true)?;
-    let r = crate::send::spawn_for_recipient_selection(
-        req.harness,
-        req.text,
-        cwd,
-        timeout,
-        Some(&env),
-        caller,
-        selection,
-    )?;
-    Ok(
-        json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
-              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply,
-              "selection": {"requested": selection.requested_json(), "applied": validated.argv,
-                            "effective": null, "effective_source": "unobserved"}}),
-    )
+    let r = crate::send::spawn_for_recipient(req.harness, req.text, cwd, timeout, Some(&env), caller)?;
+    Ok(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
+              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}))
 }
 
 /// The hop count a delivery from `caller` carries; errors at the hop limit.
 fn next_hops(caller: crate::inbox::Recipient<'_>) -> Result<i64> {
     let env = crate::send::hop_env_for_recipient(caller)?;
-    Ok(env
-        .get("EVERETT_HOPS")
-        .and_then(|h| h.to_str()?.parse().ok())
-        .unwrap_or(1))
+    Ok(env.get("EVERETT_HOPS").and_then(|h| h.to_str()?.parse().ok()).unwrap_or(1))
 }
 
 /// Send text into a T3 thread as its next turn. Non-T3 sessions go through
 /// `everett_send`, which owns ping/resume delivery and its receipts.
-pub fn send_t3(
-    thread: &str,
-    session: Option<&Session>,
-    text: &str,
-    wait: bool,
-    timeout: Option<f64>,
-    caller: Option<&str>,
-) -> Result<Value> {
+pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, timeout: Option<f64>,
+               caller: Option<&str>) -> Result<Value> {
     let identity = crate::host::caller_identity();
-    send_t3_for(
-        thread,
-        session,
-        text,
-        wait,
-        timeout,
-        crate::inbox::Recipient::caller_as(&identity, caller, None),
-    )
+    send_t3_for(thread, session, text, wait, timeout, crate::inbox::Recipient::caller_as(&identity, caller, None))
 }
 
-pub(crate) fn send_t3_for(
-    thread: &str,
-    session: Option<&Session>,
-    text: &str,
-    wait: bool,
-    timeout: Option<f64>,
-    caller: crate::inbox::Recipient<'_>,
-) -> Result<Value> {
+pub(crate) fn send_t3_for(thread: &str, session: Option<&Session>, text: &str, wait: bool, timeout: Option<f64>,
+                         caller: crate::inbox::Recipient<'_>) -> Result<Value> {
     crate::send::require_local_prompt_for(caller)?;
     let hops = next_hops(caller)?;
     if text.trim().is_empty() {
@@ -276,44 +176,21 @@ pub(crate) fn send_t3_for(
         args.push("--wait");
     }
     args.extend([thread.as_str(), text]);
-    let result = t3_json(
-        &args,
-        timeout,
-        Some((t3_cli::Dispatch::Send(&thread), wait)),
-    )?;
+    let result = t3_json(&args, timeout, Some((t3_cli::Dispatch::Send(&thread), wait)))?;
     Ok(json!({"via": "t3", "thread": thread, "sent": true, "waited": wait, "result": result}))
 }
 
-pub fn read(
-    thread: &str,
-    session: Option<&Session>,
-    messages: usize,
-    caller: Option<&str>,
-) -> Result<Value> {
+pub fn read(thread: &str, session: Option<&Session>, messages: usize, caller: Option<&str>) -> Result<Value> {
     let identity = crate::host::caller_identity();
-    read_for(
-        thread,
-        session,
-        messages,
-        crate::inbox::Recipient::caller_as(&identity, caller, None),
-    )
+    read_for(thread, session, messages, crate::inbox::Recipient::caller_as(&identity, caller, None))
 }
 
-pub(crate) fn read_for(
-    thread: &str,
-    session: Option<&Session>,
-    messages: usize,
-    caller: crate::inbox::Recipient<'_>,
-) -> Result<Value> {
+pub(crate) fn read_for(thread: &str, session: Option<&Session>, messages: usize, caller: crate::inbox::Recipient<'_>) -> Result<Value> {
     crate::send::require_local_prompt_for(caller)?;
     let messages = messages.clamp(1, MAX_MESSAGES);
     if let Some(thread) = thread_for(thread, session) {
         let n = messages.to_string();
-        let result = t3_json(
-            &["thread", "show", "--json", "--messages", &n, &thread],
-            QUICK,
-            None,
-        )?;
+        let result = t3_json(&["thread", "show", "--json", "--messages", &n, &thread], QUICK, None)?;
         return Ok(json!({"via": "t3", "thread": thread, "result": result}));
     }
     let session = session.ok_or_else(|| EverettError::new(2, "read needs session or thread."))?;
@@ -331,12 +208,8 @@ pub(crate) fn read_for(
 }
 
 pub fn capabilities(harness: &str) -> Result<Value> {
-    crate::capability::capabilities_json(if harness.is_empty() {
-        None
-    } else {
-        Some(harness)
-    })
-    .map_err(|error| error.everett())
+    crate::capability::capabilities_json(if harness.is_empty() { None } else { Some(harness) })
+        .map_err(|error| error.everett())
 }
 
 pub fn as_map(v: Value) -> Map<String, Value> {
