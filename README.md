@@ -610,24 +610,29 @@ Everett has two routers with the same output:
 - **jev** (default when a key is set) uses the [Jev](https://typesafe.ai) System One model to make a typed choice among the sessions. A confidence below 0.6 gives `ASK`.
 
 The local router groups submitted spellings of a canonical term for scoring,
-rarity, and coverage. A spelling matches a complete lowercase token within a
-field's original display limit. The router normalizes and case folds each full
-source before tokenizing it for identity. Sources with the same distinct
-canonical terms share one source, even when their fields show different excerpts.
+rarity, and coverage. It normalizes and case folds the full query and each full
+source before obtaining canonical terms and their original text spans. Exact
+matching compares complete lowercase spellings within the original display
+limit. The original spans connect those spellings to canonical terms, even if
+normalization moves a token boundary. Fields with the same distinct canonical
+terms share one source.
 
 A source is focused when it has at least as many distinct visible query matches
-as canonical non-query terms in its full text. A term gets its normal weight when
-it matches a focused source or a source with at least two distinct visible query
-matches. It gets 75% when all matching sources have one visible match and at least
-two non-query terms. Two focused sources corroborate a shared match when each
-shows a complete canonical non-query term absent from the other's full text.
+as context terms in its full text. Context excludes canonical query terms and
+any canonical terms whose original spans overlap a matched spelling in that
+source. A term gets its normal weight when it matches a focused source or a
+source with at least two distinct visible query matches. It gets 75% when all matching sources have one visible match and at least
+two context terms. Two focused sources corroborate a shared match when each
+shows a complete context term absent from the other's full text.
 Corroboration raises the term to 150% of its normal weight, once per session.
 
 A title that matches the distinct terms in the start of its opening request
 shares the opening's source. Whole-word excerpts can repeat or reorder terms.
 Automatic cards use the underlying request, title, or project evidence for
-What and State. Routing can use the assistant excerpt in Next for matching and
-coordinator detection.
+What and State. The local router uses the assistant excerpt in Next for
+matching and coordinator detection. Generated cards mark whether Next came from the
+assistant or a template. Older automatic cards retain their transcript
+excerpts, and the legacy Hermes fallback phrase stays display-only.
 For a fixed query and source relationship, adding matching terms preserves
 existing support.
 

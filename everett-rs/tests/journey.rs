@@ -500,6 +500,71 @@ fn round_18_route_counts_canonical_query_aliases_once() {
 }
 
 #[test]
+fn round_19_route_counts_aliases_across_exact_token_boundaries_once() {
+    let fx = fixture();
+    write_claude_session(&fx, "c-1", &["zirconium ≠alpha =\u{338}alpha"], None);
+    write_claude_session(&fx, "c-2", &["zirconium ≠alpha"], None);
+    assert_cli_mcp_route(&fx, "zirconium ≠alpha", "ASK", 0.55, None);
+
+    assert_ambiguous_route_and_send(&fx, "zirconium ≠alpha =\u{338}alpha");
+    assert_cli_mcp_route(&fx, "=\u{338}alpha", "SESSION", 0.99, Some("c-1"));
+}
+
+#[test]
+fn round_19_exact_matches_cannot_corroborate_themselves_as_context() {
+    let fx = fixture();
+    let query = "zirconium \u{338}alpha";
+    let opening = "zirconium =\u{338}alpha";
+    write_claude_session(&fx, "c-1", &[opening, "zirconium beta"], None);
+    write_claude_session(&fx, "c-2", &[opening], None);
+    assert_ambiguous_route_and_send(&fx, query);
+
+    let opening = "zirconium =\u{338}alpha gamma";
+    write_claude_session(&fx, "c-1", &[opening, "zirconium beta"], None);
+    write_claude_session(&fx, "c-2", &[opening], None);
+    assert_cli_mcp_route(&fx, query, "SESSION", 0.64, Some("c-1"));
+}
+
+#[test]
+fn round_19_hermes_fallback_card_is_display_only() {
+    let fx = fixture();
+    let db = fx.home().join(".hermes/state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let con = rusqlite::Connection::open(db).unwrap();
+    con.execute_batch(
+        "CREATE TABLE sessions (id TEXT, source TEXT, started_at REAL, last_activity_at REAL, title TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+         INSERT INTO messages (session_id, role, content) VALUES ('h-1','user','Review dashboard filters');",
+    ).unwrap();
+    con.execute(
+        "INSERT INTO sessions VALUES ('h-1','cli',?1,?1,'Dashboard layout')",
+        [everett::session::now() - 3600.0],
+    ).unwrap();
+    drop(con);
+    let query = "resume session";
+    assert_cli_mcp_route(&fx, query, "NEW", 0.72, None);
+    let body = "<!-- everett:auto -->\nWhat: Hermes (cli) session\nState: Session ended\nNext: Resume session if more work is needed.";
+    for marker in ["", "<!--everett:next=template-->"] {
+        fx.write(".everett/cards/h-1.md", &format!("{body}{marker}\n"));
+        assert_cli_mcp_route(&fx, query, "NEW", 0.72, None);
+        let list = fx.ls_json();
+        assert_eq!(list[0]["card"], "What: Hermes (cli) session State: Session ended Next: Resume session if more work is needed.");
+        assert_eq!(list[0]["card_source"], "auto");
+    }
+
+    let changed_template = body.replace("Resume session if more work is needed.", "Resume session when ready.");
+    fx.write(".everett/cards/h-1.md", &format!("{changed_template}<!--everett:next=template-->\n"));
+    assert_cli_mcp_route(&fx, query, "NEW", 0.72, None);
+
+    fx.write(".everett/cards/h-1.md", &format!("{body}<!--everett:next=assistant-->\n"));
+    assert_cli_mcp_route(&fx, query, "SESSION", 0.99, Some("h-1"));
+
+    fx.write(".everett/cards/h-1.md", &format!("{body}\nNext: Validate zirconium<!--everett:next=assistant-->\n"));
+    assert_cli_mcp_route(&fx, query, "NEW", 0.72, None);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.99, Some("h-1"));
+}
+
+#[test]
 fn route_ignores_a_coordinator_phrase_from_the_generated_card_project() {
     let fx = fixture();
     let project = fx.home().join("coordinate sessions");
@@ -524,18 +589,26 @@ fn route_ignores_a_coordinator_phrase_from_the_generated_card_project() {
 fn auto_card_routes_on_its_assistant_excerpt_without_generated_labels() {
     let fx = fixture();
     write_claude_session(&fx, "c-1", &["Review filters"], Some("Dashboard layout"));
-    fx.write(
+    let card = fx.write(
         ".everett/cards/c-1.md",
         "<!-- everett:auto -->\nWhat: Review filters\nState: Review filters\nNext: Validate zirconium\n",
     );
+    assert_cli_mcp_route(&fx, "what state next", "NEW", 0.72, None);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.99, Some("c-1"));
 
-    let route = |query| parse(&fx.run(&["route", query, "--router", "local", "--json"]));
-    let labels = route("what state next");
-    assert_eq!(labels["decision"], "NEW", "{labels}");
-    let assistant = route("zirconium");
-    assert_eq!(assistant["decision"], "SESSION", "{assistant}");
-    assert_eq!(assistant["session"]["id"], "c-1");
-    assert_eq!(assistant["confidence"], 0.99);
+    let transcript = fx.home().join(".claude/projects/app/c-1.jsonl");
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(transcript).unwrap(),
+        "{}",
+        json!({"type":"assistant", "message":{"content":[{"type":"text", "text":"Next: Validate zirconium"}]}})
+    ).unwrap();
+    let regenerated = fx.run(&["cards", "--regenerate-auto"]);
+    assert!(regenerated.status.success(), "{regenerated:?}");
+    let body = std::fs::read_to_string(card).unwrap();
+    assert!(body.ends_with("Next: Validate zirconium<!--everett:next=assistant-->\n"), "{body}");
+    assert_cli_mcp_route(&fx, "what state next", "NEW", 0.72, None);
+    assert_cli_mcp_route(&fx, "zirconium", "SESSION", 0.99, Some("c-1"));
 }
 
 #[cfg(unix)]

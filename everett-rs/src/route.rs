@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
@@ -7,7 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
-use crate::search_terms::{canonical_word, search_words, tokens, words};
+use crate::search_terms::{tokens, words};
 use crate::session::{now, project_match_key, IndexedText, RoutingText, Session};
 
 pub const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -267,9 +266,9 @@ const MIN_COVERAGE: f64 = 0.2;
 type SourceTerms<'a> = BTreeSet<&'a str>;
 
 // An excerpt contains the complete terms in an initial segment of its opening.
-fn title_is_opening_excerpt(title: &SourceTerms<'_>, opening: &[String]) -> bool {
+fn title_is_opening_excerpt<'a>(title: &SourceTerms<'_>, opening: impl Iterator<Item = &'a str>) -> bool {
     let mut seen = HashSet::new();
-    for word in search_words(opening) {
+    for word in opening {
         if !title.contains(word) {
             return false;
         }
@@ -282,27 +281,31 @@ fn title_is_opening_excerpt(title: &SourceTerms<'_>, opening: &[String]) -> bool
 }
 
 #[derive(Default)]
-struct VisibleEvidence<'a> {
-    matches: HashSet<&'a str>,
-    context: HashSet<&'a str>,
+struct VisibleEvidence<'query, 'source> {
+    matches: HashSet<&'query str>,
+    terms: HashSet<&'source str>,
+    matched_terms: HashSet<&'source str>,
 }
 
-struct SourceEvidence<'a> {
-    full: &'a SourceTerms<'a>,
-    visible: VisibleEvidence<'a>,
+struct SourceEvidence<'query, 'source> {
+    full: &'source SourceTerms<'source>,
+    matches: HashSet<&'query str>,
+    context: HashSet<&'source str>,
     focused: bool,
 }
 
-impl SourceEvidence<'_> {
+impl SourceEvidence<'_, '_> {
     fn corroborates(&self, other: &Self) -> bool {
-        self.visible.context.iter().any(|word| !other.full.contains(word))
-            && other.visible.context.iter().any(|word| !self.full.contains(word))
+        self.context.iter().any(|word| !other.full.contains(word))
+            && other.context.iter().any(|word| !self.full.contains(word))
     }
 }
 
+type QueryForms<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
 fn document_evidence<'a>(
     session: &Session,
-    query: &'a HashMap<&str, Cow<'_, str>>,
+    query: &QueryForms<'a>,
     canonical_query: &BTreeSet<&'a str>,
 ) -> HashMap<&'a str, usize> {
     let opening =
@@ -315,13 +318,13 @@ fn document_evidence<'a>(
     let project_name = project_match_key(session);
     let project = RoutingText::displayed(&project_name).words();
 
-    let opening_source = search_words(&opening.canonical().all).collect();
-    let latest_source = search_words(&latest.canonical().all).collect();
-    let title_source = search_words(&title.canonical().all).collect();
-    let card_source: SourceTerms<'_> = search_words(&card.canonical().all).collect();
-    let project_source = search_words(&project.canonical().all).collect();
+    let opening_source = opening.canonical_terms().collect();
+    let latest_source = latest.canonical_terms().collect();
+    let title_source = title.canonical_terms().collect();
+    let card_source: SourceTerms<'_> = card.canonical_terms().collect();
+    let project_source = project.canonical_terms().collect();
 
-    let title_identity = if title_is_opening_excerpt(&title_source, &opening.canonical().all) {
+    let title_identity = if title_is_opening_excerpt(&title_source, opening.canonical_terms()) {
         &opening_source
     } else {
         &title_source
@@ -342,7 +345,7 @@ fn document_evidence<'a>(
     };
     // Copies share one full source. Any copy can expose a whole term within
     // its display limit, but clipping a copy cannot shrink the source context.
-    let mut visible_by_source = BTreeMap::<_, VisibleEvidence<'_>>::new();
+    let mut visible_by_source = BTreeMap::<_, VisibleEvidence<'_, '_>>::new();
     for (source, terms) in [
         (title_identity, &title),
         (&opening_source, &opening),
@@ -350,22 +353,25 @@ fn document_evidence<'a>(
         (&project_source, &project),
         (card_identity, &card),
     ] {
-        let matches = terms.exact.visible()
-            .iter()
-            .filter_map(|word| query.get(word.as_str()).map(Cow::as_ref));
-        let context = search_words(terms.canonical().visible())
-            .filter(|word| !canonical_query.contains(word));
         let visible = visible_by_source.entry(source).or_default();
-        visible.matches.extend(matches);
-        visible.context.extend(context);
+        visible.terms.extend(terms.visible_terms());
+        for (spelling, source_keys) in terms.visible_spellings() {
+            if let Some(keys) = query.get(spelling) {
+                visible.matches.extend(keys);
+                visible.matched_terms.extend(source_keys);
+            }
+        }
     }
     let sources: Vec<_> = visible_by_source
         .into_iter()
         .filter(|(_, visible)| !visible.matches.is_empty())
         .map(|(full, visible)| {
-            let context_count = full.iter().filter(|word| !canonical_query.contains(*word)).count();
-            let focused = visible.matches.len() >= context_count;
-            SourceEvidence { full, visible, focused }
+            let is_context = |word: &str| {
+                !canonical_query.contains(word) && !visible.matched_terms.contains(word)
+            };
+            let focused = visible.matches.len() >= full.iter().filter(|word| is_context(word)).count();
+            let context = visible.terms.into_iter().filter(|word| is_context(word)).collect();
+            SourceEvidence { full, matches: visible.matches, context, focused }
         })
         .collect();
 
@@ -374,12 +380,12 @@ fn document_evidence<'a>(
         .filter_map(|&term| {
             let mut matching = sources
                 .iter()
-                .filter(|source| source.visible.matches.contains(term))
+                .filter(|source| source.matches.contains(term))
                 .peekable();
             matching.peek()?;
             let units = if matching
                 .clone()
-                .any(|source| source.visible.matches.len() >= 2 || source.focused)
+                .any(|source| source.matches.len() >= 2 || source.focused)
             {
                 ORDINARY_MATCH_UNITS
             } else {
@@ -400,13 +406,18 @@ fn document_evidence<'a>(
 /// Empty when the request has no terms and names no project.
 pub fn rank(text: &str, sessions: &[Session], at: Option<f64>) -> Vec<(f64, String, f64)> {
     let request = words(text);
-    let query_forms: HashMap<_, _> = search_words(&request)
-        .map(|term| (term, canonical_word(term)))
-        .collect();
-    if query_forms.is_empty() && !sessions.iter().any(|s| names_project(&request, s)) {
+    let query = RoutingText::displayed(text).words();
+    let canonical_query: BTreeSet<_> = query.canonical_terms().collect();
+    if canonical_query.is_empty() && !sessions.iter().any(|s| names_project(&request, s)) {
         return Vec::new();
     }
-    let canonical_query: BTreeSet<_> = query_forms.values().map(Cow::as_ref).collect();
+    let mut query_forms = QueryForms::new();
+    for (spelling, keys) in query.visible_spellings() {
+        let mut keys = keys.peekable();
+        if keys.peek().is_some() {
+            query_forms.entry(spelling).or_default().extend(keys);
+        }
+    }
     let terms = canonical_query.len().max(1) as f64;
     let docs: Vec<_> = sessions
         .iter()

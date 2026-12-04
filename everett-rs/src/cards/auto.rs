@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::adapters::{claude, codex, grok};
 use crate::session::{clean, home, read_edges, scan_full, Session};
 
-use super::AUTO_MARKER;
+use super::{ASSISTANT_NEXT_MARKER, AUTO_MARKER};
 
 fn table_separator() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -477,7 +477,7 @@ pub fn auto_card(transcript: &Path, harness: &str, cwd: &str, session_id: &str) 
         format!("State: {}", word_limit(&state, 14)),
     ];
     if !next.is_empty() {
-        lines.push(format!("Next: {}", word_limit(&next, 16)));
+        lines.push(format!("Next: {}{ASSISTANT_NEXT_MARKER}", word_limit(&next, 16)));
     }
     lines.join("\n") + "\n"
 }

@@ -10,6 +10,46 @@ use crate::session::{clean, file_mtime, home, IndexedText, Session};
 pub const STALE_AFTER: f64 = 24.0 * 3600.0;
 pub const AUTO_MARKER: &str = "<!-- everett:auto -->";
 const DISPLAY_LIMIT: usize = 300;
+const ASSISTANT_NEXT_MARKER: &str = "<!--everett:next=assistant-->";
+const TEMPLATE_NEXT_MARKER: &str = "<!--everett:next=template-->";
+const LEGACY_HERMES_NEXT: &str = "Resume session if more work is needed.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextSource {
+    Legacy,
+    Assistant,
+    Template,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardSource {
+    Agent,
+    Auto(NextSource),
+}
+
+impl CardSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Auto(_) => "auto",
+        }
+    }
+}
+
+fn auto_next_source(body: &str) -> (&str, NextSource) {
+    let body = body.trim_end();
+    if body.lines().last().is_some_and(|line| line.starts_with("Next: ")) {
+        for (marker, source) in [
+            (ASSISTANT_NEXT_MARKER, NextSource::Assistant),
+            (TEMPLATE_NEXT_MARKER, NextSource::Template),
+        ] {
+            if let Some(body) = body.strip_suffix(marker) {
+                return (body, source);
+            }
+        }
+    }
+    (body, NextSource::Legacy)
+}
 
 pub fn card_dir() -> PathBuf {
     home().join(".everett").join("cards")
@@ -24,13 +64,18 @@ pub fn card_path(session_id: &str) -> Option<PathBuf> {
     Some(card_dir().join(format!("{}.md", session_id)))
 }
 
-fn read_card_full(path: &PathBuf) -> Option<(String, f64, &'static str)> {
+fn read_card_full(path: &PathBuf) -> Option<(String, f64, CardSource)> {
     let text = fs::read_to_string(path).ok()?;
     let mtime = file_mtime(path);
-    let source = if text.lines().next() == Some(AUTO_MARKER) { "auto" } else { "agent" };
-    let text = text.strip_prefix(&format!("{}\n", AUTO_MARKER)).unwrap_or(&text).to_string();
+    let (text, source) = if text.lines().next() == Some(AUTO_MARKER) {
+        let (_, body) = text.split_once('\n').unwrap_or_default();
+        let (body, source) = auto_next_source(body);
+        (body, CardSource::Auto(source))
+    } else {
+        (text.as_str(), CardSource::Agent)
+    };
     let frontmatter = Regex::new(r"(?s)\A---\n.*?\n---\n").unwrap();
-    let text = frontmatter.replace(&text, "");
+    let text = frontmatter.replace(text, "");
     let headings = Regex::new(r"(?m)^#+\s*").unwrap();
     let text = headings.replace_all(&text, "");
     let body = text.trim().to_string();
@@ -51,7 +96,7 @@ pub(crate) fn status(session_id: &str, now: f64) -> crate::delivery_status::Agen
         return AgentStatus::unknown(None);
     };
     let timestamp = unix_ms(mtime);
-    if source != "agent" || timestamp.is_none() || mtime > now {
+    if source != CardSource::Agent || timestamp.is_none() || mtime > now {
         return AgentStatus::unknown(timestamp);
     }
     if now - mtime >= STALE_AFTER {
@@ -82,19 +127,24 @@ pub fn is_auto_card(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn indexed_card(body: &str, source: &str) -> IndexedText {
+fn indexed_card(body: &str, source: CardSource, harness: &str) -> IndexedText {
     let card = IndexedText::new(body, DISPLAY_LIMIT);
-    if source != "auto" {
-        return card;
-    }
-    // What and State are excerpts of requests or fall back to the title or project.
-    // Those sources already have their own fields. Only Next comes from the assistant.
-    let excerpt = body.split_once("\nNext: ").map_or_else(IndexedText::default, |(before, next)| {
+    let CardSource::Auto(next_source) = source else { return card };
+    // What and State repeat evidence from the request, title or project.
+    let next_field = match next_source {
+        NextSource::Assistant => body.rsplit_once("\nNext: "),
+        NextSource::Template => None,
+        NextSource::Legacy => body.split_once("\nNext: "),
+    };
+    let excerpt = next_field.and_then(|(before, next)| {
+        let next = next.lines().next()?;
+        if next_source == NextSource::Legacy && harness == "hermes" && next == LEGACY_HERMES_NEXT {
+            return None;
+        }
         let used = clean(before, DISPLAY_LIMIT).chars().count() + " Next: ".len();
-        let next = next.lines().next().unwrap_or_default();
-        IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used))
+        Some(IndexedText::new(next, DISPLAY_LIMIT.saturating_sub(used)))
     });
-    card.with_routing_excerpt(excerpt)
+    card.with_routing_excerpt(excerpt.unwrap_or_default())
 }
 
 /// Prefer the session's own card over extracted text, unless the card went stale.
@@ -108,8 +158,8 @@ pub fn apply(sessions: &mut [Session]) {
         if now - mtime >= STALE_AFTER {
             continue;
         }
-        s.set_card(indexed_card(&body, source));
-        s.card_source = Some(source.to_string());
+        s.set_card(indexed_card(&body, source, &s.harness));
+        s.card_source = Some(source.label().to_owned());
     }
 }
 

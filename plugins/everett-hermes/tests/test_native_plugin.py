@@ -613,7 +613,12 @@ class NativePluginUnitTests(unittest.TestCase):
                 auto_path = cards_dir / f"{sid_auto}.md"
                 initial = auto_path.read_text(encoding="utf-8")
                 self.assertTrue(initial.startswith(EVERETT_MOD.AUTO_CARD_MARKER + "\n"))
-                self.assertEqual(EVERETT_MOD.card_status(sid_auto, home=root), "auto")
+                self.assertTrue(initial.endswith(
+                    "Next: Resume session if more work is needed.<!--everett:next=template-->\n"
+                ))
+                source, summary = EVERETT_MOD.read_card_summary(sid_auto, home=root)
+                self.assertEqual(source, "auto")
+                self.assertTrue(summary.endswith("Next: Resume session if more work is needed."))
 
                 # S4: Create-only prevents any TOCTOU overwrite of a concurrently created agent card.
                 self.assertFalse(EVERETT_MOD.write_fallback_auto_card(sid_auto, cwd=str(root), platform="tui", state="Later"))
