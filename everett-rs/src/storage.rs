@@ -5,8 +5,11 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+mod file_revision;
 #[cfg(windows)]
 mod windows;
+
+pub(crate) use file_revision::FileRevision;
 use std::path::Path;
 
 use fs2::FileExt;

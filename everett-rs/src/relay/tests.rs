@@ -1463,7 +1463,7 @@ fn receiver_reaches_later_wake_after_inbox_reads_are_invalidated() {
         let reads = RECEIVER_INBOX_READS.take();
         let job: receiver_wake::Job = read(&healthy_path).unwrap();
         let attached = matches!(job.state, receiver_wake::State::PromptSent { .. });
-        assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT + usize::from(attached));
+        assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT);
         reads_per_drain.push((reads.len(), reads.iter().filter(|id| *id == &healthy_id).count()));
         if attached {
             break;
@@ -1702,7 +1702,7 @@ fn receiver_refreshes_sixth_wake_after_inbox_append_during_preparation() {
     );
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     let reads = RECEIVER_INBOX_READS.take();
-    assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT + 1, "{reads:?}");
+    assert!(reads.len() <= RECEIVER_WAKE_BATCH_LIMIT, "{reads:?}");
     assert_eq!(reads.iter().filter(|id| *id == &healthy_id).count(), 3);
 }
 
@@ -1843,6 +1843,181 @@ fn receiver_final_validation_rechecks_identity_after_final_trust_lookup() {
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id]);
     assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+}
+
+#[test]
+fn receiver_final_validation_defers_when_policy_changes_during_inbox_read() {
+    if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_policy_changes_during_inbox_read") {
+        return;
+    }
+    receiver_does_not_attach_after_final_read_change(|| {
+        let mut policy = receiver_wake::load_policy(&root()).unwrap();
+        policy.enabled = false;
+        write(&root().join("receiver-wake.json"), &policy).unwrap();
+    });
+}
+
+#[test]
+fn receiver_final_validation_defers_when_credential_rotates_during_inbox_read() {
+    if !crate::test_support::isolated("relay::tests::receiver_final_validation_defers_when_credential_rotates_during_inbox_read") {
+        return;
+    }
+    receiver_does_not_attach_after_final_read_change(|| {
+        let path = crate::cloudflare_auth::credential_path();
+        let mut credential: Value = read(&path).unwrap();
+        credential["token"] = json!(format!("evt_{}", "b".repeat(64)));
+        write(&path, &credential).unwrap();
+    });
+}
+
+fn receiver_does_not_attach_after_final_read_change(change: fn()) {
+    thread_local! {
+        static CHANGE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    }
+
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    CHANGE.set(Some(change));
+    AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
+        if NATIVE_DEVICE_CALLS.lock().unwrap().len() == 2 {
+            let path = root().join("receiver-wake/jobs").join(format!("{}.json", job.imported.local_id));
+            let claimed: receiver_wake::Job = read(&path).unwrap();
+            assert!(matches!(claimed.state, receiver_wake::State::Attempting { .. }), "{claimed:?}");
+            CHANGE.take().unwrap()();
+            AFTER_RECEIVER_INBOX_READ.set(None);
+        }
+    }));
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert!(CHANGE.take().is_none());
+    let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
+    let job: receiver_wake::Job = read(&path).unwrap();
+    assert!(matches!(job.state, receiver_wake::State::Deferred { .. }),
+        "receiver authorization changed during final inbox read: {:?}", job.state);
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+    assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id.clone(), healthy_id]);
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+}
+
+#[test]
+fn receiver_defers_missing_queue_without_losing_its_wake() {
+    if !crate::test_support::isolated("relay::tests::receiver_defers_missing_queue_without_losing_its_wake") {
+        return;
+    }
+    let (home, receiver, healthy_id) = receiver_wake_batch(0, 0, &[]);
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    let now = milliseconds();
+    let healthy = receiver_wake::pending(&root(), now).unwrap().pop().unwrap();
+    let acknowledged_id = format!("relay-{:064x}", 1);
+    let mut acknowledged = healthy.imported;
+    acknowledged.local_id.clone_from(&acknowledged_id);
+    post_receiver_wake_inbox(&acknowledged);
+    receiver_wake::schedule(&root(), acknowledged, now - 10).unwrap();
+    inbox::mark_done(HEALTHY_WAKE_SESSION, &[&acknowledged_id]);
+    let queue = inbox::path(HEALTHY_WAKE_SESSION).unwrap();
+    let backup = queue.with_extension("backup");
+    fs::rename(&queue, &backup).unwrap();
+
+    let mut drain = ReceiverWakeDrain::default();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+
+    let jobs_dir = root().join("receiver-wake/jobs");
+    let acknowledged: receiver_wake::Job =
+        read(&jobs_dir.join(format!("{acknowledged_id}.json"))).unwrap();
+    assert!(matches!(acknowledged.state, receiver_wake::State::Skipped { .. }), "{acknowledged:?}");
+    let healthy_path = jobs_dir.join(format!("{healthy_id}.json"));
+    let healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    assert!(matches!(healthy.state, receiver_wake::State::Deferred { checked_at, ref reason }
+        if checked_at >= now && reason == RECEIVER_WAKE_MISSING_QUEUE),
+        "missing queue lost its verified wake or failed to advance its priority: {:?}", healthy.state);
+    assert!(NATIVE_DEVICE_CALLS.lock().unwrap().is_empty());
+
+    fs::rename(&backup, &queue).unwrap();
+    drain_receiver_wakes(&receiver, &mut drain).unwrap();
+
+    let healthy: receiver_wake::Job = read(&healthy_path).unwrap();
+    assert!(matches!(healthy.state, receiver_wake::State::PromptSent { .. }), "{healthy:?}");
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
+}
+
+#[test]
+fn receiver_initial_trust_skips_jobs_expired_since_snapshot() {
+    if !crate::test_support::isolated("relay::tests::receiver_initial_trust_skips_jobs_expired_since_snapshot") {
+        return;
+    }
+    let older_senders = ["older-a", "older-b", "older-c", "older-d"];
+    let (home, receiver, healthy_id) = receiver_wake_batch(4, 4, &older_senders);
+    NATIVE_DEVICES.lock().unwrap().extend(older_senders.map(|id| {
+        Keys::new(receiver.device.owner.clone(), id.into(), [5; 32], [6; 32]).device
+    }));
+    fs::remove_dir(inbox::path(BLOCKED_WAKE_SESSION).unwrap()).unwrap();
+    let now = milliseconds();
+    RELAY_NOW_MS.set(Some(now));
+    let jobs_dir = root().join("receiver-wake/jobs");
+    for mut job in receiver_wake::pending(&root(), now).unwrap().into_iter().take(4) {
+        post_receiver_wake_inbox(&job.imported);
+        job.imported.expires_at = now + 60_000;
+        write(&jobs_dir.join(format!("{}.json", job.imported.local_id)), &job).unwrap();
+    }
+    fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
+    AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
+        assert_eq!(job.imported.session_id, BLOCKED_WAKE_SESSION);
+        assert!(milliseconds() < job.imported.expires_at);
+        RELAY_NOW_MS.set(Some(job.imported.expires_at));
+        AFTER_RECEIVER_INBOX_READ.set(None);
+    }));
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    let healthy: receiver_wake::Job = read(&jobs_dir.join(format!("{healthy_id}.json"))).unwrap();
+    let lookups = NATIVE_DEVICE_CALLS.lock().unwrap();
+    assert!(matches!(healthy.state, receiver_wake::State::PromptSent { .. }),
+        "live sender lost its lookup slots to expired wakes: {:?}, lookups={lookups:?}", healthy.state);
+    assert_eq!(*lookups, ["agent-a", "agent-a"]);
+    for index in 0..4 {
+        let job: receiver_wake::Job = read(&jobs_dir.join(format!("relay-{index:064x}.json"))).unwrap();
+        assert!(matches!(job.state, receiver_wake::State::Skipped { ref reason, .. }
+            if reason.contains("expired")), "{job:?}");
+    }
+}
+
+#[test]
+fn receiver_final_reads_share_budget_with_cleanup_after_repeated_deferrals() {
+    if !crate::test_support::isolated("relay::tests::receiver_final_reads_share_budget_with_cleanup_after_repeated_deferrals") {
+        return;
+    }
+    let (home, receiver, _) = receiver_wake_batch(48, 48, &[]);
+    let queue = inbox::path(BLOCKED_WAKE_SESSION).unwrap();
+    fs::remove_dir(&queue).unwrap();
+    let now = milliseconds();
+    let jobs = receiver_wake::pending(&root(), now).unwrap();
+    assert_eq!(jobs.len(), 49);
+    for job in &jobs[..4] {
+        post_receiver_wake_inbox(&job.imported);
+    }
+    fake_receiver_claude(home.path(), &[BLOCKED_WAKE_SESSION]);
+    AFTER_RECEIVER_INBOX_READ.set(Some(|job| {
+        if job.imported.session_id == BLOCKED_WAKE_SESSION && NATIVE_DEVICE_CALLS.lock().unwrap().len() >= 2 {
+            let path = root().join("receiver-wake/jobs").join(format!("{}.json", job.imported.local_id));
+            let current: receiver_wake::Job = read(&path).unwrap();
+            if matches!(current.state, receiver_wake::State::Attempting { .. }) {
+                inbox::post(BLOCKED_WAKE_SESSION, "Unrelated append", "sender", "message", "",
+                    1, "claude", "", None).unwrap();
+            }
+        }
+    }));
+
+    drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
+
+    assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a"; RECEIVER_WAKE_LOOKUP_LIMIT]);
+    for job in &jobs[..4] {
+        assert_eq!(receiver_wake_reason(&job.imported.local_id), RECEIVER_WAKE_UNSTABLE_INBOX);
+    }
+    let reads = RECEIVER_INBOX_READS.take();
+    assert_eq!(reads.len(), RECEIVER_WAKE_BATCH_LIMIT, "cleanup has remaining work after {} reads", reads.len());
+    let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
+    assert!(!invocations.lines().any(|line| line == "--resume"), "{invocations}");
 }
 
 #[test]
@@ -2235,12 +2410,12 @@ fn receiver_skips_consumed_or_digest_changed_inbox_rows() {
     let job = receiver_wake::pending(&root(), milliseconds())
         .unwrap()
         .remove(0);
-    assert!(receiver_inbox_pending(&job).unwrap());
+    assert!(matches!(receiver_inbox_pending(&job).unwrap(), ReceiverInboxStatus::Pending));
     let mut changed_digest = job.clone();
     changed_digest.imported.digest = "e".repeat(64);
-    assert!(!receiver_inbox_pending(&changed_digest).unwrap());
+    assert!(matches!(receiver_inbox_pending(&changed_digest).unwrap(), ReceiverInboxStatus::NotPending));
     inbox::take(session_id);
-    assert!(!receiver_inbox_pending(&job).unwrap());
+    assert!(matches!(receiver_inbox_pending(&job).unwrap(), ReceiverInboxStatus::NotPending));
     receiver_wake::skip(
         &root(),
         &local_id,

@@ -112,7 +112,7 @@ fn bad(message: impl ToString) -> EverettError {
     EverettError::new(2, format!("receiver wake: {}", message.to_string()))
 }
 
-fn policy_path(root: &Path) -> PathBuf {
+pub(crate) fn policy_path(root: &Path) -> PathBuf {
     root.join(POLICY_FILE)
 }
 

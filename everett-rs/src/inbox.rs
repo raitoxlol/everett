@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -18,6 +18,7 @@ use crate::error::{EverettError, Result};
 use crate::paths;
 use crate::proc::{parent_args, pid_alive};
 use crate::session::{home, now};
+use crate::storage::FileRevision;
 
 pub const MAX_BATCH: usize = 5;
 pub const MAX_TEXT: usize = 2000;
@@ -291,14 +292,29 @@ thread_local! {
 }
 
 pub(crate) fn read_pending(session_id: &str) -> Result<Vec<Map<String, Value>>> {
+    match read_pending_snapshot(session_id)? {
+        PendingInbox::Present(messages) => Ok(messages),
+        PendingInbox::Missing { .. } => Ok(Vec::new()),
+    }
+}
+
+pub(crate) enum PendingInbox {
+    Present(Vec<Map<String, Value>>),
+    Missing { acknowledged: HashSet<String> },
+}
+
+pub(crate) fn read_pending_snapshot(session_id: &str) -> Result<PendingInbox> {
     let at = now();
-    let messages = read_inbox(session_id, false)?;
+    let messages = read_inbox_if_present(session_id, false)?;
     let seen = read_done_ids(session_id)?;
     #[cfg(test)]
     if let Some(after_read) = AFTER_READ_PENDING_ACKS.get() {
         after_read(session_id);
     }
-    Ok(select_pending(messages, seen, at))
+    Ok(match messages {
+        Some(messages) => PendingInbox::Present(select_pending(messages, seen, at)),
+        None => PendingInbox::Missing { acknowledged: seen },
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -310,50 +326,9 @@ pub(crate) struct PendingRevision {
 /// A missing file is a revision. Other metadata errors prevent cache reuse.
 pub(crate) fn pending_revision(session_id: &str) -> Option<PendingRevision> {
     Some(PendingRevision {
-        queue: file_revision(&path(session_id).ok()?).ok()?,
-        done: file_revision(&done_path(session_id)).ok()?,
+        queue: FileRevision::read(&path(session_id).ok()?).ok()?,
+        done: FileRevision::read(&done_path(session_id)).ok()?,
     })
-}
-
-#[derive(PartialEq, Eq)]
-struct FileRevision {
-    kind: fs::FileType,
-    len: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    identity: (u64, u64),
-    #[cfg(unix)]
-    changed: (i64, i64),
-    #[cfg(windows)]
-    created: SystemTime,
-    #[cfg(windows)]
-    attributes: u32,
-}
-
-fn file_revision(path: &Path) -> io::Result<Option<FileRevision>> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
-
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    Ok(Some(FileRevision {
-        kind: metadata.file_type(),
-        len: metadata.len(),
-        modified: metadata.modified()?,
-        #[cfg(unix)]
-        identity: (metadata.dev(), metadata.ino()),
-        #[cfg(unix)]
-        changed: (metadata.ctime(), metadata.ctime_nsec()),
-        #[cfg(windows)]
-        created: metadata.created()?,
-        #[cfg(windows)]
-        attributes: metadata.file_attributes(),
-    }))
 }
 
 fn select_pending(
@@ -1397,6 +1372,43 @@ mod claim_tests {
 
     thread_local! {
         pub(super) static ACK_READ_FAILURE: Cell<Option<AckRepair>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn pending_revision_detects_equal_length_ack_replacement_with_preserved_timestamps() {
+        if !crate::test_support::isolated("inbox::claim_tests::pending_revision_detects_equal_length_ack_replacement_with_preserved_timestamps") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        let session = "worker";
+        fs::create_dir_all(inbox_dir()).unwrap();
+        let done = done_path(session);
+        fs::write(&done, b"old-id\n").unwrap();
+        let original = fs::metadata(&done).unwrap();
+        let previous = pending_revision(session).unwrap();
+
+        let replacement = done.with_extension("replacement");
+        fs::write(&replacement, b"new-id\n").unwrap();
+        let times = fs::FileTimes::new().set_modified(original.modified().unwrap());
+        #[cfg(windows)]
+        let times = {
+            use std::os::windows::fs::FileTimesExt;
+            times.set_created(original.created().unwrap())
+        };
+        fs::OpenOptions::new().write(true).open(&replacement).unwrap().set_times(times).unwrap();
+        fs::rename(&replacement, &done).unwrap();
+
+        let current = fs::metadata(&done).unwrap();
+        assert_eq!(current.len(), original.len());
+        assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(current.created().unwrap(), original.created().unwrap());
+            assert_eq!(current.file_attributes(), original.file_attributes());
+        }
+        assert!(pending_revision(session).unwrap() != previous, "ack replacement reused the revision");
     }
 
     #[test]
