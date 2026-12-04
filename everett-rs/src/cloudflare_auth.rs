@@ -797,6 +797,10 @@ fn open_browser(pending: &Pending) -> Result<()> {
         "BROWSER",
         "XDG_DATA_DIRS",
         "XDG_CONFIG_DIRS",
+        // xdg-open picks the Plasma 5/6 launcher from these; without them it
+        // falls back to legacy kfmclient and can "succeed" without a browser.
+        "KDE_SESSION_VERSION",
+        "KDE_FULL_SESSION",
     ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

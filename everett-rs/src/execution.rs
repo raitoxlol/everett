@@ -132,6 +132,13 @@ fn passes_to_child(name: &str) -> bool {
 }
 
 fn bare_origin(value: &str) -> bool {
+    // Check the raw text, not only the parsed URL: the child receives `value`
+    // verbatim, and normalization (`/x/..`, `%2e%2e`) could hide a credential.
+    let Some((_, rest)) = value.split_once("://") else { return false };
+    let (authority, tail) = rest.find(['/', '?', '#']).map_or((rest, ""), |i| rest.split_at(i));
+    if authority.is_empty() || authority.contains(['@', '%']) || !(tail.is_empty() || tail == "/") {
+        return false;
+    }
     let Ok(url) = url::Url::parse(value) else { return false };
     let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     (url.scheme() == "https" || (url.scheme() == "http" && loopback))
@@ -289,6 +296,27 @@ mod tests {
             for marker in ["TOKEN", "SECRET", "KEY", "PASSWORD"] {
                 assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
             }
+        }
+    }
+
+    #[test]
+    fn bare_origin_rejects_raw_paths_that_normalize_away() {
+        assert!(bare_origin("https://auth.example.com"));
+        assert!(bare_origin("https://auth.example.com/"));
+        assert!(bare_origin("http://127.0.0.1:8787"));
+        for bad in [
+            "https://auth.example.com/sk-secret/..",
+            "https://auth.example.com/sk-secret/%2e%2e",
+            "https://auth.example.com/sk-secret/%2E%2E/",
+            "https://user:pass@auth.example.com",
+            "https://token@auth.example.com/",
+            "https://auth.example.com/?token=x",
+            "https://auth.example.com/#x",
+            "https://auth.example.com//",
+            "javascript:alert(1)",
+            "http://auth.example.com",
+        ] {
+            assert!(!bare_origin(bad), "{bad} must not pass to a child");
         }
     }
 
