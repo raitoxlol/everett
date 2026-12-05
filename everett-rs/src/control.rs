@@ -311,6 +311,11 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             if harness == "muse" {
                 return Err(EverettError::new(4, "read is not supported for muse sessions yet."));
             }
+            if harness == "devin" && resolved.session.as_ref().is_some_and(|session|
+                session.transcript_path().extension().and_then(|extension| extension.to_str()) != Some("json"))
+            {
+                return Err(EverettError::new(4, "read is not supported for devin SQLite sessions yet."));
+            }
             let support = spec.map(|spec| spec.ops.read).unwrap_or(Support::Impossible("Everett has no verified control capability for this harness"));
             support_allowed(harness, Op::Read, support)?;
         }

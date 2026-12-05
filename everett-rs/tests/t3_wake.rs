@@ -89,6 +89,24 @@ fn t3_ping_records_inbox_and_sends_only_fixed_nudge() {
 }
 
 #[test]
+fn t3_ping_preserves_pickup_flags_after_synchronous_pickup() {
+    let home = lib_home();
+    plant_thread(&home.path());
+    let fake = home.path().join("fake-t3-pickup");
+    fs::write(&fake, r##"#!/bin/sh
+inbox="$HOME/.everett/inbox/t3-provider-session.jsonl"
+id=$(tail -n 1 "$inbox" 2>/dev/null | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] && printf '%s\n' "$id" >> "$HOME/.everett/inbox/t3-provider-session.done"
+printf '%s\n' '{"threadId":"t3-thread","messageId":"message-1","runId":"run-1","status":"running","delivery":"started"}'
+"##).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("EVERETT_T3_BIN", &fake);
+    let result = send::ping_as(&session(), BODY, 30.0, Some("caller"), Some("claude")).unwrap();
+    assert_eq!(result["delivered"], true, "{result:?}");
+    assert_eq!(result["queued"], false, "{result:?}");
+}
+
+#[test]
 fn t3_auto_resolves_to_ping_even_when_attached() {
     let home = lib_home();
     plant_thread(&home.path());
@@ -244,7 +262,8 @@ fn t3_mcp_retry_reuses_the_host_bound_senders_request() {
     let request: Value = serde_json::from_str(&inbox).unwrap();
     let retained = &failure["structuredContent"];
     let id = retained["message_id"].as_str().expect("send failure must return the retained ID");
-    assert_eq!(retained["state"], "dispatch_unconfirmed");
+    assert_eq!(retained["state"], "queued");
+    assert_eq!(retained["dispatch_state"], "dispatch_unconfirmed");
     assert_eq!(request["id"], id);
     let args = json!({"message_id":id});
     assert!(failure.to_string().contains("everett_retry"), "{failure}");
@@ -514,7 +533,8 @@ fn t3_cli_json_failed_ping_returns_a_recovery_receipt() {
     assert_eq!(failed.status.code(), Some(4), "{failed:?}");
     let receipt: Value = serde_json::from_slice(&failed.stdout).unwrap();
     let id = receipt["message_id"].as_str().unwrap();
-    assert_eq!(receipt["state"], "dispatch_unconfirmed");
+    assert_eq!(receipt["state"], "queued");
+    assert_eq!(receipt["dispatch_state"], "dispatch_unconfirmed");
     assert!(receipt["error"].as_str().unwrap().contains(id));
     assert!(String::from_utf8_lossy(&failed.stderr).contains(&format!("everett retry {id}")));
     let status = run(&["status", id, "--json"]);

@@ -1867,7 +1867,7 @@ fn tool_broadcast(
         let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
         let retained = result.get("message_id").and_then(Value::as_str).is_some()
             || result.get("result").and_then(|value| value.get("message_id")).and_then(Value::as_str).is_some();
-        let uncertain = retained && (!ok || result.get("state").and_then(Value::as_str) == Some("dispatch_unconfirmed"));
+        let uncertain = retained && (!ok || result.get("dispatch_state").and_then(Value::as_str) == Some("dispatch_unconfirmed"));
         possibly_delivered += usize::from(ok || uncertain);
         possibly_failed += usize::from(!ok || uncertain);
     }

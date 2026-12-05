@@ -101,13 +101,19 @@ fn non_start_selection_is_create_only_before_effort_validation() {
 }
 
 
-fn codex_session(fx: &common::Fixture, id: &str) {
-    fx.write(".codex/sessions/2026/11/14/target.jsonl", &common::jsonl(&[
-        json!({"type":"session_meta","payload":{"id":id,"cwd":fx.home(),"timestamp":chrono::Utc::now().to_rfc3339()}}),
+fn codex_session_in(fx: &common::Fixture, id: &str, cwd: &str) {
+    let path = format!(".codex/sessions/2026/11/14/{id}.jsonl");
+    fx.write(&path, &common::jsonl(&[
+        json!({"type":"session_meta","payload":{"id":id,"cwd":cwd,"timestamp":chrono::Utc::now().to_rfc3339()}}),
         json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ready"}]}}),
     ]));
-    fs::File::open(fx.home().join(".codex/sessions/2026/11/14/target.jsonl")).unwrap()
+    fs::File::open(fx.home().join(path)).unwrap()
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
+}
+
+fn codex_session(fx: &common::Fixture, id: &str) {
+    let cwd = fx.home().to_string_lossy().into_owned();
+    codex_session_in(fx, id, &cwd);
 }
 
 #[test]
@@ -216,6 +222,44 @@ fn non_t3_self_send_fails_in_authorize_before_log() {
     let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "caller")],
         &[("everett_control", json!({"action":"send","session":"caller","text":"x","timeout":5}))]).remove(0);
     assert!(result["content"][0]["text"].as_str().unwrap().contains("Refusing to send to the calling session itself"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn removed_headless_cwd_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let missing = fx.home().join("removed-cwd");
+    codex_session_in(&fx, "removed-target", &missing.to_string_lossy());
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, "#!/bin/sh
+echo should-not-run
+").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":"removed-target","text":"go","timeout":5}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("Resume requires the existing working directory"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+fn devin_sqlite_session(fx: &common::Fixture, id: &str) {
+    let base = fx.home().join(".local/share/devin/cli");
+    fs::create_dir_all(&base).unwrap();
+    let db = rusqlite::Connection::open(base.join("sessions.db")).unwrap();
+    db.execute_batch("CREATE TABLE sessions (id TEXT, working_directory TEXT, title TEXT, created_at REAL, last_activity_at REAL);").unwrap();
+    db.execute("INSERT INTO sessions VALUES (?1,?2,'Devin task',?3,?3)",
+        rusqlite::params![id, fx.home().to_string_lossy().to_string(), everett::session::now() - 60.0]).unwrap();
+}
+
+#[test]
+fn devin_sqlite_read_fails_in_authorize_before_log() {
+    let fx = fixture();
+    devin_sqlite_session(&fx, "d-sqlite");
+    let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"read","session":"d-sqlite"}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("read is not supported for devin SQLite sessions yet"), "{result}");
     assert_no_control_call_log(&fx);
 }
 

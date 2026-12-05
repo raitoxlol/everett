@@ -3817,6 +3817,64 @@
       }
     },
     {
+      "name": "control/send/removed-cwd",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "send",
+        "session": "removed-target",
+        "text": "x",
+        "timeout": 5
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Resume requires the existing working directory recorded for this session."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/read/devin-sqlite",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "read",
+        "session": "d-sqlite"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "read is not supported for devin SQLite sessions yet."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
       "name": "control/send/attached-codex-bound",
       "interface": "mcp",
       "tool": "everett_control",

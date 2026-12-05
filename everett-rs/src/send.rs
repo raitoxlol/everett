@@ -12,7 +12,7 @@ use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
-use crate::run_state::Evidence;
+use crate::run_state::{Evidence, RunState};
 use crate::execution::{child_env, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
@@ -784,9 +784,11 @@ pub(crate) struct PingFailure {
 impl PingFailure {
     pub(crate) fn recovery_receipt(&self) -> Option<Map<String, Value>> {
         let message_id = self.retained_message_id.as_deref()?;
+        let evidence = [Evidence::Queued { message_id: message_id.into() }];
         Some(Map::from_iter([
             ("message_id".into(), json!(message_id)),
-            ("state".into(), json!("dispatch_unconfirmed")),
+            ("state".into(), json!(RunState::fold_evidence(&evidence).unwrap())),
+            ("dispatch_state".into(), json!("dispatch_unconfirmed")),
             ("error".into(), json!(self.error.message)),
         ]))
     }
@@ -826,9 +828,14 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
         return Err(EverettError::new(2, "External callers are inbox-only."));
     }
+    if transport == PingTransport::Headless {
+        resume_command(session, text, None)?;
+    }
     let attached = if transport == PingTransport::Attached {
-        Some(crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
-            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?)
+        let unavailable = |error: EverettError| EverettError::new(4,
+            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message));
+        crate::claude_wake::preflight_version(session).map_err(unavailable)?;
+        Some(crate::claude_wake::prepare(session).map_err(unavailable)?)
     } else {
         None
     };
@@ -888,7 +895,8 @@ pub(crate) fn ping_execute(
             wait: 0.0, poll: 1.0, key: None, t3_binding: Some(binding), local_only: false,
             dispatch_local_webhook: true,
         })?;
-        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
+        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let mid = mid.as_str();
         let receipt = crate::t3_wake::wake_bound(binding, session, mid).map_err(|failure| {
             let (status, retry) = if caller.is_some() {
                 (format!("everett_status(message_id={mid:?})"), format!("everett_retry(message_id={mid:?})"))
@@ -909,7 +917,9 @@ pub(crate) fn ping_execute(
         out.insert("wake".into(), json!({"state":"prompt_sent","transport":"t3","thread_id":binding.thread,"receipt":receipt}));
         out.insert("mode".into(), json!("ping"));
         out.insert("pinged".into(), json!(true));
-        out.insert("queued".into(), json!(true));
+        let picked_up = inbox::done_ids(&session.id).contains(mid);
+        out.insert("delivered".into(), json!(picked_up));
+        out.insert("queued".into(), json!(!picked_up));
         out.remove("pickup");
         out.remove("poll_session_id");
         out.remove("pickup_note");
@@ -933,6 +943,7 @@ pub(crate) fn ping_execute(
     }
     if transport == PingTransport::Attached {
         let fallback;
+        let authorized = prepared_ping.is_some_and(|prepared| prepared.attached.is_some());
         let prepared = if let Some(prepared) = prepared_ping.and_then(|prepared| prepared.attached.as_ref()) {
             prepared
         } else {
@@ -940,6 +951,10 @@ pub(crate) fn ping_execute(
                 format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
             &fallback
         };
+        if authorized {
+            crate::claude_wake::recheck_version(prepared).map_err(|error| EverettError::new(4,
+                format!("Ping unavailable for {}: {}", session.id, error.message)))?;
+        }
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
         match crate::claude_wake::wake(prepared, mid) {

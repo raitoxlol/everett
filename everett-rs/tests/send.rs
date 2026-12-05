@@ -263,10 +263,26 @@ fn native_ping_cli_and_mcp_attach_failure_retains_inbox() {
         let inbox = native_ping_inbox(&f);
         assert_eq!(inbox.len(), 1);
         assert_eq!(result["message_id"], inbox[0]["id"], "{result}");
-        assert_eq!(result["state"], "dispatch_unconfirmed", "{result}");
+        assert_eq!(result["state"], "queued", "{result}");
+        assert_eq!(result["dispatch_state"], "dispatch_unconfirmed", "{result}");
         assert!(result.to_string().contains("remains recorded"));
         assert!(f.home().join("attach-args").exists());
     }
+}
+
+#[test]
+fn unsupported_claude_version_releases_wake_lock_and_second_valid_wake_succeeds() {
+    let f = native_ping_fixture("prepare-failure");
+    let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
+    let call = || common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
+        &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
+    let refused = call();
+    assert_eq!(refused["isError"], true, "{refused}");
+    let lock = f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock"));
+    assert!(!lock.exists(), "refusal left a wake lock behind");
+    f.write("wake-outcome", "success");
+    let accepted = call();
+    assert_ne!(accepted["isError"], true, "{accepted}");
 }
 
 #[test]

@@ -198,6 +198,11 @@ fn rows() -> Vec<Row> {
         row(&format!("control/send/multibyte-{suffix}"), "everett_control", true,
             json!({"action":"send","session":"target","text":text,"timeout":5}));
     }
+    row("control/send/removed-cwd", "everett_control", true,
+        json!({"action":"send","session":"removed-target","text":"x","timeout":5}));
+    row("control/read/devin-sqlite", "everett_control", true,
+        json!({"action":"read","session":"d-sqlite"}));
+
     for (suffix, bound) in [("bound", true), ("unbound", false)] {
         row(&format!("control/send/attached-codex-{suffix}"), "everett_control", bound,
             json!({"action":"send","session":"target","text":"x","timeout":5}));
@@ -233,16 +238,34 @@ fn seed(home: &Path) {
     common::native_mcp_account(home);
     let session = home.join(".codex/sessions/2026/11/14/target.jsonl");
     fs::create_dir_all(session.parent().unwrap()).unwrap();
-    let rows = |id: &str| [
-        json!({"type":"session_meta","payload":{"id":id,"cwd":home,"timestamp":"2026-11-14T00:00:00Z"}}),
+    let rows = |id: &str, cwd: &Path| [
+        json!({"type":"session_meta","payload":{"id":id,"cwd":cwd,"timestamp":"2026-11-14T00:00:00Z"}}),
         json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ready"}]}}),
     ];
-    fs::write(&session, rows("target").iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+    fs::write(&session, rows("target", home).iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
     let caller_session = home.join(".codex/sessions/2026/11/14/caller.jsonl");
-    fs::write(&caller_session, rows("caller").iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+    fs::write(&caller_session, rows("caller", home).iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
     fs::File::open(&session).unwrap().set_modified(old).unwrap();
     fs::File::open(&caller_session).unwrap().set_modified(old).unwrap();
+    let removed = home.join(".codex/sessions/2026/11/14/removed.jsonl");
+    fs::write(&removed, rows("removed-target", &home.join("missing-cwd")).iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+    fs::File::open(&removed).unwrap().set_modified(old).unwrap();
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, "#!/bin/sh\necho unexpected\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let devin = home.join(".local/share/devin/cli");
+    fs::create_dir_all(&devin).unwrap();
+    let db = rusqlite::Connection::open(devin.join("sessions.db")).unwrap();
+    db.execute_batch("CREATE TABLE sessions (id TEXT, working_directory TEXT, title TEXT, created_at REAL, last_activity_at REAL);").unwrap();
+    db.execute("INSERT INTO sessions VALUES ('d-sqlite',?1,'Devin task',?2,?2)",
+        rusqlite::params![home.to_string_lossy().to_string(), everett::session::now() - 60.0]).unwrap();
 }
 
 fn seed_attached(home: &Path) {
@@ -281,10 +304,15 @@ fn command(binary: &Path, fixture: &Fixture, row: &Row) -> Command {
     } else {
         command.arg("mcp");
     }
+    let path = if row.name == "control/send/removed-cwd" {
+        format!("{}:{}", fixture.home().join("bin").display(), common::HERMETIC_PATH)
+    } else {
+        common::HERMETIC_PATH.to_string()
+    };
     command.env_clear().current_dir(fixture.home())
         .env("HOME", fixture.home()).env("EVERETT_HOME", fixture.home())
         .env("EVERETT_NOTIFY", "none").env("EVERETT_HOP_LIMIT", "on")
-        .env("PATH", common::HERMETIC_PATH)
+        .env("PATH", path)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if row.bound {
         command.env("EVERETT_SESSION_ID", "caller").env("EVERETT_HARNESS_NAME", "claude");

@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
@@ -248,10 +248,23 @@ pub(crate) fn preflight(session: &Session) -> Result<()> {
     verify_background_agent(session, &SystemWakeRunner).map(|_| ())
 }
 
+pub(crate) fn preflight_version(session: &Session) -> Result<()> {
+    validate_target(session)?;
+    versioned_binary(session, &SystemWakeRunner)?;
+    Ok(())
+}
+
 pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<PreparedWake> {
     validate_target(session)?;
-    let lock = wake_lock(&session.id)?;
-    let (binary, cwd, target_pid) = verify_background_agent(session, runner)?;
+    let (lock, lock_path) = wake_lock(&session.id)?;
+    let (binary, cwd, target_pid) = match verify_background_agent(session, runner) {
+        Ok(verified) => verified,
+        Err(error) => {
+            drop(lock);
+            let _ = fs::remove_file(lock_path);
+            return Err(error);
+        }
+    };
     Ok(PreparedWake {
         binary,
         session_id: session.id.clone(),
@@ -261,7 +274,7 @@ pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<Prepar
     })
 }
 
-fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String, u32)> {
+fn versioned_binary(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String)> {
     let path = std::env::var("PATH").unwrap_or_default();
     #[cfg(unix)]
     let binary = which("claude", &path).ok_or_else(|| reject("Claude Code is not on PATH."))?;
@@ -272,7 +285,12 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
         .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
     let cwd = expected_cwd.to_string_lossy().into_owned();
 
-    let version = checked_capture(runner, &[binary.clone(), "--version".into()], &cwd)?;
+    check_version(runner, &binary, &cwd)?;
+    Ok((binary, cwd))
+}
+
+fn check_version(runner: &dyn WakeRunner, binary: &str, cwd: &str) -> Result<()> {
+    let version = checked_capture(runner, &[binary.into(), "--version".into()], cwd)?;
     let version_text = version.stdout.trim();
     if version.code != 0 || !version_at_least(version_text, MIN_VERSION) {
         return Err(reject(format!(
@@ -280,6 +298,17 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
             version_text
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn recheck_version(prepared: &PreparedWake) -> Result<()> {
+    check_version(&SystemWakeRunner, &prepared.binary, &prepared.cwd)
+}
+
+fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String, u32)> {
+    let (binary, cwd) = versioned_binary(session, runner)?;
+    let expected_cwd = fs::canonicalize(&session.cwd)
+        .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
     let agents = checked_capture(
         runner,
         &[binary.clone(), "agents".into(), "--json".into()],
@@ -299,7 +328,7 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
     Ok((binary, cwd, target_pid))
 }
 
-fn wake_lock(session_id: &str) -> Result<File> {
+fn wake_lock(session_id: &str) -> Result<(File, PathBuf)> {
     let home = std::env::var_os("HOME").filter(|path| !path.is_empty());
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|path| !path.is_empty()));
@@ -309,7 +338,7 @@ fn wake_lock(session_id: &str) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
+fn wake_lock_at(home: &Path, session_id: &str) -> Result<(File, PathBuf)> {
     let lock_dir = home.join(".everett").join("wake-locks");
     fs::create_dir_all(&lock_dir).map_err(|e| reject(format!("cannot prepare wake lock: {e}")))?;
     fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700))
@@ -320,22 +349,23 @@ fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(lock_path)
+        .open(&lock_path)
         .map_err(|e| reject(format!("cannot prepare wake lock: {e}")))?;
     lock.try_lock_exclusive()
         .map_err(|_| reject("a wake is already in progress for this Claude session."))?;
-    Ok(lock)
+    Ok((lock, lock_path))
 }
 
 #[cfg(windows)]
-fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
+fn wake_lock_at(home: &Path, session_id: &str) -> Result<(File, PathBuf)> {
     let dir = home.join(".everett").join("wake-locks");
     crate::storage::private_dir(&dir)?;
-    let file = crate::storage::open_private_lock(&dir.join(format!("{session_id}.lock")))
+    let path = dir.join(format!("{session_id}.lock"));
+    let file = crate::storage::open_private_lock(&path)
         .map_err(|error| reject(format!("cannot prepare wake lock: {error}")))?;
     fs2::FileExt::try_lock_exclusive(&file)
         .map_err(|_| reject("a wake is already in progress for this Claude session."))?;
-    Ok(file)
+    Ok((file, path))
 }
 
 pub fn wake(prepared: &PreparedWake, message_id: &str) -> WakeOutcome {
