@@ -2288,6 +2288,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                         if scenario == 6 { result["recentRuns"][0]["providerInstanceId"] = json!("foreign-provider"); }
                         if scenario == 7 { result["recentRuns"][0]["runId"] = json!("other-run"); }
                         if scenario == 8 { result["recentRuns"][0]["status"] = json!("invented-status"); }
+                        if scenario == 9 { result["recentRuns"][0]["status"] = json!({"not":"a-status-string"}); }
                         json!({"structuredContent":result})
                     }
                     other => panic!("unexpected tool {other}"),
@@ -2409,7 +2410,6 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
     assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
     journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
-    let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
     let mut changed_pin = cfg.clone();
@@ -2423,9 +2423,12 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(historical["receipt"]["configured_runtime_mode"], "full-access");
     assert_eq!(historical["reconciliation"]["pickup_confirmed"], false);
     assert_eq!(queued["reconciliation"]["completion_confirmed"],false);
-    for scenario in 1..=8 {
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![old_shape.to_string(), origin_fingerprint]).unwrap();
+    let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    for scenario in 1..=9 {
         status_mode.store(scenario, Ordering::Relaxed);
         let observed = status();
+        assert_eq!(observed["receipt"], old_shape, "origin-shape receipt must survive status polling");
         let evidence = &observed["reconciliation"];
         assert_eq!(evidence["reply_confirmed"],false);
         assert!(!observed.to_string().contains("private transcript"));
@@ -2454,6 +2457,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
         }
     }
     assert_eq!(std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap(),journal_before);
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
     status_mode.store(0, Ordering::Relaxed);
     let before = reads.load(Ordering::Relaxed);
     let other = native_identity(port,"status-other-registration-123456789");

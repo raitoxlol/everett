@@ -413,13 +413,13 @@ pub(super) fn poll_adds_no_sqlite_or_file_io() {
     let baseline = io_events_for(&fixture.c.home, || {
         assert_eq!(fixture.status()["state"], "accepted");
     });
-    #[cfg(target_os = "linux")]
-    assert!(baseline > 0, "baseline receipt poll must perform observable file I/O");
     let observed = io_events_for(&fixture.c.home, || {
         assert_eq!(fixture.status()["state"], "completed");
     });
     #[cfg(target_os = "linux")]
-    assert_eq!(observed, baseline, "state folding must not add SQLite/file operations: baseline {baseline}, observed {observed}");
+    for (label, count) in [("waiting baseline", baseline), ("completed", observed)] {
+        assert_eq!(count, 10, "ac9fd83 performs exactly ten file-I/O events for a status poll; {label} saw {count}");
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = (baseline, observed);
     assert_eq!(snapshot(&fixture.c.home), before, "status polling must not add or mutate SQLite/files");
