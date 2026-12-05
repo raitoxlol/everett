@@ -904,6 +904,65 @@ class NativePluginUnitTests(unittest.TestCase):
                 self.assertEqual(watcher.poll_once(), 0)
                 self.assertEqual(len(ctx.injected), before)
 
+    def test_live_wake_arms_everett_ping_only_for_wakeable_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            armed: list[str] = []
+            ctx = FakeContext()
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+                watcher = WAKE_MOD.InboxWakeWatcher(
+                    ctx, poll_seconds=60.0,
+                    profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION),
+                    arm=armed.append,
+                )
+                self.addCleanup(watcher.stop)
+
+                # A shared host without a route key cannot be woken, so Everett must not ping it.
+                watcher.track("hermes-keyless", session_key=None, platform="telegram",
+                              profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
+                self.assertEqual(armed, [])
+
+                watcher.track("hermes-keyless", session_key="agent:main:telegram:dm:7", platform="telegram",
+                              profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
+                watcher.track("hermes-cli", session_key=None, platform="cli",
+                              profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
+                self.assertEqual(armed, ["hermes-keyless", "hermes-cli"])
+
+                # Each turn re-tracks; arming repeats only after REARM_SECONDS.
+                watcher.track("hermes-cli", session_key=None, platform="cli",
+                              profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
+                self.assertEqual(armed.count("hermes-cli"), 1)
+                with patch.object(WAKE_MOD.time, "monotonic", return_value=time.monotonic() + WAKE_MOD.REARM_SECONDS + 1):
+                    watcher.track("hermes-cli", session_key=None, platform="cli",
+                                  profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
+                self.assertEqual(armed.count("hermes-cli"), 2)
+
+                # Untracking forgets the arm so a later bind arms again at once.
+                watcher.untrack("hermes-cli")
+                watcher.track("hermes-cli", session_key=None, platform="cli",
+                              profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
+                self.assertEqual(armed.count("hermes-cli"), 3)
+
+    def test_live_wake_is_on_by_default_and_arms_with_the_wake_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calls: list[list[str]] = []
+            ctx = FakeContext(settings={}, cwd=str(root))
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+                os.environ.pop("EVERETT_SEND", None)
+                os.environ.pop("HERMES_PLUGIN_HOST_PROCESS", None)
+                PLUGIN.register(ctx)
+                self.addCleanup(ctx.unload)
+                status = ctx.commands["everett"]["handler"]("status", session_id="hermes-default", platform="tui")
+                self.assertIn("Live wake: on", status)
+            with patch.object(EVERETT_MOD, "run_cli", side_effect=lambda binary, args, **kw: calls.append(args)):
+                EVERETT_MOD.bind_live_session("/bin/everett", "hermes-default", wake=True)
+                EVERETT_MOD.bind_live_session("/bin/everett", "hermes-default")
+            self.assertEqual(calls, [
+                ["hook", "hermes_bind", "hermes-default", "wake"],
+                ["hook", "hermes_bind", "hermes-default"],
+            ])
+
     def test_host_isolated_follows_the_plugin_host_process_marker(self):
         with patch.dict(os.environ, {"HERMES_PLUGIN_HOST_PROCESS": "1"}, clear=False):
             self.assertTrue(WAKE_MOD.host_isolated())

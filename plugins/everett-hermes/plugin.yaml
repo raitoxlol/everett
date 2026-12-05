@@ -74,12 +74,12 @@ config_schema:
     description: Write a fallback Everett session card on session end when no agent-written card exists.
   live_wake:
     type: bool
-    default: false
-    description: Opt-in background watcher that nudges active sessions via ctx.inject_message when local inbox messages arrive. In-process only; unavailable under plugins.isolation host, where the plugin reports it and inbox IDs surface on the next turn.
+    default: true
+    description: Background watcher that starts a turn via ctx.inject_message when local inbox messages arrive, and tells Everett the session can be pinged. On by default; gateway sessions also need allow_gateway_injection. In-process only; unavailable under plugins.isolation host, where Everett pings fall back to the inbox and IDs surface on the next turn.
   wake_poll_seconds:
     type: float
-    default: 5.0
-    description: Polling interval in seconds for the opt-in live_wake watcher (clamped to 1.0-60.0).
+    default: 1.0
+    description: Polling interval in seconds for the live_wake watcher (clamped to 1.0-60.0).
   max_cached_clients:
     type: int
     default: 16

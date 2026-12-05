@@ -451,8 +451,11 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
             }
         }
         "hermes_bind" => {
+            // `hermes_bind SID wake`: the plugin's live-wake watcher in this process can start
+            // a turn in SID, so Everett may ping it. Older plugins pass only SID.
             if let Some(sid) = args.first() {
-                crate::inbox::bind_live_session(sid, "hermes");
+                let arm = args.get(1).map(String::as_str) == Some("wake");
+                crate::inbox::bind_live_session_with_wake(sid, "hermes", arm);
             }
         }
         "hermes_release" => {

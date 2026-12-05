@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 import threading
-from typing import Any
+import time
+from typing import Any, Callable
 
 from ._inbox import ProfileInboxTrackers, everett_home, format_inbox_notice, valid_session_id
 
@@ -39,19 +40,36 @@ class _TrackedSession:
     installation: str | None
 
 
+# Re-arm well inside Everett's 24h liveness TTL so an idle session stays pingable.
+REARM_SECONDS = 600.0
+
+
+def _wakeable(item: "_TrackedSession") -> bool:
+    """The watcher can start a turn here: a route key (or the classic CLI) and a verified local inbox."""
+    return bool(item.session_key or item.platform == "cli") and item.installation is not None
+
+
 class InboxWakeWatcher:
-    """Polls tracked active Hermes sessions and injects fixed ID-only inbox nudges."""
+    """Polls tracked active Hermes sessions and injects fixed ID-only inbox nudges.
+
+    ``arm(session_id)`` tells Everett this process can wake the session, so Everett pings it
+    instead of queueing for the next turn. A nudge Hermes does not accept is retried on the
+    next poll; the inbox copy stays as the fallback that surfaces on the next ordinary turn.
+    """
 
     def __init__(
         self,
         ctx: Any,
         *,
-        poll_seconds: float = 5.0,
+        poll_seconds: float = 1.0,
         profile_trackers: ProfileInboxTrackers,
+        arm: Callable[[str], None] | None = None,
     ):
         self._ctx = ctx
         self._poll_seconds = max(1.0, min(float(poll_seconds), 60.0))
         self._profile_trackers = profile_trackers
+        self._arm = arm
+        self._armed_at: dict[str, float] = {}
         self._lock = threading.Lock()
         self._session_locks: dict[str, list[Any]] = {}
         self._sessions: dict[str, _TrackedSession] = {}
@@ -122,12 +140,32 @@ class InboxWakeWatcher:
                     daemon=True,
                 )
                 self._thread.start()
+        self._arm_if_due(session_id)
+
+    def _arm_if_due(self, session_id: str) -> None:
+        """Arm Everett ping for a wakeable session once, then every REARM_SECONDS."""
+        if self._arm is None or self._stop.is_set() or not hasattr(self._ctx, "inject_message"):
+            return
+        now = time.monotonic()
+        with self._lock:
+            item = self._sessions.get(session_id)
+            last = self._armed_at.get(session_id)
+            if item is None or not _wakeable(item) or (last is not None and now - last < REARM_SECONDS):
+                return
+            self._armed_at[session_id] = now
+        try:
+            self._arm(session_id)
+        except Exception:
+            with self._lock:
+                if self._armed_at.get(session_id) == now:
+                    self._armed_at.pop(session_id, None)
 
     def untrack(self, session_id: str) -> None:
         # Hold the per-session lock so any in-flight poll finishes or aborts before untrack returns.
         with self._session_lock(session_id):
             with self._lock:
                 self._sessions.pop(session_id, None)
+                self._armed_at.pop(session_id, None)
             self._profile_trackers.clear_session(session_id)
 
     def poll_once(self) -> int:
@@ -193,6 +231,10 @@ class InboxWakeWatcher:
                 self.poll_once()
             except Exception:
                 pass
+            with self._lock:
+                session_ids = list(self._sessions.keys())
+            for session_id in session_ids:
+                self._arm_if_due(session_id)
 
     def stop(self) -> None:
         self._stop.set()
@@ -203,3 +245,4 @@ class InboxWakeWatcher:
         with self._lock:
             self._sessions.clear()
             self._session_locks.clear()
+            self._armed_at.clear()

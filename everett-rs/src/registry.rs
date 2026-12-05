@@ -238,11 +238,24 @@ fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -
     if named.len() == 1 && crate::session::project_match_key(named[0]) == target_fold {
         named.clear();
     }
+    // A Hermes profile name ("max") means that agent's pingable session: the most recently
+    // active one whose plugin armed live wake. Without one, resolution continues as before.
+    let armed_profile: Vec<&Session> = sessions
+        .iter()
+        .filter(|s| {
+            s.harness == "hermes"
+                && s.profile.trim().to_lowercase() == target_fold
+                && crate::inbox::wake_armed(&s.id, "hermes")
+        })
+        .max_by(|a, b| a.last_active.total_cmp(&b.last_active))
+        .into_iter()
+        .collect();
     let mut passes: Vec<Vec<&Session>> = vec![
         aliases,
         sessions.iter().filter(|s| s.id.starts_with(target)).collect(),
         sessions.iter().filter(|s| s.title.trim().to_lowercase() == target_fold).collect(),
         named,
+        armed_profile,
         sessions.iter().filter(|s| crate::session::project_match_key(s) == target_fold).collect(),
     ];
     if allow_hermes_profile {

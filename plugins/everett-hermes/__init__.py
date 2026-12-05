@@ -236,7 +236,7 @@ def register(ctx: Any) -> None:
     # plugins.isolation: host the plugin runs in Hermes's separate host process with no session
     # context, and no public hook delivers a route key outside a slash command, so the watcher is
     # not started: say so once, plainly, instead of polling into refusals.
-    live_wake_requested = bool(_setting(ctx, "live_wake", False))
+    live_wake_requested = bool(_setting(ctx, "live_wake", True))
     live_wake_unavailable = live_wake_requested and host_isolated() and not _in_everett_send()
     wake_watcher: InboxWakeWatcher | None = None
     if live_wake_requested and not _in_everett_send():
@@ -248,8 +248,9 @@ def register(ctx: Any) -> None:
         else:
             wake_watcher = InboxWakeWatcher(
                 ctx,
-                poll_seconds=_setting(ctx, "wake_poll_seconds", 5.0),
+                poll_seconds=_setting(ctx, "wake_poll_seconds", 1.0),
                 profile_trackers=ProfileInboxTrackers(verify_installation, max_seen_per_session=10_000),
+                arm=lambda sid: bind_live_session(resolve_binary(), sid, wake=True),
             )
 
     def _live_wake_note() -> str:

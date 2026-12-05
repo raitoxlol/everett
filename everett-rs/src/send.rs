@@ -608,6 +608,8 @@ pub enum PingTransport {
     InboxOnly,
     T3,
     OmpExtension,
+    /// The Hermes plugin's live-wake watcher in the host process holding this session.
+    HermesWake,
     Attached,
     Headless,
 }
@@ -617,6 +619,12 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
         PingTransport::InboxOnly
     } else if crate::capability::session_is_t3_bound(session) {
         PingTransport::T3
+    } else if session.harness == "hermes"
+        && session.hermes_installation.is_some()
+        && hermes::cross_profile_refusal(session).is_none()
+        && inbox::wake_armed(&session.id, "hermes")
+    {
+        PingTransport::HermesWake
     } else if session.harness == "hermes"
         && (session.hermes_installation.is_none()
             || (!session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str())))
@@ -638,6 +646,7 @@ impl PingTransport {
             Self::InboxOnly => "inbox",
             Self::T3 => "t3",
             Self::OmpExtension => "omp-extension",
+            Self::HermesWake => "hermes-wake",
             Self::Attached => "claude-bg",
             Self::Headless => "resume",
         }
@@ -692,6 +701,7 @@ impl Delivery {
                 || external::device_target(&session.id).is_none(),
             Self::Ping { transport, .. } => matches!(
                 transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
+                    | PingTransport::HermesWake
             ),
             Self::Resume => false,
         };
@@ -731,6 +741,9 @@ pub(crate) fn delivery_for(
     }
     if mode == "ping" {
         require_local_prompt_for(caller)?;
+        if hermes_ping_falls_back(session, transport) {
+            return Ok(Delivery::Inbox);
+        }
         if matches!(transport, PingTransport::InboxOnly | PingTransport::T3)
             || (crate::capability::wake_transport_kind(&session.harness) != crate::capability::WakeTransportKind::ClaudeNative
                 && transport == PingTransport::Attached) {
@@ -748,7 +761,7 @@ pub(crate) fn delivery_for(
     if mode != "auto" {
         return Ok(if remote_derived || mode == "inbox" { Delivery::Inbox } else { Delivery::Resume });
     }
-    if transport == PingTransport::OmpExtension && !remote_derived {
+    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake) && !remote_derived {
         return Ok(Delivery::Ping { transport, binding: None });
     }
     if remote_derived || transport != PingTransport::Headless {
@@ -763,6 +776,22 @@ pub(crate) fn delivery_for(
         ));
     }
     Ok(Delivery::Resume)
+}
+
+/// A local Hermes session with no armed wake watcher cannot take an immediate turn, but its
+/// plugin surfaces unread inbox IDs on the next turn. Ping then queues there as the fallback
+/// instead of refusing; the caller reports it with [`PING_INBOX_FALLBACK_NOTE`].
+pub(crate) fn hermes_ping_falls_back(session: &Session, transport: PingTransport) -> bool {
+    session.harness == "hermes" && transport == PingTransport::InboxOnly
+}
+
+pub const PING_INBOX_FALLBACK_NOTE: &str = "No live wake for this Hermes session (its plugin has not armed live_wake in a running Hermes process), so the request was queued in its inbox as the fallback. It surfaces on the session's next turn.";
+
+/// Mark an inbox result as the ping fallback.
+pub fn mark_ping_fallback(out: &mut Map<String, Value>) {
+    out.insert("fallback".into(), json!("inbox"));
+    out.insert("requested_mode".into(), json!("ping"));
+    out.insert("note".into(), json!(PING_INBOX_FALLBACK_NOTE));
 }
 
 pub fn ping_as(
@@ -855,7 +884,11 @@ pub(crate) fn ping_with_binding(
         out.insert("note".into(), json!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; consumption and reply are not confirmed."));
         return Ok(out);
     }
-    delivery_for(session, "ping", None, caller_recipient)?;
+    if let Delivery::Inbox = delivery_for(session, "ping", None, caller_recipient)? {
+        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+        mark_ping_fallback(&mut out);
+        return Ok(out);
+    }
     if transport == PingTransport::OmpExtension {
         if caller_harness.is_some_and(external::is_external) {
             return Err(EverettError::new(2, "External callers are inbox-only.").into());
@@ -866,6 +899,18 @@ pub(crate) fn ping_with_binding(
         out.insert("pinged".into(), json!(false));
         out.insert("wake".into(), json!({"state":"extension_pending"}));
         out.insert("note".into(), json!("Accepted by the live OMP watcher transport. Nudge, consumption, and reply are not confirmed."));
+        return Ok(out);
+    }
+    if transport == PingTransport::HermesWake {
+        if caller_harness.is_some_and(external::is_external) {
+            return Err(EverettError::new(2, "External callers are inbox-only.").into());
+        }
+        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+        out.insert("mode".into(), json!("ping"));
+        out.insert("transport".into(), json!("hermes-wake"));
+        out.insert("pinged".into(), json!(true));
+        out.insert("wake".into(), json!({"state":"watcher_armed"}));
+        out.insert("note".into(), json!("Queued for the Hermes plugin's armed live-wake watcher, which starts a turn within its poll interval (1s by default) and retries until Hermes accepts it. The inbox copy is the fallback; consumption and reply are not confirmed."));
         return Ok(out);
     }
     if transport == PingTransport::Attached {
@@ -1386,5 +1431,81 @@ mod tests {
         assert_eq!(current.title, "replacement");
         send_inbox(&current, "for the replacement", 0.0, None, 1.0, None).unwrap();
         assert_eq!(inbox::read("same")[0]["text"], "for the replacement");
+    }
+
+    #[test]
+    fn hermes_ping_uses_an_armed_wake_watcher_and_otherwise_falls_back_to_the_inbox() {
+        if !crate::test_support::isolated("send::tests::hermes_ping_uses_an_armed_wake_watcher_and_otherwise_falls_back_to_the_inbox") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        std::env::remove_var("EVERETT_SEND");
+        let database = home.path().join(".hermes/state.db");
+        crate::test_support::hermes_database(&database, "desk", "desktop chat");
+        // Hermes Desktop records its chats as `gui`, which a CLI resume cannot reach.
+        rusqlite::Connection::open(&database).unwrap()
+            .execute("UPDATE sessions SET source = 'gui'", []).unwrap();
+        let session = crate::registry::scan(24.0, true, None, "hermes").pop().unwrap();
+        assert!(session.hermes_installation.is_some());
+        let identity = caller_identity();
+        let caller = || Recipient::caller_as(&identity, None, None);
+        let bind = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            assert_eq!(crate::hooks_common::hook_main(&args[0], &args[1..]), 0);
+        };
+
+        // No watcher: ping queues in the inbox as the fallback instead of refusing.
+        assert_eq!(ping_transport(&session, Some("")), PingTransport::InboxOnly);
+        assert!(matches!(delivery_for(&session, "ping", Some(""), caller()).unwrap(), Delivery::Inbox));
+        let out = ping_as(&session, "first", 3.0, None, None).unwrap();
+        assert_eq!(out["fallback"], "inbox");
+        assert_eq!(out["requested_mode"], "ping");
+        assert_eq!(out["queued"], true);
+        assert_eq!(inbox::read("desk")[0]["text"], "first");
+
+        // Liveness alone is not a wake path.
+        bind(&["hermes_bind", "desk"]);
+        assert_eq!(ping_transport(&session, Some("")), PingTransport::InboxOnly);
+
+        // An armed watcher makes ping immediate.
+        bind(&["hermes_bind", "desk", "wake"]);
+        assert_eq!(ping_transport(&session, Some("")), PingTransport::HermesWake);
+        assert!(matches!(delivery_for(&session, "ping", Some(""), caller()).unwrap(),
+            Delivery::Ping { transport: PingTransport::HermesWake, .. }));
+        assert!(matches!(delivery_for(&session, "auto", Some(""), caller()).unwrap(),
+            Delivery::Ping { transport: PingTransport::HermesWake, .. }));
+        let out = ping_as(&session, "second", 3.0, None, None).unwrap();
+        assert_eq!(out["mode"], "ping");
+        assert_eq!(out["transport"], "hermes-wake");
+        assert_eq!(out["pinged"], true);
+        assert!(out.get("fallback").is_none());
+        assert_eq!(inbox::read("desk").last().unwrap()["text"], "second");
+
+        // The profile name resolves to the armed session, for MCP `to` as well as the CLI.
+        let mut idle = session.clone();
+        idle.id = "idle".into();
+        idle.last_active += 60.0;
+        let candidates = vec![idle, session.clone()];
+        assert!(!session.profile.is_empty());
+        assert_eq!(crate::registry::find(&session.profile, &candidates).unwrap().id, "desk");
+        assert_eq!(crate::registry::find_cli_target(&session.profile, &candidates).unwrap().id, "desk");
+
+        // A plain rebind from the same process keeps the arm.
+        bind(&["hermes_bind", "desk"]);
+        assert_eq!(ping_transport(&session, Some("")), PingTransport::HermesWake);
+
+        // An arm that names another process does not count.
+        let live = inbox::live_path("desk");
+        let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+        record["wake_pid"] = json!(record["pid"].as_i64().unwrap() + 1);
+        std::fs::write(&live, record.to_string()).unwrap();
+        assert_eq!(ping_transport(&session, Some("")), PingTransport::InboxOnly);
+
+        // Releasing the session drops the arm.
+        bind(&["hermes_bind", "desk", "wake"]);
+        bind(&["hermes_release", "desk"]);
+        assert_eq!(ping_transport(&session, Some("")), PingTransport::InboxOnly);
     }
 }

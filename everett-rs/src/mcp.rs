@@ -1121,6 +1121,9 @@ pub(crate) fn tool_send(
             out.insert(k.clone(), v.clone());
         }
         out.insert("note".into(), json!(note));
+        if mode == "ping" {
+            crate::send::mark_ping_fallback(&mut out);
+        }
         return Ok(out);
     }
     let result = send_for_recipient(

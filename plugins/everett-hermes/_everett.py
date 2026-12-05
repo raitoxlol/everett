@@ -1119,11 +1119,18 @@ def recipient_installation(
         return None
 
 
-def bind_live_session(binary: str | None, session_id: str, *, cwd: str | None = None) -> None:
-    """Register live session liveness with Everett when the binary supports `hook hermes_bind`."""
+def bind_live_session(
+    binary: str | None, session_id: str, *, cwd: str | None = None, wake: bool = False,
+) -> None:
+    """Register live session liveness with Everett when the binary supports `hook hermes_bind`.
+
+    ``wake=True`` also arms Everett ping for the session: this process runs the live-wake
+    watcher that can start its turn. Binaries without wake support ignore the extra argument.
+    """
     if not binary or not valid_session_id(session_id):
         return
-    run_cli(binary, ["hook", "hermes_bind", session_id], session_id=session_id, cwd=cwd, timeout=3.0)
+    arguments = ["hook", "hermes_bind", session_id] + (["wake"] if wake else [])
+    run_cli(binary, arguments, session_id=session_id, cwd=cwd, timeout=3.0)
 
 
 def release_live_session(binary: str | None, session_id: str, *, cwd: str | None = None) -> None:
