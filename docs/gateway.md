@@ -437,13 +437,31 @@ The request namespace remains issuer/resource/account/client/registered-identity
 never project or model. Reusing a reserved ID with changed resolved inputs or
 policy is rejected, including after restart. Equivalent aliases resolve identically.
 
-`everett_start_status(identity_handle=..., request_id=...)` reads the private
-journal read-only. It accepts no thread ID, project, prompt or provider argument.
-It uses only the caller's accepted journaled thread/run and current approved
-project/provider to call loopback T3 `t3_thread_read` (`runLimit=50`). It checks
-the exact thread, project, run and provider, and returns only selected run metadata;
-transcript items and thread-card model/status are discarded. Status calls do not
-update receipts, dispatch, grant destinations, wake or control runs.
+`everett_start_status(identity_handle=..., request_id=...)` accepts no thread ID,
+project, prompt or provider argument. It uses only the caller's accepted
+journaled thread/run and current approved project/provider to call loopback T3
+`t3_thread_read` (`runLimit=50`). It checks the exact thread, project, run and
+provider, and returns only selected run metadata; transcript items and
+thread-card model/status are discarded. Status calls do not update receipts,
+dispatch, grant destinations, wake or control runs.
+
+Reconciliation adds `state` only when it is backed by the ordered evidence log
+for that exact run. New attested receipts begin with dispatch evidence; verified
+T3 statuses are appended in the existing `gateway-starts.sqlite` journal. Each
+append is committed in one immediate SQLite transaction (SQLite's atomic write
+unit), never in a parallel cache. Missing, malformed, out-of-window or unknown
+observations are not evidence and cannot regress terminal state. Evidence is
+append-only, but a verified active status (`running`, `waiting_for_answer`, or
+another nonterminal T3 status) after terminal evidence is explicit rollback
+evidence and starts a new evidence epoch; state follows that rollback. A
+contradictory terminal status without intervening active evidence makes the log
+inconsistent, so `state` is omitted rather than changing terminal state. The
+gateway never reports `state: "completed"` with `completion_confirmed: false`;
+when a poll is missing or unknown after completion, the persisted terminal
+confirmation remains true. A verified active rollback clears it, while a
+contradictory terminal status leaves the run in the inconsistent no-state form
+described above. Legacy dispatch-only receipts and thread-only launches with a
+null run ID omit `state`.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
