@@ -166,21 +166,26 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
     RunFixture { c, cfg, port, identity, args, read_started }
 }
 
+fn checkpoint_db(home: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(home.join(".everett/gateway-run-state.sqlite")).unwrap()
+}
+
 fn checkpoint_schema() -> &'static str {
-    "CREATE TABLE IF NOT EXISTS start_evidence (
-        scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
-        PRIMARY KEY(scope,request_key));"
+    "CREATE TABLE IF NOT EXISTS terminal_evidence (
+        scope TEXT NOT NULL, request_key TEXT NOT NULL, run_id TEXT NOT NULL,
+        state TEXT NOT NULL, observed_at TEXT NOT NULL,
+        PRIMARY KEY(scope,request_key,run_id,state));"
 }
 
 fn ensure_test_checkpoint_table(home: &std::path::Path) -> rusqlite::Connection {
-    let journal = rusqlite::Connection::open(home.join(".everett/gateway-starts.sqlite")).unwrap();
-    journal.execute_batch(checkpoint_schema()).unwrap();
-    journal
+    let db = checkpoint_db(home);
+    db.execute_batch(checkpoint_schema()).unwrap();
+    db
 }
 
 fn make_checkpoint_schema_unavailable(home: &std::path::Path) {
-    let journal = rusqlite::Connection::open(home.join(".everett/gateway-starts.sqlite")).unwrap();
-    journal.execute_batch("DROP TABLE IF EXISTS start_evidence; CREATE INDEX start_evidence ON starts(scope)").unwrap();
+    let db = checkpoint_db(home);
+    db.execute_batch("CREATE TABLE IF NOT EXISTS checkpoint_dummy(scope TEXT); DROP TABLE IF EXISTS terminal_evidence; CREATE INDEX terminal_evidence ON checkpoint_dummy(scope)").unwrap();
 }
 
 fn legacy_status_lock(home: &Path, issuer: &str, handle: &str, request_id: &str) -> std::fs::File {
@@ -381,12 +386,10 @@ pub(super) fn missing_or_unavailable_journal_matches_ac9fd83_and_creates_nothing
     let missing = status_call(fixture.port, &fixture);
     assert!(denial_text(&missing).contains("no native request owned by this identity"), "{missing}");
     assert!(!path.exists());
-    std::fs::write(&path, b"").unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+    #[cfg(windows)]
+    std::fs::write(&path, b"not a sqlite journal").unwrap();
     let unavailable = status_call(fixture.port, &fixture);
     assert!(denial_text(&unavailable).contains("native start journal unavailable"), "{unavailable}");
 }
@@ -418,6 +421,52 @@ pub(super) fn slow_identity_store_has_same_http_status_with_concurrent_polls() {
     assert_eq!(status_http_code(port, &fixture), 200);
 }
 
+pub(super) fn distinct_terminal_evidence_conflicts_for_good() {
+    let fixture = run_fixture(&["failed", "completed", "missing", "missing"], false);
+    fixture.start();
+    assert_eq!(fixture.status()["state"], "failed");
+    let completed = fixture.status();
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert!(completed.get("state").is_none(), "{completed}");
+    for _ in 0..2 {
+        let missing = fixture.status();
+        assert!(missing.get("state").is_none(), "{missing}");
+    }
+}
+
+pub(super) fn concurrent_stale_running_after_completed_never_reports_running_state() {
+    let fixture = run_fixture(&["slow800:running", "completed"], false);
+    fixture.start();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].as_str().unwrap().to_string();
+    let request = fixture.args["request_id"].as_str().unwrap().to_string();
+    let first = std::thread::spawn({
+        let identity = identity.clone();
+        let request = request.clone();
+        move || success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))["reconciliation"].clone()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let second = std::thread::spawn(move || success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))["reconciliation"].clone());
+    let stale = first.join().unwrap();
+    let completed = second.join().unwrap();
+    assert_eq!(stale["status"], "running", "{stale}");
+    assert!(stale.get("state").is_none(), "{stale}");
+    assert_eq!(completed["state"], "completed", "{completed}");
+}
+
+pub(super) fn locked_checkpoint_insert_never_blocks_receipt_retry() {
+    let fixture = run_fixture(&["completed"], false);
+    fixture.start();
+    let checkpoint = ensure_test_checkpoint_table(&fixture.c.home);
+    checkpoint.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let completed = fixture.status();
+    assert_eq!(completed["completion_confirmed"], true, "{completed}");
+    assert!(completed.get("state").is_none(), "{completed}");
+    let retry = fixture.start();
+    assert_eq!(retry["state"], "dispatch_confirmed", "{retry}");
+    checkpoint.execute_batch("ROLLBACK").unwrap();
+}
+
 pub(super) fn busy_checkpoint_store_degrades_within_deadline_without_state() {
     let fixture = run_fixture(&["slow800:completed"], false);
     fixture.start();
@@ -434,7 +483,7 @@ pub(super) fn busy_checkpoint_store_degrades_within_deadline_without_state() {
         )).unwrap();
     });
     fixture.wait_read_started();
-    let checkpoint_store = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let checkpoint_store = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-run-state.sqlite")).unwrap();
     checkpoint_store.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let began = Instant::now();
     let response = rx.recv_timeout(Duration::from_secs(5)).expect("status poll did not finish");
@@ -451,7 +500,7 @@ pub(super) fn checkpoint_write_failure_degrades_without_state() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
     let journal = ensure_test_checkpoint_table(&fixture.c.home);
-    journal.execute_batch("CREATE TRIGGER reject_start_evidence_write BEFORE INSERT ON start_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
+    journal.execute_batch("CREATE TRIGGER reject_terminal_evidence_write BEFORE INSERT ON terminal_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
     drop(journal);
     let completed = fixture.status();
     assert_eq!(completed["status"], "completed", "{completed}");
@@ -474,7 +523,7 @@ pub(super) fn checkpoint_insert_failure_never_rolls_back_launch_receipt() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
     let journal = ensure_test_checkpoint_table(&fixture.c.home);
-    journal.execute_batch("CREATE TRIGGER reject_start_evidence_insert BEFORE INSERT ON start_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
+    journal.execute_batch("CREATE TRIGGER reject_terminal_evidence_insert BEFORE INSERT ON terminal_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
     drop(journal);
     let mut args = fixture.args.clone();
     args["request_id"] = json!("checkpoint-insert-request-id-1234567890");
@@ -489,7 +538,7 @@ pub(super) fn preupgrade_receipt_seeds_dispatch_before_first_completion() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
     let journal = ensure_test_checkpoint_table(&fixture.c.home);
-    journal.execute("DELETE FROM start_evidence", []).unwrap();
+    journal.execute("DELETE FROM terminal_evidence", []).unwrap();
     drop(journal);
     let completed = fixture.status();
     assert_eq!(completed["state"], "completed", "{completed}");

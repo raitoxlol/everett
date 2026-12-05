@@ -463,8 +463,11 @@ observations add no evidence, so the sticky terminal state remains. A current
 active or contradictory terminal observation conflicts with sticky terminal
 evidence. Because a stale poll cannot be ordered against a genuine rollback,
 `state` is omitted rather than guessing; terminal state never regresses.
-Legacy dispatch-only receipts omit `state`; null-run launches
-remain unconfirmed dispatch failures.
+The compatibility booleans are poll-local exactly as on ac9fd83, while
+`state` is cumulative evidence. Thus `state: "completed"` may intentionally
+accompany `completion_confirmed: false` when a later poll is missing. Legacy
+dispatch-only receipts omit `state`; null-run launches remain unconfirmed
+dispatch failures.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
