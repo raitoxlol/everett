@@ -502,7 +502,7 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
     let timeout = clamp_timeout(intent.timeout, true)?;
     let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller)?;
-    let evidence = [Evidence::ProcessExited { code: 0, reply_observed: !r.reply.trim().is_empty() }];
+    let evidence = [Evidence::ProcessExited { code: 0, reply_observed: r.reply_observed }];
     Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
               "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &evidence))
 }

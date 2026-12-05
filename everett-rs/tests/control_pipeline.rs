@@ -197,6 +197,29 @@ fn busy_codex_ping_fails_in_authorize_before_log() {
 }
 
 #[test]
+fn codex_start_without_final_message_is_completed_not_replied() {
+    let fx=fixture();let bin=fx.home().join("bin");fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("codex"),"#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\"}'\n").unwrap();
+    fs::set_permissions(bin.join("codex"),fs::Permissions::from_mode(0o700)).unwrap();
+    let path=format!("{}:{}",bin.display(),common::HERMETIC_PATH);
+    let r=mcp_calls(&fx,&[],&[("PATH",&path),("EVERETT_SESSION_ID","caller")],&[("everett_control",json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5}))]).remove(0);
+    assert_eq!(tool_json(&r)["state"],"completed","{r}");
+}
+#[test]
+fn codex_resume_requires_a_final_assistant_message_for_replied() {
+    let fx=fixture();let id="codex-final-target";codex_session(&fx,id);let bin=fx.home().join("bin");fs::create_dir_all(&bin).unwrap();
+    let path=format!("{}:{}",bin.display(),common::HERMETIC_PATH);
+    for (script,want) in [
+        ("printf '%s\\n' '{\"type\":\"thread.started\"}'","completed"),
+        ("printf '%s\\n' '{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}'","replied")
+    ] {
+        fs::write(bin.join("codex"),format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(bin.join("codex"),fs::Permissions::from_mode(0o700)).unwrap();
+        let r=mcp_calls(&fx,&[],&[("PATH",&path),("EVERETT_SESSION_ID","caller")],&[("everett_control",json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
+        assert_eq!(tool_json(&r)["state"],want,"{r}");
+    }
+}
+#[test]
 fn dispatch_state_migration_is_documented() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();

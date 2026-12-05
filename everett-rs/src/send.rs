@@ -20,6 +20,7 @@ use crate::host::{caller_identity, caller_session_id};
 pub struct SendResult {
     pub command: Vec<String>,
     pub reply: String,
+    pub(crate) reply_observed: bool,
 }
 
 /// Build the non-interactive resume command for a supported harness.
@@ -355,6 +356,7 @@ fn send_with_for(
     }
     Ok(SendResult {
         command: display_resume_command(session, command),
+        reply_observed: final_reply_observed(&session.harness, &result.stdout),
         reply: result.stdout.trim().to_string(),
     })
 }
@@ -374,6 +376,7 @@ fn resume_preview(session: &Session, text: &str) -> Result<Option<Vec<String>>> 
 pub struct SpawnResult {
     pub command: Vec<String>,
     pub reply: String,
+    pub(crate) reply_observed: bool,
     pub session_id: String,
     pub harness: String,
     pub cwd: String,
@@ -574,12 +577,14 @@ pub(crate) fn spawn_for_recipient(
             Err(EverettError::new(6, format!("{} exited {}.", harness, result.code)))
         }
     } else {
-        let reply = prepared.output().map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty()).unwrap_or_else(|| result.stdout.trim().to_string());
-        Ok(reply)
+        let final_message = prepared.output().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+        let observed = final_message.as_ref().is_some_and(|_| true)
+            || (prepared.output().is_none() && final_reply_observed(harness, &result.stdout));
+        let reply = final_message.unwrap_or_else(|| result.stdout.trim().to_string());
+        Ok((reply, observed))
     };
     drop(prepared);
-    let reply = outcome?;
+    let (reply, reply_observed) = outcome?;
     if session_id.is_empty() {
         session_id = new_session_id(harness, cwd, started, &format!("{}{}", result.stdout, result.stderr));
     }
@@ -588,6 +593,7 @@ pub(crate) fn spawn_for_recipient(
     }
     Ok(SpawnResult {
         command,
+        reply_observed,
         reply,
         session_id,
         harness: harness.to_string(),
@@ -595,6 +601,14 @@ pub(crate) fn spawn_for_recipient(
     })
 }
 
+
+fn final_reply_observed(harness: &str, stdout: &str) -> bool {
+    if harness == "codex" {
+        return stdout.lines().filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+            .any(|row| !crate::adapters::codex::assistant_text(&row, true).trim().is_empty());
+    }
+    !stdout.trim().is_empty()
+}
 
 pub const MODES: &[&str] = &["ping", "auto", "resume", "inbox"];
 pub fn inbox_hooked(harness: &str) -> bool {
@@ -988,7 +1002,7 @@ pub(crate) fn ping_execute(
     } else {
         let env = hop_env_for_recipient(caller_recipient)?;
         let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        let reply_observed = !result.reply.trim().is_empty();
+        let reply_observed = result.reply_observed;
         let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
             "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
         Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0, reply_observed }] })
