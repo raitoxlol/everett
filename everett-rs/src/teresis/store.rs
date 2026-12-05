@@ -17,7 +17,11 @@ use super::secrets;
 use super::temporal;
 use super::text as t;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// The current Teresis schema. Versions 1 through 4 share the memories table
+/// used by Everett. Existing databases are opened in place without running
+/// migrations, so newer auxiliary Teresis tables remain owned by Teresis.
+pub const SCHEMA_VERSION: i64 = 4;
+pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
 pub const DAY: f64 = 86400.0;
 
 pub const SCHEMA: &str = r#"
@@ -45,6 +49,8 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS ix_mem_scope_active ON memories(scope) WHERE superseded_by IS NULL AND deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_mem_key ON memories(scope, key) WHERE key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_mem_hash ON memories(scope, content_hash);
+CREATE INDEX IF NOT EXISTS ix_mem_superseded ON memories(superseded_by, created_at) WHERE superseded_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_mem_episode_time ON memories(scope, created_at) WHERE kind='episode';
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     content, tags, key, content='memories', content_rowid='rowid',
@@ -74,6 +80,44 @@ CREATE TABLE IF NOT EXISTS vectors (
     model     TEXT NOT NULL,
     vec       BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_embeddings (
+    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+    owner     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_embeddings_owner_memory ON pending_embeddings(owner, memory_id);
+DROP INDEX IF EXISTS pending_embeddings_owner;
+
+CREATE TABLE IF NOT EXISTS entities (
+    key        TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'concept',
+    explicit   INTEGER NOT NULL DEFAULT 0,
+    mentions   INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_entities (
+    memory_id  TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    entity_key TEXT NOT NULL REFERENCES entities(key) ON DELETE CASCADE,
+    weight     REAL NOT NULL DEFAULT 1.0,
+    explicit   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (memory_id, entity_key)
+);
+CREATE INDEX IF NOT EXISTS ix_me_entity ON memory_entities(entity_key);
+
+CREATE TABLE IF NOT EXISTS relations (
+    id          TEXT PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    subject     TEXT NOT NULL,
+    predicate   TEXT NOT NULL,
+    object      TEXT NOT NULL,
+    evidence_id TEXT NOT NULL,
+    origin      TEXT NOT NULL DEFAULT 'rule-extract',
+    created_at  REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS relations_unique ON relations(evidence_id, predicate, subject, object);
+CREATE INDEX IF NOT EXISTS relations_scope_pred ON relations(scope, predicate);
 "#;
 
 fn err(e: impl std::fmt::Display) -> EverettError {
@@ -373,20 +417,40 @@ impl MemoryStore {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(err)?;
-        if version > SCHEMA_VERSION {
+        let has_user_tables: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        let initialize = version == 0 && !has_user_tables;
+        if version < MIN_SUPPORTED_SCHEMA_VERSION && !initialize {
             return Err(err(format!(
-                "memory.db has schema version {version}; this Everett supports {SCHEMA_VERSION}"
+                "memory.db has unsupported schema version {version}; Everett supports versions {MIN_SUPPORTED_SCHEMA_VERSION} through {SCHEMA_VERSION}"
             )));
         }
-        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+        if version > SCHEMA_VERSION {
+            return Err(err(format!(
+                "memory.db has schema version {version}; this Everett supports versions {MIN_SUPPORTED_SCHEMA_VERSION} through {SCHEMA_VERSION}"
+            )));
+        }
+        if initialize {
+            conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            conn.pragma_update(None, "synchronous", "NORMAL").map_err(err)?;
+            conn.pragma_update(None, "foreign_keys", "ON").map_err(err)?;
+            conn.busy_timeout(Duration::from_millis(5000)).map_err(err)?;
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;{SCHEMA}PRAGMA user_version={SCHEMA_VERSION};COMMIT;"
+            ))
             .map_err(err)?;
-        conn.pragma_update(None, "synchronous", "NORMAL").map_err(err)?;
-        conn.pragma_update(None, "foreign_keys", "ON").map_err(err)?;
-        conn.busy_timeout(Duration::from_millis(5000)).map_err(err)?;
-        conn.execute_batch(&format!(
-            "BEGIN IMMEDIATE;{SCHEMA}PRAGMA user_version={SCHEMA_VERSION};COMMIT;"
-        ))
-        .map_err(err)?;
+        } else {
+            // Do not execute DDL or change user_version on an existing Teresis
+            // database. Its own versioned migrations are Teresis's responsibility.
+            conn.pragma_update(None, "foreign_keys", "ON").map_err(err)?;
+            conn.busy_timeout(Duration::from_millis(5000)).map_err(err)?;
+        }
         Ok(MemoryStore {
             path: path.to_path_buf(),
             conn,

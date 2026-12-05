@@ -344,18 +344,44 @@ fn recall_on_python_db_matches_python() {
 }
 
 #[test]
+fn schema_four_database_is_readable_and_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(&format!("{} PRAGMA user_version=4;", store::SCHEMA)).unwrap();
+        con.execute(
+            "INSERT INTO memories (id, scope, kind, content, tags, meta, content_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                "schema4-row", "global", "fact", "Teresis schema four is readable", "", "{}",
+                text::content_hash("Teresis schema four is readable"), 1000.0, 1000.0
+            ],
+        ).unwrap();
+    }
+    let mut memory = MemoryStore::open(&db).unwrap();
+    assert_eq!(memory.recall("schema four", &RecallOpts::default()).unwrap()[0].content, "Teresis schema four is readable");
+    memory.remember("Everett writes schema four", &RememberOpts::default()).unwrap();
+    drop(memory);
+    let con = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(con.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert!(con.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relations'", [], |_| Ok(())).is_ok());
+}
+
+#[test]
 fn newer_schema_is_refused_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("memory.db");
     {
         let con = rusqlite::Connection::open(&db).unwrap();
-        con.pragma_update(None, "user_version", 2).unwrap();
+        con.pragma_update(None, "user_version", 5).unwrap();
     }
     let before = std::fs::read(&db).unwrap();
     let res = MemoryStore::open(&db);
     assert!(res.is_err());
     let after = std::fs::read(&db).unwrap();
     assert_eq!(before, after);
+    let message = res.err().map(|e| e.to_string()).unwrap();
+    assert!(message.contains("supports versions 1 through 4"), "{message}");
 }
 
 #[test]
