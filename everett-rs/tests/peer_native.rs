@@ -70,11 +70,13 @@ impl Pair {
         write(
             &wrapper,
             &format!(
-                "#!/bin/sh\nexec {} --fake-ssh \"$@\"\n",
-                everett::proc::shlex_join(&[std::env::current_exe()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into()])
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                everett::proc::shlex_join(&[
+                    std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+                    "--fake-ssh".into(),
+                    remote.path().to_string_lossy().into_owned(),
+                    local.path().to_string_lossy().into_owned(),
+                ])
             ),
         );
         fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
@@ -213,8 +215,9 @@ impl Pair {
 }
 
 fn fake_ssh(args: &[String]) -> i32 {
-    let remote = PathBuf::from(std::env::var("FAKE_REMOTE").unwrap());
-    let local = PathBuf::from(std::env::var("FAKE_LOCAL").unwrap());
+    let remote = PathBuf::from(&args[0]);
+    let local = PathBuf::from(&args[1]);
+    let args = &args[2..];
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)

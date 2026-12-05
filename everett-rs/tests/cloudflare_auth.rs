@@ -745,7 +745,7 @@ fn browser_approval_resumes_onboarding_then_guides_and_prints_review_prompt() {
         };
         let script = f.write(
             &format!("bin/{opener}"),
-            "#!/bin/sh\nprintf '%s' \"$1\" > \"$EVERETT_HOME/browser-url\"\n",
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"$EVERETT_HOME/browser-url\"\nprintf 'data=%s\\nconfig=%s\\nruntime=%s\\ndisplay=%s\\nwayland=%s\\ndbus=%s\\nkde=%s\\n' \"$XDG_DATA_DIRS\" \"$XDG_CONFIG_DIRS\" \"$XDG_RUNTIME_DIR\" \"$DISPLAY\" \"$WAYLAND_DISPLAY\" \"$DBUS_SESSION_BUS_ADDRESS\" \"$KDE_SESSION_VERSION\" > \"$EVERETT_HOME/browser-env\"\n",
         );
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_everett"));
@@ -756,6 +756,13 @@ fn browser_approval_resumes_onboarding_then_guides_and_prints_review_prompt() {
             .env("PATH", f.home().join("bin"))
             .env("TERM", "xterm")
             .env("LANG", "en_US.UTF-8")
+            .env("XDG_DATA_DIRS", "/custom/data")
+            .env("XDG_CONFIG_DIRS", "/custom/config")
+            .env("XDG_RUNTIME_DIR", "/custom/runtime")
+            .env("DISPLAY", ":99")
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/custom/bus")
+            .env("KDE_SESSION_VERSION", "6")
             .env("EVERETT_NO_ANIM", "1");
         let mut session = expectrl::Session::spawn(cmd).unwrap();
         session
@@ -795,6 +802,10 @@ fn browser_approval_resumes_onboarding_then_guides_and_prints_review_prompt() {
             if std::fs::read_to_string(f.home().join("browser-url")).is_ok_and(|url| url == expected_url) { break; }
             assert!(Instant::now() < opener_deadline, "browser opener did not record the approval URL");
             std::thread::sleep(Duration::from_millis(10));
+        }
+        let browser_env = std::fs::read_to_string(f.home().join("browser-env")).unwrap();
+        for line in ["data=/custom/data", "config=/custom/config", "runtime=/custom/runtime", "display=:99", "wayland=wayland-test", "dbus=unix:path=/custom/bus", "kde=6"] {
+            assert!(browser_env.lines().any(|l| l == line), "{browser_env}");
         }
         assert!(f.home().join(".everett/cloudflare-auth.json").exists());
         let configured = std::fs::read_to_string(f.home().join(".everett/config.toml")).unwrap();

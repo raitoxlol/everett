@@ -24,6 +24,8 @@ pub fn hostname() -> String {
         }
     }
     Command::new("hostname")
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

@@ -37,15 +37,19 @@ fn powershell_value(text: &str) -> String {
 }
 
 fn invoke(profile: &Path, script: &str, env: &[(&str, &str)]) -> Result<String> {
-    let result = Command::new(powershell())
+    let mut command = Command::new(powershell());
+    command
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-EncodedCommand",
             &encoded_command(&format!("{TASK_QUERY}\n{script}")),
         ])
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
         .env("EVERETT_TASK_NAME", task_name(profile))
-        .envs(env.iter().copied())
+        .envs(env.iter().copied());
+    let result = command
         .output()
         .map_err(|err| error(format!("could not start Task Scheduler: {err}")))?;
     if !result.status.success() {

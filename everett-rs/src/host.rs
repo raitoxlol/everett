@@ -91,7 +91,12 @@ pub fn parse_etime(text: &str) -> Option<f64> {
 #[cfg(unix)]
 pub fn processes() -> HashMap<i32, Proc> {
     let mut out = HashMap::new();
-    let Ok(output) = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,etime=,args="]).output() else {
+    let Ok(output) = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,etime=,args="])
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
+        .output()
+    else {
         return out;
     };
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -122,7 +127,12 @@ pub fn proc_cwd(pid: i32) -> Option<String> {
     if let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", pid)) {
         return Some(path.to_string_lossy().to_string());
     }
-    let out = Command::new("lsof").args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"]).output().ok()?;
+    let out = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
+        .output()
+        .ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.strip_prefix('n').map(str::to_string))

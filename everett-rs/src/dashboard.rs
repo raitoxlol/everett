@@ -244,7 +244,12 @@ fn dispatch(request: &Request, hours: f64, port: u16) -> (u16, &'static str, Str
 
 #[cfg(target_os = "macos")]
 fn open_browser(url: &str) {
-    if let Err(err) = Command::new("open").arg(url).status() {
+    if let Err(err) = Command::new("open")
+        .arg(url)
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
+        .status()
+    {
         eprintln!("could not open a browser: {err}; open {url} manually.");
     }
 }

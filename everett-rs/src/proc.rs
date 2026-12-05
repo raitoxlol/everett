@@ -238,6 +238,8 @@ pub fn shlex_join(command: &[String]) -> String {
 pub fn ps_commands() -> String {
     let Ok(mut child) = Command::new("ps")
         .args(["-axo", "command"])
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -425,7 +427,12 @@ pub fn parent_args(pid: i32) -> Option<(i32, String)> {
         let args = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect::<Vec<_>>();
         return Some((ppid, args.join(" ")));
     }
-    let out = Command::new("ps").args(["-o", "ppid=,args=", "-p", &pid.to_string()]).output().ok()?;
+    let out = Command::new("ps")
+        .args(["-o", "ppid=,args=", "-p", &pid.to_string()])
+        .env_clear()
+        .envs(crate::execution::inherited_os_env())
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
