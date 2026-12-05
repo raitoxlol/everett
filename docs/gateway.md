@@ -463,7 +463,12 @@ observations add no evidence, so the sticky terminal state remains. A current
 active or contradictory terminal observation conflicts with sticky terminal
 evidence. Because a stale poll cannot be ordered against a genuine rollback,
 `state` is omitted rather than guessing; terminal state never regresses.
-The compatibility booleans are poll-local exactly as on ac9fd83, while
+Checkpoint persistence is asynchronous in `gateway-run-state.sqlite`, separate
+from the receipt journal; polls never wait for checkpoint writes. Terminal
+evidence is a set, so distinct terminal states for one run are a permanent
+conflict and omit `state`. Evidence not yet persisted can be lost across a
+restart; after such a restart the run reports only current observations rather
+than inventing terminal state. The compatibility booleans are poll-local exactly as on ac9fd83, while
 `state` is cumulative evidence. Thus `state: "completed"` may intentionally
 accompany `completion_confirmed: false` when a later poll is missing. Legacy
 dispatch-only receipts omit `state`; null-run launches remain unconfirmed

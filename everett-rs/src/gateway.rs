@@ -18,7 +18,7 @@ use std::{
     process::Stdio,
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -761,7 +761,6 @@ impl Gateway {
         conversation_handle: Option<&str>,
         include_result_type: bool,
     ) -> Result<Value, String> {
-        let call_started = Instant::now();
         if binding.conversation_identity {
             conversation::authorize_tool(binding, name)?;
             if arguments.contains_key("identity_handle") || arguments.contains_key("session_id") {
@@ -808,12 +807,7 @@ impl Gateway {
             let policy = binding.native_start.as_ref().filter(|p| p.permits(agent))
                 .ok_or("native start is not granted to this OAuth account and client")?;
             let _permit = self.workers.try_acquire().map_err(|_| "gateway workers busy; retry later")?;
-            return if name == "everett_start_status" {
-                let deadline = call_started + Duration::from_secs_f64(binding.timeout + 5.0);
-                native_start::status(binding, policy, arguments, deadline).await
-            } else {
-                native_start::start(binding, policy, arguments).await
-            };
+            return if name == "everett_start_status" { native_start::status(binding, policy, arguments).await } else { native_start::start(binding, policy, arguments).await };
         }
         let mut args = binding.authorize(name, arguments)?;
         // Every backend gets the protocol-1 directory request; the gateway builds

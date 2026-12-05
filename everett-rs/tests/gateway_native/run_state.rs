@@ -264,6 +264,7 @@ pub(super) fn completed_terminal_is_sticky_across_missing_observation_and_restar
     assert!(missing["diagnostic"].is_string(), "{missing}");
     assert_eq!(missing["completion_confirmed"], false, "{missing}");
     assert_eq!(missing["state"], "completed", "{missing}");
+    assert!(persisted_states(&fixture.c.home, 1) >= 1);
     let restarted = fixture.restart();
     let unknown = success(&status_call(restarted, &fixture))["reconciliation"].clone();
     assert!(unknown["diagnostic"].is_string(), "{unknown}");
@@ -496,6 +497,57 @@ pub(super) fn busy_checkpoint_store_degrades_within_deadline_without_state() {
     assert!(elapsed < Duration::from_secs(2), "busy checkpoint pushed status past its budget: {elapsed:?}");
 }
 
+pub(super) fn checkpoint_persistence_stays_off_poll_latency_path() {
+    let fixture = run_fixture(&["completed","completed","completed","completed","completed"], false);
+    fixture.start();
+    let stalled_checkpoint = ensure_test_checkpoint_table(&fixture.c.home);
+    stalled_checkpoint.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let mut samples = vec![];
+    for _ in 0..5 {
+        let began = Instant::now();
+        let completed = fixture.status();
+        samples.push(began.elapsed());
+        assert_eq!(completed["completion_confirmed"], true, "{completed}");
+    }
+    samples.sort();
+    stalled_checkpoint.execute_batch("ROLLBACK").unwrap();
+    println!("RUN_STATE_POLL_MEDIAN_MS={:.3}", samples[samples.len()/2].as_secs_f64()*1000.0);
+    assert!(samples[samples.len()/2] < Duration::from_millis(20), "median poll latency {:?} in {samples:?}", samples[samples.len()/2]);
+}
+
+fn persisted_states(home: &std::path::Path, target: i64) -> usize {
+    let db = checkpoint_db(home);
+    for _ in 0..40 {
+        if let Ok(count) = db.query_row("SELECT count(*) FROM terminal_evidence", [], |row| row.get::<_,i64>(0)) {
+            if count >= target { return count as usize; }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    0
+}
+
+pub(super) fn background_writer_survives_simulated_restart() {
+    let fixture = run_fixture(&["completed", "missing"], false);
+    fixture.start();
+    assert_eq!(fixture.status()["state"], "completed");
+    assert!(persisted_states(&fixture.c.home, 1) >= 1);
+    let restarted = fixture.restart();
+    let missing = success(&status_call(restarted, &fixture))["reconciliation"].clone();
+    assert_eq!(missing["completion_confirmed"], false, "{missing}");
+    assert_eq!(missing["state"], "completed", "{missing}");
+}
+
+pub(super) fn terminal_conflict_survives_simulated_restart() {
+    let fixture = run_fixture(&["failed", "completed", "missing"], false);
+    fixture.start();
+    assert_eq!(fixture.status()["state"], "failed");
+    assert!(fixture.status().get("state").is_none());
+    assert!(persisted_states(&fixture.c.home, 2) >= 2);
+    let restarted = fixture.restart();
+    let missing = success(&status_call(restarted, &fixture))["reconciliation"].clone();
+    assert!(missing.get("state").is_none(), "{missing}");
+}
+
 pub(super) fn checkpoint_write_failure_degrades_without_state() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
@@ -505,7 +557,7 @@ pub(super) fn checkpoint_write_failure_degrades_without_state() {
     let completed = fixture.status();
     assert_eq!(completed["status"], "completed", "{completed}");
     assert_eq!(completed["completion_confirmed"], true, "{completed}");
-    assert!(completed.get("state").is_none(), "{completed}");
+    assert_eq!(completed["state"], "completed", "{completed}");
 }
 
 pub(super) fn checkpoint_schema_failure_preserves_ac9fd83_status() {

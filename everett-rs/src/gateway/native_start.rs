@@ -1,11 +1,11 @@
 //! Explicit owner grant to promote remote text to a fixed T3 project's prompt.
 //! This does not grant general control, wake, transcript access or destinations.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
-    time::{Duration, Instant},
+    sync::{atomic::AtomicUsize, mpsc, Mutex},
+    time::Duration,
 };
 
 use rmcp::model::Tool;
@@ -373,7 +373,6 @@ pub(super) async fn status(
     binding: &Binding,
     policy: &Policy,
     args: Map<String, Value>,
-    deadline: Instant,
 ) -> Result<Value, String> {
     if args.len() != 1 {
         return Err("status requires only the original request_id".into());
@@ -455,24 +454,9 @@ pub(super) async fn status(
         Evidence::run_status(&run_id, value["status"].as_str()?, value["reply_confirmed"] == true)
     });
     let terminal = observation.as_ref().and_then(sticky_terminal_state);
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let path = binding.home.join(".everett/gateway-run-state.sqlite");
-    let checkpoint = if remaining.is_zero() || !mark_checkpoint_active(&path) {
-        None
-    } else {
-        let checkpoint_run_id = run_id.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _inflight = CheckpointInflight(path.clone());
-            checkpoint_io(&path, &scope, &request_key, &checkpoint_run_id, terminal)
-        });
-        match tokio::time::timeout(remaining.min(Duration::from_millis(500)), task).await {
-            Ok(Ok(result)) => checkpoint_or_log(result),
-            Ok(Err(_)) | Err(_) => {
-                eprintln!("everett.gateway: native start checkpoint unavailable: {STORE_ERROR}");
-                None
-            }
-        }
-    };
+    let checkpoint = checkpoint_memory(
+        &binding.home.join(".everett/gateway-run-state.sqlite"), &scope, &request_key, &run_id, terminal,
+    ).await;
     let state = checkpoint.and_then(|terminals| checkpoint_state(&run_id, terminals, observation.as_ref()));
     let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
     if let Some(state) = state {
@@ -728,28 +712,6 @@ fn hash(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
 }
 
-fn checkpoint_or_log<T>(result: Result<T, String>) -> Option<T> {
-    result.map_err(|error| eprintln!("everett.gateway: native start checkpoint unavailable: {error}")).ok()
-}
-
-struct StickyTerminal {
-    state: RunState,
-}
-
-fn checkpoint_active() -> &'static Mutex<BTreeSet<PathBuf>> {
-    static ACTIVE: std::sync::OnceLock<Mutex<BTreeSet<PathBuf>>> = std::sync::OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(BTreeSet::new()))
-}
-fn mark_checkpoint_active(path: &Path) -> bool {
-    checkpoint_active().lock().map(|mut active| active.insert(path.into())).unwrap_or(false)
-}
-struct CheckpointInflight(PathBuf);
-impl Drop for CheckpointInflight {
-    fn drop(&mut self) {
-        if let Ok(mut active) = checkpoint_active().lock() { active.remove(&self.0); }
-    }
-}
-
 fn sticky_terminal_state(evidence: &Evidence) -> Option<RunState> {
     let Evidence::RunStatus { status, .. } = evidence else { return None; };
     match status.as_str() {
@@ -760,57 +722,148 @@ fn sticky_terminal_state(evidence: &Evidence) -> Option<RunState> {
     }
 }
 
-// Poll-local booleans intentionally remain ac9fd83-compatible; state is cumulative evidence.
-fn checkpoint_state(run_id: &str, terminals: Vec<StickyTerminal>, observation: Option<&Evidence>) -> Option<RunState> {
-    let current = observation.and_then(|observation| RunState::fold_evidence(&[
-        Evidence::Dispatched { run_id: run_id.into() }, observation.clone(),
-    ]));
-    let [sticky] = terminals.as_slice() else {
-        return if terminals.is_empty() { current } else { None };
-    };
-    let Some(observation) = observation else { return Some(sticky.state); };
-    let terminal = sticky_terminal_state(observation)?;
-    (terminal == sticky.state).then(|| {
-        if terminal == RunState::Completed && matches!(observation, Evidence::RunStatus { reply_observed: true, .. }) {
-            RunState::Replied
-        } else {
-            terminal
-        }
-    })
+type TerminalSet = BTreeSet<(String, RunState)>;
+type MemoryKey = (String, String);
+
+#[derive(Default)]
+struct RunMemory {
+    loaded: bool,
+    terminals: TerminalSet,
 }
 
-fn read_sticky(con: &Connection, scope: &str, request_key: &str, run_id: &str) -> Result<Vec<StickyTerminal>, String> {
+fn checkpoint_memory_store() -> &'static Mutex<HashMap<MemoryKey, RunMemory>> {
+    static MEMORY: std::sync::OnceLock<Mutex<HashMap<MemoryKey, RunMemory>>> = std::sync::OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct WriteRun {
+    scope: String,
+    request_key: String,
+    terminals: TerminalSet,
+}
+
+fn checkpoint_writers() -> &'static Mutex<HashMap<PathBuf, mpsc::SyncSender<WriteRun>>> {
+    static WRITERS: std::sync::OnceLock<Mutex<HashMap<PathBuf, mpsc::SyncSender<WriteRun>>>> = std::sync::OnceLock::new();
+    WRITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static CHECKPOINT_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+fn checkpoint_writer(path: &Path) -> Result<mpsc::SyncSender<WriteRun>, String> {
+    let mut writers = checkpoint_writers().lock().map_err(|_| STORE_ERROR)?;
+    if let Some(writer) = writers.get(path) { return Ok(writer.clone()); }
+    let (tx, rx) = mpsc::sync_channel::<WriteRun>(64);
+    let writer_path = path.to_path_buf();
+    std::thread::spawn(move || {
+        while let Ok(mut write) = rx.recv() {
+            loop {
+                while persist_terminals(&writer_path, &write).is_err() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let key = (write.scope.clone(), write.request_key.clone());
+                let latest = checkpoint_memory_store().lock().ok()
+                    .and_then(|memory| memory.get(&key).map(|run| run.terminals.clone()));
+                if latest.as_ref() == Some(&write.terminals) { break; }
+                if let Some(latest) = latest { write.terminals = latest; } else { break; }
+            }
+        }
+    });
+    writers.insert(path.into(), tx.clone());
+    Ok(tx)
+}
+
+fn persist_terminals(path: &Path, write: &WriteRun) -> Result<(), String> {
+    let con = Connection::open(path).map_err(|_| STORE_ERROR)?;
+    con.busy_timeout(Duration::ZERO).map_err(|_| STORE_ERROR)?;
+    ensure_checkpoint_table(&con)?;
+    for (run_id, state) in &write.terminals {
+        con.execute(
+            "INSERT OR IGNORE INTO terminal_evidence(scope,request_key,run_id,state,observed_at) VALUES(?1,?2,?3,?4,?5)",
+            params![write.scope, write.request_key, run_id, state.as_str(), chrono::Utc::now().to_rfc3339()],
+        ).map_err(|_| STORE_ERROR)?;
+    }
+    Ok(())
+}
+
+fn load_terminals(path: &Path, scope: &str, request_key: &str, run_id: &str) -> Result<TerminalSet, String> {
+    let con = Connection::open(path).map_err(|_| STORE_ERROR)?;
+    con.busy_timeout(Duration::ZERO).map_err(|_| STORE_ERROR)?;
+    ensure_checkpoint_table(&con)?;
     let mut statement = con.prepare(
-        "SELECT state,observed_at FROM terminal_evidence WHERE scope=?1 AND request_key=?2 AND run_id=?3",
+        "SELECT run_id,state FROM terminal_evidence WHERE scope=?1 AND request_key=?2 AND run_id=?3",
     ).map_err(|_| STORE_ERROR)?;
     let rows = statement.query_map(params![scope, request_key, run_id], |row| {
         Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?))
     }).map_err(|_| STORE_ERROR)?;
-    let mut terminals = vec![];
+    let mut terminals = TerminalSet::new();
     for row in rows {
-        let (state, observed_at) = row.map_err(|_| STORE_ERROR)?;
+        let (row_run, state) = row.map_err(|_| STORE_ERROR)?;
         let state = RunState::ALL.iter().copied().find(|candidate| candidate.as_str() == state)
             .filter(|state| matches!(state, RunState::Completed | RunState::Failed | RunState::Cancelled))
             .ok_or(STORE_ERROR)?;
-        if observed_at.is_empty() { return Err(STORE_ERROR.into()); }
-        terminals.push(StickyTerminal { state });
+        terminals.insert((row_run, state));
     }
     Ok(terminals)
 }
 
-fn checkpoint_io(
+async fn checkpoint_memory(
     path: &Path, scope: &str, request_key: &str, run_id: &str, terminal: Option<RunState>,
-) -> Result<Vec<StickyTerminal>, String> {
-    let con = Connection::open(path).map_err(|_| STORE_ERROR)?;
-    con.busy_timeout(Duration::ZERO).map_err(|_| STORE_ERROR)?;
-    ensure_checkpoint_table(&con)?;
-    if let Some(state) = terminal {
-        con.execute(
-            "INSERT OR IGNORE INTO terminal_evidence(scope,request_key,run_id,state,observed_at) VALUES(?1,?2,?3,?4,?5)",
-            params![scope, request_key, run_id, state.as_str(), chrono::Utc::now().to_rfc3339()],
-        ).map_err(|_| STORE_ERROR)?;
+) -> Option<TerminalSet> {
+    let key = (scope.to_string(), request_key.to_string());
+    let needs_load = checkpoint_memory_store().lock().ok()
+        .is_none_or(|memory| memory.get(&key).is_none_or(|run| !run.loaded));
+    let should_load = needs_load && path.exists();
+    let loaded = if should_load {
+        let read_path = path.to_path_buf();
+        let read_scope = scope.to_string();
+        let read_request = request_key.to_string();
+        let read_run = run_id.to_string();
+        match tokio::time::timeout(Duration::from_millis(5), tokio::task::spawn_blocking(move || {
+            load_terminals(&read_path, &read_scope, &read_request, &read_run)
+        })).await {
+            Ok(Ok(Ok(terminals))) => Some(terminals),
+            Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => None,
+        }
+    } else { None };
+    let load_failed = should_load && loaded.is_none();
+    let mut memory = checkpoint_memory_store().lock().ok()?;
+    let run = memory.entry(key.clone()).or_default();
+    if let Some(terminals) = loaded {
+        run.terminals.extend(terminals);
+        run.loaded = true;
+    } else if needs_load && !should_load {
+        run.loaded = true;
     }
-    read_sticky(&con, scope, request_key, run_id)
+    if let Some(state) = terminal {
+        run.terminals.insert((run_id.into(), state));
+    }
+    let terminals = run.terminals.clone();
+    drop(memory);
+    if terminal.is_some() {
+        if let Ok(writer) = checkpoint_writer(path) {
+            if writer.try_send(WriteRun {
+                scope: scope.into(), request_key: request_key.into(), terminals: terminals.clone(),
+            }).is_err() {
+                CHECKPOINT_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    if load_failed { None } else { Some(terminals) }
+}
+
+// Poll-local booleans intentionally remain ac9fd83-compatible; state is cumulative evidence.
+fn checkpoint_state(run_id: &str, terminals: TerminalSet, observation: Option<&Evidence>) -> Option<RunState> {
+    let current = observation.and_then(|observation| RunState::fold_evidence(&[
+        Evidence::Dispatched { run_id: run_id.into() }, observation.clone(),
+    ]));
+    let states = terminals.into_iter().filter(|(id, _)| id == run_id).map(|(_, state)| state).collect::<BTreeSet<_>>();
+    if states.len() > 1 { return None; }
+    let Some(sticky) = states.into_iter().next() else { return current; };
+    let Some(observation) = observation else { return Some(sticky); };
+    let terminal = sticky_terminal_state(observation)?;
+    (terminal == sticky).then(|| {
+        if terminal == RunState::Completed && matches!(observation, Evidence::RunStatus { reply_observed: true, .. }) { RunState::Replied } else { terminal }
+    })
 }
 
 fn journal(binding: &Binding) -> Result<Connection, String> {
