@@ -101,3 +101,169 @@ fn t3_receipt_shapes_create_only_command_specific_evidence() {
     assert_eq!(RunState::fold_evidence(&everett::control::t3_send_evidence(&running, false)), Some(RunState::Delivered));
     assert_eq!(RunState::fold_evidence(&everett::control::t3_send_evidence(&running, true)), Some(RunState::Running));
 }
+
+fn gateway_log(statuses: &[&str]) -> Vec<Evidence> {
+    std::iter::once(Evidence::Dispatched {
+        run_id: "run".into(),
+    })
+    .chain(
+        statuses
+            .iter()
+            .filter_map(|status| Evidence::run_status("run", status, false)),
+    )
+    .collect()
+}
+
+fn terminal(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Completed | RunState::Failed | RunState::Cancelled | RunState::Replied
+    )
+}
+
+fn active_status(evidence: &Evidence) -> bool {
+    matches!(evidence, Evidence::RunStatus { status, .. } if matches!(status.as_str(),
+        "preparing" | "queued" | "starting" | "running" | "waiting" |
+        "awaiting_approval" | "approval_required" | "needs_input" | "waiting_for_answer"))
+}
+
+fn evidenced_by(log: &[Evidence], state: RunState) -> bool {
+    let status = |needle: &str| {
+        log.iter()
+            .any(|item| matches!(item, Evidence::RunStatus { status, .. } if status == needle))
+    };
+    let any_status = |needles: &[&str]| needles.iter().any(|needle| status(needle));
+    match state {
+        RunState::Queued => true,
+        RunState::Delivered => log.iter().any(|item| {
+            matches!(
+                item,
+                Evidence::Dispatched { .. }
+                    | Evidence::InboxPickup
+                    | Evidence::ProcessExited { .. }
+            )
+        }),
+        RunState::Accepted => log.iter().any(|item| {
+            matches!(
+                item,
+                Evidence::RunStatus { .. } | Evidence::ProcessExited { .. }
+            )
+        }),
+        RunState::Running => {
+            any_status(&[
+                "running",
+                "awaiting_approval",
+                "approval_required",
+                "needs_input",
+                "waiting_for_answer",
+                "completed",
+            ]) || log
+                .iter()
+                .any(|item| matches!(item, Evidence::ProcessExited { code: 0, .. }))
+        }
+        RunState::AwaitingApproval => any_status(&[
+            "awaiting_approval",
+            "approval_required",
+            "needs_input",
+            "waiting_for_answer",
+        ]),
+        RunState::Completed => {
+            status("completed")
+                || log
+                    .iter()
+                    .any(|item| matches!(item, Evidence::ProcessExited { code: 0, .. }))
+        }
+        RunState::Failed => {
+            any_status(&["failed", "rolled_back"])
+                || log
+                    .iter()
+                    .any(|item| matches!(item, Evidence::ProcessExited { code, .. } if *code != 0))
+        }
+        RunState::Cancelled => any_status(&["cancelled", "interrupted"]),
+        RunState::Replied => log.iter().any(|item| match item {
+            Evidence::RunStatus {
+                status,
+                reply_observed,
+                ..
+            } => status == "completed" && *reply_observed,
+            Evidence::ProcessExited {
+                code,
+                reply_observed,
+            } => *code == 0 && *reply_observed,
+            _ => false,
+        }),
+    }
+}
+
+#[test]
+fn ordered_gateway_observations_never_exceed_evidence() {
+    assert_eq!(
+        RunState::fold_evidence(&gateway_log(&["running", "completed"])),
+        Some(RunState::Completed)
+    );
+    assert_eq!(
+        RunState::fold_evidence(&gateway_log(&["completed", "running"])),
+        Some(RunState::Running)
+    );
+    assert_eq!(
+        RunState::fold_evidence(&gateway_log(&["completed", "waiting_for_answer"])),
+        Some(RunState::AwaitingApproval)
+    );
+    assert_eq!(
+        RunState::fold_evidence(&gateway_log(&["completed", "running", "completed"])),
+        Some(RunState::Completed)
+    );
+    assert_eq!(
+        RunState::fold_evidence(&gateway_log(&["completed", "failed"])),
+        None
+    );
+    assert_eq!(
+        RunState::fold_evidence(&gateway_log(&["completed", "failed", "running"])),
+        Some(RunState::Running)
+    );
+
+    let alphabet = [
+        "running",
+        "waiting_for_answer",
+        "completed",
+        "failed",
+        "cancelled",
+    ];
+    let mut sequences = vec![Vec::<&str>::new()];
+    for _ in 0..4 {
+        sequences = sequences
+            .into_iter()
+            .flat_map(|sequence| {
+                alphabet.into_iter().map(move |status| {
+                    let mut next = sequence.clone();
+                    next.push(status);
+                    next
+                })
+            })
+            .collect();
+        for sequence in &sequences {
+            let log = gateway_log(sequence);
+            let mut previous = None;
+            for end in 1..=log.len() {
+                let prefix = &log[..end];
+                let state = RunState::fold_evidence(prefix);
+                if let Some(state) = state {
+                    assert!(
+                        evidenced_by(prefix, state),
+                        "{state:?} exceeds {sequence:?}"
+                    );
+                }
+                if let Some(before) = previous {
+                    if terminal(before) {
+                        match state {
+                            Some(after) if terminal(after) => assert_eq!(after, before, "terminal state changed without active rollback evidence in {sequence:?}"),
+                            Some(_) => assert!(active_status(&log[end - 1]), "terminal state rolled back without active evidence in {sequence:?}"),
+                            None => {}
+                        }
+                    }
+                }
+                previous = state;
+            }
+        }
+    }
+}
