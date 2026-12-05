@@ -139,7 +139,15 @@ fn non_utf8_path_launcher_uses_one_authorized_resolution() {
     use std::os::unix::ffi::OsStringExt;
     let fx = fixture();
     let dir = fx.home().join(OsString::from_vec(vec![b'l', b'a', b'u', b'n', b'c', b'h', 0xff]));
-    fs::create_dir(&dir).unwrap();
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        // APFS requires valid UTF-8 names; skip where the filesystem cannot host the fixture.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("{} cannot host the raw-byte test fixture: {error}", dir.display());
+            return;
+        }
+        Err(error) => panic!("cannot create raw-byte fixture {dir:?}: {error}"),
+    }
     fake_claude(&dir.join("claude"));
     let mut bytes = dir.as_os_str().as_encoded_bytes().to_vec();
     bytes.extend(b":/usr/bin:/bin");
