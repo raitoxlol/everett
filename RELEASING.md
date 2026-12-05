@@ -164,8 +164,9 @@ the reusable workflow's caller job name.
   Linux archives must contain statically linked binaries. The extracted binary
   runs the CLI/MCP journey, gateway and tunnel checks, and the Everett Local and
   Hermes plugin tests.
-- Renders `dist/everett.rb` (Homebrew formula) via `scripts/render_formula.sh`
-  and uploads everything to the `vX.Y.Z` GitHub release with the notes from
+- Renders `dist/everett.rb` (Homebrew formula) via `scripts/render_formula.sh`.
+- Renders one `everett-<target>.mcpb` bundle per archive and `dist/server.json`
+  for the official MCP Registry via `scripts/render-mcpb.py`, then uploads everything to the `vX.Y.Z` GitHub release with the notes from
   `RELEASE_NOTES.md`.
 
 Check all tagged workflows and required reviews before calling the release
@@ -188,7 +189,24 @@ git -C "$everett_tap" commit -am "everett X.Y.Z (prebuilt binary)" && git -C "$e
 
 The tap lags the tag by however long that step takes — `install.sh` does not.
 
-## 7. Verify the install path
+## 7. MCP Registry
+
+The release carries `server.json`, which points at that release's `.mcpb`
+bundles with their SHA-256 digests. Publishing it is a separate, authenticated
+step. `mcp-publisher login github` uses a device code, and the GitHub account
+must be `raitoxlol` to publish under `io.github.raitoxlol/`:
+
+```bash
+gh release download vX.Y.Z --repo raitoxlol/everett --pattern server.json
+mcp-publisher validate server.json
+mcp-publisher login github
+mcp-publisher publish
+```
+
+Get `mcp-publisher` from the
+[registry releases](https://github.com/modelcontextprotocol/registry/releases).
+
+## 8. Verify the install path
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/vX.Y.Z/install.sh -o everett-install.sh

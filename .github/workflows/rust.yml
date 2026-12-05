@@ -313,6 +313,8 @@ jobs:
           merge-multiple: true
       - name: Render the Homebrew formula
         run: scripts/render_formula.sh "${GITHUB_REF_NAME#v}" dist > dist/everett.rb
+      - name: Render MCPB bundles and the MCP Registry server.json
+        run: python3 scripts/render-mcpb.py "${GITHUB_REF_NAME#v}" dist
       - name: Sign release asset provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
