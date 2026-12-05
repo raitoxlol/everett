@@ -163,6 +163,21 @@ pub(super) fn failed_status_reports_failed() {
     assert_eq!(reconciliation["state"], "failed", "{reconciliation}");
 }
 
+pub(super) fn waiting_wire_status_maps_to_accepted_not_awaiting_approval() {
+    let fixture = run_fixture(&["waiting", "waiting_for_answer"], false);
+    fixture.start();
+    let waiting = fixture.status();
+    assert_eq!(waiting["status"], "waiting", "{waiting}");
+    assert_eq!(waiting["state"], "accepted", "{waiting}");
+    assert_eq!(waiting["pickup_confirmed"], true, "{waiting}");
+    assert_eq!(waiting["terminal_confirmed"], false, "{waiting}");
+    assert_eq!(waiting["completion_confirmed"], false, "{waiting}");
+    assert_eq!(waiting["reply_confirmed"], false, "{waiting}");
+    let unknown = fixture.status();
+    assert_eq!(unknown["diagnostic"], "t3_run_status_invalid", "{unknown}");
+    assert!(unknown.get("state").is_none(), "{unknown}");
+}
+
 pub(super) fn missing_or_unknown_after_completed_omits_state_even_after_restart() {
     let fixture = run_fixture(&["completed", "missing", "bad-provider", "unknown"], false);
     fixture.start();
@@ -313,18 +328,99 @@ pub(super) fn start_retry_returns_the_cached_receipt() {
     assert_eq!(retry["state"], "dispatch_confirmed", "{retry}");
 }
 
-pub(super) fn poll_latency_has_no_extra_io() {
-    let modes = vec!["completed"; 70];
-    let fixture = run_fixture(&modes, false);
-    fixture.start();
-    let mut samples = vec![];
-    for _ in 0..70 {
-        let began = Instant::now();
-        let completed = fixture.status();
-        samples.push(began.elapsed());
-        assert_eq!(completed["completion_confirmed"], true, "{completed}");
+pub(super) fn poll_adds_no_sqlite_or_file_io() {
+    fn snapshot(home: &Path) -> Vec<(String, u64, Vec<u8>, Vec<u8>)> {
+        let mut rows = std::fs::read_dir(home.join(".everett"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("gateway-starts.sqlite") || name.starts_with("gateway-run-state") || name.starts_with("gateway-start-status")
+            })
+            .filter_map(|path| {
+                let metadata = std::fs::metadata(&path).ok()?;
+                let modified = metadata.modified().ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|time| time.as_nanos().to_le_bytes().to_vec())
+                    .unwrap_or_default();
+                Some((
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    metadata.len(),
+                    modified,
+                    std::fs::read(&path).unwrap_or_default(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
     }
-    samples.sort();
-    println!("RUN_STATE_POLL_MEDIAN_MS={:.3}", samples[samples.len()/2].as_secs_f64()*1000.0);
-    assert!(samples[samples.len()/2] < Duration::from_millis(20), "median poll latency {:?} in {samples:?}", samples[samples.len()/2]);
+
+    #[cfg(target_os = "linux")]
+    fn io_events_for(home: &Path, operation: impl FnOnce()) -> usize {
+        use std::os::unix::ffi::OsStrExt;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "inotify_init1 failed");
+        let path = std::ffi::CString::new(home.join(".everett").as_os_str().as_bytes()).unwrap();
+        let mask = libc::IN_ACCESS | libc::IN_OPEN | libc::IN_CLOSE_WRITE | libc::IN_CLOSE_NOWRITE
+            | libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+        let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+        assert!(watch >= 0, "inotify_add_watch failed");
+        fn drain(fd: i32) -> usize {
+            let mut events = 0;
+            loop {
+                let mut bytes = [0u8; 8192];
+                let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+                if read <= 0 { break; }
+                let mut offset = 0usize;
+                while offset + 16 <= read as usize {
+                    let len = u32::from_ne_bytes(bytes[offset + 12..offset + 16].try_into().unwrap()) as usize;
+                    events += 1;
+                    offset += 16 + len;
+                }
+            }
+            events
+        }
+        drain(fd);
+        operation();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut events = 0;
+        let mut last = Instant::now();
+        while Instant::now() < deadline && last + Duration::from_millis(10) > Instant::now() {
+            let new = drain(fd);
+            if new != 0 {
+                events += new;
+                last = Instant::now();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        unsafe { libc::close(fd) };
+        events
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn io_events_for(_home: &Path, operation: impl FnOnce()) -> usize {
+        operation();
+        0
+    }
+
+    let fixture = run_fixture(&["waiting", "completed", "waiting", "completed"], false);
+    fixture.start();
+    assert_eq!(fixture.status()["state"], "accepted");
+    assert_eq!(fixture.status()["state"], "completed");
+    let before = snapshot(&fixture.c.home);
+    assert_eq!(before.len(), 1, "only the ac9fd83 receipt journal may exist: {before:?}");
+    let baseline = io_events_for(&fixture.c.home, || {
+        assert_eq!(fixture.status()["state"], "accepted");
+    });
+    #[cfg(target_os = "linux")]
+    assert!(baseline > 0, "baseline receipt poll must perform observable file I/O");
+    let observed = io_events_for(&fixture.c.home, || {
+        assert_eq!(fixture.status()["state"], "completed");
+    });
+    #[cfg(target_os = "linux")]
+    assert_eq!(observed, baseline, "state folding must not add SQLite/file operations: baseline {baseline}, observed {observed}");
+    #[cfg(not(target_os = "linux"))]
+    let _ = (baseline, observed);
+    assert_eq!(snapshot(&fixture.c.home), before, "status polling must not add or mutate SQLite/files");
 }
