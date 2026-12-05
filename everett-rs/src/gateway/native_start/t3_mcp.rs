@@ -82,8 +82,9 @@ pub(super) fn launch(
         .call(3, "t3_thread_launch", launch_args)
         .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
     if receipt["projectId"] != policy.project_id
-        || !receipt["threadId"].as_str().is_some_and(valid_receipt_id)
-        || !receipt["runId"].as_str().is_some_and(valid_receipt_id)
+        || ["threadId", "runId"]
+            .iter()
+            .any(|k| !receipt[*k].as_str().is_some_and(valid_receipt_id))
         || !matches!(
             receipt["status"].as_str(),
             Some("preparing" | "queued" | "starting" | "running" | "waiting" | "completed")

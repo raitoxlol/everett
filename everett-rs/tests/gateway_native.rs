@@ -415,7 +415,7 @@ struct Reply {
 
 fn raw_exchange(port: u16, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     let _ = stream.write_all(request);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1947,24 +1947,14 @@ const CASES: &[Case] = &[
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
     ("gateway_run_state_failed_status_reports_failed", run_state::failed_status_reports_failed),
-    ("gateway_run_state_completed_terminal_is_sticky_across_missing_observation_and_restart", run_state::completed_terminal_is_sticky_across_missing_observation_and_restart),
-    ("gateway_run_state_active_or_rollback_after_completed_omits_state_until_it_agrees", run_state::active_or_rollback_after_completed_omits_state_until_it_agrees),
+    ("gateway_run_state_missing_or_unknown_after_completed_omits_state_even_after_restart", run_state::missing_or_unknown_after_completed_omits_state_even_after_restart),
     ("gateway_run_state_legacy_receipt_omits_run_state", run_state::legacy_receipt_omits_run_state),
     ("gateway_run_state_thread_only_launch_omits_run_state", run_state::thread_only_launch_omits_run_state),
     ("gateway_run_state_public_booleans_match_ac9fd83", run_state::public_booleans_match_ac9fd83),
     ("gateway_run_state_missing_or_unavailable_journal_matches_ac9fd83_and_creates_nothing", run_state::missing_or_unavailable_journal_matches_ac9fd83_and_creates_nothing),
-    ("gateway_run_state_slow_identity_store_has_same_http_status_with_concurrent_polls", run_state::slow_identity_store_has_same_http_status_with_concurrent_polls),
-    ("gateway_run_state_distinct_terminal_evidence_conflicts_for_good", run_state::distinct_terminal_evidence_conflicts_for_good),
-    ("gateway_run_state_concurrent_stale_running_after_completed_never_reports_running_state", run_state::concurrent_stale_running_after_completed_never_reports_running_state),
-    ("gateway_run_state_locked_checkpoint_insert_never_blocks_receipt_retry", run_state::locked_checkpoint_insert_never_blocks_receipt_retry),
-    ("gateway_run_state_busy_checkpoint_store_degrades_within_deadline_without_state", run_state::busy_checkpoint_store_degrades_within_deadline_without_state),
-    ("gateway_run_state_checkpoint_persistence_stays_off_poll_latency_path", run_state::checkpoint_persistence_stays_off_poll_latency_path),
-    ("gateway_run_state_background_writer_survives_simulated_restart", run_state::background_writer_survives_simulated_restart),
-    ("gateway_run_state_terminal_conflict_survives_simulated_restart", run_state::terminal_conflict_survives_simulated_restart),
-    ("gateway_run_state_checkpoint_write_failure_degrades_without_state", run_state::checkpoint_write_failure_degrades_without_state),
-    ("gateway_run_state_checkpoint_schema_failure_preserves_ac9fd83_status", run_state::checkpoint_schema_failure_preserves_ac9fd83_status),
-    ("gateway_run_state_checkpoint_insert_failure_never_rolls_back_launch_receipt", run_state::checkpoint_insert_failure_never_rolls_back_launch_receipt),
-    ("gateway_run_state_preupgrade_receipt_seeds_dispatch_before_first_completion", run_state::preupgrade_receipt_seeds_dispatch_before_first_completion),
+    ("gateway_run_state_rollback_is_reported_as_the_current_poll_state", run_state::rollback_is_reported_as_the_current_poll_state),
+    ("gateway_run_state_start_retry_returns_the_cached_receipt", run_state::start_retry_returns_the_cached_receipt),
+    ("gateway_run_state_poll_latency_has_no_extra_io", run_state::poll_latency_has_no_extra_io),
     ("fixed_gateway_legacy_pickup_stays_dormant_after_registration", fixed_gateway_legacy_pickup_stays_dormant_after_registration),
     ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
@@ -2411,7 +2401,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
     assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
     journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
-    let receipt_before: (String,String,String,String) = journal.query_row("SELECT scope,request_key,fingerprint,result FROM starts", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+    let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
     let mut changed_pin = cfg.clone();
@@ -2438,8 +2428,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
             assert_eq!(evidence["terminal_confirmed"],scenario >= 2);
         } else { assert!(evidence["diagnostic"].is_string()); }
     }
-    let receipt_after: (String,String,String,String) = journal.query_row("SELECT scope,request_key,fingerprint,result FROM starts", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
-    assert_eq!(receipt_after,receipt_before,"status evidence persistence must not rewrite receipts");
+    assert_eq!(std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap(),journal_before);
     status_mode.store(0, Ordering::Relaxed);
     let before = reads.load(Ordering::Relaxed);
     let other = native_identity(port,"status-other-registration-123456789");

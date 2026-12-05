@@ -437,42 +437,23 @@ The request namespace remains issuer/resource/account/client/registered-identity
 never project or model. Reusing a reserved ID with changed resolved inputs or
 policy is rejected, including after restart. Equivalent aliases resolve identically.
 
-`everett_start_status(identity_handle=..., request_id=...)` accepts no thread ID,
-project, prompt or provider argument. It uses only the caller's accepted
-journaled thread/run and current approved project/provider to call loopback T3
-`t3_thread_read` (`runLimit=50`). It checks the exact thread, project, run and
-provider, and returns only selected run metadata; transcript items and
-thread-card model/status are discarded. Status calls do not update receipts,
-dispatch, grant destinations, wake or control runs.
+`everett_start_status(identity_handle=..., request_id=...)` reads the private
+journal read-only. It accepts no thread ID, project, prompt or provider argument.
+It uses only the caller's accepted journaled thread/run and current approved
+project/provider to call loopback T3 `t3_thread_read` (`runLimit=50`). It checks
+the exact thread, project, run and provider, and returns only selected run metadata;
+transcript items and thread-card model/status are discarded. Status calls do not
+update receipts, dispatch, grant destinations, wake or control runs.
 
-Reconciliation adds `state` only when checkpoint I/O succeeds for that exact
-run. The receipt journal and all receipt reads and writes remain unchanged;
-the checkpoint is a best-effort side table. It stores only sticky terminal
-evidence: the run ID, a completed/failed/cancelled state, and when that state
-was observed. Non-terminal observations are never persisted. A terminal
-observation is written once with `INSERT OR IGNORE` on a separate SQLite
-connection using `busy_timeout(0)`; checkpoint I/O is deadline-bounded, and
-any schema, read, write or timeout failure returns the normal receipt and
-reconciliation response without `state`.
-
-With no sticky terminal, `state` is folded only from the attested dispatch
-seed and the current poll's observation. Once terminal evidence exists, a
-current terminal observation that agrees with it, or adds a reply to completed,
-reports the resulting state. Missing, malformed, out-of-window or unknown
-observations add no evidence, so the sticky terminal state remains. A current
-active or contradictory terminal observation conflicts with sticky terminal
-evidence. Because a stale poll cannot be ordered against a genuine rollback,
-`state` is omitted rather than guessing; terminal state never regresses.
-Checkpoint persistence is asynchronous in `gateway-run-state.sqlite`, separate
-from the receipt journal; polls never wait for checkpoint writes. Terminal
-evidence is a set, so distinct terminal states for one run are a permanent
-conflict and omit `state`. Evidence not yet persisted can be lost across a
-restart; after such a restart the run reports only current observations rather
-than inventing terminal state. The compatibility booleans are poll-local exactly as on ac9fd83, while
-`state` is cumulative evidence. Thus `state: "completed"` may intentionally
-accompany `completion_confirmed: false` when a later poll is missing. Legacy
-dispatch-only receipts omit `state`; null-run launches remain unconfirmed
-dispatch failures.
+Reconciliation adds `state` only as a per-poll statement of what that poll
+proved, exactly like `completion_confirmed`: the attested dispatch seed from
+the receipt is folded with this poll's own definitive T3 status. Missing,
+malformed, out-of-window, unknown or otherwise unverifiable observations omit
+`state`; it never falls back to a lower state. Callers needing stickiness keep
+the last terminal state they saw. A T3 rollback appears as T3 currently
+reports it. Legacy dispatch-only receipts omit `state`; null-run launches
+remain unconfirmed dispatch failures. The compatibility booleans are likewise
+poll-local; no field inherits evidence from an earlier poll.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
