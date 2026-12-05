@@ -435,7 +435,7 @@ mod tests {
              eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done; echo \"PATH=$PATH\"; echo \"EVERETT_SEND=$EVERETT_SEND\"; \
              echo \"EVERETT_HOME=$EVERETT_HOME\"; echo \"EVERETT_HOPS=$EVERETT_HOPS\""
                 .into()];
-        let output = crate::proc::run_capture_os(&command, None, &env, 10.0).unwrap();
+        let output = crate::proc::run_capture(&command, None, &env, 10.0).unwrap();
         assert_eq!(output.code, 0, "{}", output.stderr);
         let mut checked = 0;
         for line in output.stdout.lines() {

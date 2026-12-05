@@ -17,19 +17,10 @@ pub struct RunOutput {
 
 /// `subprocess.run(capture_output=True, stdin=DEVNULL, timeout=)` — drains both pipes on
 /// reader threads so a chatty child can't deadlock on a full pipe.
-pub fn run_capture(
-    command: &[String],
-    cwd: Option<&str>,
-    env: &HashMap<String, String>,
-    timeout: f64,
-) -> Result<RunOutput, String> {
-    run_inner(command, cwd, env, timeout, None)
-}
-
-pub(crate) fn run_capture_os<S: AsRef<OsStr>>(
+pub fn run_capture<S: AsRef<OsStr>>(
     command: &[S],
     cwd: Option<&str>,
-    env: &crate::execution::ChildEnv,
+    env: &HashMap<String, impl AsRef<OsStr>>,
     timeout: f64,
 ) -> Result<RunOutput, String> {
     run_inner(command, cwd, env, timeout, None)
@@ -525,6 +516,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nan_timeout_does_not_panic() {
-        run_capture(&["true".to_string()], None, &HashMap::new(), f64::NAN).unwrap();
+        run_capture(&["true".to_string()], None, &HashMap::<String, String>::new(), f64::NAN).unwrap();
     }
 }

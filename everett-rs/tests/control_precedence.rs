@@ -428,10 +428,10 @@ fn fixture_file() -> PathBuf {
 }
 
 #[test]
-fn control_and_send_match_9470270_precedence_rows() {
+fn control_and_send_match_b5d5993_precedence_rows() {
     let update = std::env::var("EVERETT_UPDATE_SNAPSHOTS").as_deref() == Ok("1");
     let binary = if update {
-        PathBuf::from(std::env::var("EVERETT_BASE_9470270").unwrap_or_else(|_| "/var/tmp/everett-main-bin/everett".into()))
+        PathBuf::from(std::env::var("EVERETT_BASE_B5D5993").unwrap_or_else(|_| "/var/tmp/everett-base-target-b5d5993/debug/everett".into()))
     } else {
         PathBuf::from(env!("CARGO_BIN_EXE_everett"))
     };

@@ -460,7 +460,8 @@ fn non_t3_control_send_reports_evidenced_state() {
     let bin = fx.home().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let codex = bin.join("codex");
-    fs::write(&codex, "#!/bin/sh\nout=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$out\" ] && printf 'codex answer' > \"$out\"\necho OK\n").unwrap();
+    let final_row = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"codex answer\"}]}}";
+    fs::write(&codex, format!("#!/bin/sh\nprintf '%s\n' '{final_row}'\n")).unwrap();
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
     let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
     let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],

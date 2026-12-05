@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::adapters::{external, grok as grok_adapter, hermes};
 
 use crate::error::{EverettError, Result};
-use crate::proc::{ps_commands, run_capture_os, RunOutput};
+use crate::proc::{ps_commands, run_capture, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
@@ -237,6 +237,24 @@ pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<
     )))
 }
 
+pub(crate) fn stderr_tail(stderr: &str, limit: usize) -> String {
+    stderr.trim().chars().rev().take(limit).collect::<String>().chars().rev().collect()
+}
+
+fn require_idle(session: &Session, wait: f64) -> Result<()> {
+    if wait_idle(session, wait, POLL) {
+        return Ok(());
+    }
+    Err(EverettError::new(
+        4,
+        format!(
+            "Target session stayed busy for {}s; nothing was sent. \
+             Use `everett route` for a manual resume command.",
+            crate::fmt::g(wait)
+        ),
+    ))
+}
+
 type Runner = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
 
 /// Wait for the session to go idle (up to `wait` s), resume it, capture its reply.
@@ -247,7 +265,7 @@ pub fn send(
     wait: f64,
     env: Option<&ChildEnv>,
 ) -> Result<SendResult> {
-    send_with(session, text, timeout, wait, env, &run_capture_os)
+    send_with(session, text, timeout, wait, env, &run_capture)
 }
 
 pub fn send_with(
@@ -286,7 +304,7 @@ pub(crate) fn send_for_recipient(
         timeout,
         wait,
         env,
-        &run_capture_os,
+        &run_capture,
         caller,
     )
 }
@@ -306,16 +324,7 @@ fn send_with_for(
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
-    if !wait_idle(session, wait, POLL) {
-        return Err(EverettError::new(
-            4,
-            format!(
-                "Target session stayed busy for {}s; nothing was sent. \
-                 Use `everett route` for a manual resume command.",
-                crate::fmt::g(wait)
-            ),
-        ));
-    }
+    require_idle(session, wait)?;
     if let Some(home) = &session.codex_home {
         child.insert("CODEX_HOME".into(), home.as_os_str().to_owned());
     }
@@ -331,9 +340,8 @@ fn send_with_for(
         ));
     }
     if result.code != 0 {
-        let detail = result.stderr.trim().to_string();
+        let detail = stderr_tail(&result.stderr, 2000);
         if !detail.is_empty() {
-            let detail: String = detail.chars().rev().take(2000).collect::<String>().chars().rev().collect();
             let mut detail = detail;
             if session.harness == "codex"
                 && (detail.to_lowercase().contains("interrupted system call")
@@ -556,21 +564,12 @@ pub(crate) fn spawn_for_recipient(
     require_harness_launcher(harness, cwd, &child)?;
     let command = prepared.argv.clone();
     let started = now();
-    let result = run_capture_os(&command, Some(cwd), &child, timeout)
+    let result = run_capture(&command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
     let outcome = if result.timed_out {
         Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))
     } else if result.code != 0 {
-        let detail: String = result
-            .stderr
-            .trim()
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
+        let detail = stderr_tail(&result.stderr, 2000);
         if !detail.is_empty() {
             Err(EverettError::new(6, format!("{} exited {}: {}", harness, result.code, detail)))
         } else {
@@ -578,8 +577,7 @@ pub(crate) fn spawn_for_recipient(
         }
     } else {
         let final_message = prepared.output().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
-        let observed = final_message.as_ref().is_some_and(|_| true)
-            || (prepared.output().is_none() && final_reply_observed(harness, &result.stdout));
+        let observed = final_message.is_some() || final_reply_observed(harness, &result.stdout);
         let reply = final_message.unwrap_or_else(|| result.stdout.trim().to_string());
         Ok((reply, observed))
     };
@@ -603,11 +601,13 @@ pub(crate) fn spawn_for_recipient(
 
 
 fn final_reply_observed(harness: &str, stdout: &str) -> bool {
-    if harness == "codex" {
-        return stdout.lines().filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
-            .any(|row| !crate::adapters::codex::assistant_text(&row, true).trim().is_empty());
+    match harness {
+        "codex" => stdout.lines()
+            .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+            .any(|row| !crate::adapters::codex::assistant_text(&row, true).trim().is_empty()),
+        "claude" | "omp" | "pi" | "hermes" | "grok" | "devin" => !stdout.trim().is_empty(),
+        _ => false,
     }
-    !stdout.trim().is_empty()
 }
 
 pub const MODES: &[&str] = &["ping", "auto", "resume", "inbox"];
@@ -856,12 +856,7 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     }
     if transport == PingTransport::Headless {
         resume_command(session, text, None)?;
-        if !wait_idle(session, 0.0, POLL) {
-            return Err(EverettError::new(4, format!(
-                "Target session stayed busy for {}s; nothing was sent. Use `everett route` for a manual resume command.",
-                crate::fmt::g(0.0)
-            )));
-        }
+        require_idle(session, 0.0)?;
     }
     let attached = if transport == PingTransport::Attached {
         let unavailable = |error: EverettError| EverettError::new(4,

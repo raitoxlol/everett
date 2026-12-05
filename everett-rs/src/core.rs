@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use crate::config;
 use crate::error::{EverettError, Result};
 use crate::paths::{expanduser, realpath};
-use crate::proc::{run_capture_os, RunOutput};
+use crate::proc::{run_capture, RunOutput};
 
 /// Injectable runner for the merge LLM subprocess (tests substitute a fake).
 type LlmRunner<'a> = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String> + 'a;
@@ -783,16 +783,7 @@ pub fn merge_llm(
         return Err(EverettError::new(5, format!("{} merge failed to run: timed out", llm)));
     }
     if result.code != 0 {
-        let detail: String = result
-            .stderr
-            .trim()
-            .chars()
-            .rev()
-            .take(500)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
+        let detail = crate::send::stderr_tail(&result.stderr, 500);
         return Err(EverettError::new(6, format!("{} merge exited {}: {}", llm, result.code, detail)));
     }
     let text = prepared.output().unwrap_or_else(|| result.stdout.clone());
@@ -901,7 +892,7 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Merge the inbox into the core.
 pub fn merge(llm: &str, dry_run: bool) -> Result<Map<String, Value>> {
-    merge_with(llm, dry_run, &run_capture_os)
+    merge_with(llm, dry_run, &run_capture)
 }
 
 pub fn merge_with(
