@@ -20,6 +20,7 @@ from ._everett import (
     bind_live_session,
     discover_tools,
     find_binary,
+    missing_binary_message,
     release_live_session,
     recipient_installation,
     resolved_hermes_home,
@@ -122,7 +123,12 @@ def register(ctx: Any) -> None:
         return find_binary(configured)
 
     max_clients = _setting(ctx, "max_cached_clients", 16)
-    pool = McpPool(resolve_binary, max_clients=max_clients)
+    pool = McpPool(
+        resolve_binary,
+        max_clients=max_clients,
+        missing_message=lambda: missing_binary_message(_setting(ctx, "binary", "")),
+    )
+
     def verify_installation(session_id: str, profile_home: Path) -> str | None:
         return recipient_installation(resolve_binary(), session_id, profile_home)
 

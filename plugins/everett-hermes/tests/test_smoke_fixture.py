@@ -1,5 +1,8 @@
+import importlib.util
 import json
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -84,6 +87,26 @@ class SmokeFixtureTests(unittest.TestCase):
         self.assertIsNone(smoke._marker(chat))
         self.assertEqual(smoke._marker({**chat, "tools": [{"function": {"name": smoke.TOOL_SEARCH}}]}), smoke.SIGNED_OUT)
         self.assertIsNone(smoke._marker({"messages": [{"role": "user", "content": "Create a title for: " + prompt}]}))
+
+    def test_install_source_includes_tool_snapshot_and_staged_package_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            smoke._make_install_source(root)
+            package = root / "source" / "plugins" / "everett-hermes"
+            self.assertTrue((package / "everett_tools.json").is_file())
+
+            name = "staged_everett_hermes_smoke_test"
+            spec = importlib.util.spec_from_file_location(
+                name, package / "__init__.py", submodule_search_locations=[str(package)]
+            )
+            module = importlib.util.module_from_spec(spec)
+            try:
+                sys.modules[name] = module
+                spec.loader.exec_module(module)
+                self.assertTrue(callable(module.register))
+            finally:
+                for key in [key for key in sys.modules if key == name or key.startswith(name + ".")]:
+                    sys.modules.pop(key, None)
 
     def test_cleanup_stops_servers_when_hermes_teardown_times_out(self):
         events = []

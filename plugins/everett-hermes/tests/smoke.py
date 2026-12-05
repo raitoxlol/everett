@@ -343,6 +343,7 @@ def _make_install_source(root: Path) -> str:
     files = (
         "plugin.yaml",
         *modules,
+        "everett_tools.json",
         "plugin.json",
         "mcp.json",
         "README.md",

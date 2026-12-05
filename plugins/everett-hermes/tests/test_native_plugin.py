@@ -285,6 +285,7 @@ class NativePluginUnitTests(unittest.TestCase):
         result = json.loads(ctx.tools["everett_whoami"]["handler"]({}, session_id="hermes-1"))
         self.assertTrue(result["isError"])
         self.assertIn("not found", result["error"])
+        self.assertIn("fix or clear", result["error"])
 
     def test_per_session_identity_isolation_and_missing_session_id_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
