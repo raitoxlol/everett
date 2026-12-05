@@ -25,6 +25,7 @@ use tokio::{
 
 use super::{Binding, OAuthAgent, MAX_RESULT};
 use crate::adapters::t3_cli::{self, Dispatch};
+use crate::run_state::{Evidence, RunState};
 
 mod t3_mcp;
 
@@ -406,10 +407,7 @@ pub(super) async fn status(
     if !crate::storage::path_is_private(&path) {
         return Err(STORE_ERROR.into());
     }
-    let con = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| STORE_ERROR)?;
-    con.busy_timeout(Duration::from_secs(2))
-        .map_err(|_| STORE_ERROR)?;
+    let mut con = journal(binding)?;
     let raw: String = con
         .query_row(
             "SELECT result FROM starts WHERE scope=?1 AND request_key=?2",
@@ -438,13 +436,38 @@ pub(super) async fn status(
             json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"legacy_dispatch_only","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
         );
     }
+    let Some(run_id) = receipt["run_id"].as_str().map(str::to_owned) else {
+        return Ok(
+            json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"thread_only_no_run","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
+        );
+    };
     let copy = receipt.clone();
     let duration = Duration::from_secs_f64(binding.timeout);
     let observed =
         tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
             .await
             .map_err(|_| "native status unavailable")?;
-    let reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
+    let observed_completion = observed
+        .as_ref()
+        .ok()
+        .map(|value| value["completion_confirmed"] == true);
+    let observation = observed.as_ref().ok().and_then(|value| {
+        Evidence::run_status(
+            &run_id,
+            value["status"].as_str()?,
+            value["reply_confirmed"] == true,
+        )
+    });
+    let evidence = persist_run_evidence(&mut con, &scope, &request_key, &run_id, observation)?;
+    let state = RunState::fold_evidence(&evidence);
+    let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
+    if let Some(state) = state {
+        reconciliation["state"] = json!(state);
+        if observed_completion.is_none() && matches!(state, RunState::Completed | RunState::Failed | RunState::Cancelled | RunState::Replied) {
+            reconciliation["terminal_confirmed"] = json!(true);
+            reconciliation["completion_confirmed"] = json!(matches!(state, RunState::Completed | RunState::Replied));
+        }
+    }
     Ok(json!({"receipt":receipt,"reconciliation":reconciliation}))
 }
 
@@ -543,9 +566,9 @@ fn cached_receipt(
             if value["dispatch_confirmed"] == true
                 && value["project_id"] == policy.project_id
                 && value.get("native_session_id") == Some(&Value::Null)
-                && ["thread_id", "run_id"]
-                    .iter()
-                    .all(|k| value[*k].as_str().is_some_and(valid_receipt_id)) =>
+                && value["thread_id"].as_str().is_some_and(valid_receipt_id)
+                && (value["run_id"].as_str().is_some_and(valid_receipt_id)
+                    || (policy.mcp_endpoint.is_some() && value.get("run_id") == Some(&Value::Null))) =>
         {
             &[
                 "state",
@@ -696,6 +719,56 @@ fn hash(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
 }
 
+// The start journal is the existing durable store for this evidence. An
+// IMMEDIATE SQLite transaction is the atomic write unit; a parallel file cache
+// could disagree with the receipt journal across a crash.
+fn persist_run_evidence(
+    con: &mut Connection,
+    scope: &str,
+    request_key: &str,
+    run_id: &str,
+    observation: Option<Evidence>,
+) -> Result<Vec<Evidence>, String> {
+    let tx = con
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORE_ERROR)?;
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT evidence FROM start_evidence WHERE scope=?1 AND request_key=?2",
+            params![scope, request_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| STORE_ERROR)?;
+    let mut evidence: Vec<Evidence> = stored
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| STORE_ERROR)?
+        .unwrap_or_default();
+    if let Some(observation) = observation {
+        if evidence.is_empty() {
+            evidence.push(Evidence::Dispatched { run_id: run_id.into() });
+        }
+        if evidence.last() != Some(&observation) {
+            evidence.push(observation);
+        }
+    }
+    let encoded = serde_json::to_string(&evidence).map_err(|_| STORE_ERROR)?;
+    if encoded.len() > MAX_RESULT {
+        return Err(STORE_ERROR.into());
+    }
+    if stored.as_deref() != Some(encoded.as_str()) {
+        tx.execute(
+            "INSERT OR REPLACE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
+            params![scope, request_key, encoded],
+        )
+        .map_err(|_| STORE_ERROR)?;
+    }
+    tx.commit().map_err(|_| STORE_ERROR)?;
+    Ok(evidence)
+}
+
 fn journal(binding: &Binding) -> Result<Connection, String> {
     let dir = binding.home.join(".everett");
     #[cfg(unix)]
@@ -729,6 +802,9 @@ fn journal(binding: &Binding) -> Result<Connection, String> {
         .map_err(|_| STORE_ERROR)?;
     con.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS starts (
         scope TEXT NOT NULL, request_key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+        PRIMARY KEY(scope,request_key));
+        CREATE TABLE IF NOT EXISTS start_evidence (
+        scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
         PRIMARY KEY(scope,request_key));").map_err(|_| STORE_ERROR)?;
     Ok(con)
 }
@@ -900,11 +976,26 @@ pub(super) async fn start(
             unknown
         }
     };
-    con.execute(
+    let tx = con
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORE_ERROR)?;
+    tx.execute(
         "UPDATE starts SET result=?3 WHERE scope=?1 AND request_key=?2",
         params![scope, request_key, result.to_string()],
     )
     .map_err(|_| STORE_ERROR)?;
+    if policy.mcp_endpoint.is_some() {
+        if let Some(run_id) = result["run_id"].as_str() {
+            let evidence = serde_json::to_string(&[Evidence::Dispatched { run_id: run_id.into() }])
+                .map_err(|_| STORE_ERROR)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
+                params![scope, request_key, evidence],
+            )
+            .map_err(|_| STORE_ERROR)?;
+        }
+    }
+    tx.commit().map_err(|_| STORE_ERROR)?;
     Ok(result)
 }
 

@@ -82,12 +82,13 @@ pub(super) fn launch(
         .call(3, "t3_thread_launch", launch_args)
         .map_err(|_| LaunchError::Unconfirmed(DispatchDiagnostic::T3McpLaunchUnconfirmed))?;
     if receipt["projectId"] != policy.project_id
-        || ["threadId", "runId"]
-            .iter()
-            .any(|k| !receipt[*k].as_str().is_some_and(valid_receipt_id))
+        || !receipt["threadId"].as_str().is_some_and(valid_receipt_id)
+        || !receipt
+            .get("runId")
+            .is_some_and(|run| run.is_null() || run.as_str().is_some_and(valid_receipt_id))
         || !matches!(
             receipt["status"].as_str(),
-            Some("preparing" | "queued" | "starting" | "running" | "waiting" | "completed")
+            Some("preparing" | "queued" | "starting" | "running" | "waiting" | "waiting_for_answer" | "completed")
         )
     {
         return Err(LaunchError::Unconfirmed(
@@ -206,6 +207,10 @@ pub(super) fn reconcile(
                 | "starting"
                 | "running"
                 | "waiting"
+                | "awaiting_approval"
+                | "approval_required"
+                | "needs_input"
+                | "waiting_for_answer"
                 | "completed"
                 | "failed"
                 | "cancelled"

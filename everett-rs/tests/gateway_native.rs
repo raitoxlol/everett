@@ -8,6 +8,8 @@ mod directory;
 mod events_acceptance;
 #[path = "gateway_native/identity_diagnostics.rs"]
 mod identity_diagnostics;
+#[path = "gateway_native/run_state.rs"]
+mod run_state;
 #[path = "gateway_native/whoami_provenance.rs"]
 mod whoami_provenance;
 mod common;
@@ -1944,6 +1946,11 @@ const CASES: &[Case] = &[
     ("legacy_backend_directory_keeps_the_old_request_shape", legacy_backend_directory_keeps_the_old_request_shape),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
+    ("gateway_run_state_failed_status_reports_failed", run_state::failed_status_reports_failed),
+    ("gateway_run_state_completed_survives_missing_observation_and_restart", run_state::completed_survives_missing_observation_and_restart),
+    ("gateway_run_state_rollback_follows_active_evidence_and_never_disagrees", run_state::rollback_follows_active_evidence_and_never_disagrees),
+    ("gateway_run_state_legacy_receipt_omits_run_state", run_state::legacy_receipt_omits_run_state),
+    ("gateway_run_state_thread_only_launch_omits_run_state", run_state::thread_only_launch_omits_run_state),
     ("fixed_gateway_legacy_pickup_stays_dormant_after_registration", fixed_gateway_legacy_pickup_stays_dormant_after_registration),
     ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
@@ -2390,7 +2397,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
     assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
     journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
-    let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let receipt_before: String = journal.query_row("SELECT result FROM starts", [], |row| row.get(0)).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
     let mut changed_pin = cfg.clone();
@@ -2417,7 +2424,8 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
             assert_eq!(evidence["terminal_confirmed"],scenario >= 2);
         } else { assert!(evidence["diagnostic"].is_string()); }
     }
-    assert_eq!(std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap(),journal_before);
+    let receipt_after: String = journal.query_row("SELECT result FROM starts", [], |row| row.get(0)).unwrap();
+    assert_eq!(receipt_after,receipt_before,"status evidence persistence must not rewrite receipts");
     status_mode.store(0, Ordering::Relaxed);
     let before = reads.load(Ordering::Relaxed);
     let other = native_identity(port,"status-other-registration-123456789");
