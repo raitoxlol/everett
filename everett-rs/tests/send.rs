@@ -180,7 +180,9 @@ case "$1" in
   --version)
     if [ "$(cat "$HOME/wake-outcome")" = prepare-failure ]; then echo '2.0.0 (Claude Code)';
     else echo '2.1.285 (Claude Code)'; fi ;;
-  agents) cat "$HOME/claude-agents.json" ;;
+  agents)
+    cat "$HOME/claude-agents.json"
+    if [ -f "$HOME/agents-flip" ]; then rm "$HOME/agents-flip"; printf '%s\n' '[]' > "$HOME/claude-agents.json"; fi ;;
   --resume)
     printf '%s\n' "$@" > "$HOME/attach-args"
     if [ "$(cat "$HOME/wake-outcome")" = attach-failure ]; then
@@ -255,6 +257,35 @@ fn native_ping_cli_and_mcp_prepare_failure_queues_nothing() {
 }
 
 #[test]
+fn native_ping_without_background_agent_does_not_create_wake_lock() {
+    let f = native_ping_fixture("success");
+    f.write("claude-agents.json", "[]");
+    let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
+    let result = common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
+        &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(!f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock")).exists(), "ineligible wake created a lock file");
+}
+
+#[test]
+fn case_variant_inbox_owner_conflict_fails_in_authorize_before_log() {
+    let f = native_ping_fixture("success");
+    let upper = NATIVE_SESSION.to_ascii_uppercase();
+    f.write(".claude/projects/native/case-variant.jsonl", &common::jsonl(&[json!({
+        "type":"user", "sessionId":upper, "cwd":f.home(),
+        "timestamp":chrono::Utc::now().to_rfc3339(),
+        "message":{"role":"user","content":"case variant"}
+    })]));
+    let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
+    let result = common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
+        &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("matches multiple sessions"), "{result}");
+    let log = std::fs::read_to_string(f.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "refusal logged a call: {log}");
+}
+
+#[test]
 fn native_ping_cli_and_mcp_attach_failure_retains_inbox() {
     for mcp in [false, true] {
         let f = native_ping_fixture("attach-failure");
@@ -263,10 +294,47 @@ fn native_ping_cli_and_mcp_attach_failure_retains_inbox() {
         let inbox = native_ping_inbox(&f);
         assert_eq!(inbox.len(), 1);
         assert_eq!(result["message_id"], inbox[0]["id"], "{result}");
-        assert_eq!(result["state"], "dispatch_unconfirmed", "{result}");
+        assert_eq!(result["state"], "queued", "{result}");
+        assert_eq!(result["dispatch_state"], "dispatch_unconfirmed", "{result}");
         assert!(result.to_string().contains("remains recorded"));
         assert!(f.home().join("attach-args").exists());
     }
+}
+
+#[test]
+fn unsupported_claude_version_is_refused_before_wake_lock_and_second_valid_wake_succeeds() {
+    let f = native_ping_fixture("prepare-failure");
+    let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
+    let call = || common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
+        &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
+    let refused = call();
+    assert_eq!(refused["isError"], true, "{refused}");
+    let lock = f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock"));
+    assert!(!lock.exists(), "unsupported-version refusal created a wake lock");
+    f.write("wake-outcome", "success");
+    let accepted = call();
+    assert_ne!(accepted["isError"], true, "{accepted}");
+}
+
+#[test]
+fn background_agent_loss_after_precheck_retains_but_releases_wake_lock() {
+    let f = native_ping_fixture("success");
+    f.write("agents-flip", "1");
+    let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
+    let call = || common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
+        &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
+    let refused = call();
+    assert_eq!(refused["isError"], true, "{refused}");
+    let lock = f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock"));
+    assert!(lock.exists(), "post-lock refusal must not unlink the shared wake lock");
+    let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&file).is_ok(), "refusal left the wake lock held");
+    drop(file);
+    f.write("claude-agents.json", &json!([{
+        "sessionId":NATIVE_SESSION, "kind":"background", "state":"done", "status":"busy",
+        "pid":std::process::id(), "cwd":f.home()
+    }]).to_string());
+    assert_ne!(call()["isError"], true, "valid wake should succeed after the failed attempt");
 }
 
 #[test]
@@ -1228,6 +1296,18 @@ fn headless_preflight_and_execution_resolve_path_in_the_session_directory() {
     let reported = sent["reply"].as_str().unwrap().strip_prefix("ran in ").unwrap();
     assert_eq!(Path::new(reported).canonicalize().unwrap(), cwd.canonicalize().unwrap());
     assert_eq!(sent["command"][0], preview["command"][0]);
+}
+
+#[test]
+fn spawn_json_receipt_keeps_the_bare_harness_command() {
+    let fx = fixture();
+    let bin = fx.home().join("bin");
+    fake_bin(&bin, "claude", "echo harness-ok");
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let out = fx.run_stdin(&["send", "hello", "--router", "local", "--spawn", "--json"], "", &[("PATH", &path)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["command"][0], "claude", "{receipt}");
 }
 
 #[test]

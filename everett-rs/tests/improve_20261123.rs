@@ -51,7 +51,7 @@ fn huge_timeout_does_not_panic() {
     let out = everett::proc::run_capture(
         &["true".to_string()],
         None,
-        &std::collections::HashMap::new(),
+        &std::collections::HashMap::<String, String>::new(),
         1e20,
     )
     .unwrap();

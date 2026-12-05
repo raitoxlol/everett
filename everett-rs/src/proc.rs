@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -16,19 +17,10 @@ pub struct RunOutput {
 
 /// `subprocess.run(capture_output=True, stdin=DEVNULL, timeout=)` — drains both pipes on
 /// reader threads so a chatty child can't deadlock on a full pipe.
-pub fn run_capture(
-    command: &[String],
+pub fn run_capture<S: AsRef<OsStr>>(
+    command: &[S],
     cwd: Option<&str>,
-    env: &HashMap<String, String>,
-    timeout: f64,
-) -> Result<RunOutput, String> {
-    run_inner(command, cwd, env, timeout, None)
-}
-
-pub(crate) fn run_capture_os(
-    command: &[String],
-    cwd: Option<&str>,
-    env: &crate::execution::ChildEnv,
+    env: &HashMap<String, impl AsRef<OsStr>>,
     timeout: f64,
 ) -> Result<RunOutput, String> {
     run_inner(command, cwd, env, timeout, None)
@@ -45,8 +37,8 @@ pub fn run_capture_stdin(
     run_inner(command, cwd, env, timeout, input)
 }
 
-fn run_inner(
-    command: &[String],
+fn run_inner<S: AsRef<OsStr>>(
+    command: &[S],
     cwd: Option<&str>,
     env: &HashMap<String, impl AsRef<OsStr>>,
     timeout: f64,
@@ -137,7 +129,7 @@ fn run_inner(
 pub fn which(bin: &str, path_env: &str) -> Option<String> {
     std::env::split_paths(path_env).find_map(|dir| {
         let dir = if dir.as_os_str().is_empty() {
-            std::path::Path::new(".")
+            Path::new(".")
         } else {
             &dir
         };
@@ -146,48 +138,54 @@ pub fn which(bin: &str, path_env: &str) -> Option<String> {
 }
 
 /// Resolve PATH entries relative to the directory where the child will run.
-pub(crate) fn which_in(
-    bin: &str,
-    path_env: &str,
-    cwd: &std::path::Path,
-    pathext: Option<&str>,
-) -> Option<String> {
+pub(crate) fn which_in(bin: &str, path_env: &str, cwd: &Path, pathext: Option<&str>) -> Option<String> {
+    which_in_os(OsStr::new(bin), OsStr::new(path_env), cwd, pathext.map(OsStr::new))?.to_str().map(str::to_owned)
+}
+
+/// Native-path form of `which_in`; PATH entries need not be valid Unicode.
+pub(crate) fn which_in_os(
+    bin: &OsStr,
+    path_env: &OsStr,
+    cwd: &Path,
+    pathext: Option<&OsStr>,
+) -> Option<PathBuf> {
     std::env::split_paths(path_env).find_map(|dir| {
-        resolve_executable_with(&cwd.join(dir).join(bin), pathext)
+        resolve_executable_path(&cwd.join(dir).join(bin), pathext)
     })
 }
 
-fn resolve_executable(path: &std::path::Path) -> Option<String> {
+fn resolve_executable(path: &Path) -> Option<String> {
     #[cfg(windows)]
     let pathext = std::env::var("PATHEXT").ok();
     #[cfg(not(windows))]
     let pathext: Option<String> = None;
-    resolve_executable_with(path, pathext.as_deref())
+    resolve_executable_path(path, pathext.as_deref().map(OsStr::new))?.to_str().map(str::to_owned)
 }
 
-fn resolve_executable_with(path: &std::path::Path, _pathext: Option<&str>) -> Option<String> {
-    let name = path.to_str()?;
-    if is_executable(name) {
-        return Some(name.to_string());
+#[cfg(unix)]
+fn resolve_executable_path(path: &Path, _pathext: Option<&OsStr>) -> Option<PathBuf> {
+    is_executable_path(path).then(|| path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn resolve_executable_path(path: &Path, pathext: Option<&OsStr>) -> Option<PathBuf> {
+    if is_executable_path(path) {
+        return Some(path.to_path_buf());
     }
-    #[cfg(windows)]
     if path.extension().is_none() {
-        let extensions = _pathext.unwrap_or(".COM;.EXE;.BAT;.CMD");
+        let extensions = pathext.and_then(|value| value.to_str()).unwrap_or(".COM;.EXE;.BAT;.CMD");
         return extensions
             .split(';')
             .filter_map(|extension| extension.strip_prefix('.'))
             .filter(|extension| runnable_windows_extension(extension))
-            .find_map(|extension| {
-                let candidate = path.with_extension(extension);
-                let name = candidate.to_str()?;
-                candidate.is_file().then(|| name.to_owned())
-            });
+            .map(|extension| path.with_extension(extension))
+            .find(|candidate| candidate.is_file());
     }
     None
 }
 
 #[cfg(unix)]
-pub fn is_executable(path: &str) -> bool {
+pub(crate) fn is_executable_path(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -200,9 +198,12 @@ fn runnable_windows_extension(extension: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn is_executable(path: &str) -> bool {
-    let path = std::path::Path::new(path);
+pub(crate) fn is_executable_path(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(runnable_windows_extension) && path.is_file()
+}
+
+pub fn is_executable(path: &str) -> bool {
+    is_executable_path(Path::new(path))
 }
 
 /// True when `name` runs: an executable file path, or a bare name on PATH.
@@ -515,6 +516,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nan_timeout_does_not_panic() {
-        run_capture(&["true".to_string()], None, &HashMap::new(), f64::NAN).unwrap();
+        run_capture(&["true".to_string()], None, &HashMap::<String, String>::new(), f64::NAN).unwrap();
     }
 }

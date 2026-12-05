@@ -173,8 +173,6 @@ const MUSE: HarnessSpec = harness_spec(
     "Muse Code 1.4.25: --help, exec --help, resume --help",
 );
 
-const HEADLESS: &[HarnessSpec] = &[CLAUDE, CODEX, OMP, PI, HERMES, GROK, DEVIN, MUSE];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeTransportKind {
     T3Binding, OmpWatcher, ClaudeNative, None,
@@ -213,16 +211,49 @@ pub fn send_ping_wake_support(harness: &str) -> Support {
     }
 }
 
-pub fn spec(harness: &str) -> Option<&'static HarnessSpec> {
-    if harness == "t3" { Some(&T3) } else { HEADLESS.iter().find(|spec| spec.harness == harness) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlHarness {
+    T3, Claude, Codex, Omp, Pi, Hermes, Grok, Devin, Muse,
+}
+
+impl ControlHarness {
+    pub const ALL: &[ControlHarness] = &[
+        Self::T3, Self::Claude, Self::Codex, Self::Omp, Self::Pi, Self::Hermes, Self::Grok, Self::Devin, Self::Muse,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::T3 => "t3", Self::Claude => "claude", Self::Codex => "codex", Self::Omp => "omp",
+            Self::Pi => "pi", Self::Hermes => "hermes", Self::Grok => "grok", Self::Devin => "devin", Self::Muse => "muse",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|harness| harness.as_str() == value)
+    }
+
+    fn spec(self) -> &'static HarnessSpec {
+        match self {
+            Self::T3 => &T3, Self::Claude => &CLAUDE, Self::Codex => &CODEX, Self::Omp => &OMP,
+            Self::Pi => &PI, Self::Hermes => &HERMES, Self::Grok => &GROK, Self::Devin => &DEVIN, Self::Muse => &MUSE,
+        }
+    }
+
+    pub fn names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|harness| harness.as_str()).collect()
+    }
 }
 
 pub fn control_harnesses() -> Vec<&'static str> {
-    std::iter::once("t3").chain(crate::harness::SPAWNABLE.iter().copied()).collect()
+    ControlHarness::names()
+}
+
+pub fn spec(harness: &str) -> Option<&'static HarnessSpec> {
+    ControlHarness::parse(harness).map(ControlHarness::spec)
 }
 
 fn specs() -> impl Iterator<Item = &'static HarnessSpec> {
-    std::iter::once(&T3).chain(HEADLESS.iter())
+    ControlHarness::ALL.iter().map(|harness| harness.spec())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,7 +421,7 @@ pub fn markdown() -> String {
             .join(" | ");
         out.push_str(&format!("| {} | {} | {} |\n", spec.harness, cells, spec.hooked));
     }
-    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
+    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n\nHeadless start and resume receipts report `completed` or `failed` only from the harness process exit. Their `reply` field carries whatever the harness printed or wrote to its ordinary captured output; Everett does not classify that output as a final answer, commentary, or metadata. A waited T3 `completed` status is run completion evidence only; its `reply` payload is likewise not final-answer evidence.\n\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
     for spec in specs() {
         let selection = format!("unsupported<br>{}", unverifiable_selection_reason(spec.harness));
         out.push_str(&format!("| {} | {} | {} | {} | {} |\n", spec.harness, md(&selection), md(&selection), md(&selection), md(spec.verified)));

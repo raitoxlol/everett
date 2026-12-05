@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -8,11 +9,12 @@ use serde_json::{json, Map, Value};
 use crate::adapters::{external, grok as grok_adapter, hermes};
 
 use crate::error::{EverettError, Result};
-use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
+use crate::proc::{ps_commands, run_capture, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
-use crate::execution::{child_env, ChildEnv, HeadlessCommand};
+use crate::run_state::{Evidence, RunState};
+use crate::execution::{child_env, codex_output_path, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
 pub struct SendResult {
@@ -153,19 +155,25 @@ pub fn wait_idle_with(
     }
 }
 
-pub fn require_harness(harness: &str, env: Option<&ChildEnv>) -> Result<()> {
-    let path = env
-        .and_then(|env| env.get("PATH"))
-        .and_then(|path| path.to_str())
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_else(|| ":/bin:/usr/bin".to_string());
-    if which(harness, &path).is_none() {
-        return Err(EverettError::new(
-            5,
-            format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness),
-        ));
+fn missing_harness(harness: &str) -> EverettError {
+    EverettError::new(5, format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness))
+}
+
+pub(crate) fn validate_process_args<S: AsRef<str>>(harness: &str, args: &[S]) -> Result<()> {
+    if args.iter().any(|arg| arg.as_ref().contains('\0')) {
+        return Err(EverettError::new(5, format!("Could not start {}: nul byte found in provided data", harness)));
     }
+    Ok(())
+}
+
+pub(crate) fn require_harness_launcher(harness: &str, cwd: &str, env: &ChildEnv) -> Result<()> {
+    let input_cwd = if cwd.is_empty() { "." } else { cwd };
+    let cwd = std::path::absolute(input_cwd)
+        .map_err(|error| EverettError::new(2, format!("Cannot resolve working directory {input_cwd:?}: {error}")))?;
+    let default_path = if cfg!(windows) { "" } else { "/bin:/usr/bin" };
+    let path = env.get("PATH").cloned().unwrap_or_else(|| OsString::from(default_path));
+    crate::proc::which_in_os(OsStr::new(harness), &path, &cwd, env.get("PATHEXT").map(OsString::as_os_str))
+        .ok_or_else(|| missing_harness(harness))?;
     Ok(())
 }
 
@@ -183,6 +191,7 @@ pub(crate) fn resume_command(
         }
     };
     let mut command = command_for(session, text)?;
+    validate_process_args(&session.harness, &command)?;
     let invalid_cwd = || EverettError::new(2, "Resume requires the existing working directory recorded for this session.");
     let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
         .map_err(|_| invalid_cwd())?;
@@ -227,6 +236,24 @@ pub(crate) fn verify_hermes_resume(session: &Session, env: &ChildEnv) -> Result<
     )))
 }
 
+pub(crate) fn stderr_tail(stderr: &str, limit: usize) -> String {
+    stderr.trim().chars().rev().take(limit).collect::<String>().chars().rev().collect()
+}
+
+fn require_idle(session: &Session, wait: f64) -> Result<()> {
+    if wait_idle(session, wait, POLL) {
+        return Ok(());
+    }
+    Err(EverettError::new(
+        4,
+        format!(
+            "Target session stayed busy for {}s; nothing was sent. \
+             Use `everett route` for a manual resume command.",
+            crate::fmt::g(wait)
+        ),
+    ))
+}
+
 type Runner = dyn Fn(&[String], Option<&str>, &ChildEnv, f64) -> std::result::Result<RunOutput, String>;
 
 /// Wait for the session to go idle (up to `wait` s), resume it, capture its reply.
@@ -237,7 +264,7 @@ pub fn send(
     wait: f64,
     env: Option<&ChildEnv>,
 ) -> Result<SendResult> {
-    send_with(session, text, timeout, wait, env, &run_capture_os)
+    send_with(session, text, timeout, wait, env, &run_capture)
 }
 
 pub fn send_with(
@@ -276,9 +303,26 @@ pub(crate) fn send_for_recipient(
         timeout,
         wait,
         env,
-        &run_capture_os,
+        &run_capture,
         caller,
     )
+}
+
+fn resume_process_error(harness: &str, code: i32, stderr: &str) -> EverettError {
+    let detail = stderr_tail(stderr, 2000);
+    if !detail.is_empty() {
+        let mut detail = detail;
+        if harness == "codex"
+            && (detail.to_lowercase().contains("interrupted system call")
+                || detail.to_lowercase().contains("os error 4"))
+        {
+            detail.push_str(
+                ". Delivery is unconfirmed; check the target session before retrying. For an open session with Everett hooks, use inbox delivery.",
+            );
+        }
+        return EverettError::process_exit(6, format!("{} exited {}: {}", harness, code, detail), code);
+    }
+    EverettError::process_exit(6, format!("{} exited with status {}.", harness, code), code)
 }
 
 fn send_with_for(
@@ -296,16 +340,7 @@ fn send_with_for(
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
-    if !wait_idle(session, wait, POLL) {
-        return Err(EverettError::new(
-            4,
-            format!(
-                "Target session stayed busy for {}s; nothing was sent. \
-                 Use `everett route` for a manual resume command.",
-                crate::fmt::g(wait)
-            ),
-        ));
-    }
+    require_idle(session, wait)?;
     if let Some(home) = &session.codex_home {
         child.insert("CODEX_HOME".into(), home.as_os_str().to_owned());
     }
@@ -321,28 +356,7 @@ fn send_with_for(
         ));
     }
     if result.code != 0 {
-        let detail = result.stderr.trim().to_string();
-        if !detail.is_empty() {
-            let detail: String = detail.chars().rev().take(2000).collect::<String>().chars().rev().collect();
-            let mut detail = detail;
-            if session.harness == "codex"
-                && (detail.to_lowercase().contains("interrupted system call")
-                    || detail.to_lowercase().contains("os error 4"))
-            {
-                detail.push_str(
-                    ". Delivery is unconfirmed; check the target session before retrying. \
-                     For an open session with Everett hooks, use inbox delivery.",
-                );
-            }
-            return Err(EverettError::new(
-                6,
-                format!("{} exited {}: {}", session.harness, result.code, detail),
-            ));
-        }
-        return Err(EverettError::new(
-            6,
-            format!("{} exited with status {}.", session.harness, result.code),
-        ));
+        return Err(resume_process_error(&session.harness, result.code, &result.stderr));
     }
     Ok(SendResult {
         command: display_resume_command(session, command),
@@ -515,6 +529,15 @@ pub fn spawn_for(
     spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None))
 }
 
+fn spawn_process_error(harness: &str, code: i32, stderr: &str) -> EverettError {
+    let detail = stderr_tail(stderr, 2000);
+    if !detail.is_empty() {
+        EverettError::process_exit(6, format!("{} exited {}: {}", harness, code, detail), code)
+    } else {
+        EverettError::process_exit(6, format!("{} exited {}.", harness, code), code)
+    }
+}
+
 pub(crate) fn spawn_for_recipient(
     harness: &str,
     text: &str,
@@ -535,41 +558,24 @@ pub(crate) fn spawn_for_recipient(
     } else {
         String::new()
     };
-    let out_file = std::env::temp_dir()
-        .join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple()))
-        .to_string_lossy().to_string();
+    let out_file = codex_output_path();
     let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
-    require_harness(harness, env)?;
+    validate_process_args(harness, &prepared.argv)?;
+    let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
+    require_harness_launcher(harness, cwd, &child)?;
     let command = prepared.argv.clone();
     let started = now();
-    let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let result = run_capture_os(&command, Some(cwd), &child, timeout)
+    let result = run_capture(&command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
-    let outcome = if result.timed_out {
-        Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))
-    } else if result.code != 0 {
-        let detail: String = result
-            .stderr
-            .trim()
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if !detail.is_empty() {
-            Err(EverettError::new(6, format!("{} exited {}: {}", harness, result.code, detail)))
-        } else {
-            Err(EverettError::new(6, format!("{} exited {}.", harness, result.code)))
-        }
-    } else {
-        let reply = prepared.output().map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty()).unwrap_or_else(|| result.stdout.trim().to_string());
-        Ok(reply)
-    };
+    if result.timed_out {
+        return Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))));
+    }
+    if result.code != 0 {
+        return Err(spawn_process_error(harness, result.code, &result.stderr));
+    }
+    let reply = prepared.output().map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty()).unwrap_or_else(|| result.stdout.trim().to_string());
     drop(prepared);
-    let reply = outcome?;
     if session_id.is_empty() {
         session_id = new_session_id(harness, cwd, started, &format!("{}{}", result.stdout, result.stderr));
     }
@@ -782,10 +788,20 @@ pub(crate) struct PingFailure {
 
 impl PingFailure {
     pub(crate) fn recovery_receipt(&self) -> Option<Map<String, Value>> {
+        if let Some(code) = self.error.process_exit {
+            let evidence = [Evidence::ProcessExited { code }];
+            return Some(Map::from_iter([
+                ("error".into(), json!(self.error.message)),
+                ("state".into(), json!(RunState::fold_evidence(&evidence).unwrap())),
+                ("exit_code".into(), json!(code)),
+            ]));
+        }
         let message_id = self.retained_message_id.as_deref()?;
+        let evidence = [Evidence::Queued { message_id: message_id.into() }];
         Some(Map::from_iter([
             ("message_id".into(), json!(message_id)),
-            ("state".into(), json!("dispatch_unconfirmed")),
+            ("state".into(), json!(RunState::fold_evidence(&evidence).unwrap())),
+            ("dispatch_state".into(), json!("dispatch_unconfirmed")),
             ("error".into(), json!(self.error.message)),
         ]))
     }
@@ -804,16 +820,76 @@ pub(crate) fn validate_ping(text: &str, timeout: f64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct PreparedPing {
+    transport: PingTransport, attached: Option<crate::claude_wake::PreparedWake>,
+}
+
+/// Resolve the immediate target kind without queueing.
+pub(crate) fn prepare_ping_target(
+    session: &Session, caller: Recipient<'_>,
+) -> Result<PingTransport> {
+    let delivery = delivery_for(session, "ping", None, caller)?;
+    let Delivery::Ping { transport, .. } = delivery else {
+        return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
+    };
+    Ok(transport)
+}
+
+/// Validate ping input and resolve the attachable native target after caller policy has passed.
+pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transport: PingTransport, caller_harness: Option<&str>) -> Result<PreparedPing> {
+    validate_ping(text, timeout)?;
+    if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
+        return Err(EverettError::new(2, "External callers are inbox-only."));
+    }
+    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension) {
+        local_inbox_target(session)?;
+    }
+    if transport == PingTransport::Headless {
+        resume_command(session, text, None)?;
+        require_idle(session, 0.0)?;
+    }
+    let attached = if transport == PingTransport::Attached {
+        let unavailable = |error: EverettError| EverettError::new(4,
+            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message));
+        Some(crate::claude_wake::prepare(session).map_err(unavailable)?)
+    } else {
+        None
+    };
+    Ok(PreparedPing { transport, attached })
+}
+
+pub(crate) struct PingOutcome {
+    pub(crate) receipt: Map<String, Value>, pub(crate) evidence: Vec<Evidence>,
+}
+
+fn inbox_evidence(out: &Map<String, Value>) -> Vec<Evidence> {
+    let mut evidence = Vec::new();
+    if let Some(message_id) = out.get("message_id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        evidence.push(Evidence::Queued { message_id: message_id.into() });
+    }
+    if out.get("delivered").and_then(Value::as_bool) == Some(true) {
+        evidence.push(Evidence::InboxPickup);
+    }
+    evidence
+}
+
 pub(crate) fn ping_with_binding(
     session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
     binding: Option<&inbox::t3_dispatch::Binding>,
 ) -> std::result::Result<Map<String, Value>, PingFailure> {
+    ping_execute(session, text, timeout, caller, caller_harness, binding, None).map(|outcome| outcome.receipt)
+}
+
+pub(crate) fn ping_execute(
+    session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
+    binding: Option<&inbox::t3_dispatch::Binding>, prepared_ping: Option<&PreparedPing>,
+) -> std::result::Result<PingOutcome, PingFailure> {
     let identity = caller_identity();
     let caller_recipient = Recipient::caller_as(&identity, caller, caller_harness);
     require_local_prompt_for(caller_recipient)?;
     refuse_self(session, caller)?;
     validate_ping(text, timeout)?;
-    let transport = ping_transport(session, None);
+    let transport = prepared_ping.map(|prepared| prepared.transport).unwrap_or_else(|| ping_transport(session, None));
     if transport == PingTransport::T3 {
         let resolved;
         let binding = match binding {
@@ -827,7 +903,8 @@ pub(crate) fn ping_with_binding(
             wait: 0.0, poll: 1.0, key: None, t3_binding: Some(binding), local_only: false,
             dispatch_local_webhook: true,
         })?;
-        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
+        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let mid = mid.as_str();
         let receipt = crate::t3_wake::wake_bound(binding, session, mid).map_err(|failure| {
             let (status, retry) = if caller.is_some() {
                 (format!("everett_status(message_id={mid:?})"), format!("everett_retry(message_id={mid:?})"))
@@ -848,12 +925,16 @@ pub(crate) fn ping_with_binding(
         out.insert("wake".into(), json!({"state":"prompt_sent","transport":"t3","thread_id":binding.thread,"receipt":receipt}));
         out.insert("mode".into(), json!("ping"));
         out.insert("pinged".into(), json!(true));
-        out.insert("queued".into(), json!(true));
+        let picked_up = inbox::done_ids(&session.id).contains(mid);
+        out.insert("delivered".into(), json!(picked_up));
+        out.insert("queued".into(), json!(!picked_up));
         out.remove("pickup");
         out.remove("poll_session_id");
         out.remove("pickup_note");
-        out.insert("note".into(), json!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; consumption and reply are not confirmed."));
-        return Ok(out);
+        let confirmation = if picked_up { "Pickup is confirmed; reply is not confirmed." } else { "consumption and reply are not confirmed." };
+        out.insert("note".into(), json!(format!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; {confirmation}")));
+        let evidence = inbox_evidence(&out);
+        return Ok(PingOutcome { receipt: out, evidence });
     }
     delivery_for(session, "ping", None, caller_recipient)?;
     if transport == PingTransport::OmpExtension {
@@ -866,20 +947,33 @@ pub(crate) fn ping_with_binding(
         out.insert("pinged".into(), json!(false));
         out.insert("wake".into(), json!({"state":"extension_pending"}));
         out.insert("note".into(), json!("Accepted by the live OMP watcher transport. Nudge, consumption, and reply are not confirmed."));
-        return Ok(out);
+        let evidence = inbox_evidence(&out);
+        return Ok(PingOutcome { receipt: out, evidence });
     }
     if transport == PingTransport::Attached {
-        let prepared = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
-            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
+        let fallback;
+        let authorized = prepared_ping.is_some_and(|prepared| prepared.attached.is_some());
+        let prepared = if let Some(prepared) = prepared_ping.and_then(|prepared| prepared.attached.as_ref()) {
+            prepared
+        } else {
+            fallback = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
+                format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
+            &fallback
+        };
+        if authorized {
+            crate::claude_wake::recheck_version(prepared).map_err(|error| EverettError::new(4,
+                format!("Ping unavailable for {}: {}", session.id, error.message)))?;
+        }
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
-        match crate::claude_wake::wake(&prepared, mid) {
+        match crate::claude_wake::wake(prepared, mid) {
             crate::claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } => {
                 out.insert("wake".into(), json!({"state":"prompt_sent","client_pid":client_pid,"target_pid":target_pid}));
                 out.insert("mode".into(), json!("ping"));
                 out.insert("pinged".into(), json!(true));
                 out.insert("note".into(), json!("Immediate native nudge sent. The durable inbox is retained; consumption and reply are not confirmed."));
-                Ok(out)
+                let evidence = inbox_evidence(&out);
+                Ok(PingOutcome { receipt: out, evidence })
             }
             outcome => Err(PingFailure {
                 error: EverettError::new(
@@ -892,8 +986,9 @@ pub(crate) fn ping_with_binding(
     } else {
         let env = hop_env_for_recipient(caller_recipient)?;
         let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        Ok(serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
-            "delivered":true,"command":result.command,"reply":result.reply})).unwrap())
+        let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
+            "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
+        Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0 }] })
     }
 }
 

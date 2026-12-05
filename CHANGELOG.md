@@ -9,6 +9,9 @@
 - Make `everett_control` capability-aware: `capabilities` reports the verified per-harness operation/selection matrix and T3 launcher availability; `start` validates `provider`/`model`/`effort` before side effects. Provider, model, and effort selection are unsupported for every headless harness and local T3: `Everett cannot verify this selection before launch; <harness> may substitute or clamp it.` T3 users should use the attested T3 MCP gateway path instead (#330).
 - Validate `everett_control` selection input before per-call MCP logging, target resolution, T3 hop recording, or dispatch. `everett_broadcast` documents sequential partial delivery and reports typed per-target failures (#330).
 - Narrow `everett_control wake` to real T3 thread nudges. Migration: for other sessions use `everett_send` with `mode: "inbox"` to queue explicitly or `send` to resume (#330).
+- Local Claude and T3 ping recovery receipts now report transport uncertainty as `dispatch_state: "dispatch_unconfirmed"` while `state` remains the evidence-backed run state (`queued` for a retained inbox request). Migrate readers that treated `state` as transport uncertainty.
+- Headless launcher preflight now follows the child PATH exactly, including the `/bin:/usr/bin` fallback when PATH is unset; a session working directory is not searched merely because PATH is absent.
+- Local control no longer reports a `replied` run state: neither captured headless output nor T3's last assistant message proves a final answer. Waited completed T3 runs report `completed`; headless process exits report `completed` or `failed`. Non-zero headless exits keep the main error signal and add only evidence-backed `state` and `exit_code` metadata.
 - Mark Muse resume unsupported: `muse exec --session-id` assigns an id rather than continuing prior context, while `muse resume` is interactive and accepts no prompt (#330).
 
 ### Fixed

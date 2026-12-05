@@ -250,8 +250,9 @@ pub(crate) fn preflight(session: &Session) -> Result<()> {
 
 pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<PreparedWake> {
     validate_target(session)?;
+    let (binary, cwd, _) = verify_background_agent(session, runner)?;
     let lock = wake_lock(&session.id)?;
-    let (binary, cwd, target_pid) = verify_background_agent(session, runner)?;
+    let target_pid = verify_background_agent_with(session, runner, &binary, &cwd)?;
     Ok(PreparedWake {
         binary,
         session_id: session.id.clone(),
@@ -261,7 +262,7 @@ pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<Prepar
     })
 }
 
-fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String, u32)> {
+fn versioned_binary(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String)> {
     let path = std::env::var("PATH").unwrap_or_default();
     #[cfg(unix)]
     let binary = which("claude", &path).ok_or_else(|| reject("Claude Code is not on PATH."))?;
@@ -272,7 +273,12 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
         .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
     let cwd = expected_cwd.to_string_lossy().into_owned();
 
-    let version = checked_capture(runner, &[binary.clone(), "--version".into()], &cwd)?;
+    check_version(runner, &binary, &cwd)?;
+    Ok((binary, cwd))
+}
+
+fn check_version(runner: &dyn WakeRunner, binary: &str, cwd: &str) -> Result<()> {
+    let version = checked_capture(runner, &[binary.into(), "--version".into()], cwd)?;
     let version_text = version.stdout.trim();
     if version.code != 0 || !version_at_least(version_text, MIN_VERSION) {
         return Err(reject(format!(
@@ -280,10 +286,26 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
             version_text
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn recheck_version(prepared: &PreparedWake) -> Result<()> {
+    check_version(&SystemWakeRunner, &prepared.binary, &prepared.cwd)
+}
+
+fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result<(String, String, u32)> {
+    let (binary, cwd) = versioned_binary(session, runner)?;
+    let target_pid = verify_background_agent_with(session, runner, &binary, &cwd)?;
+    Ok((binary, cwd, target_pid))
+}
+
+fn verify_background_agent_with(session: &Session, runner: &dyn WakeRunner, binary: &str, cwd: &str) -> Result<u32> {
+    let expected_cwd = fs::canonicalize(&session.cwd)
+        .map_err(|e| reject(format!("cannot resolve trusted Claude cwd: {e}")))?;
     let agents = checked_capture(
         runner,
-        &[binary.clone(), "agents".into(), "--json".into()],
-        &cwd,
+        &[binary.to_owned(), "agents".into(), "--json".into()],
+        cwd,
     )?;
     if agents.code != 0 {
         return Err(reject(
@@ -296,7 +318,7 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
             "Claude reported a background session PID that is not alive.",
         ));
     }
-    Ok((binary, cwd, target_pid))
+    Ok(target_pid)
 }
 
 fn wake_lock(session_id: &str) -> Result<File> {
@@ -320,7 +342,7 @@ fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(lock_path)
+        .open(&lock_path)
         .map_err(|e| reject(format!("cannot prepare wake lock: {e}")))?;
     lock.try_lock_exclusive()
         .map_err(|_| reject("a wake is already in progress for this Claude session."))?;

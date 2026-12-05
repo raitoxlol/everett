@@ -270,9 +270,18 @@ fn authored_headless_card_requires_a_working_directory_and_executable() {
     let transcript = fixture.write(".codex/sessions/2026/12/04/session.jsonl", &common::jsonl(&[serde_json::json!({
         "type": "session_meta", "payload": {"id": card.session, "cwd": cwd},
     })]));
-    let path = fake_ping_cli(&fixture, "codex", "#!/bin/sh
+    let path = fake_ping_cli(&fixture, "codex", r#"#!/bin/sh
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
 echo delivered
-");
+[ -n "$out" ] && echo delivered > "$out"
+exit 0
+"#);
     let _path = lib_path(&path);
     let sessions = everett::registry::scan(72.0, true, None, "");
     let target = format!("local:codex/{}", card.session);

@@ -115,6 +115,21 @@ fn cli_and_mcp_ping_and_auto_use_live_extension_transport() {
     }
 }
 
+
+#[test]
+fn omp_control_receipt_state_agrees_with_delivery_bits() {
+    let f = cli_fixture();
+    f.write(&format!(".everett/inbox/omp-wake/{SID}.json"), &lease().to_string());
+    let result = mcp_calls(&f, &[], &[("EVERETT_SESSION_ID", "wake-sender")], &[("everett_control",
+        json!({"action":"send","session":SID,"text":"private sender text","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["state"], "queued", "{receipt}");
+    assert_eq!(receipt["delivered"], false, "{receipt}");
+    assert_ne!(receipt["completed"], true, "{receipt}");
+    assert_ne!(receipt["failed"], true, "{receipt}");
+}
+
 #[test]
 fn cli_text_reports_pending_extension_and_follow_up_id() {
     let f = cli_fixture();

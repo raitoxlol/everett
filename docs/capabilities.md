@@ -20,6 +20,8 @@ Selection applies only when starting a new session. Everett does not infer effec
 
 Wake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.
 
+Headless start and resume receipts report `completed` or `failed` only from the harness process exit. Their `reply` field carries whatever the harness printed or wrote to its ordinary captured output; Everett does not classify that output as a final answer, commentary, or metadata. A waited T3 `completed` status is run completion evidence only; its `reply` payload is likewise not final-answer evidence.
+
 ## Selection
 
 | Harness | Provider | Model | Effort | Verified CLI |

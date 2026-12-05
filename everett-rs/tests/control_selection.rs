@@ -534,7 +534,7 @@ fn muse_ping_failure_is_typed_control_error_on_the_wire() {
 fn broadcast_reports_sequential_partial_delivery_and_typed_target_failures() {
     let fx = fixture();
     write_muse_session(&fx);
-    write_claude_session(&fx, "c-1");
+    write_claude_session(&fx, "c-broadcast-partial");
     let bin = fake_harness(&fx, "claude");
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let result = mcp_calls(
@@ -543,7 +543,7 @@ fn broadcast_reports_sequential_partial_delivery_and_typed_target_failures() {
         &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
         &[(
             "everett_broadcast",
-            json!({"targets":["m-1","c-1"],"text":"continue","timeout":1}),
+            json!({"targets":["m-1","c-broadcast-partial"],"text":"continue","timeout":1}),
         )],
     )
     .remove(0);
@@ -602,7 +602,7 @@ fn broadcast_counts_retained_unconfirmed_nudge_as_possible_delivery_and_failure(
     let fx = fixture();
     let thread = "broadcast-t3-thread";
     plant_t3_thread(&fx, thread, "broadcast-provider-session");
-    write_claude_session(&fx, "c-1");
+    write_claude_session(&fx, "c-broadcast-recovery");
     let t3 = failing_t3_send(&fx, thread);
     let bin = fake_harness(&fx, "claude");
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -610,7 +610,7 @@ fn broadcast_counts_retained_unconfirmed_nudge_as_possible_delivery_and_failure(
         &fx,
         &[],
         &[("PATH", &path), ("EVERETT_T3_BIN", &t3), ("EVERETT_SESSION_ID", "caller")],
-        &[("everett_broadcast", json!({"targets":[thread,"c-1"],"text":"continue","timeout":1}))],
+        &[("everett_broadcast", json!({"targets":[thread,"c-broadcast-recovery"],"text":"continue","timeout":1}))],
     )
     .remove(0);
     assert_eq!(result["isError"], false, "{result}");
@@ -618,7 +618,7 @@ fn broadcast_counts_retained_unconfirmed_nudge_as_possible_delivery_and_failure(
     let t3_result = receipt["results"].as_array().unwrap().iter().find(|row| row["target"] == thread).unwrap();
     assert_eq!(t3_result["ok"], false, "{t3_result}");
     assert!(t3_result["message_id"].as_str().unwrap_or("").starts_with('m'), "{t3_result}");
-    assert!(receipt["results"].as_array().unwrap().iter().any(|row| row["target"] == "c-1" && row["ok"] == true), "{receipt}");
+    assert!(receipt["results"].as_array().unwrap().iter().any(|row| row["target"] == "c-broadcast-recovery" && row["ok"] == true), "{receipt}");
     assert_eq!(receipt["partial_delivery_possible"], true, "{receipt}");
 }
 
@@ -647,7 +647,7 @@ fn broadcast_confirmed_successes_do_not_count_retained_inbox_ids_as_failures() {
     let fx = fixture();
     let thread = "broadcast-t3-success";
     plant_t3_thread(&fx, thread, "broadcast-provider-success");
-    write_claude_session(&fx, "c-1");
+    write_claude_session(&fx, "c-broadcast-success");
     let receipt = json!({"threadId":thread,"messageId":"t3-message","runId":"run-1","status":"running","delivery":"started"});
     let t3_path = fx.home().join("fake-t3-success");
     fs::write(&t3_path, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
@@ -659,7 +659,7 @@ fn broadcast_confirmed_successes_do_not_count_retained_inbox_ids_as_failures() {
         &fx,
         &[],
         &[("PATH", &path), ("EVERETT_T3_BIN", &t3), ("EVERETT_SESSION_ID", "caller")],
-        &[("everett_broadcast", json!({"targets":[thread,"c-1"],"text":"continue","timeout":1}))],
+        &[("everett_broadcast", json!({"targets":[thread,"c-broadcast-success"],"text":"continue","timeout":1}))],
     )
     .remove(0);
     assert_eq!(result["isError"], false, "{result}");

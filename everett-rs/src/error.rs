@@ -7,11 +7,16 @@ use std::fmt;
 pub struct EverettError {
     pub code: i32,
     pub message: String,
+    pub process_exit: Option<i32>,
 }
 
 impl EverettError {
     pub fn new(code: i32, message: impl Into<String>) -> Self {
-        EverettError { code, message: message.into() }
+        EverettError { code, message: message.into(), process_exit: None }
+    }
+
+    pub fn process_exit(code: i32, message: impl Into<String>, process_exit: i32) -> Self {
+        EverettError { code, message: message.into(), process_exit: Some(process_exit) }
     }
 }
 

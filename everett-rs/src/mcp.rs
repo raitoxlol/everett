@@ -230,11 +230,11 @@ pub fn tools() -> &'static Vec<Value> {
                 "name": "everett_control",
                 "description": "Owner-local control. capabilities reports the operation matrix. start opens a T3 thread or headless session after rejecting unverifiable selections before side effects. send continues a T3 thread or pings another session. wake is only a T3 thread nudge. read returns transcript messages. Remote-derived callers are refused.",
                 "inputSchema": {"type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["threads", "capabilities", "start", "send", "wake", "read", "stop"]},
+                    "action": {"type": "string", "enum": crate::control::Action::names()},
                     "session": s("Everett session id or unique prefix (any harness)."),
                     "thread": s("T3 thread id, for T3 threads Everett does not list."),
                     "text": {"type": "string", "maxLength": 65536, "description": "Message for start/send/wake."},
-                    "harness": {"type": "string", "enum": crate::capability::control_harnesses()},
+                    "harness": {"type": "string", "enum": crate::capability::ControlHarness::names()},
                     "project": s("T3 project id or a path inside it (threads/start)."),
                     "cwd": s("Working directory for a headless start."),
                     "title": s("T3 thread title."),
@@ -377,7 +377,7 @@ fn log(event: &str, fields: Map<String, Value>) {
 }
 
 
-fn brief(s: &Session) -> Map<String, Value> {
+pub(crate) fn session_brief(s: &Session) -> Map<String, Value> {
     let mut b = Map::new();
     b.insert("id".into(), json!(s.id));
     b.insert("harness".into(), json!(s.harness));
@@ -417,31 +417,22 @@ fn brief(s: &Session) -> Map<String, Value> {
     b
 }
 
+fn string_arg(args: &Map<String, Value>, key: &str, required: bool) -> std::result::Result<String, String> {
+    match args.get(key) {
+        None | Some(Value::Null) if required => Err(format!("\"{}\" is required", key)),
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(v)) if required && v.trim().is_empty() => Err(format!("\"{}\" must not be empty", key)),
+        Some(Value::String(v)) => Ok(v.clone()),
+        _ => Err(format!("\"{}\" must be a string", key)),
+    }
+}
+
 fn str_arg(
     args: &Map<String, Value>,
     key: &str,
     required: bool,
 ) -> std::result::Result<String, ToolFailure> {
-    match args.get(key) {
-        None | Some(Value::Null) => {
-            if required {
-                Err(ToolFailure::Params(format!("\"{}\" is required", key)))
-            } else {
-                Ok(String::new())
-            }
-        }
-        Some(Value::String(v)) => {
-            if required && v.trim().is_empty() {
-                Err(ToolFailure::Params(format!(
-                    "\"{}\" must not be empty",
-                    key
-                )))
-            } else {
-                Ok(v.clone())
-            }
-        }
-        _ => Err(ToolFailure::Params(format!("\"{}\" must be a string", key))),
-    }
+    string_arg(args, key, required).map_err(ToolFailure::Params)
 }
 
 fn hours_arg(args: &Map<String, Value>) -> std::result::Result<f64, ToolFailure> {
@@ -571,7 +562,7 @@ fn tool_ls(
     let list: Vec<Value> = sessions
         .iter()
         .map(|s| {
-            let mut b = brief(s);
+            let mut b = session_brief(s);
             if let Some(thread) = &s.t3_thread_id {
                 b.insert("t3_thread_id".into(), json!(thread));
             }
@@ -629,22 +620,19 @@ fn tool_route(
     if let Some(sess) = r.get("session").and_then(|v| v.as_object()) {
         out.insert(
             "session".into(),
-            Value::Object(brief(&Session::from_dict(sess))),
+            Value::Object(session_brief(&Session::from_dict(sess))),
         );
     }
     Ok(out)
 }
 
-fn optional_string(
-    args: &Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<String>, ToolFailure> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
-        Some(Value::String(_)) => Err(ToolFailure::Params(format!("\"{key}\" must not be empty"))),
-        _ => Err(ToolFailure::Params(format!("\"{key}\" must be a string"))),
-    }
+enum ControlPreflightError {
+    Tool(EverettError),
+    Params(String),
+}
+
+fn control_str_arg(args: &Map<String, Value>, key: &str, required: bool) -> std::result::Result<String, ControlPreflightError> {
+    string_arg(args, key, required).map_err(ControlPreflightError::Params)
 }
 
 fn control_error(
@@ -653,17 +641,25 @@ fn control_error(
     op: crate::capability::Op,
     message: impl Into<String>,
     accepted: Vec<String>,
-) -> ToolFailure {
-    ToolFailure::Tool(crate::capability::ControlError::new(code, harness, op, message, accepted).everett())
+) -> ControlPreflightError {
+    ControlPreflightError::Tool(crate::capability::ControlError::new(code, harness, op, message, accepted).everett())
+}
+
+fn selection_string(args: &Map<String, Value>, key: &str) -> std::result::Result<Option<String>, ControlPreflightError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        _ => Err(ControlPreflightError::Params(format!("\"{key}\" must be a string"))),
+    }
 }
 
 fn parse_selection(
     args: &Map<String, Value>,
     harness: &str,
-) -> std::result::Result<crate::capability::Selection, ToolFailure> {
-    let provider = optional_string(args, "provider")?;
-    let model = optional_string(args, "model")?;
-    let effort = match optional_string(args, "effort")? {
+) -> std::result::Result<crate::capability::Selection, ControlPreflightError> {
+    let provider = selection_string(args, "provider")?;
+    let model = selection_string(args, "model")?;
+    let effort = match selection_string(args, "effort")? {
         Some(raw) => Some(crate::capability::Effort::parse(&raw).ok_or_else(|| {
             control_error(
                 crate::capability::ControlCode::InvalidRequest,
@@ -678,98 +674,80 @@ fn parse_selection(
     Ok(crate::capability::Selection { provider, model, effort })
 }
 
-fn tool_control(
-    args: &Map<String, Value>,
-    identity: &Map<String, Value>,
-) -> std::result::Result<Map<String, Value>, ToolFailure> {
-    use crate::control;
-    let action = str_arg(args, "action", true)?;
-    let caller = crate::inbox::Recipient::caller(identity);
-    crate::send::require_local_prompt_for(caller).map_err(ToolFailure::Tool)?;
-    let target = str_arg(args, "session", false)?;
-    let thread = str_arg(args, "thread", false)?;
-    let text = str_arg(args, "text", false)?;
+fn control_intent(args: &Map<String, Value>) -> std::result::Result<crate::control::Intent, ControlPreflightError> {
+    use crate::control::{Action, Intent};
+    let action = control_str_arg(args, "action", true)?;
+    let Some(action) = Action::parse(&action) else {
+        return Err(ControlPreflightError::Params(format!("unknown action {action:?}")));
+    };
+    let harness = control_str_arg(args, "harness", false)?;
+    let selected = ["provider", "model", "effort"].iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+    let selection = if action == Action::Start {
+        let schema_harness = if harness.is_empty() { "unknown" } else { &harness };
+        parse_selection(args, schema_harness)?
+    } else {
+        crate::capability::Selection {
+            provider: args.get("provider").and_then(Value::as_str).map(str::to_string),
+            model: args.get("model").and_then(Value::as_str).map(str::to_string),
+            effort: args.get("effort").and_then(Value::as_str).and_then(crate::capability::Effort::parse),
+        }
+    };
     let wait = match args.get("wait") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        _ => return Err(ToolFailure::Params("\"wait\" must be a boolean".into())),
+        _ => return Err(ControlPreflightError::Params("\"wait\" must be a boolean".into())),
     };
     let timeout = match args.get("timeout") {
         None | Some(Value::Null) => None,
         Some(v) if !v.is_boolean() && v.as_f64().is_some() => v.as_f64(),
-        _ => return Err(ToolFailure::Params("\"timeout\" must be a number".into())),
+        _ => return Err(ControlPreflightError::Params("\"timeout\" must be a number".into())),
     };
-    let messages = args.get("messages").and_then(Value::as_u64).unwrap_or(10) as usize;
-    let harness_arg = str_arg(args, "harness", false)?;
-    let selected = ["provider", "model", "effort"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
-    if action != "start" && selected {
-        return Err(control_error(
-            crate::capability::ControlCode::InvalidRequest,
-            if harness_arg.is_empty() { "unknown" } else { &harness_arg },
-            crate::capability::Op::Create,
-            "provider/model/effort are create-only selection fields; omit them from non-start actions",
-            Vec::new(),
-        ));
-    }
-    if action == "stop" {
-        return Err(control_error(
-            crate::capability::ControlCode::UnsupportedOperation,
-            if harness_arg.is_empty() { "unknown" } else { &harness_arg },
-            crate::capability::Op::Cancel,
-            "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
-            Vec::new(),
-        ));
-    }
-    let session = if target.is_empty() { None } else { Some(control::resolve_session(&target, 168.0).map_err(ToolFailure::Tool)?) };
-    let is_t3 = !thread.is_empty() || session.as_ref().and_then(crate::adapters::t3code::thread_id).is_some();
-    let value = match action.as_str() {
-        "threads" => control::threads(&str_arg(args, "project", false)?),
-        "capabilities" => control::capabilities(&harness_arg),
-        "start" => {
-            let (project, cwd, title) = (str_arg(args, "project", false)?, str_arg(args, "cwd", false)?, str_arg(args, "title", false)?);
-            let (worktree, branch) = (str_arg(args, "worktree", false)?, str_arg(args, "branch", false)?);
-            let selection = parse_selection(args, &harness_arg)?;
-            control::start_for(&control::StartRequest {
-                text: &text, harness: &harness_arg, project: &project, cwd: &cwd, title: &title,
-                selection: &selection, worktree: &worktree, branch: &branch, wait, timeout,
-            }, caller)
+    let mut intent = Intent::new(action);
+    intent.session = control_str_arg(args, "session", false)?;
+    intent.thread = control_str_arg(args, "thread", false)?;
+    intent.text = control_str_arg(args, "text", false)?;
+    intent.harness = harness;
+    intent.project = control_str_arg(args, "project", false)?;
+    intent.cwd = control_str_arg(args, "cwd", false)?;
+    intent.title = control_str_arg(args, "title", false)?;
+    intent.worktree = control_str_arg(args, "worktree", false)?;
+    intent.branch = control_str_arg(args, "branch", false)?;
+    intent.selection = selection;
+    intent.selection_present = selected;
+    intent.wait = wait;
+    intent.timeout = timeout;
+    intent.messages = args.get("messages").and_then(Value::as_u64).unwrap_or(10) as usize;
+    Ok(intent)
+}
+
+fn control_pipeline<'a>(
+    args: &Map<String, Value>,
+    identity: &'a Map<String, Value>,
+) -> std::result::Result<crate::control::Authorized<'a>, ControlPreflightError> {
+    let intent = control_intent(args)?;
+    let action = intent.action();
+    let legacy_params = |error: EverettError| {
+        if action == crate::control::Action::Send
+            && (error.message == "send needs session or thread" || error.message == "\"text\" must not be empty")
+        {
+            ControlPreflightError::Params(error.message)
+        } else {
+            ControlPreflightError::Tool(error)
         }
-        "send" => {
-            let timeout = control::clamp_timeout(timeout, wait).map_err(ToolFailure::Tool)?;
-            if is_t3 {
-                control::send_t3_for(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
-            } else {
-                let s = session.as_ref().ok_or_else(|| ToolFailure::Params("send needs session or thread".into()))?;
-                let mut forward = Map::new();
-                forward.insert("text".into(), json!(text));
-                forward.insert("timeout".into(), json!(timeout));
-                forward.insert("to".into(), json!(s.id));
-                forward.insert("hours".into(), json!(168.0));
-                return tool_send(&forward, identity, false, false);
-            }
-        }
-        "wake" => {
-            let harness = if is_t3 { "t3" } else { session.as_ref().map(|s| s.harness.as_str()).unwrap_or("unknown") };
-            let support = crate::capability::control_wake_support(harness);
-            if support.state() != "supported" {
-                return Err(control_error(
-                    crate::capability::ControlCode::UnsupportedOperation,
-                    harness,
-                    crate::capability::Op::Wake,
-                    support.reason().unwrap_or("wake is only a T3 thread nudge"),
-                    Vec::new(),
-                ));
-            }
-            let timeout = control::clamp_timeout(timeout, wait).map_err(ToolFailure::Tool)?;
-            let text = if text.trim().is_empty() {
-                "Check your Everett inbox with everett_inbox and act on pending messages.".to_string()
-            } else { text };
-            control::send_t3_for(&thread, session.as_ref(), &text, wait, Some(timeout), caller)
-        }
-        "read" => control::read_for(&thread, session.as_ref(), messages, caller),
-        other => return Err(ToolFailure::Params(format!("unknown action {other:?}"))),
     };
-    value.map(control::as_map).map_err(ToolFailure::Tool)
+    let binding = if identity.get("session_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        { crate::control::CallerBinding::HostBound } else { crate::control::CallerBinding::Unbound };
+    let authorized = intent
+        .resolve(identity)
+        .and_then(|resolved| resolved.authorize(binding))
+        .map_err(legacy_params)?;
+    Ok(authorized)
+}
+
+fn tool_control(auth: &crate::control::Authorized<'_>) -> std::result::Result<Map<String, Value>, ToolFailure> {
+    crate::control::execute(auth)
+        .map(crate::control::as_map)
+        .map_err(ToolFailure::Tool)
 }
 
 pub(crate) fn tool_send(
@@ -1077,7 +1055,7 @@ pub(crate) fn tool_send(
     if let crate::send::Delivery::Ping { binding, .. } = &delivery {
         let mut out = decision;
         out.extend(crate::send::ping_with_binding(&session, &text, timeout, caller, caller_harness, binding.as_ref()).map_err(ToolFailure::Ping)?);
-        out.insert("session".into(), Value::Object(brief(&session)));
+        out.insert("session".into(), Value::Object(session_brief(&session)));
         return Ok(out);
     }
     if matches!(delivery, crate::send::Delivery::Inbox) {
@@ -1116,7 +1094,7 @@ pub(crate) fn tool_send(
             )
         };
         let mut out = decision.clone();
-        out.insert("session".into(), Value::Object(brief(&session)));
+        out.insert("session".into(), Value::Object(session_brief(&session)));
         for (k, v) in &result {
             out.insert(k.clone(), v.clone());
         }
@@ -1134,7 +1112,7 @@ pub(crate) fn tool_send(
     .map_err(ToolFailure::Tool)?;
     let mut out = decision;
     out.insert("delivered".into(), json!(true));
-    out.insert("session".into(), Value::Object(brief(&session)));
+    out.insert("session".into(), Value::Object(session_brief(&session)));
     out.insert("reply".into(), json!(result.reply));
     Ok(out)
 }
@@ -1788,7 +1766,7 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
         .into_iter()
         .take(limit)
         .map(|(score, s, matched)| {
-            let mut b = brief(s);
+            let mut b = session_brief(s);
             b.insert("score".into(), json!(score));
             b.insert("matched".into(), json!(matched));
             Value::Object(b)
@@ -1889,7 +1867,7 @@ fn tool_broadcast(
         let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
         let retained = result.get("message_id").and_then(Value::as_str).is_some()
             || result.get("result").and_then(|value| value.get("message_id")).and_then(Value::as_str).is_some();
-        let uncertain = retained && (!ok || result.get("state").and_then(Value::as_str) == Some("dispatch_unconfirmed"));
+        let uncertain = retained && (!ok || result.get("dispatch_state").and_then(Value::as_str) == Some("dispatch_unconfirmed"));
         possibly_delivered += usize::from(ok || uncertain);
         possibly_failed += usize::from(!ok || uncertain);
     }
@@ -2027,7 +2005,6 @@ fn call_handler(
         "everett_retry" => tool_retry(args, identity),
         "everett_event" => tool_event(args, identity),
         "everett_subscribe" => tool_subscribe(args, identity),
-        "everett_control" => tool_control(args, identity),
         "everett_search" => tool_search(args),
         "everett_peers" => tool_peers(args),
         "everett_broadcast" => tool_broadcast(
@@ -2058,113 +2035,6 @@ fn error_data(message: &str) -> Map<String, Value> {
         Ok(Value::Object(typed)) => typed,
         _ => Map::from_iter([("error".into(), json!(message))]),
     }
-}
-
-fn typed_error_data(error: crate::capability::ControlError) -> Map<String, Value> {
-    serde_json::to_value(error).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default()
-}
-
-fn control_type_error(
-    code: crate::capability::ControlCode,
-    harness: &str,
-    op: crate::capability::Op,
-    message: impl Into<String>,
-    accepted: Vec<String>,
-) -> Map<String, Value> {
-    typed_error_data(crate::capability::ControlError::new(code, harness, op, message, accepted))
-}
-
-/// Validate everett_control input before the per-call log write or dispatch probe.
-fn preflight_control(args: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let action = args.get("action").and_then(Value::as_str)?;
-    let harness = args.get("harness").and_then(Value::as_str).unwrap_or("");
-    let harness = if harness.is_empty() { "unknown" } else { harness };
-    let selected = ["provider", "model", "effort"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
-    if action != "start" && selected {
-        return Some(control_type_error(
-            crate::capability::ControlCode::InvalidRequest,
-            harness,
-            crate::capability::Op::Create,
-            "provider/model/effort are create-only selection fields; omit them from non-start actions",
-            Vec::new(),
-        ));
-    }
-    if action == "stop" {
-        return Some(control_type_error(
-            crate::capability::ControlCode::UnsupportedOperation,
-            harness,
-            crate::capability::Op::Cancel,
-            "stop was removed because Everett cannot verify cancellation of sessions it does not own; use action=capabilities to inspect cancel support",
-            Vec::new(),
-        ));
-    }
-    if matches!(action, "send" | "wake") && args.get("timeout").and_then(Value::as_f64).is_some_and(|timeout| !timeout.is_finite() || timeout <= 0.0) {
-        return Some(control_type_error(
-            crate::capability::ControlCode::InvalidRequest,
-            harness,
-            if action == "wake" { crate::capability::Op::Wake } else { crate::capability::Op::Steer },
-            "timeout must be a finite number greater than zero",
-            Vec::new(),
-        ));
-    }
-    if action != "start" {
-        return None;
-    }
-    let effort = match args.get("effort").and_then(Value::as_str) {
-        Some(raw) => match crate::capability::Effort::parse(raw) {
-            Some(effort) => Some(effort),
-            None => return Some(control_type_error(
-                crate::capability::ControlCode::InvalidRequest,
-                harness,
-                crate::capability::Op::Create,
-                format!("unknown effort {raw:?}"),
-                crate::capability::Effort::names(crate::capability::Effort::ALL),
-            )),
-        },
-        None => None,
-    };
-    let selection = crate::capability::Selection {
-        provider: args.get("provider").and_then(Value::as_str).map(str::to_string),
-        model: args.get("model").and_then(Value::as_str).map(str::to_string),
-        effort,
-    };
-    if args.get("text").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
-        return Some(control_type_error(
-            crate::capability::ControlCode::InvalidRequest,
-            harness,
-            crate::capability::Op::Create,
-            "text must not be empty",
-            Vec::new(),
-        ));
-    }
-    if args.get("timeout").and_then(Value::as_f64).is_some_and(|timeout| !timeout.is_finite() || timeout <= 0.0) {
-        return Some(control_type_error(
-            crate::capability::ControlCode::InvalidRequest,
-            harness,
-            crate::capability::Op::Create,
-            "timeout must be a finite number greater than zero",
-            Vec::new(),
-        ));
-    }
-    let project = args.get("project").and_then(Value::as_str).unwrap_or("");
-    let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let actual = args.get("harness").and_then(Value::as_str).unwrap_or("");
-    let result = if crate::capability::t3_start_destination(actual, project) {
-        if project.is_empty() && cwd.is_empty() {
-            Err(crate::capability::ControlError::invalid_request("t3", crate::capability::Op::Create, "T3 start needs project or cwd"))
-        } else if project.is_empty() && !std::path::Path::new(cwd).is_dir() {
-            Err(crate::capability::ControlError::invalid_request("t3", crate::capability::Op::Create, "T3 start fallback cwd does not exist or is not a directory"))
-        } else {
-            crate::capability::validate_t3(&selection)
-        }
-    } else if actual.is_empty() {
-        Err(crate::capability::ControlError::invalid_request("unknown", crate::capability::Op::Create, "start needs harness or a T3 project"))
-    } else if !cwd.is_empty() && !std::path::Path::new(cwd).is_dir() {
-        Err(crate::capability::ControlError::invalid_request(actual, crate::capability::Op::Create, "headless start cwd does not exist"))
-    } else {
-        crate::capability::validate(actual, &selection)
-    };
-    result.err().map(typed_error_data)
 }
 
 fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::Result<Map<String, Value>, Value> {
@@ -2337,13 +2207,24 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
             .and_then(|v| v.as_str())
             .unwrap_or("")),
     );
-    if name == "everett_control" {
-        if let Some(data) = preflight_control(&args) {
-            return Ok(tool_result(data, true));
+    let authorized = if name == "everett_control" {
+        match control_pipeline(&args, &identity) {
+            Ok(authorized) => Some(authorized),
+            Err(ControlPreflightError::Tool(error)) => return Ok(tool_result(error_data(&error.message), true)),
+            Err(ControlPreflightError::Params(message)) => {
+                return Err(json!({"code": INVALID_PARAMS, "message": message}));
+            }
         }
-    }
+    } else {
+        None
+    };
     log("call", log_fields);
-    let (data, is_error) = match call_handler(name, &args, &identity, hermes_queue_only_inbox(launch)) {
+    let outcome = if name == "everett_control" {
+        tool_control(authorized.as_ref().expect("control pipeline authorized"))
+    } else {
+        call_handler(name, &args, &identity, hermes_queue_only_inbox(launch))
+    };
+    let (data, is_error) = match outcome {
         Ok(mut data) => {
             if name == "everett_whoami" {
                 let identity = data.get_mut("identity").expect("whoami returns identity");
@@ -2391,7 +2272,7 @@ fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("content".into(), json!([{"type": "text", "text": text}]));
     out.insert("isError".into(), json!(is_error));
-    if !is_error || data.contains_key("message_id") || is_control_error(&data) {
+    if !is_error || data.contains_key("message_id") || data.contains_key("state") || is_control_error(&data) {
         out.insert("structuredContent".into(), Value::Object(data));
     }
     out

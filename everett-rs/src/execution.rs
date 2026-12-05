@@ -203,6 +203,10 @@ pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
     env
 }
 
+pub(crate) fn codex_output_path() -> String {
+    std::env::temp_dir().join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple())).to_string_lossy().into_owned()
+}
+
 /// Headless command that starts a NEW session with this request.
 pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Vec<String>> {
     if crate::harness::EXTERNAL.contains(&harness) {
@@ -428,14 +432,14 @@ mod tests {
         std::env::remove_var("EVERETT_HOME");
         std::env::remove_var("EVERETT_HOPS");
 
-        let command = vec!["/bin/sh".into(), "-c".into(),
+        let command: Vec<String> = vec!["/bin/sh".into(), "-c".into(),
             "for k in OPENAI_API_KEY ANTHROPIC_API_KEY TYPESAFE_API_KEY AWS_SECRET_ACCESS_KEY \
              EVERETT_GATEWAY_TOKEN EVERETT_OAUTH_INTROSPECTION_SECRET EVERETT_GATEWAY_IDENTITY_ADMIN_TOKEN \
              EVERETT_FOO_SECRET UNRELATED_PARENT_VAR; do \
              eval \"v=\\${$k-unset}\"; echo \"$k=$v\"; done; echo \"PATH=$PATH\"; echo \"EVERETT_SEND=$EVERETT_SEND\"; \
              echo \"EVERETT_HOME=$EVERETT_HOME\"; echo \"EVERETT_HOPS=$EVERETT_HOPS\""
                 .into()];
-        let output = crate::proc::run_capture_os(&command, None, &env, 10.0).unwrap();
+        let output = crate::proc::run_capture(&command, None, &env, 10.0).unwrap();
         assert_eq!(output.code, 0, "{}", output.stderr);
         let mut checked = 0;
         for line in output.stdout.lines() {

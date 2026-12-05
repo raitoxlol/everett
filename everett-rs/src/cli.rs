@@ -1539,35 +1539,45 @@ pub fn cmd_recall(query: &str, project: Option<&str>, scope: Option<&str>, limit
     }
 }
 
+fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
+    let identity = crate::host::caller_identity();
+    let binding = if identity.get("session_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        { crate::control::CallerBinding::HostBound } else { crate::control::CallerBinding::LocalHuman };
+    let authorized = intent.resolve(&identity)?.authorize(binding)?;
+    crate::control::execute(&authorized)
+}
+
 pub fn cmd_control_threads(project: &str) -> i32 {
-    print_control_result(crate::send::require_local_prompt(None).and_then(|()| crate::control::threads(project)))
+    let mut intent = crate::control::Intent::new(crate::control::Action::Threads);
+    intent.project = project.to_string();
+    print_control_result(run_control(intent))
 }
 
 pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, hours: f64) -> i32 {
-    let result = match session {
-        Some(id) => crate::send::require_local_prompt(None)
-            .and_then(|()| crate::control::resolve_session(id, hours))
-            .and_then(|session| crate::control::read("", Some(&session), messages, None)),
-        None => crate::control::read(thread, None, messages, None),
-    };
-    print_control_result(result)
+    let mut intent = crate::control::Intent::new(crate::control::Action::Read);
+    intent.thread = thread.to_string();
+    intent.session = session.unwrap_or_default().to_string();
+    intent.messages = messages;
+    intent.since_hours = hours;
+    print_control_result(run_control(intent))
 }
 
 pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
-    if let Err(error) = crate::send::require_local_prompt(None) {
-        return print_control_result(Err(error));
-    }
+    let mut intent = crate::control::Intent::new(crate::control::Action::Capabilities);
+    intent.harness = harness.to_string();
+    intent.markdown = markdown;
+    let result = run_control(intent);
     if markdown {
-        if harness.is_empty() {
-            print!("{}", crate::capability::markdown());
-            0
-        } else {
-            eprintln!("everett: --markdown renders the complete matrix and cannot be combined with --harness");
-            2
-        }
-    } else {
-        print_control_result(crate::control::capabilities(harness))
+        return match result {
+            Ok(Value::String(text)) => {
+                print!("{text}");
+                0
+            }
+            Ok(_) => unreachable!("capabilities markdown returns text"),
+            Err(error) => print_control_result(Err(error)),
+        };
     }
+    print_control_result(result)
 }
 
 fn print_control_result(result: crate::error::Result<Value>) -> i32 {
