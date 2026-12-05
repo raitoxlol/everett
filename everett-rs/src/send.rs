@@ -968,7 +968,8 @@ pub(crate) fn ping_execute(
     if let Delivery::Inbox = delivery_for(session, "ping", None, caller_recipient)? {
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         mark_ping_fallback(&mut out);
-        return Ok(out);
+        let evidence = inbox_evidence(&out);
+        return Ok(PingOutcome { receipt: out, evidence });
     }
     if transport == PingTransport::OmpExtension {
         if caller_harness.is_some_and(external::is_external) {
@@ -993,7 +994,8 @@ pub(crate) fn ping_execute(
         out.insert("pinged".into(), json!(true));
         out.insert("wake".into(), json!({"state":"watcher_armed"}));
         out.insert("note".into(), json!("Queued for the Hermes plugin's armed live-wake watcher, which starts a turn within its poll interval (1s by default) and retries until Hermes accepts it. The inbox copy is the fallback; consumption and reply are not confirmed."));
-        return Ok(out);
+        let evidence = inbox_evidence(&out);
+        return Ok(PingOutcome { receipt: out, evidence });
     }
     if transport == PingTransport::Attached {
         let fallback;
