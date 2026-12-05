@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use common::{fixture, Fixture};
 use serde_json::{json, Value};
 
-const BASE: &str = "9470270";
+const BASE: &str = "b5d5993";
 const FIXTURE_PATH: &str = "tests/fixtures/control_precedence.json";
 
 #[derive(Clone)]

@@ -113,15 +113,14 @@ pub struct Resolved<'a> {
 
 impl<'a> Resolved<'a> {
     pub fn authorize(self, binding: CallerBinding) -> Result<Authorized<'a>> {
-        let (ping, launcher) = validate_operation(&self, binding)?;
-        Ok(Authorized(Inner { resolved: self, ping, launcher }))
+        let ping = validate_operation(&self, binding)?;
+        Ok(Authorized(Inner { resolved: self, ping }))
     }
 }
 
 struct Inner<'a> {
     resolved: Resolved<'a>,
     ping: Option<crate::send::PreparedPing>,
-    launcher: Option<std::path::PathBuf>,
 }
 
 /// Proof of control authorization. The private tuple field cannot be forged outside this module:
@@ -148,7 +147,6 @@ impl<'a> Authorized<'a> {
     pub(crate) fn wait(&self) -> bool { self.0.resolved.intent.wait }
     pub(crate) fn text(&self) -> &str { &self.0.resolved.intent.text }
     pub(crate) fn prepared_ping(&self) -> Option<&crate::send::PreparedPing> { self.0.ping.as_ref() }
-    pub(crate) fn launcher(&self) -> Option<&std::path::Path> { self.0.launcher.as_deref() }
 }
 
 fn typed(error: ControlError) -> EverettError {
@@ -264,7 +262,7 @@ fn validate_t3_args(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<(Option<crate::send::PreparedPing>, Option<std::path::PathBuf>)> {
+fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<Option<crate::send::PreparedPing>> {
     let intent = &resolved.intent;
     let harness = resolved.harness.as_str();
     let spec = crate::capability::spec(harness);
@@ -280,7 +278,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 let argv = crate::execution::spawn_command(harness, &intent.text, "", "")?;
                 crate::send::validate_process_args(harness, &argv)?;
                 let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
-                return Ok((None, Some(crate::send::resolve_harness_launcher(harness, cwd, &env)?)));
+                crate::send::require_harness_launcher(harness, cwd, &env)?;
             }
         }
         Action::Send => {
@@ -313,7 +311,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 if binding == CallerBinding::Unbound {
                     return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
                 }
-                return Ok((Some(crate::send::prepare_ping(session, &intent.text, timeout, transport, caller_harness)?), None));
+                return Ok(Some(crate::send::prepare_ping(session, &intent.text, timeout, transport, caller_harness)?));
             }
         }
         Action::Wake => {
@@ -346,14 +344,17 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 t3_bin()?;
             }
         }
-        Action::Threads => { t3_bin()?; }
+        Action::Threads => {
+            validate_t3_args(&[&intent.project])?;
+            t3_bin()?;
+        }
         Action::Capabilities => {
             if intent.markdown && !intent.harness.is_empty() { return Err(EverettError::new(2, "--markdown renders the complete matrix and cannot be combined with --harness")); }
             if !intent.harness.is_empty() { crate::capability::capabilities_json(Some(&intent.harness)).map_err(|error| error.everett())?; }
         }
         Action::Stop => unreachable!("stop is rejected before resolution"),
     }
-    Ok((None, None))
+    Ok(None)
 }
 
 fn t3_bin() -> Result<String> {
@@ -500,7 +501,7 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
     }
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
     let timeout = clamp_timeout(intent.timeout, true)?;
-    let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller, auth.launcher())?;
+    let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller)?;
     let evidence = [Evidence::ProcessExited { code: 0, reply_observed: !r.reply.trim().is_empty() }];
     Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
               "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &evidence))

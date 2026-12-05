@@ -790,11 +790,13 @@ fn auto_card_routes_on_its_assistant_excerpt_without_generated_labels() {
 fn assert_send_with_cutoff(
     opening: &str, latest: &str, title: &str, shown: (&str, &str), query: &str, resumes: bool,
 ) {
-    const SESSION_ID: &str = "7e837a15-cee0-44ef-827e-0ab26c4c6587";
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let session_id = format!("7e837a15-cee0-44ef-827e-{:012x}", 0x0ab26c4c6587u64 + id);
     let fx = fixture();
     let path = claude_argv_stub(&fx);
-    write_claude_session(&fx, SESSION_ID, &[opening, latest], Some(title));
-    set_claude_activity(&fx, SESSION_ID, 3600);
+    write_claude_session(&fx, &session_id, &[opening, latest], Some(title));
+    set_claude_activity(&fx, &session_id, 3600);
     let listed = parse(&fx.run(&["ls", "--json"]));
     assert_eq!(listed[0]["title"], shown.0);
     assert_eq!(listed[0]["first_user"], shown.1);
@@ -807,7 +809,7 @@ fn assert_send_with_cutoff(
     if resumes {
         assert_eq!(sent["decision"], "SESSION", "{sent}");
         assert_eq!(sent["confidence"], 0.99, "{sent}");
-        assert_eq!(argv, format!("--resume\n{SESSION_ID}\n--print\n{query}\n"));
+        assert_eq!(argv, format!("--resume\n{session_id}\n--print\n{query}\n"));
     } else {
         assert_eq!(sent["decision"], "NEW", "{sent}");
         assert_eq!(sent["confidence"], 0.72, "{sent}");

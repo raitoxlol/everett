@@ -153,6 +153,50 @@ fn nul_t3_prompt_fails_in_authorize_before_log() {
 }
 
 #[test]
+fn broken_shim_falls_back_to_a_later_working_launcher() {
+    let fx = fixture();
+    let shim = fx.home().join("shim-bin");
+    let work = fx.home().join("work-bin");
+    fs::create_dir_all(&shim).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let broken = shim.join("claude");
+    fs::write(&broken, "#!/missing-everett-interpreter\necho broken\n").unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+    fake_claude(&work.join("claude"));
+    let path = format!("{}:{}:{}", shim.display(), work.display(), common::HERMETIC_PATH).into();
+    let result = control_call_with_path(&fx, Some(path),
+        json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}));
+    assert_ne!(result["isError"], true, "{result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("harness-ok"), "{result}");
+}
+
+#[test]
+fn nul_threads_project_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 0);
+    let result = call(&fx, &t3, json!({"action":"threads","project":"x\u{0000}y"}));
+    assert_eq!(result["isError"], true, "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn busy_codex_ping_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let id = "codex-busy-target";
+    codex_session(&fx, id);
+    let transcript = fx.home().join(format!(".codex/sessions/2026/11/14/{id}.jsonl"));
+    fs::File::open(&transcript).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fake_claude(&bin.join("codex"));
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("stayed busy"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
 fn dispatch_state_migration_is_documented() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();

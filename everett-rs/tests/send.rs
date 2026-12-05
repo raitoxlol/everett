@@ -1304,6 +1304,18 @@ fn headless_preflight_and_execution_resolve_path_in_the_session_directory() {
 }
 
 #[test]
+fn spawn_json_receipt_keeps_the_bare_harness_command() {
+    let fx = fixture();
+    let bin = fx.home().join("bin");
+    fake_bin(&bin, "claude", "echo harness-ok");
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let out = fx.run_stdin(&["send", "hello", "--router", "local", "--spawn", "--json"], "", &[("PATH", &path)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["command"][0], "claude", "{receipt}");
+}
+
+#[test]
 fn delivered_lineage_and_hops_belong_to_the_receiving_harness() {
     let f = fixture();
     exact_id_collision(&f);

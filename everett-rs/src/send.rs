@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -166,14 +166,15 @@ pub(crate) fn validate_process_args<S: AsRef<str>>(harness: &str, args: &[S]) ->
     Ok(())
 }
 
-pub(crate) fn resolve_harness_launcher(harness: &str, cwd: &str, env: &ChildEnv) -> Result<PathBuf> {
+pub(crate) fn require_harness_launcher(harness: &str, cwd: &str, env: &ChildEnv) -> Result<()> {
     let input_cwd = if cwd.is_empty() { "." } else { cwd };
     let cwd = std::path::absolute(input_cwd)
         .map_err(|error| EverettError::new(2, format!("Cannot resolve working directory {input_cwd:?}: {error}")))?;
     let default_path = if cfg!(windows) { "" } else { "/bin:/usr/bin" };
     let path = env.get("PATH").cloned().unwrap_or_else(|| OsString::from(default_path));
     crate::proc::which_in_os(OsStr::new(harness), &path, &cwd, env.get("PATHEXT").map(OsString::as_os_str))
-        .ok_or_else(|| missing_harness(harness))
+        .ok_or_else(|| missing_harness(harness))?;
+    Ok(())
 }
 
 pub(crate) fn resume_command(
@@ -520,7 +521,7 @@ pub fn spawn_for(
     env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SpawnResult> {
-    spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None), None)
+    spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None))
 }
 
 pub(crate) fn spawn_for_recipient(
@@ -530,7 +531,6 @@ pub(crate) fn spawn_for_recipient(
     timeout: f64,
     env: Option<&ChildEnv>,
     caller: Recipient<'_>,
-    authorized_launcher: Option<&Path>,
 ) -> Result<SpawnResult> {
     require_local_prompt_for(caller)?;
     if !Path::new(cwd).is_dir() {
@@ -550,17 +550,10 @@ pub(crate) fn spawn_for_recipient(
     let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
     validate_process_args(harness, &prepared.argv)?;
     let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let launcher = authorized_launcher.map(Path::to_path_buf)
-        .map_or_else(|| resolve_harness_launcher(harness, cwd, &child), Ok)?;
-    if !crate::proc::is_executable_path(&launcher) {
-        return Err(missing_harness(harness));
-    }
-    let mut exec_command: Vec<OsString> = prepared.argv.iter().map(OsString::from).collect();
-    exec_command[0] = launcher.as_os_str().to_os_string();
-    let mut command = prepared.argv.clone();
-    command[0] = launcher.to_string_lossy().into_owned();
+    require_harness_launcher(harness, cwd, &child)?;
+    let command = prepared.argv.clone();
     let started = now();
-    let result = run_capture_os(&exec_command, Some(cwd), &child, timeout)
+    let result = run_capture_os(&command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
     let outcome = if result.timed_out {
         Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))
@@ -849,6 +842,12 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     }
     if transport == PingTransport::Headless {
         resume_command(session, text, None)?;
+        if !wait_idle(session, 0.0, POLL) {
+            return Err(EverettError::new(4, format!(
+                "Target session stayed busy for {}s; nothing was sent. Use `everett route` for a manual resume command.",
+                crate::fmt::g(0.0)
+            )));
+        }
     }
     let attached = if transport == PingTransport::Attached {
         let unavailable = |error: EverettError| EverettError::new(4,
