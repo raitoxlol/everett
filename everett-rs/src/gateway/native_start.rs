@@ -2,15 +2,14 @@
 //! This does not grant general control, wake, transcript access or destinations.
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rmcp::model::Tool;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-#[cfg(any(unix, test))]
-use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
@@ -441,36 +440,35 @@ pub(super) async fn status(
             json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"thread_only_no_run","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
         );
     };
-    // Read, poll, and compare-and-swap: the slow T3 network read never holds a
-    // journal write lock, and its sequence detects stale responses after races.
-    let (base_checkpoint, base_row) = read_checkpoint(&con, &scope, &request_key)?;
-    let copy = receipt.clone();
     let duration = Duration::from_secs_f64(binding.timeout);
-    let (observed_seq, observed) = tokio::task::spawn_blocking(move || {
-        (observation_seq(), t3_mcp::reconcile(&selected, &copy, duration))
-    })
-    .await
-    .map_err(|_| "native status unavailable")?;
+    let request_lock = lock_status_request(binding, &scope, &request_key, duration.mul_f64(0.8)).await?;
+    let locked = request_lock.is_some();
+    let base = read_checkpoint(&con, &scope, &request_key)?;
+    let observed = if locked {
+        let copy = receipt.clone();
+        tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
+            .await
+            .map_err(|_| "native status unavailable")?
+    } else {
+        Err("t3_status_lock_timeout")
+    };
     let observation = observed.as_ref().ok().and_then(|value| {
         Evidence::run_status(&run_id, value["status"].as_str()?, value["reply_confirmed"] == true)
     });
-    let checkpoint = persist_checkpoint(
-        &con,
-        &scope,
-        &request_key,
-        &run_id,
-        (base_checkpoint, base_row),
-        observation.as_ref(),
-        observed_seq,
-    )?;
+    let checkpoint = if locked {
+        persist_checkpoint(&con, &scope, &request_key, &run_id, base, observation.as_ref())?
+    } else {
+        base
+    };
+    drop(request_lock);
     let state = checkpoint.state;
     let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
     // Public booleans remain poll-local for compatibility. Historical terminal
     // evidence is internal only; when it cannot agree with this poll, state is omitted.
     if let Some(state) = state {
-        let compatible = reconciliation["completion_confirmed"] == true
-            || !matches!(state, RunState::Completed | RunState::Replied);
-        if compatible {
+        let completed = reconciliation["completion_confirmed"] == true;
+        let successful_terminal = matches!(state, RunState::Completed | RunState::Replied);
+        if completed == successful_terminal {
             reconciliation["state"] = json!(state);
         }
     }
@@ -724,22 +722,59 @@ fn hash(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
 }
 
+fn status_lock_path(binding: &Binding, scope: &str, request_key: &str) -> Result<PathBuf, String> {
+    let key = hash(&serde_json::to_vec(&(scope, request_key)).map_err(|_| STORE_ERROR)?);
+    Ok(binding.home.join(".everett").join(format!("gateway-start-status-{key}.lock")))
+}
+
+fn open_status_lock(path: &Path) -> Result<fs::File, String> {
+    #[cfg(unix)]
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path);
+    #[cfg(windows)]
+    let file = crate::storage::open_private_lock(path);
+    file.map_err(|_| STORE_ERROR.into())
+}
+
+async fn lock_status_request(
+    binding: &Binding, scope: &str, request_key: &str, wait: Duration,
+) -> Result<Option<fs::File>, String> {
+    let file = open_status_lock(&status_lock_path(binding, scope, request_key)?)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline { return Ok(None); }
+                tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(std::fs::TryLockError::Error(_)) => return Err(STORE_ERROR.into()),
+        }
+    }
+}
+
 // The start journal persists one bounded fold checkpoint per request, never a log.
 #[derive(Clone, Serialize, Deserialize)]
 struct RunEvidenceCheckpoint {
     state: Option<RunState>, epoch: u64, seen_events: Vec<Event>, terminal: bool,
-    consistent: bool, version: u64, last_observed_seq: u64,
+    consistent: bool,
 }
 
 impl RunEvidenceCheckpoint {
     fn empty() -> Self {
-        Self { state: None, epoch: 0, seen_events: vec![], terminal: false, consistent: true, version: 0, last_observed_seq: 0 }
+        Self { state: None, epoch: 0, seen_events: vec![], terminal: false, consistent: true }
     }
 
     fn seeded(run_id: &str) -> Self {
         let mut checkpoint = Self::empty();
         checkpoint.fold(&Evidence::Dispatched { run_id: run_id.into() });
-        checkpoint.version = 1;
         checkpoint
     }
 
@@ -777,96 +812,47 @@ fn active_evidence(evidence: &Evidence) -> bool {
         "awaiting_approval" | "approval_required" | "needs_input" | "waiting_for_answer"))
 }
 
-fn decode_checkpoint(stored: &str, version: u64) -> Result<RunEvidenceCheckpoint, String> {
+fn decode_checkpoint(stored: &str) -> Result<RunEvidenceCheckpoint, String> {
     let value: Value = serde_json::from_str(stored).map_err(|_| STORE_ERROR)?;
     let legacy = if value.is_array() { Some(value.clone()) } else { value.get("evidence").cloned() };
     if let Some(value) = legacy {
         let evidence: Vec<Evidence> = serde_json::from_value(value).map_err(|_| STORE_ERROR)?;
         let mut checkpoint = RunEvidenceCheckpoint::empty();
         for item in evidence { checkpoint.fold(&item); }
-        checkpoint.version = version;
         return Ok(checkpoint);
     }
-    let mut checkpoint: RunEvidenceCheckpoint = serde_json::from_value(value).map_err(|_| STORE_ERROR)?;
-    checkpoint.version = version;
-    Ok(checkpoint)
+    serde_json::from_value(value).map_err(|_| STORE_ERROR.into())
 }
 
-fn read_checkpoint(con: &Connection, scope: &str, request_key: &str) -> Result<(RunEvidenceCheckpoint, bool), String> {
-    let row: Option<(String, u64)> = con
+fn read_checkpoint(con: &Connection, scope: &str, request_key: &str) -> Result<RunEvidenceCheckpoint, String> {
+    let row: Option<String> = con
         .query_row(
-            "SELECT evidence,version FROM start_evidence WHERE scope=?1 AND request_key=?2",
+            "SELECT evidence FROM start_evidence WHERE scope=?1 AND request_key=?2",
             params![scope, request_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(|_| STORE_ERROR)?;
-    Ok(match row {
-        Some((stored, version)) => (decode_checkpoint(&stored, version)?, true),
-        None => (RunEvidenceCheckpoint::empty(), false),
-    })
-}
-
-fn observation_seq() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64).unwrap_or(1)
-}
-
-fn write_checkpoint(
-    con: &Connection, scope: &str, request_key: &str, candidate: &RunEvidenceCheckpoint, row_exists: bool,
-) -> Result<bool, String> {
-    let next = candidate.version + 1;
-    let mut stored = candidate.clone();
-    stored.version = next;
-    let encoded = serde_json::to_string(&stored).map_err(|_| STORE_ERROR)?;
-    if encoded.len() > MAX_RESULT { return Err(STORE_ERROR.into()); }
-    let changed = if row_exists {
-        con.execute(
-            "UPDATE start_evidence SET evidence=?3,version=?4 WHERE scope=?1 AND request_key=?2 AND version=?5",
-            params![scope, request_key, encoded, next, candidate.version],
-        )
-    } else {
-        con.execute(
-            "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence,version) VALUES(?1,?2,?3,?4)",
-            params![scope, request_key, encoded, next],
-        )
-    }
-    .map_err(|_| STORE_ERROR)?;
-    Ok(changed == 1)
+    row.map_or_else(|| Ok(RunEvidenceCheckpoint::empty()), |stored| decode_checkpoint(&stored))
 }
 
 fn persist_checkpoint(
     con: &Connection, scope: &str, request_key: &str, run_id: &str,
-    base: (RunEvidenceCheckpoint, bool), observation: Option<&Evidence>, observed_seq: u64,
+    mut candidate: RunEvidenceCheckpoint, observation: Option<&Evidence>,
 ) -> Result<RunEvidenceCheckpoint, String> {
-    let (mut base, mut row_exists) = base;
-    for _ in 0..8 {
-        let mut candidate = base.clone();
-        if candidate.seen_events.is_empty() {
-            candidate.fold(&Evidence::Dispatched { run_id: run_id.into() });
-        }
-        if let Some(observation) = observation {
-            if observed_seq <= candidate.last_observed_seq { return Ok(candidate); }
-            candidate.last_observed_seq = observed_seq;
-            candidate.fold(observation);
-        }
-        if write_checkpoint(con, scope, request_key, &candidate, row_exists)? {
-            candidate.version += 1;
-            return Ok(candidate);
-        }
-        let reread = read_checkpoint(con, scope, request_key)?;
-        base = reread.0;
-        row_exists = reread.1;
-        if !row_exists { return Err(STORE_ERROR.into()); }
+    if candidate.seen_events.is_empty() {
+        candidate.fold(&Evidence::Dispatched { run_id: run_id.into() });
     }
-    Err(STORE_ERROR.into())
-}
-
-fn evidence_has_version(con: &Connection) -> Result<bool, String> {
-    let columns = con.prepare("PRAGMA table_info(start_evidence)").map_err(|_| STORE_ERROR)?
-        .query_map([], |row| row.get::<_, String>(1)).map_err(|_| STORE_ERROR)?
-        .collect::<Result<Vec<_>, _>>().map_err(|_| STORE_ERROR)?;
-    Ok(columns.iter().any(|column| column == "version"))
+    if let Some(observation) = observation {
+        candidate.fold(observation);
+    }
+    let encoded = serde_json::to_string(&candidate).map_err(|_| STORE_ERROR)?;
+    if encoded.len() > MAX_RESULT { return Err(STORE_ERROR.into()); }
+    con.execute(
+        "INSERT OR REPLACE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
+        params![scope, request_key, encoded],
+    ).map_err(|_| STORE_ERROR)?;
+    Ok(candidate)
 }
 
 fn journal(binding: &Binding) -> Result<Connection, String> {
@@ -905,12 +891,7 @@ fn journal(binding: &Binding) -> Result<Connection, String> {
         PRIMARY KEY(scope,request_key));
         CREATE TABLE IF NOT EXISTS start_evidence (
         scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
-        version INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(scope,request_key));").map_err(|_| STORE_ERROR)?;
-    if !evidence_has_version(&con)? {
-        let migrated = con.execute("ALTER TABLE start_evidence ADD COLUMN version INTEGER NOT NULL DEFAULT 0", []).is_ok();
-        if !migrated && !evidence_has_version(&con)? { return Err(STORE_ERROR.into()); }
-    }
     Ok(con)
 }
 
@@ -1094,7 +1075,7 @@ pub(super) async fn start(
             let evidence = serde_json::to_string(&RunEvidenceCheckpoint::seeded(run_id))
                 .map_err(|_| STORE_ERROR)?;
             tx.execute(
-                "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence,version) VALUES(?1,?2,?3,1)",
+                "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
                 params![scope, request_key, evidence],
             )
             .map_err(|_| STORE_ERROR)?;

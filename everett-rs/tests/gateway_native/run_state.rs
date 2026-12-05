@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct RunFixture {
     c: Ctx,
@@ -10,6 +11,9 @@ struct RunFixture {
     args: Value,
     started: Arc<(Mutex<bool>, Condvar)>,
     release: Arc<(Mutex<bool>, Condvar)>,
+    init_delay: Arc<AtomicBool>,
+    init_started: Arc<(Mutex<bool>, Condvar)>,
+    init_release: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl RunFixture {
@@ -42,6 +46,22 @@ impl RunFixture {
             command
         })
     }
+
+    fn delay_next_initialize(&self) {
+        self.init_delay.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_initialize_started(&self) {
+        let (lock, wake) = &*self.init_started;
+        let mut seen = lock.lock().unwrap();
+        while !*seen { seen = wake.wait(seen).unwrap(); }
+    }
+
+    fn release_initialize(&self) {
+        let (lock, wake) = &*self.init_release;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
 }
 
 fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
@@ -60,13 +80,22 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
     let server_modes = modes.clone();
     let started = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let init_delay = Arc::new(AtomicBool::new(false));
+    let init_started = Arc::new((Mutex::new(false), Condvar::new()));
+    let init_release = Arc::new((Mutex::new(false), Condvar::new()));
     let server_started = started.clone();
     let server_release = release.clone();
+    let server_init_delay = init_delay.clone();
+    let server_init_started = init_started.clone();
+    let server_init_release = init_release.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().map_while(Result::ok) {
             let server_modes = server_modes.clone();
             let server_started = server_started.clone();
             let server_release = server_release.clone();
+            let server_init_delay = server_init_delay.clone();
+            let server_init_started = server_init_started.clone();
+            let server_init_release = server_init_release.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(&mut stream);
                 let mut head = String::new();
@@ -91,8 +120,19 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                     return;
                 }
                 let msg: Value = serde_json::from_slice(&body).unwrap();
+                let mut response_session = None;
                 let result = match msg["method"].as_str().unwrap() {
                     "initialize" => {
+                        let delayed = server_init_delay.swap(false, Ordering::SeqCst);
+                        if delayed {
+                            let (lock, wake) = &*server_init_started;
+                            *lock.lock().unwrap() = true;
+                            wake.notify_all();
+                            let (lock, wake) = &*server_init_release;
+                            let mut released = lock.lock().unwrap();
+                            while !*released { released = wake.wait(released).unwrap(); }
+                        }
+                        response_session = Some(if delayed { "delayed-session" } else { "normal-session" });
                         json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"T3 run-state fixture","version":"1"}})
                     }
                     "notifications/initialized" => {
@@ -113,11 +153,20 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                             }})
                         }
                         "t3_thread_read" => {
-                            let mode = server_modes
-                                .lock()
-                                .unwrap()
-                                .pop_front()
+                            let session = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("mcp-session-id:"))
+                                .map(str::trim);
+                            let delayed = session == Some("delayed-session");
+                            let mut modes = server_modes.lock().unwrap();
+                            let position = modes
+                                .iter()
+                                .position(|mode| mode.starts_with("delayed:") == delayed);
+                            let mode = position
+                                .and_then(|index| modes.remove(index))
                                 .unwrap_or_else(|| "running".into());
+                            let mode = mode.strip_prefix("delayed:").unwrap_or(&mode).to_string();
+                            drop(modes);
                             if mode == "stale-running" {
                             let (lock, wake) = &*server_started;
                             *lock.lock().unwrap() = true;
@@ -152,7 +201,10 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                 };
                 let response = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
                 let body = format!("event: message\ndata: {response}\n\n");
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                let session_header = response_session
+                    .map(|session| format!("mcp-session-id: {session}\r\n"))
+                    .unwrap_or_default();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{body}", body.len(), session_header).unwrap();
             });
         }
     });
@@ -166,7 +218,7 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
     });
     let identity = native_identity(port, "run-state-registration-key-123456");
     let args = json!({"identity_handle":identity["identity_handle"],"request_id":"run-state-request-id-1234567890x","text":"run state"});
-    RunFixture { c, cfg, port, identity, args, started, release }
+    RunFixture { c, cfg, port, identity, args, started, release, init_delay, init_started, init_release }
 }
 
 pub(super) fn failed_status_reports_failed() {
@@ -335,43 +387,162 @@ pub(super) fn stale_running_cannot_roll_back_completed() {
     let port = fixture.port;
     let identity = fixture.identity["identity_handle"].clone();
     let request = fixture.args["request_id"].clone();
-    let first = std::thread::spawn(move || {
-        success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        first_tx.send(success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
     });
     let (lock, wake) = &*fixture.started;
     let mut seen = lock.lock().unwrap();
     while !*seen { seen = wake.wait(seen).unwrap(); }
     drop(seen);
-    // The watchdog prevents a regression from deadlocking this test. In the
-    // correct implementation the completed poll returns before release is set.
-    let release = fixture.release.clone();
-    let watchdog = std::thread::spawn(move || {
-        let (lock, wake) = &*release;
-        let mut released = lock.lock().unwrap();
-        if !*released {
-            let (guard, _) = wake.wait_timeout(released, Duration::from_secs(2)).unwrap();
-            released = guard;
-            if !*released {
-                *released = true;
-                wake.notify_all();
-            }
-        }
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second_tx.send(success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
     });
-    let second = fixture.status();
-    assert_eq!(second["state"], "completed", "{second}");
+    assert!(
+        second_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "completion overtook the earlier running poll instead of waiting for its release"
+    );
     let (lock, wake) = &*fixture.release;
     *lock.lock().unwrap() = true;
     wake.notify_all();
-    watchdog.join().unwrap();
-    let first = first.join().unwrap();
+    let first = first_rx.recv_timeout(Duration::from_secs(5)).expect("running poll did not finish");
+    let second = second_rx.recv_timeout(Duration::from_secs(5)).expect("completed poll did not finish");
     assert_eq!(first["reconciliation"]["status"], "running", "{first}");
+    assert_eq!(second["reconciliation"]["state"], "completed", "{second}");
     let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let stored: String = journal.query_row("SELECT evidence FROM start_evidence", [], |row| row.get(0)).unwrap();
     let checkpoint: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(checkpoint["state"], "completed", "{stored}");
-    assert_eq!(checkpoint["epoch"], 0, "stale running must be discarded before rollback: {stored}");
+    assert_eq!(checkpoint["epoch"], 0, "lock-ordered running evidence must not roll back completion: {stored}");
 }
 
+
+fn delayed_initialization_race(modes: &[&str]) -> (Value, Value) {
+    let fixture = run_fixture(modes, false);
+    fixture.start();
+    fixture.delay_next_initialize();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let first = std::thread::spawn(move || {
+        success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))
+    });
+    fixture.wait_initialize_started();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        tx.send(success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
+    });
+    let early = rx.recv_timeout(Duration::from_millis(400));
+    fixture.release_initialize();
+    let first = first.join().unwrap()["reconciliation"].clone();
+    let second_response = match early {
+        Ok(response) => response,
+        Err(_) => rx.recv_timeout(Duration::from_secs(5)).expect("second poll did not finish"),
+    };
+    second.join().unwrap();
+    (first, second_response["reconciliation"].clone())
+}
+
+pub(super) fn delayed_initialization_preserves_completion_order() {
+    let (completed, _) = delayed_initialization_race(&["delayed:completed", "running"]);
+    assert_eq!(completed["completion_confirmed"], true, "{completed}");
+    assert_eq!(completed["state"], "completed", "{completed}");
+}
+
+pub(super) fn conflicting_polls_never_mix_completion_and_state() {
+    let (completed, failed) = delayed_initialization_race(&["delayed:completed", "failed"]);
+    for poll in [&completed, &failed] {
+        let successful_terminal = matches!(poll["state"].as_str(), Some("completed" | "replied"));
+        if poll["completion_confirmed"] == true {
+            assert!(poll.get("state").is_none() || successful_terminal, "{poll}");
+        } else {
+            assert!(!successful_terminal, "{poll}");
+        }
+    }
+}
+
+pub(super) fn cross_process_polls_are_serialized_in_lock_order() {
+    let fixture = run_fixture(&["stale-running", "completed"], false);
+    fixture.start();
+    let second_port = fixture.restart();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        first_tx.send(success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
+    });
+    let (lock, wake) = &*fixture.started;
+    let mut seen = lock.lock().unwrap();
+    while !*seen { seen = wake.wait(seen).unwrap(); }
+    drop(seen);
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second_tx.send(success(&native_call(second_port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
+    });
+    assert!(
+        second_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the second cross-process poll overtook the first while it held the status lock"
+    );
+    let (lock, wake) = &*fixture.release;
+    *lock.lock().unwrap() = true;
+    wake.notify_all();
+    let first = first_rx.recv_timeout(Duration::from_secs(5)).expect("first cross-process poll did not finish");
+    let second = second_rx.recv_timeout(Duration::from_secs(5)).expect("second cross-process poll did not finish");
+    assert_eq!(first["reconciliation"]["status"], "running", "{first}");
+    assert_eq!(first["reconciliation"]["state"], "running", "{first}");
+    assert_eq!(second["reconciliation"]["status"], "completed", "{second}");
+    assert_eq!(second["reconciliation"]["state"], "completed", "{second}");
+}
+
+
+pub(super) fn lock_timeout_returns_stored_checkpoint_unobserved() {
+    let fixture = run_fixture(&["running", "stale-running", "completed"], false);
+    fixture.start();
+    assert_eq!(fixture.status()["state"], "running");
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request}))).unwrap();
+    });
+    let (lock, wake) = &*fixture.started;
+    let mut seen = lock.lock().unwrap();
+    while !*seen { seen = wake.wait(seen).unwrap(); }
+    drop(seen);
+    let mut timeout_cfg = fixture.cfg.clone();
+    timeout_cfg["timeout"] = json!(1);
+    let timeout_port = fixture.c.spawn_http({
+        let mut command = fixture.c.oauth_command(&timeout_cfg);
+        command.env("EVERETT_T3_MCP_TOKEN", "synthetic-run-state-fixture");
+        command
+    });
+    let stored = success(&native_call(
+        timeout_port,
+        'a',
+        "everett_start_status",
+        json!({"identity_handle":fixture.identity["identity_handle"],"request_id":fixture.args["request_id"]}),
+    ))["reconciliation"].clone();
+    assert_eq!(stored["diagnostic"], "t3_status_lock_timeout", "{stored}");
+    assert_eq!(stored["state"], "running", "{stored}");
+    for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
+        assert_eq!(stored[key], false, "{stored}");
+    }
+    let (lock, wake) = &*fixture.release;
+    *lock.lock().unwrap() = true;
+    wake.notify_all();
+    assert_eq!(success(&rx.recv_timeout(Duration::from_secs(5)).unwrap())["reconciliation"]["status"], "running");
+}
 
 pub(super) fn active_epoch_survives_missing_polls_without_truncation() {
     let modes = std::iter::once("completed")

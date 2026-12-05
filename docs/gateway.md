@@ -448,25 +448,30 @@ dispatch, grant destinations, wake or control runs.
 Reconciliation adds `state` only when it is backed by the persisted evidence
 fold for that exact run. New attested receipts seed dispatch evidence in the
 existing `gateway-starts.sqlite` journal. Each row stores one bounded
-checkpoint: the folded state, epoch, events already seen in that epoch,
-rollback/consistency flags, a monotonic version, and the newest observation
-sequence. A status call reads that checkpoint without a write lock, performs
-the slow T3 poll outside any transaction, folds the verified observation, and then uses
-a short compare-and-swap update on the row version. If another poller commits
-first, the loser rereads and refolds; an observation older than the checkpoint's
-newest observation sequence is discarded. Missing, malformed, out-of-window or
-unknown observations are not evidence and cannot regress terminal state. A
-verified active status (`running` or another accepted nonterminal T3 status)
-after terminal evidence is explicit rollback evidence and starts a new evidence
-epoch; state follows that rollback. A contradictory terminal status without
-intervening active evidence makes the fold inconsistent, so `state` is omitted
-rather than changing terminal state. The gateway never reports
-`state: "completed"` with `completion_confirmed: false`; when a poll is missing
-or unknown after completion, the persisted completion is kept internally but
-`completed` is omitted because the poll-local `completion_confirmed`
-compatibility boolean is false. A verified active rollback clears it, while a
-contradictory terminal status leaves the run in the inconsistent no-state form
-described above. Legacy dispatch-only receipts omit `state`; null-run launches
+checkpoint: the folded state, epoch, events already seen in that epoch, and
+rollback/consistency flags. A status call takes a per-request advisory file
+lock under the gateway state directory, named by a hash of the request scope
+and key. Lock files are never unlinked. The lock is held across the checkpoint
+read, T3 poll, and checkpoint write, so observations for one request are applied
+in lock order across processes while unrelated requests and receipt writes do
+not wait. If the lock is not acquired within the status timeout budget, the
+stored checkpoint is returned without polling and all poll-local confirmation
+booleans are false. Because lock order is the observation order, no wall-clock
+sequence or compare-and-swap version is used; the checkpoint write is one
+short SQLite upsert; the file lock, not SQL, is the ordering protocol. Missing,
+malformed, out-of-window or unknown observations are not evidence and cannot
+regress terminal state. A verified active status (`running` or another
+accepted nonterminal T3 status) after terminal evidence is explicit rollback
+evidence and starts a new evidence epoch; state follows that rollback. A
+contradictory terminal status without intervening active evidence makes the
+fold inconsistent, so `state` is omitted rather than changing terminal state.
+Public state must agree with this poll's compatibility booleans: completed or
+replied state is exposed only with `completion_confirmed: true`, and
+noncompleted state is never combined with that flag. When a poll is missing or
+unknown after completion, the persisted completion is kept internally but
+`completed` is omitted because poll-local `completion_confirmed` is false. A
+verified active rollback clears it, while a contradictory terminal status
+leaves the run in the inconsistent no-state form described above. Legacy dispatch-only receipts omit `state`; null-run launches
 remain unconfirmed dispatch failures.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
