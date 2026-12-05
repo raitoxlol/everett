@@ -15,7 +15,6 @@ fn expected(from: RunState, event: Event) -> Option<RunState> {
         (S::Running, E::Completed) => Some(S::Completed),
         (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Failed) => Some(S::Failed),
         (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Cancelled) => Some(S::Cancelled),
-        (S::Completed, E::Replied) => Some(S::Replied),
         _ => None,
     }
 }
@@ -44,19 +43,19 @@ fn executor_receipt_evidence_never_exceeds_what_was_observed() {
     assert_eq!(RunState::fold_evidence(&[Evidence::Queued { message_id: "m".into() }, Evidence::InboxPickup]), Some(RunState::Delivered));
     assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 0 }]), Some(RunState::Completed));
     assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 1 }]), Some(RunState::Failed));
-    assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }, Evidence::run_status("r", "waiting", false).unwrap()]), Some(RunState::Accepted));
-    assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }, Evidence::run_status("r", "awaiting_approval", false).unwrap()]), Some(RunState::AwaitingApproval));
+    assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }, Evidence::run_status("r", "waiting").unwrap()]), Some(RunState::Accepted));
+    assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }, Evidence::run_status("r", "awaiting_approval").unwrap()]), Some(RunState::AwaitingApproval));
 }
 
 #[test]
 fn approval_and_resume_cycles_repeat_until_completion() {
     let evidence = [
         Evidence::Dispatched { run_id: "r".into() },
-        Evidence::run_status("r", "waiting_for_answer", false).unwrap(),
-        Evidence::run_status("r", "running", false).unwrap(),
-        Evidence::run_status("r", "waiting_for_answer", false).unwrap(),
-        Evidence::run_status("r", "running", false).unwrap(),
-        Evidence::run_status("r", "completed", false).unwrap(),
+        Evidence::run_status("r", "waiting_for_answer").unwrap(),
+        Evidence::run_status("r", "running").unwrap(),
+        Evidence::run_status("r", "waiting_for_answer").unwrap(),
+        Evidence::run_status("r", "running").unwrap(),
+        Evidence::run_status("r", "completed").unwrap(),
     ];
     assert_eq!(RunState::fold_evidence(&evidence), Some(RunState::Completed));
 }
@@ -90,14 +89,14 @@ fn t3_receipt_shapes_create_only_command_specific_evidence() {
     assert!(!null_evidence.iter().any(|item| matches!(item, Evidence::RunStatus { .. })), "{null_status}");
     assert_eq!(RunState::fold_evidence(&null_evidence), Some(RunState::Delivered));
     let started_waited = json!({"threadId":"t","runId":"r","status":"completed","reply":"done","error":null});
-    assert_eq!(RunState::fold_evidence(&everett::control::t3_start_evidence(&started_waited, true)), Some(RunState::Replied));
+    assert_eq!(RunState::fold_evidence(&everett::control::t3_start_evidence(&started_waited, true)), Some(RunState::Completed));
     assert_eq!(RunState::fold_evidence(&everett::control::t3_start_evidence(&started_waited, false)), Some(RunState::Delivered));
     let waited_queue_field = json!({"threadId":"t","runId":"r","status":"completed","reply":"done","delivery":"queued","error":null});
-    assert_eq!(RunState::fold_evidence(&everett::control::t3_send_evidence(&waited_queue_field, true)), Some(RunState::Replied));
+    assert_eq!(RunState::fold_evidence(&everett::control::t3_send_evidence(&waited_queue_field, true)), Some(RunState::Completed));
     let waited_message_field = json!({"threadId":"t","messageId":"incidental","runId":"r","status":"completed","reply":"done","error":null});
     let waited_message_evidence = everett::control::t3_send_evidence(&waited_message_field, true);
     assert!(!waited_message_evidence.iter().any(|item| matches!(item, Evidence::Queued { .. })), "{waited_message_field}");
-    assert_eq!(RunState::fold_evidence(&waited_message_evidence), Some(RunState::Replied));
+    assert_eq!(RunState::fold_evidence(&waited_message_evidence), Some(RunState::Completed));
     let running = json!({"threadId":"t","runId":"r","status":"running","reply":null});
     assert_eq!(RunState::fold_evidence(&everett::control::t3_send_evidence(&running, false)), Some(RunState::Delivered));
     assert_eq!(RunState::fold_evidence(&everett::control::t3_send_evidence(&running, true)), Some(RunState::Running));

@@ -15,7 +15,7 @@ fn fake_t3(fx: &common::Fixture, exit: i32) -> String {
     let path = fx.home().join("fake-t3");
     let send = common::t3_send_receipt(THREAD);
     let start = json!({"threadId":THREAD,"projectId":"project-1","runId":"run-1"});
-    let waited = json!({"threadId":THREAD,"runId":"run-1","status":if exit == 2 { "waiting" } else { "completed" },"reply":null,"error":null});
+    let waited = json!({"threadId":THREAD,"runId":"run-1","status":if exit == 2 { "waiting" } else { "completed" },"reply":"commentary only","error":null});
     let list = json!([{"threadId":THREAD}]);
     fs::write(&path, format!(
         "#!/bin/sh\ncase \"$2\" in\nlist) receipt='{list}' ;;\nstart) receipt='{start}' ;;\n*) receipt='{send}' ;;\nesac\nfor arg in \"$@\"; do\nif [ \"$arg\" = --wait ]; then receipt='{waited}'; fi\ndone\nprintf '%s\\n' \"$receipt\"\nexit {exit}\n"
@@ -255,28 +255,33 @@ fn headless_exit_zero_reports_completed_without_classifying_reply() {
 }
 
 #[test]
-fn headless_nonzero_exit_reports_failed_on_start_and_resume() {
+fn codex_auth_failure_preserves_main_error_and_adds_failed_evidence() {
     for start in [true, false] {
         let fx = fixture();
         let bin = fx.home().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let codex = bin.join("codex");
-        fs::write(&codex, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+        fs::write(&codex, "#!/bin/sh
+echo authentication required >&2
+exit 3
+").unwrap();
         fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
         let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
         let args = if start {
             json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5})
         } else {
-            let id = "codex-failure-target";
-            codex_session(&fx, id);
-            json!({"action":"send","session":id,"text":"go","timeout":5})
+            codex_session(&fx, "codex-auth-target");
+            json!({"action":"send","session":"codex-auth-target","text":"go","timeout":5})
         };
         let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")], &[("everett_control", args)]).remove(0);
-        assert_ne!(result["isError"], true, "start={start} {result}");
-        let receipt = tool_json(&result);
-        assert_eq!(receipt["state"], "failed", "start={start} {receipt}");
-        assert_eq!(receipt["exit_code"], 3, "start={start} {receipt}");
-        assert!(receipt["error"].as_str().unwrap().contains("boom"), "start={start} {receipt}");
+        assert_eq!(result["isError"], true, "start={start} {result}");
+        let main_error = "codex exited 3: authentication required";
+        assert_eq!(result["content"][0]["text"], main_error, "start={start} {result}");
+        let data = &result["structuredContent"];
+        assert_eq!(data["error"], main_error, "start={start} {result}");
+        assert_eq!(data["state"], "failed", "start={start} {result}");
+        assert_eq!(data["exit_code"], 3, "start={start} {result}");
+        assert!(data.get("delivered").is_none(), "start={start} {result}");
     }
 }
 

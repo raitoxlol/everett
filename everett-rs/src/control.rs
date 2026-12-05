@@ -421,8 +421,7 @@ fn nonempty<'a>(receipt: &'a Value, key: &str) -> Option<&'a str> {
 
 fn run_status_evidence(receipt: &Value, run_id: &str, waited: bool) -> Option<Evidence> {
     if !waited { return None; }
-    let reply_observed = nonempty(receipt, "reply").is_some();
-    nonempty(receipt, "status").and_then(|status| Evidence::run_status(run_id, status, reply_observed))
+    nonempty(receipt, "status").and_then(|status| Evidence::run_status(run_id, status))
 }
 
 /// Evidence in a validated T3 launch receipt; thread-only or unrelated message metadata is not run evidence.
@@ -504,12 +503,10 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
     match crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller) {
         Ok(r) => Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
                   "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &[Evidence::ProcessExited { code: 0 }])),
-        Err(error) => match error.process_exit {
-            Some(code) => Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true,
-                      "harness": intent.harness, "cwd": cwd, "exit_code": code, "error": error.message}),
-                &[Evidence::ProcessExited { code }])),
-            None => Err(error),
-        },
+        Err(error) => Err(match error.process_exit {
+            Some(code) => EverettError::new(error.code, json!({"error":error.message,"state":"failed","exit_code":code}).to_string()),
+            None => error,
+        }),
     }
 }
 
@@ -542,7 +539,6 @@ fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
             }
             out
         }
-        Err(failure) if failure.error.process_exit.is_some() => failure.recovery_receipt().unwrap(),
         Err(failure) => return Err(ping_failure(failure)),
     };
     out.insert("session".into(), Value::Object(crate::mcp::session_brief(session)));

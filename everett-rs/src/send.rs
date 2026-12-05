@@ -791,11 +791,9 @@ impl PingFailure {
         if let Some(code) = self.error.process_exit {
             let evidence = [Evidence::ProcessExited { code }];
             return Some(Map::from_iter([
-                ("mode".into(), json!("ping")), ("pinged".into(), json!(true)),
-                ("queued".into(), json!(false)), ("delivered".into(), json!(true)),
-                ("exit_code".into(), json!(code)),
-                ("state".into(), json!(RunState::fold_evidence(&evidence).unwrap())),
                 ("error".into(), json!(self.error.message)),
+                ("state".into(), json!(RunState::fold_evidence(&evidence).unwrap())),
+                ("exit_code".into(), json!(code)),
             ]));
         }
         let message_id = self.retained_message_id.as_deref()?;

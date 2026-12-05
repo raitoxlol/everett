@@ -5,23 +5,23 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
-    Queued, Delivered, Accepted, Running, AwaitingApproval, Completed, Failed, Cancelled, Replied,
+    Queued, Delivered, Accepted, Running, AwaitingApproval, Completed, Failed, Cancelled,
 }
 
 /// One direct executor observation; receipts never infer state from incidental payload fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Evidence {
     Queued { message_id: String }, Dispatched { run_id: String },
-    RunStatus { run_id: String, status: String, reply_observed: bool },
+    RunStatus { run_id: String, status: String },
     ProcessExited { code: i32 }, InboxPickup,
 }
 
 impl Evidence {
-    pub fn run_status(run_id: &str, status: &str, reply_observed: bool) -> Option<Self> {
+    pub fn run_status(run_id: &str, status: &str) -> Option<Self> {
         let known = matches!(status, "preparing" | "queued" | "starting" | "running" | "waiting"
             | "awaiting_approval" | "approval_required" | "needs_input" | "waiting_for_answer"
             | "completed" | "failed" | "rolled_back" | "cancelled" | "interrupted");
-        known.then(|| Self::RunStatus { run_id: run_id.into(), status: status.into(), reply_observed })
+        known.then(|| Self::RunStatus { run_id: run_id.into(), status: status.into() })
     }
 
     /// Events this observation adds after the preceding evidence.
@@ -30,16 +30,12 @@ impl Evidence {
         match self {
             Self::Queued { .. } => vec![],
             Self::Dispatched { .. } | Self::InboxPickup => vec![E::DispatchConfirmed],
-            Self::RunStatus { status, reply_observed, .. } => match status.as_str() {
+            Self::RunStatus { status, .. } => match status.as_str() {
                 "preparing" | "queued" | "starting" | "waiting" => vec![E::Accepted],
                 "running" => vec![E::Accepted, E::Started],
                 "awaiting_approval" | "approval_required" | "needs_input" | "waiting_for_answer" =>
                     vec![E::Accepted, E::Started, E::ApprovalRequested],
-                "completed" => {
-                    let mut events = vec![E::Accepted, E::Started, E::Completed];
-                    if *reply_observed { events.push(E::Replied); }
-                    events
-                }
+                "completed" => vec![E::Accepted, E::Started, E::Completed],
                 "failed" | "rolled_back" => vec![E::Accepted, E::Failed],
                 "cancelled" | "interrupted" => vec![E::Accepted, E::Cancelled],
                 _ => vec![],
@@ -52,7 +48,7 @@ impl Evidence {
 
 impl RunState {
     pub const ALL: &[RunState] = &[Self::Queued, Self::Delivered, Self::Accepted, Self::Running,
-        Self::AwaitingApproval, Self::Completed, Self::Failed, Self::Cancelled, Self::Replied];
+        Self::AwaitingApproval, Self::Completed, Self::Failed, Self::Cancelled];
 
     pub fn advance(self, event: Event) -> Result<Self, TransitionError> {
         use Event as E;
@@ -68,7 +64,6 @@ impl RunState {
             (S::Running, E::Completed) => S::Completed,
             (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Failed) => S::Failed,
             (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Cancelled) => S::Cancelled,
-            (S::Completed, E::Replied) => S::Replied,
             _ => return Err(TransitionError { from: self, event }),
         })
     }
@@ -89,7 +84,7 @@ impl RunState {
         match self {
             Self::Queued => "queued", Self::Delivered => "delivered", Self::Accepted => "accepted", Self::Running => "running",
             Self::AwaitingApproval => "awaiting_approval", Self::Completed => "completed", Self::Failed => "failed",
-            Self::Cancelled => "cancelled", Self::Replied => "replied",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -97,18 +92,18 @@ impl RunState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    DispatchConfirmed, Accepted, Started, ApprovalRequested, Resumed, Completed, Failed, Cancelled, Replied,
+    DispatchConfirmed, Accepted, Started, ApprovalRequested, Resumed, Completed, Failed, Cancelled,
 }
 
 impl Event {
     pub const ALL: &[Event] = &[Self::DispatchConfirmed, Self::Accepted, Self::Started,
-        Self::ApprovalRequested, Self::Resumed, Self::Completed, Self::Failed, Self::Cancelled, Self::Replied];
+        Self::ApprovalRequested, Self::Resumed, Self::Completed, Self::Failed, Self::Cancelled];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DispatchConfirmed => "dispatch_confirmed", Self::Accepted => "accepted", Self::Started => "started",
             Self::ApprovalRequested => "approval_requested", Self::Resumed => "resumed", Self::Completed => "completed",
-            Self::Failed => "failed", Self::Cancelled => "cancelled", Self::Replied => "replied",
+            Self::Failed => "failed", Self::Cancelled => "cancelled",
         }
     }
 }

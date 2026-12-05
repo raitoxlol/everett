@@ -2272,7 +2272,7 @@ fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("content".into(), json!([{"type": "text", "text": text}]));
     out.insert("isError".into(), json!(is_error));
-    if !is_error || data.contains_key("message_id") || is_control_error(&data) {
+    if !is_error || data.contains_key("message_id") || data.contains_key("state") || is_control_error(&data) {
         out.insert("structuredContent".into(), Value::Object(data));
     }
     out
