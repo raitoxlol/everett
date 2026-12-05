@@ -2,16 +2,21 @@
 //! This does not grant general control, wake, transcript access or destinations.
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 use rmcp::model::Tool;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+#[cfg(any(unix, test))]
+use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -24,7 +29,7 @@ use tokio::{
 
 use super::{Binding, OAuthAgent, MAX_RESULT};
 use crate::adapters::t3_cli::{self, Dispatch};
-use crate::run_state::{Evidence, Event, RunState};
+use crate::run_state::{Evidence, RunState};
 
 mod t3_mcp;
 
@@ -371,8 +376,8 @@ pub(super) async fn status(
     binding: &Binding,
     policy: &Policy,
     args: Map<String, Value>,
+    deadline: Instant,
 ) -> Result<Value, String> {
-    let started = Instant::now();
     if args.len() != 1 {
         return Err("status requires only the original request_id".into());
     }
@@ -407,7 +412,10 @@ pub(super) async fn status(
     if !crate::storage::path_is_private(&path) {
         return Err(STORE_ERROR.into());
     }
-    let con = journal(binding)?;
+    let con = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| STORE_ERROR)?;
+    con.busy_timeout(Duration::from_secs(2))
+        .map_err(|_| STORE_ERROR)?;
     let raw: String = con
         .query_row(
             "SELECT result FROM starts WHERE scope=?1 AND request_key=?2",
@@ -442,17 +450,6 @@ pub(super) async fn status(
         );
     };
     let duration = Duration::from_secs_f64(binding.timeout);
-    let lock_wait = Duration::from_secs_f64(binding.timeout + 5.0)
-        .saturating_sub(started.elapsed())
-        .saturating_sub(duration + Duration::from_millis(100));
-    let request_lock = lock_status_request(binding, &scope, &request_key, lock_wait).await;
-    let locked = request_lock.is_some();
-    let checkpoint_io = locked && checkpoint_or_log(con.busy_timeout(Duration::from_millis(10)).map_err(|_| STORE_ERROR.into())).is_some();
-    let base = if checkpoint_io {
-        checkpoint_or_log(ensure_checkpoint_table(&con).and_then(|()| read_checkpoint(&con, &scope, &request_key)))
-    } else {
-        None
-    };
     let copy = receipt.clone();
     let observed = tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
         .await
@@ -460,20 +457,36 @@ pub(super) async fn status(
     let observation = observed.as_ref().ok().and_then(|value| {
         Evidence::run_status(&run_id, value["status"].as_str()?, value["reply_confirmed"] == true)
     });
-    let checkpoint = base.and_then(|base| {
-        checkpoint_or_log(persist_checkpoint(&con, &scope, &request_key, &run_id, base, observation.as_ref()))
-    });
-    drop(request_lock);
-    let state = checkpoint.and_then(|checkpoint| checkpoint.state);
-    let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
-    // Public booleans remain poll-local for compatibility. Historical terminal
-    // evidence is internal only; when it cannot agree with this poll, state is omitted.
-    if let Some(state) = state {
-        let completed = reconciliation["completion_confirmed"] == true;
-        let successful_terminal = matches!(state, RunState::Completed | RunState::Replied);
-        if completed == successful_terminal {
-            reconciliation["state"] = json!(state);
+    let terminal = observation.as_ref().and_then(sticky_terminal_state);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let checkpoint = if remaining.is_zero() {
+        None
+    } else {
+        let scope = scope.clone();
+        let request_key = request_key.clone();
+        let run_id = run_id.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let checkpoint_cancel = cancel.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            checkpoint_io(&path, &scope, &request_key, &run_id, terminal, &checkpoint_cancel)
+        });
+        match tokio::time::timeout(remaining.min(Duration::from_millis(100)), task).await {
+            Ok(Ok(result)) => checkpoint_or_log(result),
+            Ok(Err(_)) => {
+                eprintln!("everett.gateway: native start checkpoint unavailable: {STORE_ERROR}");
+                None
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Relaxed);
+                eprintln!("everett.gateway: native start checkpoint unavailable: {STORE_ERROR}");
+                None
+            }
         }
+    };
+    let state = checkpoint.and_then(|sticky| checkpoint_state(&run_id, sticky, observation.as_ref()));
+    let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
+    if let Some(state) = state {
+        reconciliation["state"] = json!(state);
     }
     Ok(json!({"receipt":receipt,"reconciliation":reconciliation}))
 }
@@ -725,117 +738,59 @@ fn hash(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
 }
 
-fn status_lock_path(binding: &Binding, scope: &str, request_key: &str) -> Result<PathBuf, String> {
-    let key = hash(&serde_json::to_vec(&(scope, request_key)).map_err(|_| STORE_ERROR)?);
-    Ok(binding.home.join(".everett").join(format!("gateway-start-status-{key}.lock")))
-}
-
 fn checkpoint_or_log<T>(result: Result<T, String>) -> Option<T> {
     result.map_err(|error| eprintln!("everett.gateway: native start checkpoint unavailable: {error}")).ok()
 }
 
-fn open_status_lock(path: &Path) -> Result<fs::File, String> {
-    #[cfg(unix)]
-    {
-        let prior = fs::symlink_metadata(path).ok();
-        if prior.as_ref().is_some_and(|metadata| !metadata.file_type().is_file()) {
-            return Err(STORE_ERROR.into());
-        }
-        let existed = prior.is_some();
-        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600)
-            .open(path).map_err(|_| STORE_ERROR)?;
-        let metadata = file.metadata().map_err(|_| STORE_ERROR)?;
-        if existed && (metadata.uid() != unsafe { libc::getuid() } || metadata.mode() & 0o022 != 0 || !metadata.file_type().is_file()) {
-            return Err(STORE_ERROR.into());
-        }
-        Ok(file)
-    }
-    #[cfg(windows)]
-    crate::storage::open_private_lock(path).map_err(|_| STORE_ERROR.into())
-}
-
-// One persistent file per polled receipt, bounded by the scope quota, is never unlinked by design.
-async fn lock_status_request(
-    binding: &Binding, scope: &str, request_key: &str, wait: Duration,
-) -> Option<fs::File> {
-    let file = checkpoint_or_log(status_lock_path(binding, scope, request_key).and_then(|path| open_status_lock(&path)))?;
-    let deadline = Instant::now() + wait;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if now >= deadline { return None; }
-                tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
-            }
-            Err(std::fs::TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(std::fs::TryLockError::Error(_)) => {
-                eprintln!("everett.gateway: native start checkpoint lock unavailable: {STORE_ERROR}");
-                return None;
-            }
-        }
-    }
-}
-
-// The start journal persists one bounded fold checkpoint per request, never a log.
 #[derive(Clone, Serialize, Deserialize)]
-struct RunEvidenceCheckpoint {
-    state: Option<RunState>, epoch: u64, seen_events: Vec<Event>, terminal: bool,
-    consistent: bool,
+struct StickyTerminal {
+    run_id: String,
+    state: RunState,
+    observed_at: String,
 }
 
-impl RunEvidenceCheckpoint {
-    fn empty() -> Self {
-        Self { state: None, epoch: 0, seen_events: vec![], terminal: false, consistent: true }
+fn sticky_terminal_state(evidence: &Evidence) -> Option<RunState> {
+    let Evidence::RunStatus { status, .. } = evidence else { return None; };
+    match status.as_str() {
+        "completed" => Some(RunState::Completed),
+        "failed" | "rolled_back" => Some(RunState::Failed),
+        "cancelled" | "interrupted" => Some(RunState::Cancelled),
+        _ => None,
     }
+}
 
-    fn fold(&mut self, evidence: &Evidence) {
-        if active_evidence(evidence) && self.terminal {
-            self.epoch += 1;
-            self.state = Some(if self.seen_events.contains(&Event::DispatchConfirmed) { RunState::Delivered } else { RunState::Queued });
-            self.seen_events.retain(|event| *event == Event::DispatchConfirmed);
-            self.consistent = true;
-            self.terminal = false;
-        }
-        if !self.consistent { return; }
-        let mut state = self.state.unwrap_or(RunState::Queued);
-        let mut events = evidence.events();
-        if state == RunState::AwaitingApproval
-            && matches!(evidence, Evidence::RunStatus { status, .. } if matches!(status.as_str(), "running" | "completed"))
+fn checkpoint_state(run_id: &str, sticky: Option<StickyTerminal>, observation: Option<&Evidence>) -> Option<RunState> {
+    let current = observation.and_then(|observation| {
+        RunState::fold_evidence(&[
+            Evidence::Dispatched { run_id: run_id.into() },
+            observation.clone(),
+        ])
+    });
+    let Some(sticky) = sticky else { return current; };
+    if sticky.run_id != run_id {
+        return None;
+    }
+    let Some(observation) = observation else { return Some(sticky.state); };
+    let terminal = sticky_terminal_state(observation).map(|state| {
+        if state == RunState::Completed
+            && matches!(observation, Evidence::RunStatus { reply_observed: true, .. })
         {
-            events.insert(0, Event::Resumed);
+            RunState::Replied
+        } else {
+            state
         }
-        for event in events {
-            if self.seen_events.contains(&event) { continue; }
-            match state.advance(event) {
-                Ok(next) => { state = next; self.seen_events.push(event); }
-                Err(_) => { self.consistent = false; self.state = None; return; }
-            }
-        }
-        self.state = Some(state);
-        self.terminal = matches!(state, RunState::Completed | RunState::Failed | RunState::Cancelled | RunState::Replied);
+    });
+    match terminal {
+        Some(state) if state == sticky.state => Some(state),
+        Some(RunState::Replied) if sticky.state == RunState::Completed => Some(RunState::Replied),
+        Some(_) => None,
+        None => None,
     }
 }
 
-fn active_evidence(evidence: &Evidence) -> bool {
-    matches!(evidence, Evidence::RunStatus { status, .. } if matches!(status.as_str(),
-        "preparing" | "queued" | "starting" | "running" | "waiting" |
-        "awaiting_approval" | "approval_required" | "needs_input" | "waiting_for_answer"))
-}
-
-fn decode_checkpoint(stored: &str) -> Result<RunEvidenceCheckpoint, String> {
-    let value: Value = serde_json::from_str(stored).map_err(|_| STORE_ERROR)?;
-    let legacy = if value.is_array() { Some(value.clone()) } else { value.get("evidence").cloned() };
-    if let Some(value) = legacy {
-        let evidence: Vec<Evidence> = serde_json::from_value(value).map_err(|_| STORE_ERROR)?;
-        let mut checkpoint = RunEvidenceCheckpoint::empty();
-        for item in evidence { checkpoint.fold(&item); }
-        return Ok(checkpoint);
-    }
-    serde_json::from_value(value).map_err(|_| STORE_ERROR.into())
-}
-
-fn read_checkpoint(con: &Connection, scope: &str, request_key: &str) -> Result<RunEvidenceCheckpoint, String> {
+fn read_sticky(
+    con: &Connection, scope: &str, request_key: &str, run_id: &str,
+) -> Result<Option<StickyTerminal>, String> {
     let row: Option<String> = con
         .query_row(
             "SELECT evidence FROM start_evidence WHERE scope=?1 AND request_key=?2",
@@ -844,26 +799,43 @@ fn read_checkpoint(con: &Connection, scope: &str, request_key: &str) -> Result<R
         )
         .optional()
         .map_err(|_| STORE_ERROR)?;
-    row.map_or_else(|| Ok(RunEvidenceCheckpoint::empty()), |stored| decode_checkpoint(&stored))
+    row.map_or(Ok(None), |stored| {
+        let sticky: StickyTerminal = serde_json::from_str(&stored).map_err(|_| STORE_ERROR)?;
+        if sticky.run_id != run_id
+            || sticky.observed_at.is_empty()
+            || !matches!(sticky.state, RunState::Completed | RunState::Failed | RunState::Cancelled)
+        {
+            return Err(STORE_ERROR.into());
+        }
+        Ok(Some(sticky))
+    })
 }
 
-fn persist_checkpoint(
-    con: &Connection, scope: &str, request_key: &str, run_id: &str,
-    mut candidate: RunEvidenceCheckpoint, observation: Option<&Evidence>,
-) -> Result<RunEvidenceCheckpoint, String> {
-    if candidate.seen_events.is_empty() {
-        candidate.fold(&Evidence::Dispatched { run_id: run_id.into() });
+fn checkpoint_io(
+    path: &Path, scope: &str, request_key: &str, run_id: &str, terminal: Option<RunState>,
+    cancel: &AtomicBool,
+) -> Result<Option<StickyTerminal>, String> {
+    let con = Connection::open(path).map_err(|_| STORE_ERROR)?;
+    con.busy_timeout(Duration::ZERO).map_err(|_| STORE_ERROR)?;
+    ensure_checkpoint_table(&con)?;
+    if let Some(sticky) = read_sticky(&con, scope, request_key, run_id)? {
+        return Ok(Some(sticky));
     }
-    if let Some(observation) = observation {
-        candidate.fold(observation);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(STORE_ERROR.into());
     }
-    let encoded = serde_json::to_string(&candidate).map_err(|_| STORE_ERROR)?;
-    if encoded.len() > MAX_RESULT { return Err(STORE_ERROR.into()); }
-    con.execute(
-        "INSERT OR REPLACE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
+    let Some(state) = terminal else { return Ok(None); };
+    let sticky = StickyTerminal {
+        run_id: run_id.into(),
+        state,
+        observed_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let encoded = serde_json::to_string(&sticky).map_err(|_| STORE_ERROR)?;
+    let inserted = con.execute(
+        "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
         params![scope, request_key, encoded],
     ).map_err(|_| STORE_ERROR)?;
-    Ok(candidate)
+    if inserted == 1 { Ok(Some(sticky)) } else { read_sticky(&con, scope, request_key, run_id) }
 }
 
 fn journal(binding: &Binding) -> Result<Connection, String> {

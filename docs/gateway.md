@@ -445,35 +445,25 @@ provider, and returns only selected run metadata; transcript items and
 thread-card model/status are discarded. Status calls do not update receipts,
 dispatch, grant destinations, wake or control runs.
 
-Reconciliation adds `state` only when it is backed by the persisted evidence
-fold for that exact run. The receipt journal remains the only required store;
-checkpoint schema, read, and write failures degrade to the receipt-only
-response without `state`. On the first ordered status poll, an empty fold is
-seeded from the attested receipt as dispatched. Each row stores one bounded
-checkpoint: the folded state, epoch, events already seen in that epoch, and
-rollback/consistency flags. A status call takes a per-request advisory file
-lock under the gateway state directory, named by a hash of the request scope
-and key. Lock files are never unlinked. The lock is held across the checkpoint
-read, T3 poll, and checkpoint write, so observations for one request are applied
-in lock order across processes while unrelated requests and receipt writes do
-not wait. Lock waiting uses only the slack between the HTTP deadline and the
-full ac9fd83-compatible T3 polling budget. If the lock is unavailable, polling
-continues without a checkpoint update and `state` is omitted. Because lock
-order is the observation order, no wall-clock sequence or compare-and-swap
-version is used; the checkpoint write is one short SQLite upsert. Missing,
-malformed, out-of-window or unknown observations are not evidence and cannot
-regress terminal state. A verified active status (`running` or another
-accepted nonterminal T3 status) after terminal evidence is explicit rollback
-evidence and starts a new evidence epoch; state follows that rollback. A
-contradictory terminal status without intervening active evidence makes the
-fold inconsistent, so `state` is omitted rather than changing terminal state.
-Public state must agree with this poll's compatibility booleans: completed or
-replied state is exposed only with `completion_confirmed: true`, and
-noncompleted state is never combined with that flag. When a poll is missing or
-unknown after completion, the persisted completion is kept internally but
-`completed` is omitted because poll-local `completion_confirmed` is false. A
-verified active rollback clears it, while a contradictory terminal status
-leaves the run in the inconsistent no-state form described above. Legacy dispatch-only receipts omit `state`; null-run launches
+Reconciliation adds `state` only when checkpoint I/O succeeds for that exact
+run. The receipt journal and all receipt reads and writes remain unchanged;
+the checkpoint is a best-effort side table. It stores only sticky terminal
+evidence: the run ID, a completed/failed/cancelled state, and when that state
+was observed. Non-terminal observations are never persisted. A terminal
+observation is written once with `INSERT OR IGNORE` on a separate SQLite
+connection using `busy_timeout(0)`; checkpoint I/O is deadline-bounded, and
+any schema, read, write or timeout failure returns the normal receipt and
+reconciliation response without `state`.
+
+With no sticky terminal, `state` is folded only from the attested dispatch
+seed and the current poll's observation. Once terminal evidence exists, a
+current terminal observation that agrees with it, or adds a reply to completed,
+reports the resulting state. Missing, malformed, out-of-window or unknown
+observations add no evidence, so the sticky terminal state remains. A current
+active or contradictory terminal observation conflicts with sticky terminal
+evidence. Because a stale poll cannot be ordered against a genuine rollback,
+`state` is omitted rather than guessing; terminal state never regresses.
+Legacy dispatch-only receipts omit `state`; null-run launches
 remain unconfirmed dispatch failures.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
