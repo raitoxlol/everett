@@ -2,14 +2,14 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-hero-light.svg" />
-    <img alt="Everett: one layer above all your coding-agent sessions" src="brand/assets/everett-hero-light.svg" width="560" />
+    <img alt="Everett: MCP coordination for coding agents" src="brand/assets/everett-hero-light.svg" width="560" />
   </picture>
 </p>
 
-<h3 align="center">One layer above all your coding-agent sessions.</h3>
+<h3 align="center">Coordinate multiple coding-agent sessions and agent-to-agent messages.</h3>
 
 <p align="center">
-  Route requests, messages, <code>SKILL.md</code> playbooks, and shared memory across your coding-agent sessions from a CLI or MCP client.
+  Coordinate multi-agent work across coding-agent sessions with a CLI and MCP server. Route requests, send agent-to-agent messages and replies, and share <code>SKILL.md</code> playbooks plus memory across Claude Code, Codex, and other supported harnesses.
 </p>
 
 <p align="center">
@@ -24,19 +24,35 @@
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="#demo">Demo</a> ·
-  <a href="#for-agents-mcp">MCP (24 tools)</a> ·
-  <a href="docs/agent-support.md">Agent Support</a> ·
+  <a href="#for-agents-mcp">MCP tools for coding agents</a> ·
+  <a href="docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md">Claude Session Messaging</a> ·
+  <a href="docs/everett-vs-agent-coordination-alternatives.md">Alternatives</a> ·
+  <a href="docs/agent-support.md">Supported agents and wake limits</a> ·
+  <a href="docs/message-delivery.md">Agent-to-agent messaging policy</a> ·
   <a href="docs/relay-threat-model.md">Threat Model</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-# Everett
+# Everett: MCP coordination for coding agents
 
 | Area | Current support and limits |
 | --- | --- |
 | Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery. Headless resume, spawn, inbox pickup, and wake vary by harness and session type. See [what each agent supports](docs/agent-support.md) and the generated [control capability matrix](docs/capabilities.md). |
 | GUI and cloud | T3 Code threads are recognized through their underlying harness sessions. OpenAI dots and Grok Bot connect through registered external MCP inboxes. ChatGPT uses the [Everett hosted plugin](plugins/everett/README.md), Everett Local, or gateway HTTPS / Secure MCP Tunnel ([ChatGPT setup](docs/chatgpt.md)). Muse Code is supported as a local CLI below; the Meta Muse VM agent registers as an external inbox agent (`muse-agent`, [Muse setup](docs/muse.md)); Hark compatibility is unverified. |
 | Wake support | Claude Code, OMP, Hermes, and T3 Code have local wake or nudge paths with different requirements. Registered Dots and Grok Bot can use owner-configured webhook nudges. See [agent support and wake](docs/agent-support.md). |
+
+## Coordinate multiple coding-agent sessions over MCP
+
+Everett is for multi-agent work that spans more than one coding-agent session. The sessions do not share context by default. Everett reads their existing session stores read-only, keeps a card for each session, and gives agents MCP tools for routing, agent-to-agent messaging, replies, events, tasks, skills, and shared memory.
+
+In an agent-driven handoff:
+
+1. The sending agent verifies itself with `everett_whoami` and sends with `everett_send`. Everett routes the request, or the agent passes an exact recipient with `to`.
+2. Everett uses a supported path: headless resume for an idle local session, a verified Claude Code background nudge, or an explicit inbox handoff.
+3. The receiving agent gets the request through hook injection or reads it with `everett_inbox`, then answers with `everett_send(reply_to=...)`.
+4. The sender checks pickup and the correlated reply with `everett_status`. Delivery alone does not prove completion.
+
+Discovery, inbox pickup, and wake support vary by harness and session type; the support table above is the source of truth. For a focused walkthrough, read [how to get two Claude Code sessions to talk to each other](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md). For the trade-offs against native and third-party options, read [Everett vs other agent-coordination tools](docs/everett-vs-agent-coordination-alternatives.md).
 
 ## Quickstart
 
@@ -755,7 +771,8 @@ Linux requires systemd and a reachable user manager. If activation fails, Everet
 
 `everett doctor` checks that the Linux timer is enabled and active; this confirms scheduling, not a completed merge. Check the journal for the actual run result. On macOS it checks the plist and saved executable path. `everett onboard` offers the same "merge shared memory nightly" toggle, or use `--schedule-merge` for an unattended opt-in. Preview and removal do not alter the core or its pending facts.
 
-## For agents: MCP
+<a id="for-agents-mcp"></a>
+## Everett MCP tools for coding agents
 
 Run `everett login` in the client's Everett profile before calling tools. Registration and
 `tools/list` can succeed while signed out; verify by calling `everett_ls` after restarting
