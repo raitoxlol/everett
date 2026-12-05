@@ -1951,6 +1951,9 @@ const CASES: &[Case] = &[
     ("gateway_run_state_rollback_follows_active_evidence_and_never_disagrees", run_state::rollback_follows_active_evidence_and_never_disagrees),
     ("gateway_run_state_legacy_receipt_omits_run_state", run_state::legacy_receipt_omits_run_state),
     ("gateway_run_state_thread_only_launch_omits_run_state", run_state::thread_only_launch_omits_run_state),
+    ("gateway_run_state_public_booleans_match_ac9fd83", run_state::public_booleans_match_ac9fd83),
+    ("gateway_run_state_checkpoint_accepts_completion_at_size_cap", run_state::checkpoint_accepts_completion_at_size_cap),
+    ("gateway_run_state_stale_running_cannot_roll_back_completed", run_state::stale_running_cannot_roll_back_completed),
     ("fixed_gateway_legacy_pickup_stays_dormant_after_registration", fixed_gateway_legacy_pickup_stays_dormant_after_registration),
     ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
@@ -2397,7 +2400,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
     assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
     journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
-    let receipt_before: String = journal.query_row("SELECT result FROM starts", [], |row| row.get(0)).unwrap();
+    let receipt_before: (String,String,String,String) = journal.query_row("SELECT scope,request_key,fingerprint,result FROM starts", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
     let mut changed_pin = cfg.clone();
@@ -2424,7 +2427,7 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
             assert_eq!(evidence["terminal_confirmed"],scenario >= 2);
         } else { assert!(evidence["diagnostic"].is_string()); }
     }
-    let receipt_after: String = journal.query_row("SELECT result FROM starts", [], |row| row.get(0)).unwrap();
+    let receipt_after: (String,String,String,String) = journal.query_row("SELECT scope,request_key,fingerprint,result FROM starts", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
     assert_eq!(receipt_after,receipt_before,"status evidence persistence must not rewrite receipts");
     status_mode.store(0, Ordering::Relaxed);
     let before = reads.load(Ordering::Relaxed);

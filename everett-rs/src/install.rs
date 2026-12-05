@@ -1565,7 +1565,7 @@ mod hook_identity_tests {
 
     #[test]
     fn own_hook_is_recognized_when_the_binary_path_lacks_everett() {
-        let dir = tempfile::Builder::new().prefix("hookid").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new().prefix("hookid").tempdir_in("/var/tmp").unwrap();
         let bin = dir.path().join("evt");
         fs::write(&bin, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();

@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::VecDeque;
+use std::sync::Condvar;
 
 struct RunFixture {
     c: Ctx,
@@ -7,6 +8,8 @@ struct RunFixture {
     port: u16,
     identity: Value,
     args: Value,
+    started: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl RunFixture {
@@ -55,82 +58,99 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
         modes.iter().map(|s| s.to_string()).collect::<VecDeque<_>>(),
     ));
     let server_modes = modes.clone();
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let server_started = started.clone();
+    let server_release = release.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().map_while(Result::ok) {
-            let mut reader = BufReader::new(&mut stream);
-            let mut head = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                    break;
-                }
-                head.push_str(&line.to_ascii_lowercase());
-            }
-            assert!(head.contains("authorization: bearer synthetic-run-state-fixture"));
-            let size = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map_or(0, |value| value.trim().parse().unwrap());
-            let mut body = vec![0; size];
-            reader.read_exact(&mut body).unwrap();
-            if size == 0 {
-                stream
-                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                    .unwrap();
-                continue;
-            }
-            let msg: Value = serde_json::from_slice(&body).unwrap();
-            let result = match msg["method"].as_str().unwrap() {
-                "initialize" => {
-                    json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"T3 run-state fixture","version":"1"}})
-                }
-                "notifications/initialized" => {
-                    stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    continue;
-                }
-                "tools/call" => match msg["params"]["name"].as_str().unwrap() {
-                    "orchestrator_capabilities" => json!({"structuredContent":{"providers":[
-                        {"providerInstanceId":"fixed-provider","models":[{"id":"fixed-model","options":[{"id":"reasoningEffort","values":["high"]}]}]}
-                    ]}}),
-                    "t3_thread_launch" => {
-                        let args = msg["params"]["arguments"].clone();
-                        json!({"structuredContent":{
-                            "projectId":args["projectId"], "threadId":"run-state-thread",
-                            "runId":if thread_only { Value::Null } else { json!("run-1") },
-                            "status":"queued", "modelSelection":args["modelSelection"]
-                        }})
+            let server_modes = server_modes.clone();
+            let server_started = server_started.clone();
+            let server_release = server_release.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(&mut stream);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
                     }
-                    "t3_thread_read" => {
-                        let mode = server_modes
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .unwrap_or_else(|| "running".into());
+                    head.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(head.contains("authorization: bearer synthetic-run-state-fixture"));
+                let size = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                if size == 0 {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                    return;
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                let result = match msg["method"].as_str().unwrap() {
+                    "initialize" => {
+                        json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"T3 run-state fixture","version":"1"}})
+                    }
+                    "notifications/initialized" => {
+                        stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        return;
+                    }
+                    "tools/call" => match msg["params"]["name"].as_str().unwrap() {
+                        "orchestrator_capabilities" => json!({"structuredContent":{"providers":[
+                            {"providerInstanceId":"fixed-provider","models":[{"id":"fixed-model","options":[{"id":"reasoningEffort","values":["high"]}]}]}
+                        ]}}),
+                        "t3_thread_launch" => {
+                            let args = msg["params"]["arguments"].clone();
+                            json!({"structuredContent":{
+                                "projectId":args["projectId"], "threadId":"run-state-thread",
+                                "runId":if thread_only { Value::Null } else { json!("run-1") },
+                                "status":"queued", "modelSelection":args["modelSelection"]
+                            }})
+                        }
+                        "t3_thread_read" => {
+                            let mode = server_modes
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or_else(|| "running".into());
+                            if mode == "stale-running" {
+                            let (lock, wake) = &*server_started;
+                            *lock.lock().unwrap() = true;
+                            wake.notify_all();
+                            let (lock, wake) = &*server_release;
+                            let mut released = lock.lock().unwrap();
+                            while !*released { released = wake.wait(released).unwrap(); }
+                        }
                         let status = if mode == "unknown" {
-                            "invented-status"
-                        } else {
-                            mode.as_str()
-                        };
-                        let runs = if mode == "missing" {
-                            json!([])
-                        } else {
-                            json!([{
-                                "runId":"run-1", "providerInstanceId":"fixed-provider", "status":status,
-                                "startedAt":"2026-12-05T00:00:00Z", "executedModel":"fixed-model"
-                            }])
-                        };
-                        json!({"structuredContent":{
-                            "thread":{"threadId":"run-state-thread","projectId":"fixed-project"},
-                            "recentRuns":runs
-                        }})
-                    }
-                    other => panic!("unexpected tool {other}"),
-                },
-                other => panic!("unexpected method {other}"),
-            };
-            let response = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
-            let body = format!("event: message\ndata: {response}\n\n");
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                                "invented-status"
+                            } else {
+                                mode.as_str()
+                            };
+                            let runs = if mode == "missing" {
+                                json!([])
+                            } else {
+                                json!([{
+                                    "runId":"run-1", "providerInstanceId":"fixed-provider", "status":status,
+                                    "startedAt":"2026-12-05T00:00:00Z", "executedModel":"fixed-model"
+                                }])
+                            };
+                            json!({"structuredContent":{
+                                "thread":{"threadId":"run-state-thread","projectId":"fixed-project"},
+                                "recentRuns":runs
+                            }})
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    },
+                    other => panic!("unexpected method {other}"),
+                };
+                let response = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
+                let body = format!("event: message\ndata: {response}\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
         }
     });
     let mut cfg = native_config(&issuer.url);
@@ -143,13 +163,7 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
     });
     let identity = native_identity(port, "run-state-registration-key-123456");
     let args = json!({"identity_handle":identity["identity_handle"],"request_id":"run-state-request-id-1234567890x","text":"run state"});
-    RunFixture {
-        c,
-        cfg,
-        port,
-        identity,
-        args,
-    }
+    RunFixture { c, cfg, port, identity, args, started, release }
 }
 
 pub(super) fn failed_status_reports_failed() {
@@ -169,8 +183,8 @@ pub(super) fn completed_survives_missing_observation_and_restart() {
     assert_eq!(completed["completion_confirmed"], true);
     let missing = fixture.status();
     assert!(missing["diagnostic"].is_string(), "{missing}");
-    assert_eq!(missing["state"], "completed", "{missing}");
-    assert_eq!(missing["completion_confirmed"], true, "{missing}");
+    assert!(missing.get("state").is_none(), "{missing}");
+    assert_eq!(missing["completion_confirmed"], false, "{missing}");
     let restarted = fixture.restart();
     let unknown = success(&native_call(
         restarted,
@@ -183,8 +197,8 @@ pub(super) fn completed_survives_missing_observation_and_restart() {
     ))["reconciliation"]
         .clone();
     assert!(unknown["diagnostic"].is_string(), "{unknown}");
-    assert_eq!(unknown["state"], "completed", "{unknown}");
-    assert_eq!(unknown["completion_confirmed"], true, "{unknown}");
+    assert!(unknown.get("state").is_none(), "{unknown}");
+    assert_eq!(unknown["completion_confirmed"], false, "{unknown}");
 }
 
 pub(super) fn rollback_follows_active_evidence_and_never_disagrees() {
@@ -239,9 +253,88 @@ pub(super) fn legacy_receipt_omits_run_state() {
 
 pub(super) fn thread_only_launch_omits_run_state() {
     let fixture = run_fixture(&[], true);
-    let receipt = fixture.start();
-    assert_eq!(receipt["dispatch_confirmed"], true, "{receipt}");
-    assert!(receipt["run_id"].is_null(), "{receipt}");
-    let status = fixture.status();
-    assert!(status.get("state").is_none(), "{status}");
+    let response = native_call(fixture.port, 'a', "everett_start", fixture.args.clone());
+    let receipt = native_outcome(&response);
+    assert_eq!(receipt["dispatch_confirmed"], false, "{receipt}");
+    assert_eq!(receipt["diagnostic"], "destination_mismatch_or_missing_run", "{receipt}");
+}
+
+
+pub(super) fn public_booleans_match_ac9fd83() {
+    let fixture = run_fixture(&["completed", "missing", "completed", "failed", "missing", "running"], false);
+    fixture.start();
+    let completed = fixture.status();
+    assert_eq!(completed["terminal_confirmed"], true);
+    assert_eq!(completed["completion_confirmed"], true);
+    assert_eq!(completed["reply_confirmed"], false);
+    let missing = fixture.status();
+    for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
+        assert_eq!(missing[key], false, "ac9fd83 poll-local {key}: {missing}");
+    }
+    assert!(missing.get("terminal_confirmed").is_none(), "ac9fd83 diagnostics omit terminal_confirmed: {missing}");
+    let again = fixture.status();
+    assert_eq!(again["completion_confirmed"], true);
+    let failed = fixture.status();
+    assert_eq!(failed["terminal_confirmed"], true);
+    assert_eq!(failed["completion_confirmed"], false);
+    let missing_failed = fixture.status();
+    for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
+        assert_eq!(missing_failed[key], false, "ac9fd83 poll-local {key}: {missing_failed}");
+    }
+    assert!(missing_failed.get("terminal_confirmed").is_none());
+    let running = fixture.status();
+    assert_eq!(running["pickup_confirmed"], true);
+    assert_eq!(running["terminal_confirmed"], false);
+    assert_eq!(running["completion_confirmed"], false);
+    let thread_only = run_fixture(&[], true);
+    let receipt = native_outcome(&native_call(thread_only.port, 'a', "everett_start", thread_only.args.clone()));
+    assert_eq!(receipt["dispatch_confirmed"], false, "{receipt}");
+}
+
+pub(super) fn checkpoint_accepts_completion_at_size_cap() {
+    let fixture = run_fixture(&["completed"], false);
+    fixture.start();
+    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let mut evidence = vec![json!({"type":"dispatched","run_id":"run-1"})];
+    for index in 0..3600 {
+        evidence.push(json!({"type":"run_status","run_id":"run-1","status":if index % 2 == 0 { "running" } else { "waiting" },"reply_observed":false}));
+    }
+    let oversized = serde_json::to_string(&evidence).unwrap();
+    assert!(oversized.len() > 256 * 1024);
+    journal.execute("UPDATE start_evidence SET evidence=?1", [oversized]).unwrap();
+    drop(journal);
+    let completed = fixture.status();
+    assert_eq!(completed["state"], "completed", "{completed}");
+    assert_eq!(completed["completion_confirmed"], true, "{completed}");
+}
+
+pub(super) fn stale_running_cannot_roll_back_completed() {
+    let fixture = run_fixture(&["stale-running", "completed"], false);
+    fixture.start();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let first = std::thread::spawn(move || {
+        success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))
+    });
+    let (lock, wake) = &*fixture.started;
+    let mut seen = lock.lock().unwrap();
+    while !*seen { seen = wake.wait(seen).unwrap(); }
+    drop(seen);
+    let release = fixture.release.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        let (lock, wake) = &*release;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    });
+    let second = fixture.status();
+    assert_eq!(second["state"], "completed", "{second}");
+    releaser.join().unwrap();
+    let first = first.join().unwrap();
+    assert!(first["reconciliation"].is_object(), "{first}");
+    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let stored: String = journal.query_row("SELECT evidence FROM start_evidence", [], |row| row.get(0)).unwrap();
+    let checkpoint: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(checkpoint["state"], "completed", "{stored}");
 }

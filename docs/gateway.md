@@ -448,8 +448,9 @@ dispatch, grant destinations, wake or control runs.
 Reconciliation adds `state` only when it is backed by the ordered evidence log
 for that exact run. New attested receipts begin with dispatch evidence; verified
 T3 statuses are appended in the existing `gateway-starts.sqlite` journal. Each
-append is committed in one immediate SQLite transaction (SQLite's atomic write
-unit), never in a parallel cache. Missing, malformed, out-of-window or unknown
+read and append is serialized in one immediate SQLite transaction (SQLite's
+atomic write unit), never in a parallel cache. The stored checkpoint contains the
+folded state plus bounded rollback evidence rather than an unbounded log. Missing, malformed, out-of-window or unknown
 observations are not evidence and cannot regress terminal state. Evidence is
 append-only, but a verified active status (`running`, `waiting_for_answer`, or
 another nonterminal T3 status) after terminal evidence is explicit rollback
@@ -457,11 +458,12 @@ evidence and starts a new evidence epoch; state follows that rollback. A
 contradictory terminal status without intervening active evidence makes the log
 inconsistent, so `state` is omitted rather than changing terminal state. The
 gateway never reports `state: "completed"` with `completion_confirmed: false`;
-when a poll is missing or unknown after completion, the persisted terminal
-confirmation remains true. A verified active rollback clears it, while a
-contradictory terminal status leaves the run in the inconsistent no-state form
-described above. Legacy dispatch-only receipts and thread-only launches with a
-null run ID omit `state`.
+when a poll is missing or unknown after completion, the persisted completion is
+kept internally but `completed` is omitted because the poll-local
+`completion_confirmed` compatibility boolean is false. A verified active
+rollback clears it, while a contradictory terminal status leaves the run in the
+inconsistent no-state form described above. Legacy dispatch-only receipts omit
+`state`; null-run launches remain unconfirmed dispatch failures.
 
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
