@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.6.1 (2026-12-06)
+
 ### Changed
 
 - Release tags also publish one `everett-<target>.mcpb` bundle per platform and a `server.json` for the official MCP Registry (`io.github.raitoxlol/everett`). Publishing to the registry stays a manual, authenticated step (see RELEASING.md).
@@ -19,7 +21,7 @@
 
 ### Fixed
 
-- Read and write Teresis schema-4 memory databases while preserving existing schema versions and refusing unknown versions without applying migrations.
+- Read and write Teresis schema-4 memory databases while preserving existing schema versions and refusing unknown versions without applying migrations (#347).
 - Unauthorized native-start project, model, or effort selections are rejected before journaling or dispatch with the permitted project aliases and model/effort pairs in the denial.
 - Generate the Hermes plugin fallback tool catalog from the canonical Rust MCP `tools/list` snapshot so offline schemas no longer drift; unreachable runtimes now return an install/login/restart error.
 
