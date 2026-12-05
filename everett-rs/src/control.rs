@@ -504,7 +504,10 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
         Ok(r) => Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
                   "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &[Evidence::ProcessExited { code: 0 }])),
         Err(error) => Err(match error.process_exit {
-            Some(code) => EverettError::new(error.code, json!({"error":error.message,"state":"failed","exit_code":code}).to_string()),
+            Some(code) => {
+                let receipt = json!({"error": error.message, "exit_code": code});
+                EverettError::new(error.code, with_evidence_state(receipt, &[Evidence::ProcessExited { code }]).to_string())
+            }
             None => error,
         }),
     }
