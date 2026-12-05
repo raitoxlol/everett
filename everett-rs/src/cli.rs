@@ -919,7 +919,12 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         return 2;
     }
     let result = match crate::send::send_inbox(session, args.text.as_deref().unwrap_or(""), args.wait, None, 1.0, args.idempotency_key.as_deref()) {
-        Ok(r) => r,
+        Ok(mut r) => {
+            if args.mode == "ping" {
+                crate::send::mark_ping_fallback(&mut r);
+            }
+            r
+        }
         Err(e) => {
             eprintln!("everett: {}", e.message);
             return e.code;
@@ -971,6 +976,9 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         }
     } else {
         lines.push(Some(format!("  To follow the request, {follow}.")));
+    }
+    if result.get("fallback").and_then(Value::as_str) == Some("inbox") {
+        lines.push(Some(format!("  {}", crate::send::PING_INBOX_FALLBACK_NOTE)));
     }
     let mut payload = r.clone();
     for (k, v) in &result {

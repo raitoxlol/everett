@@ -310,6 +310,30 @@ pub fn read_db(profile: &str, path: &PathBuf, since_hours: f64) -> Result<Vec<Se
     Ok(out)
 }
 
+/// Session IDs the everett-hermes plugin remembers as wake targets for the profile that owns
+/// `state_db`, with when each was last seen. After a restart the plugin restores and arms these
+/// as soon as its host can start turns, so a ping queued for one meanwhile is woken then.
+/// Written by the plugin at `<profile>/plugin-data/everett-hermes/wake-targets.json`.
+pub fn remembered_wake_targets(state_db: &Path) -> std::collections::HashMap<String, f64> {
+    let Some(dir) = state_db.parent() else { return Default::default() };
+    let path = dir.join("plugin-data").join("everett-hermes").join("wake-targets.json");
+    if fs::symlink_metadata(&path).map(|meta| !meta.is_file()).unwrap_or(true) {
+        return Default::default();
+    }
+    let Ok(text) = fs::read_to_string(&path) else { return Default::default() };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
+    value
+        .get("targets")
+        .and_then(serde_json::Value::as_object)
+        .map(|targets| {
+            targets
+                .iter()
+                .filter_map(|(id, entry)| Some((id.clone(), entry.get("seen")?.as_f64()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn scan(since_hours: f64) -> Vec<Session> {
     let mut out = Vec::new();
     for (profile, path) in databases() {

@@ -11,8 +11,10 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 - **Automatic inbox pickup**: skips missing inboxes with a `stat` check, verifies the active installation with Everett, streams validated `O_NOFOLLOW` + `0600` files directly with per-record bounds, and surfaces only validated message-ID notices in `pre_llm_call`, `transform_tool_result` (preserving JSON object structure), and `pre_verify`. Call `everett_inbox` to read message contents; raw sender text never enters hook nudges.
 - **Session lifecycle and fallback cards**: binds per-session liveness on `on_session_start` without clobbering sibling Hermes sessions in the same gateway process and keeps live wake active across idle gaps after `on_session_end`. On `/new`, `on_session_reset` tears down the old session and binds the replacement, carrying the route key when available; `on_session_delete` clears session tracking and MCP resources without writing a fallback card, and `on_session_finalize` releases liveness and closes cached MCP processes. An `<!-- everett:auto -->` fallback card is created only when no card exists.
 - **Ping by default**: `everett_send` pings the recipient when `mode` is omitted. Choose `mode: inbox` explicitly to queue a local message without invoking Everett’s owner webhook. Use `reply_to` to answer an inbox message.
+- **Hermes sessions are pingable**: a session whose live-wake watcher is armed takes pings over Everett's `hermes-wake` transport. The message is queued and the watcher starts a turn within about a second. A Hermes ping with no armed watcher queues in the inbox as the fallback (`fallback: inbox`) instead of failing, and the message surfaces on the session's next turn. `--to <profile>` (MCP `to`) resolves to that profile's most recently active armed session, or while its host is starting, to the session the plugin most recently remembered.
+- **Pingable across restarts**: the watcher remembers each wakeable session's route key in `<profile>/plugin-data/everett-hermes/wake-targets.json` (owner-only, up to 16 sessions seen in the last 14 days). It starts when the plugin loads. As soon as the host has a gateway injector, it restores those sessions and re-arms them, with no turn needed. Pings sent while the gateway is still booting are queued and woken once it can start turns. Closing or idle eviction keeps a session pingable; delete and `/new` forget its key. A per-session owner lock in the same directory keeps one watcher per session across Hermes processes.
 - **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` works from local state. Inbox notices require the Everett executable. `/everett sent` reads local receipts for the session’s captured generation and works while signed out. The `everett_sent` MCP tool requires a verified Everett account.
-- **Opt-in live inbox wake**: when `live_wake: true` is enabled, a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). Live wake requires a session route key, which Hermes exposes to an in-process plugin only. It is therefore unavailable under `plugins.isolation: host` (see [Live wake under host isolation](#live-wake-under-host-isolation)); the plugin logs one line at load, and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say so. The setting is off by default.
+- **Live inbox wake (on by default)**: a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). It arms the session with `everett hook hermes_bind SID wake` so Everett knows it can ping it, and re-arms every 10 minutes. A refused nudge is retried on the next polls, then with a backoff capped at 30 seconds. Gateway and Desktop sessions also need `allow_gateway_injection: true` on the plugin entry. Live wake requires a session route key, which Hermes exposes to an in-process plugin only. It is therefore unavailable under `plugins.isolation: host` (see [Live wake under host isolation](#live-wake-under-host-isolation)); the plugin logs one line at load, and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say so. Set `live_wake: false` to turn it off.
 - **Host isolation**: native tools, session binding, prompt context, and passive inbox hooks are unaffected; unread IDs still surface on ordinary turns. Keep host isolation enabled; `/everett inbox` lists unread message IDs from local session state, then use `everett_inbox` in an ordinary turn to read their contents. Live wake is the one feature that does not work there.
 
 ## Requirements
@@ -138,15 +140,15 @@ Configure optional settings under `plugins.entries.everett-hermes.settings` in t
 plugins:
   entries:
     everett-hermes:
-      # Required by Hermes only if you want live_wake to trigger gateway chat turns:
-      allow_gateway_injection: false
+      # Required by Hermes for live_wake to start turns in gateway and Desktop sessions:
+      allow_gateway_injection: true
       settings:
         binary: ""              # Optional absolute path; otherwise PATH then well-known install dirs
         inject_core: true       # Freeze Everett core + card note into new session prompts
         inbox_hooks: true       # Surface unread validated message IDs on turn/tool/verify hooks
         auto_cards: true        # Write fallback <!-- everett:auto --> cards on session end
-        live_wake: false        # Opt-in background watcher using ctx.inject_message (in-process only)
-        wake_poll_seconds: 5.0  # Poll interval for live_wake (1.0-60.0s)
+        live_wake: true         # Background watcher using ctx.inject_message (in-process only)
+        wake_poll_seconds: 1.0  # Poll interval for live_wake (1.0-60.0s)
         max_cached_clients: 16  # Max per-session MCP subprocesses kept warm (1-64)
 ```
 

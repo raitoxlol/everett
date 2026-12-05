@@ -2147,6 +2147,14 @@ pub fn bind_live(session_id: &str, harness: &str) {
 /// Bind or refresh one session in a multi-session host process (such as a Hermes gateway
 /// or TUI) without dropping sibling sessions hosted under the same PID.
 pub fn bind_live_session(session_id: &str, harness: &str) {
+    bind_live_session_with_wake(session_id, harness, false);
+}
+
+/// Like [`bind_live_session`]; `arm_wake` also records that this host process runs a live
+/// wake watcher that can start a turn in this session (the Hermes plugin's `live_wake`).
+/// A plain bind from the same process keeps the arm; a bind from another process drops it,
+/// because the arm names the PID whose watcher will inject the turn.
+pub fn bind_live_session_with_wake(session_id: &str, harness: &str, arm_wake: bool) {
     if !valid_id(session_id) {
         return;
     }
@@ -2165,11 +2173,29 @@ pub fn bind_live_session(session_id: &str, harness: &str) {
         return;
     }
     preserve_legacy_hop_owner(&mut body);
+    if arm_wake {
+        body.insert(WAKE_PID.into(), json!(caller_pid));
+    } else if body.get(WAKE_PID).and_then(Value::as_i64) != Some(caller_pid as i64) {
+        body.remove(WAKE_PID);
+    }
     body.insert("pid".into(), json!(caller_pid));
     body.insert("harness".into(), json!(harness));
     body.insert("state".into(), json!("turn"));
     body.insert("ts".into(), json!(now()));
     let _ = crate::storage::save(&target, serde_json::to_string(&Value::Object(body)).unwrap().as_bytes());
+}
+
+/// Live-record key naming the host PID whose wake watcher can start a turn in the session.
+const WAKE_PID: &str = "wake_pid";
+
+/// True when a live host process for `session_id` has armed a wake watcher for `harness`:
+/// the record is fresh, its PID is alive, and the arm belongs to that same PID.
+pub fn wake_armed(session_id: &str, harness: &str) -> bool {
+    let Some(data) = live(session_id) else { return false };
+    let pid = data.get("pid").and_then(Value::as_i64).unwrap_or(0);
+    pid > 0
+        && data.get("harness").and_then(Value::as_str) == Some(harness)
+        && data.get(WAKE_PID).and_then(Value::as_i64) == Some(pid)
 }
 
 /// Release one session's live record owned by this multi-session host process (or a dead PID),
