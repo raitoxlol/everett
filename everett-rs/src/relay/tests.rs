@@ -3109,7 +3109,7 @@ fn receiver_skips_wake_acknowledged_during_final_claude_session_check() {
 
     assert!(inbox::done_ids(HEALTHY_WAKE_SESSION).contains(&healthy_id));
     let invocations = fs::read_to_string(home.path().join("claude-invocations")).unwrap();
-    assert_eq!(invocations, "--version\nagents\nagents\n");
+    assert_eq!(invocations, "--version\nagents\nagents\nagents\n");
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a"]);
     let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
     let job: receiver_wake::Job = read(&path).unwrap();
@@ -3201,7 +3201,7 @@ fn receiver_final_validation_rechecks_policy_after_reserved_refresh() {
         "policy disabled during the pre-trust refresh: {:?}", job.state);
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id.clone(), healthy_id]);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -3228,7 +3228,7 @@ fn receiver_final_validation_rechecks_identity_after_final_trust_lookup() {
         "recipient identity changed during the final trust lookup: {:?}", job.state);
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id]);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -3257,7 +3257,7 @@ fn round19_receiver_rejects_sender_result_from_transient_origin() {
     let job: receiver_wake::Job = read(&path).unwrap();
     assert!(matches!(job.state, receiver_wake::State::Deferred { ref reason, .. }
         if reason == RECEIVER_WAKE_AUTH_CHANGED), "{:?}", job.state);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -3266,7 +3266,7 @@ fn round19_receiver_rejects_exited_pid_before_final_trust() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_exited_pid_before_final_trust") {
         return;
     }
-    receiver_rejects_stale_pid_at_claude_check(2, 1);
+    receiver_rejects_stale_pid_at_claude_check(3, 1);
 }
 
 #[cfg(unix)]
@@ -3275,7 +3275,7 @@ fn round19_receiver_rejects_exited_pid_before_publishing_attempt() {
     if !crate::test_support::isolated("relay::tests::round19_receiver_rejects_exited_pid_before_publishing_attempt") {
         return;
     }
-    receiver_rejects_stale_pid_at_claude_check(3, 2);
+    receiver_rejects_stale_pid_at_claude_check(4, 2);
 }
 
 #[cfg(unix)]
@@ -3477,7 +3477,7 @@ fn assert_receiver_does_not_retry_ambiguous_status(output: &str) {
     assert!(matches!(job.state, receiver_wake::State::Uncertain { .. }), "{:?}", job.state);
     fake_receiver_claude(home.path(), &[HEALTHY_WAKE_SESSION]);
     drain_receiver_wakes(&receiver, &mut ReceiverWakeDrain::default()).unwrap();
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n--resume\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\nagents\n--resume\n");
     assert_eq!(read::<receiver_wake::Job>(&path).unwrap(), job);
 }
 
@@ -3487,7 +3487,7 @@ fn assert_receiver_launch_failure_retries(home: &Path, receiver: &Keys, id: &str
     let failed: receiver_wake::Job = read(&path).unwrap();
     assert!(matches!(failed.state, receiver_wake::State::Deferred { ref reason, .. }
         if reason.contains(detail)), "{:?}", failed.state);
-    assert_eq!(fs::read_to_string(home.join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\nagents\n");
 
     fake_receiver_claude(home, &[HEALTHY_WAKE_SESSION]);
     drain_receiver_wakes(receiver, &mut ReceiverWakeDrain::default()).unwrap();
@@ -3517,7 +3517,7 @@ fn receiver_final_validation_rechecks_claude_after_trust_lookup() {
     assert!(!invocations.lines().any(|line| line == "--resume"), "{invocations}");
     assert!(receiver_wake_reason(&healthy_id).contains("active or waiting for user input"));
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
-    assert_eq!(invocations, "--version\nagents\nagents\nagents\n");
+    assert_eq!(invocations, "--version\nagents\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -3590,7 +3590,7 @@ fn receiver_retries_wake_after_process_exits_in_final_trust_lookup() {
     assert_eq!(child.status.code(), Some(73), "{}", String::from_utf8_lossy(&child.stderr));
     let invocations_path = home.path().join("claude-invocations");
     let invocations = fs::read_to_string(&invocations_path).unwrap();
-    assert_eq!(invocations, "--version\nagents\nagents\n");
+    assert_eq!(invocations, "--version\nagents\nagents\nagents\n");
 
     let path = root().join("receiver-wake/jobs").join(format!("{healthy_id}.json"));
     let retryable = receiver_wake::pending(&root(), milliseconds()).unwrap();
@@ -3672,7 +3672,7 @@ fn receiver_does_not_attach_after_final_read_setup(setup: fn(), change: fn()) {
         "receiver authorization changed during final inbox read: {:?}", job.state);
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id.clone(), healthy_id]);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -3701,7 +3701,7 @@ fn receiver_skips_wake_acknowledged_during_post_trust_claude_check() {
         if reason == RECEIVER_WAKE_NOT_PENDING), "{job:?}");
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
     assert_eq!(RECEIVER_INBOX_READS.take(), [healthy_id.clone(), healthy_id]);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -3751,7 +3751,7 @@ fn receiver_defers_after_attachment_transition(reason: &str, change: fn(&receive
     assert!(CHANGE.take().is_none());
     assert_eq!(receiver_wake_reason(&healthy_id), reason);
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -4058,7 +4058,7 @@ fn receiver_final_validation_defers_when_acknowledgement_changes_during_read() {
     let job: receiver_wake::Job = read(&path).unwrap();
     assert!(matches!(job.state, receiver_wake::State::Skipped { .. }), "{job:?}");
     assert_eq!(*NATIVE_DEVICE_CALLS.lock().unwrap(), ["agent-a", "agent-a"]);
-    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\n");
+    assert_eq!(fs::read_to_string(home.path().join("claude-invocations")).unwrap(), "--version\nagents\nagents\nagents\nagents\n");
 }
 
 #[cfg(unix)]
@@ -4347,7 +4347,7 @@ fn receiver_rechecks_sender_trust_after_claude_preparation() {
 
     assert_eq!(
         fs::read_to_string(home.path().join("claude-invocations")).unwrap(),
-        "--version\nagents\nagents\n"
+        "--version\nagents\nagents\nagents\n"
     );
     assert_eq!(
         receiver_wake_reason(&healthy_id),

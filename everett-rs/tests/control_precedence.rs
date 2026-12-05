@@ -208,6 +208,12 @@ fn rows() -> Vec<Row> {
         json!({"action":"start","harness":"t3","project":"/work/p","text":"x"}));
     row("control/start/missing-harness-launcher", "everett_control", true,
         json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}));
+    row("control/start/path-unset-cwd-launcher", "everett_control", true,
+        json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}));
+    row("control/start/nul-prompt", "everett_control", true,
+        json!({"action":"start","harness":"claude","cwd":".","text":"x\u{0000}y","timeout":5}));
+    row("control/send/case-variant-inbox-conflict", "everett_control", true,
+        json!({"action":"send","session":"omp-case-target","text":"x","timeout":5}));
 
     for (suffix, bound) in [("bound", true), ("unbound", false)] {
         row(&format!("control/send/attached-codex-{suffix}"), "everett_control", bound,
@@ -266,12 +272,50 @@ fn seed(home: &Path) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    for claude in [home.join("claude"), home.join("nul-bin/claude")] {
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        fs::write(&claude, "#!/bin/sh\necho unexpected\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
     let devin = home.join(".local/share/devin/cli");
     fs::create_dir_all(&devin).unwrap();
     let db = rusqlite::Connection::open(devin.join("sessions.db")).unwrap();
     db.execute_batch("CREATE TABLE sessions (id TEXT, working_directory TEXT, title TEXT, created_at REAL, last_activity_at REAL);").unwrap();
     db.execute("INSERT INTO sessions VALUES ('d-sqlite',?1,'Devin task',?2,?2)",
         rusqlite::params![home.to_string_lossy().to_string(), everett::session::now() - 60.0]).unwrap();
+}
+
+fn seed_case_conflict(home: &Path) {
+    let id = "omp-case-target";
+    let write_session = |dir: &str, session: &str| {
+        let path = home.join(format!(".omp/agent/sessions/{dir}/session.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, common::jsonl(&[
+            json!({"type":"session","id":session,"cwd":home,"timestamp":chrono::Utc::now().to_rfc3339()}),
+            json!({"type":"message","message":{"role":"user","content":"watch inbox"}}),
+        ])).unwrap();
+    };
+    write_session("wake", id);
+    write_session("wake-upper", &id.to_ascii_uppercase());
+    let identity = everett::proc::process_identity(std::process::id() as i32).unwrap();
+    let lease = json!({"version":1,"session_id":id,"harness":"omp","pid":std::process::id(),"ts":everett::session::now(),"process_identity":identity});
+    let live = home.join(".everett/inbox/live");
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join(format!("{id}.json")), lease.to_string()).unwrap();
+    let wakes = home.join(".everett/inbox/omp-wake");
+    fs::create_dir_all(&wakes).unwrap();
+    fs::write(wakes.join(format!("{id}.json")), lease.to_string()).unwrap();
+}
+
+fn seed_row(fixture: &Fixture, row: &Row) {
+    seed(&fixture.home());
+    if row.muse { seed_muse(&fixture.home()); }
+    if row.attached { seed_attached(&fixture.home()); }
+    if row.name == "control/send/case-variant-inbox-conflict" { seed_case_conflict(&fixture.home()); }
 }
 
 fn seed_attached(home: &Path) {
@@ -314,14 +358,18 @@ fn command(binary: &Path, fixture: &Fixture, row: &Row) -> Command {
         format!("{}:{}", fixture.home().join("bin").display(), common::HERMETIC_PATH)
     } else if row.name == "control/start/missing-harness-launcher" {
         fixture.home().join("empty-bin").to_string_lossy().into_owned()
+    } else if row.name == "control/start/nul-prompt" {
+        format!("{}:{}", fixture.home().join("nul-bin").display(), common::HERMETIC_PATH)
     } else {
         common::HERMETIC_PATH.to_string()
     };
     command.env_clear().current_dir(fixture.home())
         .env("HOME", fixture.home()).env("EVERETT_HOME", fixture.home())
         .env("EVERETT_NOTIFY", "none").env("EVERETT_HOP_LIMIT", "on")
-        .env("PATH", path)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if row.name != "control/start/path-unset-cwd-launcher" {
+        command.env("PATH", path);
+    }
     if row.name.contains("missing-launcher") {
         command.env("EVERETT_T3_BIN", fixture.home().join("missing-t3"));
     }
@@ -390,11 +438,15 @@ fn control_and_send_match_9470270_precedence_rows() {
     let rows = rows();
     if update {
         let generated = rows.iter().map(|row| {
-            let fixture = fixture();
-            seed(&fixture.home());
-            if row.muse { seed_muse(&fixture.home()); }
-            if row.attached { seed_attached(&fixture.home()); }
-            json!({"name":row.name,"interface":row.interface,"tool":row.tool,"bound":row.bound,"hops":row.hops,"muse":row.muse,"attached":row.attached,"allow_call_log":row.allow_call_log,"arguments":row.args,"argv":row.argv,"response":call(&binary, &fixture, row)})
+            let base_fixture = fixture();
+            seed_row(&base_fixture, row);
+            let mut generated = json!({"name":row.name,"interface":row.interface,"tool":row.tool,"bound":row.bound,"hops":row.hops,"muse":row.muse,"attached":row.attached,"allow_call_log":row.allow_call_log,"arguments":row.args,"argv":row.argv,"response":call(&binary, &base_fixture, row)});
+            if row.name == "control/start/path-unset-cwd-launcher" {
+                let current_fixture = fixture();
+                seed_row(&current_fixture, row);
+                generated["changed_response"] = call(Path::new(env!("CARGO_BIN_EXE_everett")), &current_fixture, row);
+            }
+            generated
         }).collect::<Vec<_>>();
         fs::write(fixture_file(), serde_json::to_string_pretty(&json!({"base":BASE,"rows":generated})).unwrap() + "\n").unwrap();
         return;
@@ -417,13 +469,12 @@ fn control_and_send_match_9470270_precedence_rows() {
         assert_eq!(expected["arguments"], row.args, "{} arguments drifted; regenerate the fixture", row.name);
         assert_eq!(expected["argv"], json!(row.argv), "{} argv drifted; regenerate the fixture", row.name);
         let fixture = fixture();
-        seed(&fixture.home());
-        if row.muse { seed_muse(&fixture.home()); }
-        if row.attached { seed_attached(&fixture.home()); }
+        seed_row(&fixture, row);
         let before = everett_files(&fixture.home());
         let actual = call(&binary, &fixture, row);
-        if actual != expected["response"] {
-            mismatches.push(format!("{}\nexpected {}\nactual {}", row.name, expected["response"], actual));
+        let expected_response = expected.get("changed_response").unwrap_or(&expected["response"]);
+        if &actual != expected_response {
+            mismatches.push(format!("{}\nexpected {}\nactual {}", row.name, expected_response, actual));
         }
         let after = everett_files(&fixture.home());
         let unexpected = after.iter().filter(|path| path.as_str() != ".everett/mcp.log" && !before.contains(*path)).collect::<Vec<_>>();

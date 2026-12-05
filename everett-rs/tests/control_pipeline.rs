@@ -1,7 +1,10 @@
 mod common;
 
+use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 
 use common::{fixture, mcp_calls, tool_json};
 use serde_json::{json, Value};
@@ -24,6 +27,30 @@ fn fake_t3(fx: &common::Fixture, exit: i32) -> String {
 fn call(fx: &common::Fixture, t3: &str, args: Value) -> Value {
     mcp_calls(fx, &[], &[("EVERETT_T3_BIN", t3), ("EVERETT_SESSION_ID", "caller")],
         &[("everett_control", args)]).remove(0)
+}
+
+fn control_call_with_path(fx: &common::Fixture, path: Option<OsString>, args: Value) -> Value {
+    common::native_mcp_account(&fx.home());
+    let mut command = common::fixture_command(&fx.home());
+    command.arg("mcp").env("EVERETT_SESSION_ID", "caller")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(path) = path { command.env("PATH", path); } else { command.env_remove("PATH"); }
+    let mut child = command.spawn().unwrap();
+    let messages = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"everett_control","arguments":args}}),
+    ];
+    child.stdin.take().unwrap().write_all(messages.iter().map(|m| m.to_string() + "\n").collect::<String>().as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().rfind(|line| line.contains("\"id\":1")).unwrap_or_else(|| panic!("no control response: {stdout}"));
+    serde_json::from_str::<Value>(line).unwrap()["result"].clone()
+}
+
+fn fake_claude(path: &std::path::Path) {
+    fs::write(path, "#!/bin/sh\necho harness-ok\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 
@@ -74,6 +101,54 @@ fn missing_launchers_fail_in_authorize_before_log() {
     let result = mcp_calls(&fx, &[], &[("PATH", "server-bin"), ("EVERETT_SESSION_ID", "caller")],
         &[("everett_control", json!({"action":"start","harness":"claude","cwd":target,"text":"x","timeout":5}))]).remove(0);
     assert!(result["content"][0]["text"].as_str().unwrap().contains("`claude` is not on PATH"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn path_unset_cwd_only_launcher_fails_in_authorize_before_log() {
+    let fx = fixture();
+    fake_claude(&fx.home().join("claude"));
+    let result = control_call_with_path(&fx, None,
+        json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}));
+    assert_eq!(result["isError"], true, "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_path_launcher_uses_one_authorized_resolution() {
+    use std::os::unix::ffi::OsStringExt;
+    let fx = fixture();
+    let dir = fx.home().join(OsString::from_vec(vec![b'l', b'a', b'u', b'n', b'c', b'h', 0xff]));
+    fs::create_dir(&dir).unwrap();
+    fake_claude(&dir.join("claude"));
+    let mut bytes = dir.as_os_str().as_encoded_bytes().to_vec();
+    bytes.extend(b":/usr/bin:/bin");
+    let result = control_call_with_path(&fx, Some(OsString::from_vec(bytes)),
+        json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}));
+    assert_ne!(result["isError"], true, "{result}");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("harness-ok"), "{result}");
+}
+
+#[test]
+fn nul_headless_prompt_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let bin = fx.home().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fake_claude(&bin.join("claude"));
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH).into();
+    let result = control_call_with_path(&fx, Some(path),
+        json!({"action":"start","harness":"claude","cwd":".","text":"x\u{0000}y","timeout":5}));
+    assert_eq!(result["isError"], true, "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn nul_t3_prompt_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 0);
+    let result = call(&fx, &t3, json!({"action":"start","cwd":".","text":"x\u{0000}y","timeout":5}));
+    assert_eq!(result["isError"], true, "{result}");
     assert_no_control_call_log(&fx);
 }
 

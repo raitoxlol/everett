@@ -428,7 +428,7 @@ mod tests {
         std::env::remove_var("EVERETT_HOME");
         std::env::remove_var("EVERETT_HOPS");
 
-        let command = vec!["/bin/sh".into(), "-c".into(),
+        let command: Vec<String> = vec!["/bin/sh".into(), "-c".into(),
             "for k in OPENAI_API_KEY ANTHROPIC_API_KEY TYPESAFE_API_KEY AWS_SECRET_ACCESS_KEY \
              EVERETT_GATEWAY_TOKEN EVERETT_OAUTH_INTROSPECTION_SECRET EVERETT_GATEWAY_IDENTITY_ADMIN_TOKEN \
              EVERETT_FOO_SECRET UNRELATED_PARENT_VAR; do \

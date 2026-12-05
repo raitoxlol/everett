@@ -113,14 +113,15 @@ pub struct Resolved<'a> {
 
 impl<'a> Resolved<'a> {
     pub fn authorize(self, binding: CallerBinding) -> Result<Authorized<'a>> {
-        let ping = validate_operation(&self, binding)?;
-        Ok(Authorized(Inner { resolved: self, ping }))
+        let (ping, launcher) = validate_operation(&self, binding)?;
+        Ok(Authorized(Inner { resolved: self, ping, launcher }))
     }
 }
 
 struct Inner<'a> {
     resolved: Resolved<'a>,
     ping: Option<crate::send::PreparedPing>,
+    launcher: Option<std::path::PathBuf>,
 }
 
 /// Proof of control authorization. The private tuple field cannot be forged outside this module:
@@ -147,6 +148,7 @@ impl<'a> Authorized<'a> {
     pub(crate) fn wait(&self) -> bool { self.0.resolved.intent.wait }
     pub(crate) fn text(&self) -> &str { &self.0.resolved.intent.text }
     pub(crate) fn prepared_ping(&self) -> Option<&crate::send::PreparedPing> { self.0.ping.as_ref() }
+    pub(crate) fn launcher(&self) -> Option<&std::path::Path> { self.0.launcher.as_deref() }
 }
 
 fn typed(error: ControlError) -> EverettError {
@@ -255,7 +257,14 @@ fn support_allowed(harness: &str, op: Op, support: Support) -> Result<()> {
     }
 }
 
-fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<Option<crate::send::PreparedPing>> {
+fn validate_t3_args(args: &[&str]) -> Result<()> {
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err(EverettError::new(4, "t3 failed to start: nul byte found in provided data"));
+    }
+    Ok(())
+}
+
+fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<(Option<crate::send::PreparedPing>, Option<std::path::PathBuf>)> {
     let intent = &resolved.intent;
     let harness = resolved.harness.as_str();
     let spec = crate::capability::spec(harness);
@@ -263,9 +272,15 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
         Action::Start => {
             let support = spec.map(|spec| spec.ops.create).unwrap_or(Support::Impossible("unknown control harness"));
             support_allowed(harness, Op::Create, support)?;
-            crate::send::hop_env_for_recipient(resolved.caller)?;
-            if harness == "t3" { t3_bin()?; } else {
-                crate::send::require_harness_in(harness, std::path::Path::new(if intent.cwd.is_empty() { "." } else { &intent.cwd }), None)?;
+            let env = crate::send::hop_env_for_recipient(resolved.caller)?;
+            if harness == "t3" {
+                validate_t3_args(&[&intent.title, &intent.worktree, &intent.branch, &intent.project, &intent.text])?;
+                t3_bin()?;
+            } else {
+                let argv = crate::execution::spawn_command(harness, &intent.text, "", "")?;
+                crate::send::validate_process_args(harness, &argv)?;
+                let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
+                return Ok((None, Some(crate::send::resolve_harness_launcher(harness, cwd, &env)?)));
             }
         }
         Action::Send => {
@@ -287,6 +302,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             };
             support_allowed(harness, op, support.unwrap_or(Support::Impossible("Everett has no verified control capability for this harness")))?;
             if harness == "t3" {
+                validate_t3_args(&[&intent.text, &resolved.thread])?;
                 t3_bin()?;
             } else {
                 let session = resolved.session.as_ref().expect("non-T3 send target was checked");
@@ -297,7 +313,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 if binding == CallerBinding::Unbound {
                     return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
                 }
-                return Ok(Some(crate::send::prepare_ping(session, &intent.text, timeout, transport, caller_harness)?));
+                return Ok((Some(crate::send::prepare_ping(session, &intent.text, timeout, transport, caller_harness)?), None));
             }
         }
         Action::Wake => {
@@ -308,6 +324,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 )));
             }
             crate::send::hop_env_for_recipient(resolved.caller)?;
+            validate_t3_args(&[&intent.text, &resolved.thread])?;
             t3_bin()?;
         }
         Action::Read => {
@@ -324,7 +341,10 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             }
             let support = spec.map(|spec| spec.ops.read).unwrap_or(Support::Impossible("Everett has no verified control capability for this harness"));
             support_allowed(harness, Op::Read, support)?;
-            if harness == "t3" { t3_bin()?; }
+            if harness == "t3" {
+                validate_t3_args(&[&resolved.thread])?;
+                t3_bin()?;
+            }
         }
         Action::Threads => { t3_bin()?; }
         Action::Capabilities => {
@@ -333,7 +353,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
         }
         Action::Stop => unreachable!("stop is rejected before resolution"),
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 fn t3_bin() -> Result<String> {
@@ -480,7 +500,7 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
     }
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
     let timeout = clamp_timeout(intent.timeout, true)?;
-    let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller)?;
+    let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller, auth.launcher())?;
     let evidence = [Evidence::ProcessExited { code: 0, reply_observed: !r.reply.trim().is_empty() }];
     Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
               "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &evidence))

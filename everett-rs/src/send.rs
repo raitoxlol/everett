@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -154,25 +155,25 @@ pub fn wait_idle_with(
     }
 }
 
-pub fn require_harness(harness: &str, env: Option<&ChildEnv>) -> Result<()> {
-    require_harness_in(harness, Path::new("."), env)
+fn missing_harness(harness: &str) -> EverettError {
+    EverettError::new(5, format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness))
 }
 
-pub(crate) fn require_harness_in(harness: &str, cwd: &Path, env: Option<&ChildEnv>) -> Result<()> {
-    let path = env
-        .and_then(|env| env.get("PATH"))
-        .and_then(|path| path.to_str())
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_else(|| ":/bin:/usr/bin".to_string());
-    let pathext = std::env::var("PATHEXT").ok();
-    if crate::proc::which_in(harness, &path, cwd, pathext.as_deref()).is_none() {
-        return Err(EverettError::new(
-            5,
-            format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness),
-        ));
+pub(crate) fn validate_process_args<S: AsRef<str>>(harness: &str, args: &[S]) -> Result<()> {
+    if args.iter().any(|arg| arg.as_ref().contains('\0')) {
+        return Err(EverettError::new(5, format!("Could not start {}: nul byte found in provided data", harness)));
     }
     Ok(())
+}
+
+pub(crate) fn resolve_harness_launcher(harness: &str, cwd: &str, env: &ChildEnv) -> Result<PathBuf> {
+    let input_cwd = if cwd.is_empty() { "." } else { cwd };
+    let cwd = std::path::absolute(input_cwd)
+        .map_err(|error| EverettError::new(2, format!("Cannot resolve working directory {input_cwd:?}: {error}")))?;
+    let default_path = if cfg!(windows) { "" } else { "/bin:/usr/bin" };
+    let path = env.get("PATH").cloned().unwrap_or_else(|| OsString::from(default_path));
+    crate::proc::which_in_os(OsStr::new(harness), &path, &cwd, env.get("PATHEXT").map(OsString::as_os_str))
+        .ok_or_else(|| missing_harness(harness))
 }
 
 pub(crate) fn resume_command(
@@ -189,6 +190,7 @@ pub(crate) fn resume_command(
         }
     };
     let mut command = command_for(session, text)?;
+    validate_process_args(&session.harness, &command)?;
     let invalid_cwd = || EverettError::new(2, "Resume requires the existing working directory recorded for this session.");
     let cwd = std::path::absolute(if session.cwd.is_empty() { "." } else { &session.cwd })
         .map_err(|_| invalid_cwd())?;
@@ -518,7 +520,7 @@ pub fn spawn_for(
     env: Option<&ChildEnv>,
     caller: Option<&str>,
 ) -> Result<SpawnResult> {
-    spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None))
+    spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None), None)
 }
 
 pub(crate) fn spawn_for_recipient(
@@ -528,6 +530,7 @@ pub(crate) fn spawn_for_recipient(
     timeout: f64,
     env: Option<&ChildEnv>,
     caller: Recipient<'_>,
+    authorized_launcher: Option<&Path>,
 ) -> Result<SpawnResult> {
     require_local_prompt_for(caller)?;
     if !Path::new(cwd).is_dir() {
@@ -545,11 +548,19 @@ pub(crate) fn spawn_for_recipient(
         .join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple()))
         .to_string_lossy().to_string();
     let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
-    require_harness_in(harness, Path::new(cwd), env)?;
-    let command = prepared.argv.clone();
-    let started = now();
+    validate_process_args(harness, &prepared.argv)?;
     let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let result = run_capture_os(&command, Some(cwd), &child, timeout)
+    let launcher = authorized_launcher.map(Path::to_path_buf)
+        .map_or_else(|| resolve_harness_launcher(harness, cwd, &child), Ok)?;
+    if !crate::proc::is_executable_path(&launcher) {
+        return Err(missing_harness(harness));
+    }
+    let mut exec_command: Vec<OsString> = prepared.argv.iter().map(OsString::from).collect();
+    exec_command[0] = launcher.as_os_str().to_os_string();
+    let mut command = prepared.argv.clone();
+    command[0] = launcher.to_string_lossy().into_owned();
+    let started = now();
+    let result = run_capture_os(&exec_command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
     let outcome = if result.timed_out {
         Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))
@@ -832,6 +843,9 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     validate_ping(text, timeout)?;
     if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
         return Err(EverettError::new(2, "External callers are inbox-only."));
+    }
+    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension) {
+        local_inbox_target(session)?;
     }
     if transport == PingTransport::Headless {
         resume_command(session, text, None)?;

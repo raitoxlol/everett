@@ -1014,7 +1014,7 @@ pub(crate) fn tool_send(
                     }
                 }
             };
-            let result = spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient)
+            let result = spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient, None)
                 .map_err(ToolFailure::Tool)?;
             let mut out = decision.clone();
             out.insert("delivered".into(), json!(true));

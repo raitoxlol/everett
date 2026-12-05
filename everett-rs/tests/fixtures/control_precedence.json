@@ -3963,6 +3963,111 @@
       }
     },
     {
+      "name": "control/start/path-unset-cwd-launcher",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "timeout": 5
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Could not start claude: No such file or directory (os error 2)"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "changed_response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "`claude` is not on PATH. Install its CLI, then run `everett doctor`."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/start/nul-prompt",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x\u0000y",
+        "timeout": 5
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Could not start claude: nul byte found in provided data"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/send/case-variant-inbox-conflict",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "send",
+        "session": "omp-case-target",
+        "text": "x",
+        "timeout": 5
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Session ID \"omp-case-target\" matches multiple sessions that share a local inbox."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
       "name": "control/send/attached-codex-bound",
       "interface": "mcp",
       "tool": "everett_control",
