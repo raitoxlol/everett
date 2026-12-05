@@ -42,9 +42,8 @@ fn executor_receipt_evidence_never_exceeds_what_was_observed() {
     assert_eq!(RunState::fold_evidence(&[Evidence::Queued { message_id: "m".into() }]), Some(RunState::Queued));
     assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }]), Some(RunState::Delivered));
     assert_eq!(RunState::fold_evidence(&[Evidence::Queued { message_id: "m".into() }, Evidence::InboxPickup]), Some(RunState::Delivered));
-    assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 0, reply_observed: false }]), Some(RunState::Completed));
-    assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 0, reply_observed: true }]), Some(RunState::Replied));
-    assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 1, reply_observed: true }]), Some(RunState::Failed));
+    assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 0 }]), Some(RunState::Completed));
+    assert_eq!(RunState::fold_evidence(&[Evidence::ProcessExited { code: 1 }]), Some(RunState::Failed));
     assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }, Evidence::run_status("r", "waiting", false).unwrap()]), Some(RunState::Accepted));
     assert_eq!(RunState::fold_evidence(&[Evidence::Dispatched { run_id: "r".into() }, Evidence::run_status("r", "awaiting_approval", false).unwrap()]), Some(RunState::AwaitingApproval));
 }

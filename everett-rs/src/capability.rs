@@ -421,7 +421,7 @@ pub fn markdown() -> String {
             .join(" | ");
         out.push_str(&format!("| {} | {} | {} |\n", spec.harness, cells, spec.hooked));
     }
-    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
+    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n\nHeadless start and resume receipts report `completed` or `failed` only from the harness process exit. Their `reply` field carries whatever the harness printed or wrote to its ordinary captured output; Everett does not classify that output as a final answer, commentary, or metadata.\n\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
     for spec in specs() {
         let selection = format!("unsupported<br>{}", unverifiable_selection_reason(spec.harness));
         out.push_str(&format!("| {} | {} | {} | {} | {} |\n", spec.harness, md(&selection), md(&selection), md(&selection), md(spec.verified)));

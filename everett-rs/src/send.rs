@@ -20,7 +20,6 @@ use crate::host::{caller_identity, caller_session_id};
 pub struct SendResult {
     pub command: Vec<String>,
     pub reply: String,
-    pub(crate) reply_observed: bool,
 }
 
 /// Build the non-interactive resume command for a supported harness.
@@ -309,6 +308,23 @@ pub(crate) fn send_for_recipient(
     )
 }
 
+fn resume_process_error(harness: &str, code: i32, stderr: &str) -> EverettError {
+    let detail = stderr_tail(stderr, 2000);
+    if !detail.is_empty() {
+        let mut detail = detail;
+        if harness == "codex"
+            && (detail.to_lowercase().contains("interrupted system call")
+                || detail.to_lowercase().contains("os error 4"))
+        {
+            detail.push_str(
+                ". Delivery is unconfirmed; check the target session before retrying. For an open session with Everett hooks, use inbox delivery.",
+            );
+        }
+        return EverettError::process_exit(6, format!("{} exited {}: {}", harness, code, detail), code);
+    }
+    EverettError::process_exit(6, format!("{} exited with status {}.", harness, code), code)
+}
+
 fn send_with_for(
     session: &Session,
     text: &str,
@@ -320,7 +336,7 @@ fn send_with_for(
 ) -> Result<SendResult> {
     require_local_prompt_for(caller)?;
     let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let mut command = resume_command(session, text, Some(&child))?;
+    let command = resume_command(session, text, Some(&child))?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
@@ -331,23 +347,8 @@ fn send_with_for(
     // Hermes opens the database itself. Check again after waiting, as close to
     // launching it as possible.
     verify_hermes_resume(session, &child)?;
-    let receipt_command = display_resume_command(session, command.clone());
-    let output_file = (session.harness == "codex").then(|| {
-        let path = codex_output_path();
-        command.insert(3, "-o".into());
-        command.insert(4, path.clone());
-        path
-    });
     let result = runner(&command, Some(&session.cwd), &child, timeout)
-        .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", session.harness, e)));
-    let final_message = output_file.as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
-    if let Some(path) = output_file {
-        let _ = std::fs::remove_file(path);
-    }
-    let result = result?;
+        .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", session.harness, e)))?;
     if result.timed_out {
         return Err(EverettError::new(
             5,
@@ -355,38 +356,11 @@ fn send_with_for(
         ));
     }
     if result.code != 0 {
-        let detail = stderr_tail(&result.stderr, 2000);
-        if !detail.is_empty() {
-            let mut detail = detail;
-            if session.harness == "codex"
-                && (detail.to_lowercase().contains("interrupted system call")
-                    || detail.to_lowercase().contains("os error 4"))
-            {
-                detail.push_str(
-                    ". Delivery is unconfirmed; check the target session before retrying. \
-                     For an open session with Everett hooks, use inbox delivery.",
-                );
-            }
-            return Err(EverettError::new(
-                6,
-                format!("{} exited {}: {}", session.harness, result.code, detail),
-            ));
-        }
-        return Err(EverettError::new(
-            6,
-            format!("{} exited with status {}.", session.harness, result.code),
-        ));
+        return Err(resume_process_error(&session.harness, result.code, &result.stderr));
     }
-    let reply = if session.harness == "codex" {
-        final_message.unwrap_or_default()
-    } else {
-        result.stdout.trim().to_string()
-    };
-    let reply_observed = !reply.is_empty();
     Ok(SendResult {
-        command: receipt_command,
-        reply_observed,
-        reply,
+        command: display_resume_command(session, command),
+        reply: result.stdout.trim().to_string(),
     })
 }
 
@@ -405,7 +379,6 @@ fn resume_preview(session: &Session, text: &str) -> Result<Option<Vec<String>>> 
 pub struct SpawnResult {
     pub command: Vec<String>,
     pub reply: String,
-    pub(crate) reply_observed: bool,
     pub session_id: String,
     pub harness: String,
     pub cwd: String,
@@ -556,6 +529,15 @@ pub fn spawn_for(
     spawn_for_recipient(harness, text, cwd, timeout, env, Recipient::caller_as(&caller_identity(), caller, None))
 }
 
+fn spawn_process_error(harness: &str, code: i32, stderr: &str) -> EverettError {
+    let detail = stderr_tail(stderr, 2000);
+    if !detail.is_empty() {
+        EverettError::process_exit(6, format!("{} exited {}: {}", harness, code, detail), code)
+    } else {
+        EverettError::process_exit(6, format!("{} exited {}.", harness, code), code)
+    }
+}
+
 pub(crate) fn spawn_for_recipient(
     harness: &str,
     text: &str,
@@ -585,26 +567,15 @@ pub(crate) fn spawn_for_recipient(
     let started = now();
     let result = run_capture(&command, Some(cwd), &child, timeout)
         .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", harness, e)))?;
-    let outcome = if result.timed_out {
-        Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))))
-    } else if result.code != 0 {
-        let detail = stderr_tail(&result.stderr, 2000);
-        if !detail.is_empty() {
-            Err(EverettError::new(6, format!("{} exited {}: {}", harness, result.code, detail)))
-        } else {
-            Err(EverettError::new(6, format!("{} exited {}.", harness, result.code)))
-        }
-    } else {
-        let reply = if harness == "codex" {
-            prepared.output().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()).unwrap_or_default()
-        } else {
-            result.stdout.trim().to_string()
-        };
-        let observed = !reply.is_empty();
-        Ok((reply, observed))
-    };
+    if result.timed_out {
+        return Err(EverettError::new(5, format!("{} did not reply within {}s.", harness, crate::fmt::g(timeout))));
+    }
+    if result.code != 0 {
+        return Err(spawn_process_error(harness, result.code, &result.stderr));
+    }
+    let reply = prepared.output().map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty()).unwrap_or_else(|| result.stdout.trim().to_string());
     drop(prepared);
-    let (reply, reply_observed) = outcome?;
     if session_id.is_empty() {
         session_id = new_session_id(harness, cwd, started, &format!("{}{}", result.stdout, result.stderr));
     }
@@ -613,7 +584,6 @@ pub(crate) fn spawn_for_recipient(
     }
     Ok(SpawnResult {
         command,
-        reply_observed,
         reply,
         session_id,
         harness: harness.to_string(),
@@ -818,6 +788,16 @@ pub(crate) struct PingFailure {
 
 impl PingFailure {
     pub(crate) fn recovery_receipt(&self) -> Option<Map<String, Value>> {
+        if let Some(code) = self.error.process_exit {
+            let evidence = [Evidence::ProcessExited { code }];
+            return Some(Map::from_iter([
+                ("mode".into(), json!("ping")), ("pinged".into(), json!(true)),
+                ("queued".into(), json!(false)), ("delivered".into(), json!(true)),
+                ("exit_code".into(), json!(code)),
+                ("state".into(), json!(RunState::fold_evidence(&evidence).unwrap())),
+                ("error".into(), json!(self.error.message)),
+            ]));
+        }
         let message_id = self.retained_message_id.as_deref()?;
         let evidence = [Evidence::Queued { message_id: message_id.into() }];
         Some(Map::from_iter([
@@ -1008,10 +988,9 @@ pub(crate) fn ping_execute(
     } else {
         let env = hop_env_for_recipient(caller_recipient)?;
         let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        let reply_observed = result.reply_observed;
         let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
             "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
-        Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0, reply_observed }] })
+        Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0 }] })
     }
 }
 

@@ -13,7 +13,7 @@ pub enum RunState {
 pub enum Evidence {
     Queued { message_id: String }, Dispatched { run_id: String },
     RunStatus { run_id: String, status: String, reply_observed: bool },
-    ProcessExited { code: i32, reply_observed: bool }, InboxPickup,
+    ProcessExited { code: i32 }, InboxPickup,
 }
 
 impl Evidence {
@@ -44,12 +44,8 @@ impl Evidence {
                 "cancelled" | "interrupted" => vec![E::Accepted, E::Cancelled],
                 _ => vec![],
             },
-            Self::ProcessExited { code, reply_observed } => {
-                let mut events = vec![E::DispatchConfirmed, E::Accepted, E::Started,
-                    if *code == 0 { E::Completed } else { E::Failed }];
-                if *code == 0 && *reply_observed { events.push(E::Replied); }
-                events
-            }
+            Self::ProcessExited { code } => vec![E::DispatchConfirmed, E::Accepted, E::Started,
+                if *code == 0 { E::Completed } else { E::Failed }],
         }
     }
 }

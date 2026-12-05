@@ -67,27 +67,6 @@ exit 0
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn assert_codex_reply_state(stdout_script: &str, last_message: Option<&str>, want: &str) {
-    for start in [true, false] {
-        let fx = fixture();
-        let bin = fx.home().join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fake_codex_0174(&bin.join("codex"), stdout_script, last_message);
-        let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
-        let args = if start {
-            json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5})
-        } else {
-            let id = "codex-evidence-target";
-            codex_session(&fx, id);
-            json!({"action":"send","session":id,"text":"go","timeout":5})
-        };
-        let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")], &[("everett_control", args)]).remove(0);
-        let receipt = tool_json(&result);
-        assert_eq!(receipt["state"], want, "start={start} {result}");
-        assert_eq!(receipt["reply"], last_message.unwrap_or(""), "start={start} {result}");
-    }
-}
-
 fn fake_claude(path: &std::path::Path) {
     fs::write(path, "#!/bin/sh\necho harness-ok\n").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -237,18 +216,121 @@ fn busy_codex_ping_fails_in_authorize_before_log() {
 }
 
 #[test]
-fn codex_plain_final_message_reports_replied_on_start_and_resume() {
-    assert_codex_reply_state("printf '%s\n' 'OpenAI Codex v0.174.0' 'codex' 'plain answer'", Some("plain answer"), "replied");
+fn headless_exit_zero_reports_completed_without_classifying_reply() {
+    for (stdout_script, last_message, start_reply, resume_reply) in [
+        (
+            "printf '%s\\n' 'OpenAI Codex v0.174.0' 'codex' 'plain answer'",
+            Some("plain answer"),
+            "plain answer",
+            "OpenAI Codex v0.174.0\ncodex\nplain answer",
+        ),
+        ("printf '%s\\n' 'thread started'", None, "thread started", "thread started"),
+        (
+            "printf '%s\\n' 'thinking' 'commentary only'",
+            Some("commentary only"),
+            "commentary only",
+            "thinking\ncommentary only",
+        ),
+    ] {
+        for start in [true, false] {
+            let fx = fixture();
+            let bin = fx.home().join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fake_codex_0174(&bin.join("codex"), stdout_script, last_message);
+            let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+            let args = if start {
+                json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5})
+            } else {
+                let id = "codex-evidence-target";
+                codex_session(&fx, id);
+                json!({"action":"send","session":id,"text":"go","timeout":5})
+            };
+            let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")], &[("everett_control", args)]).remove(0);
+            assert_ne!(result["isError"], true, "start={start} {result}");
+            let receipt = tool_json(&result);
+            assert_eq!(receipt["state"], "completed", "start={start} {result}");
+            assert_eq!(receipt["reply"], if start { start_reply } else { resume_reply }, "start={start} {result}");
+        }
+    }
 }
 
 #[test]
-fn codex_metadata_only_reports_completed_on_start_and_resume() {
-    assert_codex_reply_state("printf '%s\n' 'OpenAI Codex v0.174.0' 'thread started'", None, "completed");
+fn headless_nonzero_exit_reports_failed_on_start_and_resume() {
+    for start in [true, false] {
+        let fx = fixture();
+        let bin = fx.home().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let codex = bin.join("codex");
+        fs::write(&codex, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+        let args = if start {
+            json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5})
+        } else {
+            let id = "codex-failure-target";
+            codex_session(&fx, id);
+            json!({"action":"send","session":id,"text":"go","timeout":5})
+        };
+        let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")], &[("everett_control", args)]).remove(0);
+        assert_ne!(result["isError"], true, "start={start} {result}");
+        let receipt = tool_json(&result);
+        assert_eq!(receipt["state"], "failed", "start={start} {receipt}");
+        assert_eq!(receipt["exit_code"], 3, "start={start} {receipt}");
+        assert!(receipt["error"].as_str().unwrap().contains("boom"), "start={start} {receipt}");
+    }
+}
+
+fn symlinked_tmpdir(fx: &common::Fixture) -> String {
+    let real = fx.home().join("real-tmp");
+    fs::create_dir(&real).unwrap();
+    let link = fx.home().join("tmp-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    link.to_string_lossy().into_owned()
+}
+
+fn codex_resume_with_tmpdir(fx: &common::Fixture, id: &str, script: &str, tmpdir: &str) -> Value {
+    codex_session(fx, id);
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, script).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    mcp_calls(fx, &[], &[("PATH", &path), ("TMPDIR", tmpdir), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0)
 }
 
 #[test]
-fn codex_commentary_only_reports_completed_on_start_and_resume() {
-    assert_codex_reply_state("printf '%s\n' 'OpenAI Codex v0.174.0' 'thinking' 'commentary only'", None, "completed");
+fn codex_resume_with_a_symlinked_tmpdir_succeeds_as_on_main() {
+    let fx = fixture();
+    let tmpdir = symlinked_tmpdir(&fx);
+    let result = codex_resume_with_tmpdir(&fx, "codex-tmpdir-link-target", "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = -o ] || [ \"$arg\" = --output-last-message ]; then exit 44; fi\ndone\nprintf '%s\\n' 'plain answer'\n", &tmpdir);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["state"], "completed", "{receipt}");
+    assert_eq!(receipt["reply"], "plain answer", "{receipt}");
+}
+
+#[test]
+fn codex_resume_creates_no_world_readable_last_message_file() {
+    let fx = fixture();
+    let tmpdir = symlinked_tmpdir(&fx);
+    let result = codex_resume_with_tmpdir(&fx, "codex-tmpdir-mode-target", r#"#!/bin/sh
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$out" ]; then
+  printf 'plain answer' > "$out"
+  stat -c %a "$out" > "$HOME/codex-output-mode"
+fi
+printf '%s\n' 'plain answer'
+"#, &tmpdir);
+    assert_ne!(result["isError"], true, "{result}");
+    assert!(!fx.home().join("codex-output-mode").exists(), "resume created a last-message file: {result}");
 }
 
 #[test]
@@ -498,5 +580,5 @@ fn non_t3_control_send_reports_evidenced_state() {
     let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
         &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
     let receipt = tool_json(&result);
-    assert_eq!(receipt["state"], "replied", "{receipt}");
+    assert_eq!(receipt["state"], "completed", "{receipt}");
 }

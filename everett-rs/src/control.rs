@@ -501,10 +501,16 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
     }
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
     let timeout = clamp_timeout(intent.timeout, true)?;
-    let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller)?;
-    let evidence = [Evidence::ProcessExited { code: 0, reply_observed: r.reply_observed }];
-    Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
-              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &evidence))
+    match crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller) {
+        Ok(r) => Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
+                  "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &[Evidence::ProcessExited { code: 0 }])),
+        Err(error) => match error.process_exit {
+            Some(code) => Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true,
+                      "harness": intent.harness, "cwd": cwd, "exit_code": code, "error": error.message}),
+                &[Evidence::ProcessExited { code }])),
+            None => Err(error),
+        },
+    }
 }
 
 /// The hop count a delivery from `caller` carries; errors at the hop limit.
@@ -528,12 +534,17 @@ fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
     let caller_harness = (!caller.harness.is_empty()).then_some(caller.harness);
     let timeout = clamp_timeout(auth.timeout(), auth.wait())?;
     let prepared = auth.prepared_ping().expect("authorized non-T3 send carries a prepared ping");
-    let outcome = crate::send::ping_execute(session, auth.text(), timeout, caller_id, caller_harness, None, Some(prepared))
-        .map_err(ping_failure)?;
-    let mut out = outcome.receipt;
-    if let Some(state) = RunState::fold_evidence(&outcome.evidence) {
-        out.insert("state".into(), json!(state));
-    }
+    let mut out = match crate::send::ping_execute(session, auth.text(), timeout, caller_id, caller_harness, None, Some(prepared)) {
+        Ok(outcome) => {
+            let mut out = outcome.receipt;
+            if let Some(state) = RunState::fold_evidence(&outcome.evidence) {
+                out.insert("state".into(), json!(state));
+            }
+            out
+        }
+        Err(failure) if failure.error.process_exit.is_some() => failure.recovery_receipt().unwrap(),
+        Err(failure) => return Err(ping_failure(failure)),
+    };
     out.insert("session".into(), Value::Object(crate::mcp::session_brief(session)));
     out.insert("decision".into(), json!("SESSION"));
     out.insert("router".into(), json!("direct"));
