@@ -372,6 +372,7 @@ pub(super) async fn status(
     policy: &Policy,
     args: Map<String, Value>,
 ) -> Result<Value, String> {
+    let started = Instant::now();
     if args.len() != 1 {
         return Err("status requires only the original request_id".into());
     }
@@ -441,9 +442,17 @@ pub(super) async fn status(
         );
     };
     let duration = Duration::from_secs_f64(binding.timeout);
-    let request_lock = lock_status_request(binding, &scope, &request_key, duration.mul_f64(0.8)).await;
+    let lock_wait = Duration::from_secs_f64(binding.timeout + 5.0)
+        .saturating_sub(started.elapsed())
+        .saturating_sub(duration + Duration::from_millis(100));
+    let request_lock = lock_status_request(binding, &scope, &request_key, lock_wait).await;
     let locked = request_lock.is_some();
-    let base = if locked { checkpoint_or_log(read_checkpoint(&con, &scope, &request_key)) } else { None };
+    let checkpoint_io = locked && checkpoint_or_log(con.busy_timeout(Duration::from_millis(10)).map_err(|_| STORE_ERROR.into())).is_some();
+    let base = if checkpoint_io {
+        checkpoint_or_log(ensure_checkpoint_table(&con).and_then(|()| read_checkpoint(&con, &scope, &request_key)))
+    } else {
+        None
+    };
     let copy = receipt.clone();
     let observed = tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
         .await
@@ -728,11 +737,15 @@ fn checkpoint_or_log<T>(result: Result<T, String>) -> Option<T> {
 fn open_status_lock(path: &Path) -> Result<fs::File, String> {
     #[cfg(unix)]
     {
-        let existed = path.exists();
+        let prior = fs::symlink_metadata(path).ok();
+        if prior.as_ref().is_some_and(|metadata| !metadata.file_type().is_file()) {
+            return Err(STORE_ERROR.into());
+        }
+        let existed = prior.is_some();
         let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600)
             .open(path).map_err(|_| STORE_ERROR)?;
         let metadata = file.metadata().map_err(|_| STORE_ERROR)?;
-        if existed && (metadata.uid() != unsafe { libc::getuid() } || metadata.mode() & 0o022 != 0) {
+        if existed && (metadata.uid() != unsafe { libc::getuid() } || metadata.mode() & 0o022 != 0 || !metadata.file_type().is_file()) {
             return Err(STORE_ERROR.into());
         }
         Ok(file)
@@ -774,12 +787,6 @@ struct RunEvidenceCheckpoint {
 impl RunEvidenceCheckpoint {
     fn empty() -> Self {
         Self { state: None, epoch: 0, seen_events: vec![], terminal: false, consistent: true }
-    }
-
-    fn seeded(run_id: &str) -> Self {
-        let mut checkpoint = Self::empty();
-        checkpoint.fold(&Evidence::Dispatched { run_id: run_id.into() });
-        checkpoint
     }
 
     fn fold(&mut self, evidence: &Evidence) {
@@ -892,11 +899,14 @@ fn journal(binding: &Binding) -> Result<Connection, String> {
         .map_err(|_| STORE_ERROR)?;
     con.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS starts (
         scope TEXT NOT NULL, request_key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
-        PRIMARY KEY(scope,request_key));
-        CREATE TABLE IF NOT EXISTS start_evidence (
-        scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
         PRIMARY KEY(scope,request_key));").map_err(|_| STORE_ERROR)?;
     Ok(con)
+}
+
+fn ensure_checkpoint_table(con: &Connection) -> Result<(), String> {
+    con.execute_batch("CREATE TABLE IF NOT EXISTS start_evidence (
+        scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
+        PRIMARY KEY(scope,request_key));").map_err(|_| STORE_ERROR.into())
 }
 
 pub(super) async fn start(
@@ -1066,26 +1076,11 @@ pub(super) async fn start(
             unknown
         }
     };
-    let tx = con
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| STORE_ERROR)?;
-    tx.execute(
+    con.execute(
         "UPDATE starts SET result=?3 WHERE scope=?1 AND request_key=?2",
         params![scope, request_key, result.to_string()],
     )
     .map_err(|_| STORE_ERROR)?;
-    if policy.mcp_endpoint.is_some() {
-        if let Some(run_id) = result["run_id"].as_str() {
-            let evidence = serde_json::to_string(&RunEvidenceCheckpoint::seeded(run_id))
-                .map_err(|_| STORE_ERROR)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
-                params![scope, request_key, evidence],
-            )
-            .map_err(|_| STORE_ERROR)?;
-        }
-    }
-    tx.commit().map_err(|_| STORE_ERROR)?;
     Ok(result)
 }
 

@@ -446,19 +446,21 @@ thread-card model/status are discarded. Status calls do not update receipts,
 dispatch, grant destinations, wake or control runs.
 
 Reconciliation adds `state` only when it is backed by the persisted evidence
-fold for that exact run. New attested receipts seed dispatch evidence in the
-existing `gateway-starts.sqlite` journal. Each row stores one bounded
+fold for that exact run. The receipt journal remains the only required store;
+checkpoint schema, read, and write failures degrade to the receipt-only
+response without `state`. On the first ordered status poll, an empty fold is
+seeded from the attested receipt as dispatched. Each row stores one bounded
 checkpoint: the folded state, epoch, events already seen in that epoch, and
 rollback/consistency flags. A status call takes a per-request advisory file
 lock under the gateway state directory, named by a hash of the request scope
 and key. Lock files are never unlinked. The lock is held across the checkpoint
 read, T3 poll, and checkpoint write, so observations for one request are applied
 in lock order across processes while unrelated requests and receipt writes do
-not wait. If the lock is not acquired within the status timeout budget, the
-stored checkpoint is returned without polling and all poll-local confirmation
-booleans are false. Because lock order is the observation order, no wall-clock
-sequence or compare-and-swap version is used; the checkpoint write is one
-short SQLite upsert; the file lock, not SQL, is the ordering protocol. Missing,
+not wait. Lock waiting uses only the slack between the HTTP deadline and the
+full ac9fd83-compatible T3 polling budget. If the lock is unavailable, polling
+continues without a checkpoint update and `state` is omitted. Because lock
+order is the observation order, no wall-clock sequence or compare-and-swap
+version is used; the checkpoint write is one short SQLite upsert. Missing,
 malformed, out-of-window or unknown observations are not evidence and cannot
 regress terminal state. A verified active status (`running` or another
 accepted nonterminal T3 status) after terminal evidence is explicit rollback

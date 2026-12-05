@@ -12,6 +12,7 @@ struct RunFixture {
     started: Arc<(Mutex<bool>, Condvar)>,
     release: Arc<(Mutex<bool>, Condvar)>,
     init_delay: Arc<AtomicBool>,
+    slow_exchange: Arc<AtomicBool>,
     init_started: Arc<(Mutex<bool>, Condvar)>,
     init_release: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -26,7 +27,7 @@ impl RunFixture {
         ))
     }
 
-    fn status(&self) -> Value {
+    fn status_response(&self) -> Value {
         success(&native_call(
             self.port,
             'a',
@@ -35,8 +36,11 @@ impl RunFixture {
                 "identity_handle": self.identity["identity_handle"],
                 "request_id": self.args["request_id"],
             }),
-        ))["reconciliation"]
-            .clone()
+        ))
+    }
+
+    fn status(&self) -> Value {
+        self.status_response()["reconciliation"].clone()
     }
 
     fn restart(&self) -> u16 {
@@ -87,11 +91,13 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
     let started = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let init_delay = Arc::new(AtomicBool::new(false));
+    let slow_exchange = Arc::new(AtomicBool::new(false));
     let init_started = Arc::new((Mutex::new(false), Condvar::new()));
     let init_release = Arc::new((Mutex::new(false), Condvar::new()));
     let server_started = started.clone();
     let server_release = release.clone();
     let server_init_delay = init_delay.clone();
+    let server_slow_exchange = slow_exchange.clone();
     let server_init_started = init_started.clone();
     let server_init_release = init_release.clone();
     std::thread::spawn(move || {
@@ -100,6 +106,7 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
             let server_started = server_started.clone();
             let server_release = server_release.clone();
             let server_init_delay = server_init_delay.clone();
+            let server_slow_exchange = server_slow_exchange.clone();
             let server_init_started = server_init_started.clone();
             let server_init_release = server_init_release.clone();
             std::thread::spawn(move || {
@@ -136,12 +143,13 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                             wake.notify_all();
                             let (lock, wake) = &*server_init_release;
                             let mut released = lock.lock().unwrap();
-                            while !*released { released = wake.wait(released).unwrap(); }
+                            while !*released { let (guard, elapsed) = wake.wait_timeout(released, Duration::from_secs(10)).unwrap(); assert!(!elapsed.timed_out()); released = guard; }
                         }
                         response_session = Some(if delayed { "delayed-session" } else { "normal-session" });
                         json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"T3 run-state fixture","version":"1"}})
                     }
                     "notifications/initialized" => {
+                        if server_slow_exchange.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(3500)); }
                         stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                         return;
                     }
@@ -173,13 +181,14 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                                 .unwrap_or_else(|| "running".into());
                             let mode = mode.strip_prefix("delayed:").unwrap_or(&mode).to_string();
                             drop(modes);
+                            if server_slow_exchange.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(3500)); }
                             if mode == "stale-running" {
                             let (lock, wake) = &*server_started;
                             *lock.lock().unwrap() = true;
                             wake.notify_all();
                             let (lock, wake) = &*server_release;
                             let mut released = lock.lock().unwrap();
-                            while !*released { released = wake.wait(released).unwrap(); }
+                            while !*released { let (guard, elapsed) = wake.wait_timeout(released, Duration::from_secs(10)).unwrap(); assert!(!elapsed.timed_out()); released = guard; }
                         }
                             let status = if mode == "unknown" {
                                 "invented-status"
@@ -224,7 +233,40 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
     });
     let identity = native_identity(port, "run-state-registration-key-123456");
     let args = json!({"identity_handle":identity["identity_handle"],"request_id":"run-state-request-id-1234567890x","text":"run state"});
-    RunFixture { c, cfg, port, identity, args, started, release, init_delay, init_started, init_release }
+    RunFixture { c, cfg, port, identity, args, started, release, init_delay, slow_exchange, init_started, init_release }
+}
+
+fn checkpoint_schema() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS start_evidence (
+        scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
+        PRIMARY KEY(scope,request_key));"
+}
+
+fn ensure_test_checkpoint_table(home: &std::path::Path) -> rusqlite::Connection {
+    let journal = rusqlite::Connection::open(home.join(".everett/gateway-starts.sqlite")).unwrap();
+    journal.execute_batch(checkpoint_schema()).unwrap();
+    journal
+}
+
+fn make_checkpoint_schema_unavailable(home: &std::path::Path) {
+    let journal = rusqlite::Connection::open(home.join(".everett/gateway-starts.sqlite")).unwrap();
+    journal.execute_batch("DROP TABLE IF EXISTS start_evidence; CREATE INDEX start_evidence ON starts(scope)").unwrap();
+}
+
+fn status_lock_path(fixture: &RunFixture) -> PathBuf {
+    use sha2::Digest;
+    fn hash<T: serde::Serialize>(value: &T) -> String {
+        hex::encode(sha2::Sha256::digest(serde_json::to_vec(value).unwrap()))
+    }
+    let scope = hash(&(
+        fixture.cfg["oauth"]["issuer"].as_str().unwrap(),
+        RESOURCE,
+        "github:alice",
+        "https://chatgpt.com/oauth/client.json",
+    ));
+    let request_key = hash(&(fixture.identity["session_id"].as_str().unwrap(), fixture.args["request_id"].as_str().unwrap()));
+    let lock_key = hash(&(scope.as_str(), request_key.as_str()));
+    fixture.c.home.join(".everett").join(format!("gateway-start-status-{lock_key}.lock"))
 }
 
 pub(super) fn failed_status_reports_failed() {
@@ -352,6 +394,19 @@ pub(super) fn public_booleans_match_ac9fd83() {
             assert_eq!(poll["reply_confirmed"], false, "{poll}");
         }
     }
+    let reference = run_fixture(&statuses, false);
+    reference.start();
+    let degraded = run_fixture(&statuses, false);
+    degraded.start();
+    make_checkpoint_schema_unavailable(&degraded.c.home);
+    for _ in statuses {
+        let mut expected_response = reference.status_response();
+        let mut actual_response = degraded.status_response();
+        assert!(actual_response["reconciliation"].get("state").is_none(), "{actual_response}");
+        expected_response["reconciliation"].as_object_mut().unwrap().shift_remove("state");
+        actual_response["reconciliation"].as_object_mut().unwrap().shift_remove("state");
+        assert_eq!(actual_response, expected_response);
+    }
     let thread_only = run_fixture(&[], true);
     let receipt = native_outcome(&native_call(thread_only.port, 'a', "everett_start", thread_only.args.clone()));
     assert_eq!(receipt["dispatch_confirmed"], false, "{receipt}");
@@ -373,7 +428,7 @@ pub(super) fn public_booleans_match_ac9fd83() {
 pub(super) fn checkpoint_accepts_completion_at_size_cap() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
-    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let journal = ensure_test_checkpoint_table(&fixture.c.home);
     let mut evidence = vec![json!({"type":"dispatched","run_id":"run-1"})];
     for index in 0..3600 {
         evidence.push(json!({"type":"run_status","run_id":"run-1","status":if index % 2 == 0 { "running" } else { "waiting" },"reply_observed":false}));
@@ -506,17 +561,11 @@ pub(super) fn cross_process_polls_are_serialized_in_lock_order() {
 
 
 pub(super) fn lock_timeout_polls_without_updating_checkpoint() {
-    let fixture = run_fixture(&["running", "stale-running", "completed"], false);
+    let fixture = run_fixture(&["running", "completed"], false);
     fixture.start();
     assert_eq!(fixture.status()["state"], "running");
-    let port = fixture.port;
-    let identity = fixture.identity["identity_handle"].clone();
-    let request = fixture.args["request_id"].clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        tx.send(native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request}))).unwrap();
-    });
-    fixture.wait_started();
+    let lock = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(status_lock_path(&fixture)).unwrap();
+    lock.try_lock().unwrap();
     let mut timeout_cfg = fixture.cfg.clone();
     timeout_cfg["timeout"] = json!(1);
     let timeout_port = fixture.c.spawn_http({
@@ -537,23 +586,74 @@ pub(super) fn lock_timeout_polls_without_updating_checkpoint() {
     let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let checkpoint: String = journal.query_row("SELECT evidence FROM start_evidence", [], |row| row.get(0)).unwrap();
     assert!(checkpoint.contains("\"state\":\"running\""), "{checkpoint}");
-    drop(journal);
-    let (lock, wake) = &*fixture.release;
-    *lock.lock().unwrap() = true;
-    wake.notify_all();
-    assert_eq!(success(&rx.recv_timeout(Duration::from_secs(5)).unwrap())["reconciliation"]["status"], "running");
+    drop(lock);
 }
 
 pub(super) fn checkpoint_write_failure_degrades_without_state() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
-    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let journal = ensure_test_checkpoint_table(&fixture.c.home);
     journal.execute_batch("CREATE TRIGGER reject_start_evidence_write BEFORE INSERT ON start_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
     drop(journal);
     let completed = fixture.status();
     assert_eq!(completed["status"], "completed", "{completed}");
     assert_eq!(completed["completion_confirmed"], true, "{completed}");
     assert!(completed.get("state").is_none(), "{completed}");
+}
+
+pub(super) fn checkpoint_schema_failure_preserves_ac9fd83_status() {
+    let fixture = run_fixture(&["completed"], false);
+    fixture.start();
+    make_checkpoint_schema_unavailable(&fixture.c.home);
+    let completed = fixture.status();
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert_eq!(completed["pickup_confirmed"], true, "{completed}");
+    assert_eq!(completed["completion_confirmed"], true, "{completed}");
+    assert!(completed.get("state").is_none(), "{completed}");
+}
+
+pub(super) fn checkpoint_insert_failure_never_rolls_back_launch_receipt() {
+    let fixture = run_fixture(&["completed"], false);
+    fixture.start();
+    let journal = ensure_test_checkpoint_table(&fixture.c.home);
+    journal.execute_batch("CREATE TRIGGER reject_start_evidence_insert BEFORE INSERT ON start_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
+    drop(journal);
+    let mut args = fixture.args.clone();
+    args["request_id"] = json!("checkpoint-insert-request-id-1234567890");
+    let first = native_outcome(&native_call(fixture.port, 'a', "everett_start", args.clone()));
+    assert_eq!(first["dispatch_confirmed"], true, "{first}");
+    let retry = native_outcome(&native_call(fixture.port, 'a', "everett_start", args));
+    assert_eq!(retry["dispatch_confirmed"], true, "{retry}");
+    assert_eq!(retry["state"], "dispatch_confirmed", "{retry}");
+}
+
+pub(super) fn lock_contention_stays_within_twenty_second_deadline() {
+    let fixture = run_fixture(&["delayed:completed"], false);
+    fixture.start();
+    let lock_path = status_lock_path(&fixture);
+    let lock = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path).unwrap();
+    lock.try_lock().unwrap();
+    fixture.slow_exchange.store(true, Ordering::SeqCst);
+    fixture.delay_next_initialize();
+    let began = std::time::Instant::now();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second_tx.send(native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request}))).unwrap();
+    });
+    fixture.wait_initialize_started();
+    std::thread::sleep(Duration::from_millis(3500));
+    fixture.release_initialize();
+    let response = second_rx.recv_timeout(Duration::from_secs(30)).expect("contending poll did not finish");
+    let elapsed = began.elapsed();
+    let completed = success(&response)["reconciliation"].clone();
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert_eq!(completed["completion_confirmed"], true, "{completed}");
+    assert!(completed.get("state").is_none(), "{completed}");
+    assert!(elapsed < Duration::from_secs(20), "contending poll exceeded the reserved deadline: {elapsed:?}");
+    drop(lock);
 }
 
 pub(super) fn active_epoch_survives_missing_polls_without_truncation() {
@@ -574,7 +674,7 @@ pub(super) fn active_epoch_survives_missing_polls_without_truncation() {
 pub(super) fn preupgrade_receipt_seeds_dispatch_before_first_completion() {
     let fixture = run_fixture(&["completed"], false);
     fixture.start();
-    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let journal = ensure_test_checkpoint_table(&fixture.c.home);
     journal.execute("DELETE FROM start_evidence", []).unwrap();
     drop(journal);
     let completed = fixture.status();

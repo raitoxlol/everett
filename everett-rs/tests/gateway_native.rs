@@ -415,7 +415,7 @@ struct Reply {
 
 fn raw_exchange(port: u16, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let _ = stream.write_all(request);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1962,6 +1962,9 @@ const CASES: &[Case] = &[
     ("gateway_run_state_cross_process_polls_are_serialized_in_lock_order", run_state::cross_process_polls_are_serialized_in_lock_order),
     ("gateway_run_state_lock_timeout_polls_without_updating_checkpoint", run_state::lock_timeout_polls_without_updating_checkpoint),
     ("gateway_run_state_checkpoint_write_failure_degrades_without_state", run_state::checkpoint_write_failure_degrades_without_state),
+    ("gateway_run_state_checkpoint_schema_failure_preserves_ac9fd83_status", run_state::checkpoint_schema_failure_preserves_ac9fd83_status),
+    ("gateway_run_state_checkpoint_insert_failure_never_rolls_back_launch_receipt", run_state::checkpoint_insert_failure_never_rolls_back_launch_receipt),
+    ("gateway_run_state_lock_contention_stays_within_twenty_second_deadline", run_state::lock_contention_stays_within_twenty_second_deadline),
     ("fixed_gateway_legacy_pickup_stays_dormant_after_registration", fixed_gateway_legacy_pickup_stays_dormant_after_registration),
     ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
