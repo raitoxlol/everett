@@ -38,6 +38,12 @@ SKILL_PATH = PLUGIN_DIR / "skills" / "everett-hermes" / "SKILL.md"
 logger = logging.getLogger("everett-hermes")
 
 
+def _host_can_inject(ctx: Any) -> bool:
+    """A live messaging gateway in this process can start turns by route key (restored wake)."""
+    manager = getattr(ctx, "_manager", None)
+    return bool(getattr(manager, "has_gateway_message_injector", False))
+
+
 def _setting(ctx: Any, key: str, default: Any) -> Any:
     getter = getattr(ctx, "get_config", None)
     if not callable(getter):
@@ -251,7 +257,12 @@ def register(ctx: Any) -> None:
                 poll_seconds=_setting(ctx, "wake_poll_seconds", 1.0),
                 profile_trackers=ProfileInboxTrackers(verify_installation, max_seen_per_session=10_000),
                 arm=lambda sid: bind_live_session(resolve_binary(), sid, wake=True),
+                restore_home=resolved_hermes_home(),
+                can_restore=lambda: _host_can_inject(ctx),
             )
+            # Start polling at load: a restarted gateway restores its remembered sessions
+            # without waiting for any of them to take a turn.
+            wake_watcher.start()
 
     def _live_wake_note() -> str:
         return LIVE_WAKE_REASON if live_wake_unavailable else ""
@@ -485,8 +496,14 @@ def register(ctx: Any) -> None:
                 elif not retain_route or was_deleted:
                     recent_routes.pop(session_id, None)
             inbox_tracker.clear_session(session_id)
+            # Finalize (close, idle eviction) keeps the session pingable through its remembered
+            # route key; /new and delete forget it, since the key now names another session.
+            keep_wake = retain_route and not was_deleted
             if wake_watcher is not None:
-                wake_watcher.untrack(session_id)
+                if keep_wake:
+                    wake_watcher.untrack(session_id)
+                else:
+                    wake_watcher.forget(session_id)
             cwd = meta.get("cwd") or _session_cwd(ctx)
             should_write_card = (
                 write_card
@@ -496,6 +513,8 @@ def register(ctx: Any) -> None:
             )
             if not _in_everett_send():
                 release_live_session(resolve_binary(), session_id, cwd=cwd or None)
+                if wake_watcher is not None and keep_wake:
+                    wake_watcher.retain(session_id)
                 if should_write_card:
                     write_fallback_auto_card(
                         session_id,

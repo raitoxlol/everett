@@ -780,7 +780,9 @@ class NativePluginUnitTests(unittest.TestCase):
                     profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION),
                 )
                 self.addCleanup(watcher.stop)
-                watcher.track(sid, session_key=PLUGIN._session_route_key(ctx, sid), platform="telegram", profile_home=root / "hermes")
+                # The registered plugin's own watcher owns this session in root / "hermes"; this
+                # standalone watcher uses its own profile directory so it is not locked out.
+                watcher.track(sid, session_key=PLUGIN._session_route_key(ctx, sid), platform="telegram", profile_home=root / "hermes-standalone")
                 self.assertEqual(watcher.poll_once(), 1)
                 self.assertEqual(watcher.poll_once(), 0)
 
@@ -942,6 +944,78 @@ class NativePluginUnitTests(unittest.TestCase):
                 watcher.track("hermes-cli", session_key=None, platform="cli",
                               profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
                 self.assertEqual(armed.count("hermes-cli"), 3)
+
+    def test_restarted_host_restores_remembered_sessions_without_a_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "hermes"
+            sid = "hermes-restored"
+            trackers = lambda: INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION)
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+                # Before the restart: one ordinary turn hands the plugin the route key.
+                first = WAKE_MOD.InboxWakeWatcher(FakeContext(), poll_seconds=60.0, profile_trackers=trackers(),
+                                                  arm=lambda s: None)
+                first.track(sid, session_key="agent:max:local:dm:abc", platform="local",
+                            profile_home=profile, installation=FIXTURE_INSTALLATION)
+                first.stop()
+                targets = profile / "plugin-data" / "everett-hermes" / "wake-targets.json"
+                self.assertEqual(targets.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(targets.read_text())["targets"][sid]["session_key"], "agent:max:local:dm:abc")
+
+                # After the restart: nothing is tracked until the host can inject, then the
+                # remembered session is restored and armed with no turn.
+                armed: list[str] = []
+                injector = [False]
+                ctx = FakeContext()
+                watcher = WAKE_MOD.InboxWakeWatcher(ctx, poll_seconds=60.0, profile_trackers=trackers(),
+                                                    arm=armed.append, restore_home=profile,
+                                                    can_restore=lambda: injector[0])
+                self.addCleanup(watcher.stop)
+                watcher._restore_targets()
+                self.assertFalse(watcher.is_tracked(sid))
+                injector[0] = True
+                watcher._restore_targets()
+                self.assertTrue(watcher.is_tracked(sid))
+                self.assertEqual(armed, [sid])
+
+                # A message that arrives now wakes the restored session by its remembered key.
+                _write_private_inbox(root, sid, [{"id": "m621", "to": sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
+                self.assertEqual(watcher.poll_once(), 1)
+                self.assertEqual(ctx.injected[-1]["session_key"], "agent:max:local:dm:abc")
+
+                # Finalize keeps it pingable; delete (or /new) forgets the key.
+                watcher.untrack(sid)
+                watcher.retain(sid)
+                self.assertTrue(watcher.is_tracked(sid))
+                watcher.forget(sid)
+                self.assertFalse(watcher.is_tracked(sid))
+                self.assertNotIn(sid, json.loads(targets.read_text())["targets"])
+
+    def test_one_watcher_owns_a_session_across_processes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "hermes"
+            sid = "hermes-owned"
+            _write_private_inbox(root, sid, [{"id": "m631", "to": sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
+            trackers = lambda: INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION)
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+                # Another process holds the owner lock.
+                other = WAKE_MOD.WakeTargets(profile).claim(sid)
+                self.assertIsNotNone(other)
+                armed: list[str] = []
+                ctx = FakeContext()
+                watcher = WAKE_MOD.InboxWakeWatcher(ctx, poll_seconds=60.0, profile_trackers=trackers(), arm=armed.append)
+                self.addCleanup(watcher.stop)
+                watcher.track(sid, session_key="agent:max:local:dm:own", platform="local",
+                              profile_home=profile, installation=FIXTURE_INSTALLATION)
+                self.assertEqual(watcher.poll_once(), 0)
+                self.assertEqual(ctx.injected, [])
+                self.assertEqual(armed, [])
+                # When that process exits, this watcher takes over.
+                os.close(other)
+                self.assertEqual(watcher.poll_once(), 1)
+                watcher._arm_if_due(sid)
+                self.assertEqual(armed, [sid])
 
     def test_live_wake_backs_off_after_repeated_refusals_and_resets_on_accept(self):
         with tempfile.TemporaryDirectory() as tmp:

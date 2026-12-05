@@ -785,7 +785,7 @@ pub(crate) fn hermes_ping_falls_back(session: &Session, transport: PingTransport
     session.harness == "hermes" && transport == PingTransport::InboxOnly
 }
 
-pub const PING_INBOX_FALLBACK_NOTE: &str = "No live wake for this Hermes session (its plugin has not armed live_wake in a running Hermes process), so the request was queued in its inbox as the fallback. It surfaces on the session's next turn.";
+pub const PING_INBOX_FALLBACK_NOTE: &str = "No armed live wake for this Hermes session right now, so the request was queued in its inbox as the fallback. If its Hermes host is starting, the plugin wakes the session as soon as the host can start turns; otherwise the message surfaces on the session's next turn.";
 
 /// Mark an inbox result as the ping fallback.
 pub fn mark_ping_fallback(out: &mut Map<String, Value>) {
@@ -1507,5 +1507,18 @@ mod tests {
         bind(&["hermes_bind", "desk", "wake"]);
         bind(&["hermes_release", "desk"]);
         assert_eq!(ping_transport(&session, Some("")), PingTransport::InboxOnly);
+
+        // While the host restarts nothing is armed: the profile name still reaches the session
+        // the plugin remembered as a wake target, and the ping queues there for the restored watcher.
+        assert!(crate::registry::find(&session.profile, &candidates).is_err());
+        let targets = home.path().join(".hermes/plugin-data/everett-hermes");
+        std::fs::create_dir_all(&targets).unwrap();
+        std::fs::write(targets.join("wake-targets.json"), json!({"version": 1, "targets": {
+            "desk": {"session_key": "agent:default:local:dm:desk", "platform": "local", "seen": 1.0},
+        }}).to_string()).unwrap();
+        assert_eq!(crate::registry::find(&session.profile, &candidates).unwrap().id, "desk");
+        let out = ping_as(&session, "during restart", 3.0, None, None).unwrap();
+        assert_eq!(out["fallback"], "inbox");
+        assert_eq!(inbox::read("desk").last().unwrap()["text"], "during restart");
     }
 }

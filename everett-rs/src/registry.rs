@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use crate::adapters::{external, hermes, t3code};
 use crate::error::{EverettError, Result};
 use crate::proc::ps_commands;
@@ -212,6 +213,27 @@ pub fn find_cli_target(target: &str, sessions: &[Session]) -> Result<Session> {
     }
 }
 
+/// The session a Hermes profile name should reach: armed first, then remembered.
+fn hermes_profile_wake_target<'a>(profile: &str, sessions: &'a [Session]) -> Option<&'a Session> {
+    let in_profile = || sessions.iter().filter(move |s| s.harness == "hermes" && s.profile.trim().to_lowercase() == profile);
+    if let Some(armed) = in_profile()
+        .filter(|s| crate::inbox::wake_armed(&s.id, "hermes"))
+        .max_by(|a, b| a.last_active.total_cmp(&b.last_active))
+    {
+        return Some(armed);
+    }
+    let mut remembered: HashMap<&str, HashMap<String, f64>> = HashMap::new();
+    in_profile()
+        .filter_map(|s| {
+            let targets = remembered
+                .entry(s.path.as_str())
+                .or_insert_with(|| hermes::remembered_wake_targets(Path::new(&s.path)));
+            targets.get(&s.id).map(|seen| (s, *seen))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(session, _)| session)
+}
+
 fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -> Result<Session> {
     let target = target.trim();
     if target.is_empty() {
@@ -239,15 +261,9 @@ fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -
         named.clear();
     }
     // A Hermes profile name ("max") means that agent's pingable session: the most recently
-    // active one whose plugin armed live wake. Without one, resolution continues as before.
-    let armed_profile: Vec<&Session> = sessions
-        .iter()
-        .filter(|s| {
-            s.harness == "hermes"
-                && s.profile.trim().to_lowercase() == target_fold
-                && crate::inbox::wake_armed(&s.id, "hermes")
-        })
-        .max_by(|a, b| a.last_active.total_cmp(&b.last_active))
+    // active one whose plugin armed live wake, else (while its host is restarting) the session
+    // the plugin most recently remembered as a wake target, which it re-arms on startup.
+    let armed_profile: Vec<&Session> = hermes_profile_wake_target(target_fold.as_str(), sessions)
         .into_iter()
         .collect();
     let mut passes: Vec<Vec<&Session>> = vec![
