@@ -54,7 +54,13 @@ impl RunFixture {
     fn wait_initialize_started(&self) {
         let (lock, wake) = &*self.init_started;
         let mut seen = lock.lock().unwrap();
-        while !*seen { seen = wake.wait(seen).unwrap(); }
+        while !*seen { let (guard, elapsed) = wake.wait_timeout(seen, Duration::from_secs(5)).unwrap(); assert!(!elapsed.timed_out()); seen = guard; }
+    }
+
+    fn wait_started(&self) {
+        let (lock, wake) = &*self.started;
+        let mut seen = lock.lock().unwrap();
+        while !*seen { let (guard, elapsed) = wake.wait_timeout(seen, Duration::from_secs(5)).unwrap(); assert!(!elapsed.timed_out()); seen = guard; }
     }
 
     fn release_initialize(&self) {
@@ -391,10 +397,7 @@ pub(super) fn stale_running_cannot_roll_back_completed() {
     std::thread::spawn(move || {
         first_tx.send(success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
     });
-    let (lock, wake) = &*fixture.started;
-    let mut seen = lock.lock().unwrap();
-    while !*seen { seen = wake.wait(seen).unwrap(); }
-    drop(seen);
+    fixture.wait_started();
     let port = fixture.port;
     let identity = fixture.identity["identity_handle"].clone();
     let request = fixture.args["request_id"].clone();
@@ -479,10 +482,7 @@ pub(super) fn cross_process_polls_are_serialized_in_lock_order() {
     std::thread::spawn(move || {
         first_tx.send(success(&native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request})))).unwrap();
     });
-    let (lock, wake) = &*fixture.started;
-    let mut seen = lock.lock().unwrap();
-    while !*seen { seen = wake.wait(seen).unwrap(); }
-    drop(seen);
+    fixture.wait_started();
     let identity = fixture.identity["identity_handle"].clone();
     let request = fixture.args["request_id"].clone();
     let (second_tx, second_rx) = std::sync::mpsc::channel();
@@ -505,7 +505,7 @@ pub(super) fn cross_process_polls_are_serialized_in_lock_order() {
 }
 
 
-pub(super) fn lock_timeout_returns_stored_checkpoint_unobserved() {
+pub(super) fn lock_timeout_polls_without_updating_checkpoint() {
     let fixture = run_fixture(&["running", "stale-running", "completed"], false);
     fixture.start();
     assert_eq!(fixture.status()["state"], "running");
@@ -516,10 +516,7 @@ pub(super) fn lock_timeout_returns_stored_checkpoint_unobserved() {
     std::thread::spawn(move || {
         tx.send(native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request}))).unwrap();
     });
-    let (lock, wake) = &*fixture.started;
-    let mut seen = lock.lock().unwrap();
-    while !*seen { seen = wake.wait(seen).unwrap(); }
-    drop(seen);
+    fixture.wait_started();
     let mut timeout_cfg = fixture.cfg.clone();
     timeout_cfg["timeout"] = json!(1);
     let timeout_port = fixture.c.spawn_http({
@@ -533,15 +530,30 @@ pub(super) fn lock_timeout_returns_stored_checkpoint_unobserved() {
         "everett_start_status",
         json!({"identity_handle":fixture.identity["identity_handle"],"request_id":fixture.args["request_id"]}),
     ))["reconciliation"].clone();
-    assert_eq!(stored["diagnostic"], "t3_status_lock_timeout", "{stored}");
-    assert_eq!(stored["state"], "running", "{stored}");
-    for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
-        assert_eq!(stored[key], false, "{stored}");
-    }
+    assert_eq!(stored["status"], "completed", "{stored}");
+    assert_eq!(stored["pickup_confirmed"], true, "{stored}");
+    assert_eq!(stored["completion_confirmed"], true, "{stored}");
+    assert!(stored.get("state").is_none(), "{stored}");
+    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    let checkpoint: String = journal.query_row("SELECT evidence FROM start_evidence", [], |row| row.get(0)).unwrap();
+    assert!(checkpoint.contains("\"state\":\"running\""), "{checkpoint}");
+    drop(journal);
     let (lock, wake) = &*fixture.release;
     *lock.lock().unwrap() = true;
     wake.notify_all();
     assert_eq!(success(&rx.recv_timeout(Duration::from_secs(5)).unwrap())["reconciliation"]["status"], "running");
+}
+
+pub(super) fn checkpoint_write_failure_degrades_without_state() {
+    let fixture = run_fixture(&["completed"], false);
+    fixture.start();
+    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    journal.execute_batch("CREATE TRIGGER reject_start_evidence_write BEFORE INSERT ON start_evidence BEGIN SELECT RAISE(ABORT,'read-only'); END;").unwrap();
+    drop(journal);
+    let completed = fixture.status();
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert_eq!(completed["completion_confirmed"], true, "{completed}");
+    assert!(completed.get("state").is_none(), "{completed}");
 }
 
 pub(super) fn active_epoch_survives_missing_polls_without_truncation() {
@@ -578,10 +590,7 @@ pub(super) fn slow_poll_does_not_block_unrelated_receipt_write() {
     let slow_poll = std::thread::spawn(move || {
         native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request}))
     });
-    let (lock, wake) = &*fixture.started;
-    let mut seen = lock.lock().unwrap();
-    while !*seen { seen = wake.wait(seen).unwrap(); }
-    drop(seen);
+    fixture.wait_started();
     let mut args = fixture.args.clone();
     args["request_id"] = json!("run-state-unrelated-request-123456789");
     let (tx, rx) = std::sync::mpsc::channel();

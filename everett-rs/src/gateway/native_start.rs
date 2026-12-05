@@ -11,7 +11,7 @@ use std::{
 use rmcp::model::Tool;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -441,27 +441,21 @@ pub(super) async fn status(
         );
     };
     let duration = Duration::from_secs_f64(binding.timeout);
-    let request_lock = lock_status_request(binding, &scope, &request_key, duration.mul_f64(0.8)).await?;
+    let request_lock = lock_status_request(binding, &scope, &request_key, duration.mul_f64(0.8)).await;
     let locked = request_lock.is_some();
-    let base = read_checkpoint(&con, &scope, &request_key)?;
-    let observed = if locked {
-        let copy = receipt.clone();
-        tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
-            .await
-            .map_err(|_| "native status unavailable")?
-    } else {
-        Err("t3_status_lock_timeout")
-    };
+    let base = if locked { checkpoint_or_log(read_checkpoint(&con, &scope, &request_key)) } else { None };
+    let copy = receipt.clone();
+    let observed = tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
+        .await
+        .map_err(|_| "native status unavailable")?;
     let observation = observed.as_ref().ok().and_then(|value| {
         Evidence::run_status(&run_id, value["status"].as_str()?, value["reply_confirmed"] == true)
     });
-    let checkpoint = if locked {
-        persist_checkpoint(&con, &scope, &request_key, &run_id, base, observation.as_ref())?
-    } else {
-        base
-    };
+    let checkpoint = base.and_then(|base| {
+        checkpoint_or_log(persist_checkpoint(&con, &scope, &request_key, &run_id, base, observation.as_ref()))
+    });
     drop(request_lock);
-    let state = checkpoint.state;
+    let state = checkpoint.and_then(|checkpoint| checkpoint.state);
     let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
     // Public booleans remain poll-local for compatibility. Historical terminal
     // evidence is internal only; when it cannot agree with this poll, state is omitted.
@@ -727,35 +721,45 @@ fn status_lock_path(binding: &Binding, scope: &str, request_key: &str) -> Result
     Ok(binding.home.join(".everett").join(format!("gateway-start-status-{key}.lock")))
 }
 
-fn open_status_lock(path: &Path) -> Result<fs::File, String> {
-    #[cfg(unix)]
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(path);
-    #[cfg(windows)]
-    let file = crate::storage::open_private_lock(path);
-    file.map_err(|_| STORE_ERROR.into())
+fn checkpoint_or_log<T>(result: Result<T, String>) -> Option<T> {
+    result.map_err(|error| eprintln!("everett.gateway: native start checkpoint unavailable: {error}")).ok()
 }
 
+fn open_status_lock(path: &Path) -> Result<fs::File, String> {
+    #[cfg(unix)]
+    {
+        let existed = path.exists();
+        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600)
+            .open(path).map_err(|_| STORE_ERROR)?;
+        let metadata = file.metadata().map_err(|_| STORE_ERROR)?;
+        if existed && (metadata.uid() != unsafe { libc::getuid() } || metadata.mode() & 0o022 != 0) {
+            return Err(STORE_ERROR.into());
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    crate::storage::open_private_lock(path).map_err(|_| STORE_ERROR.into())
+}
+
+// One persistent file per polled receipt, bounded by the scope quota, is never unlinked by design.
 async fn lock_status_request(
     binding: &Binding, scope: &str, request_key: &str, wait: Duration,
-) -> Result<Option<fs::File>, String> {
-    let file = open_status_lock(&status_lock_path(binding, scope, request_key)?)?;
+) -> Option<fs::File> {
+    let file = checkpoint_or_log(status_lock_path(binding, scope, request_key).and_then(|path| open_status_lock(&path)))?;
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Some(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let now = Instant::now();
-                if now >= deadline { return Ok(None); }
+                if now >= deadline { return None; }
                 tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
             }
             Err(std::fs::TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(std::fs::TryLockError::Error(_)) => return Err(STORE_ERROR.into()),
+            Err(std::fs::TryLockError::Error(_)) => {
+                eprintln!("everett.gateway: native start checkpoint lock unavailable: {STORE_ERROR}");
+                return None;
+            }
         }
     }
 }
