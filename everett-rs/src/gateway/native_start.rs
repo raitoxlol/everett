@@ -25,6 +25,7 @@ use tokio::{
 
 use super::{Binding, OAuthAgent, MAX_RESULT};
 use crate::adapters::t3_cli::{self, Dispatch};
+use crate::run_state::{Evidence, RunState};
 
 mod t3_mcp;
 
@@ -438,13 +439,22 @@ pub(super) async fn status(
             json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"legacy_dispatch_only","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
         );
     }
-    let copy = receipt.clone();
     let duration = Duration::from_secs_f64(binding.timeout);
-    let observed =
-        tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
-            .await
-            .map_err(|_| "native status unavailable")?;
-    let reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
+    let copy = receipt.clone();
+    let observed = tokio::task::spawn_blocking(move || t3_mcp::reconcile(&selected, &copy, duration))
+        .await
+        .map_err(|_| "native status unavailable")?;
+    let state = observed.as_ref().ok().and_then(|value| {
+        let run_id = receipt["run_id"].as_str()?;
+        let observation = Evidence::run_status(run_id, value["status"].as_str()?)?;
+        RunState::fold_evidence(&[Evidence::Dispatched { run_id: run_id.into() }, observation])
+    });
+    // The compatibility booleans describe only this poll. `state` folds only
+    // the receipt's dispatch seed with this poll's verified observation.
+    let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
+    if let Some(state) = state {
+        reconciliation["state"] = json!(state);
+    }
     Ok(json!({"receipt":receipt,"reconciliation":reconciliation}))
 }
 
