@@ -35,10 +35,22 @@ fn t3_control_receipts_report_the_evidenced_run_state() {
     assert_eq!(started["state"], "delivered", "{started}");
 
     let sent = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"next step"})));
-    assert_eq!(sent["state"], "running", "{sent}");
+    assert_eq!(sent["state"], "delivered", "{sent}");
 
     let completed = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"finish","wait":true})));
     assert_eq!(completed["state"], "completed", "{completed}");
+}
+
+
+#[test]
+fn t3_launch_without_a_run_id_omits_run_state() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 0);
+    let receipt = json!({"threadId":THREAD,"projectId":"project-1","runId":null});
+    fs::write(&t3, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
+    fs::set_permissions(&t3, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = tool_json(&call(&fx, &t3, json!({"action":"start","project":"/work/p","text":"build it","wait":true})));
+    assert!(result.get("state").is_none(), "{result}");
 }
 
 fn error_json(result: &Value) -> Value {
@@ -142,6 +154,42 @@ fn unbound_stdio_control_send_is_refused_before_state_writes() {
     let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
     assert!(!log.contains("\"event\":\"call\""), "{log}");
     assert!(!fx.home().join(".everett/inbox").exists(), "inbox was written");
+}
+
+
+fn assert_no_control_call_log(fx: &common::Fixture) {
+    let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "refusal logged a call: {log}");
+}
+
+#[test]
+fn hop_limited_start_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let result = mcp_calls(&fx, &[], &[
+        ("EVERETT_SESSION_ID", "caller"), ("EVERETT_HOPS", "99"), ("EVERETT_HOP_LIMIT", "on"),
+    ], &[("everett_control", json!({"action":"start","harness":"claude","cwd":".","text":"x"}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("Hop limit reached"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn hop_limited_wake_fails_in_authorize_before_log() {
+    let fx = fixture();
+    let result = mcp_calls(&fx, &[], &[
+        ("EVERETT_SESSION_ID", "caller"), ("EVERETT_HOPS", "99"), ("EVERETT_HOP_LIMIT", "on"),
+    ], &[("everett_control", json!({"action":"wake","thread":THREAD}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("Hop limit reached"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn non_t3_self_send_fails_in_authorize_before_log() {
+    let fx = fixture();
+    codex_session(&fx, "caller");
+    let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":"caller","text":"x","timeout":5}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("Refusing to send to the calling session itself"), "{result}");
+    assert_no_control_call_log(&fx);
 }
 
 #[test]

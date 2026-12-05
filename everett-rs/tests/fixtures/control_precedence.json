@@ -1076,6 +1076,1671 @@
       }
     },
     {
+      "name": "matrix/send/hop/valid",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Hop limit reached (3/3): this request was already forwarded 3 times between sessions. Answer it here instead of forwarding again."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/blank-text",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": " ",
+        "session": "target"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"text\" must not be empty"
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/missing-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "send needs session or thread"
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/blank-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": " "
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "--to needs a session id prefix or name."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/zero-timeout",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "timeout": 0
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/unknown-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "provider": "bogus-provider"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/empty-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "provider": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/unknown-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "model": "bogus-model"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/empty-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "model": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/unknown-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "effort": "bogus"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/hop/empty-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "effort": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/valid",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Cannot authenticate the calling session for delivery; use a host-bound MCP session."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/blank-text",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": " ",
+        "session": "target"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"text\" must not be empty"
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/missing-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "send needs session or thread"
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/blank-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": " "
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "--to needs a session id prefix or name."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/zero-timeout",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "timeout": 0
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/unknown-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "provider": "bogus-provider"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/empty-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "provider": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/unknown-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "model": "bogus-model"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/empty-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "model": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/unknown-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "effort": "bogus"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/unbound/empty-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": false,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "target",
+        "effort": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/valid",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Refusing to send to the calling session itself."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/blank-text",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": " ",
+        "session": "caller"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"text\" must not be empty"
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/missing-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "send needs session or thread"
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/blank-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": " "
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "--to needs a session id prefix or name."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/zero-timeout",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "timeout": 0
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"steer\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "steer",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/unknown-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "provider": "bogus-provider"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/empty-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "provider": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/unknown-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "model": "bogus-model"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/empty-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "model": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/unknown-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "effort": "bogus"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/send/self/empty-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "arguments": {
+        "action": "send",
+        "text": "x",
+        "session": "caller",
+        "effort": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/valid",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Hop limit reached (3/3): this request was already forwarded 3 times between sessions. Answer it here instead of forwarding again."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/valid",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake",
+        "thread": "thread-1"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Hop limit reached (3/3): this request was already forwarded 3 times between sessions. Answer it here instead of forwarding again."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/blank-text",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": " "
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"text must not be empty\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "text must not be empty",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/zero-timeout",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "timeout": 0
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/missing-destination",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "t3",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"t3\",\n  \"op\": \"create\",\n  \"message\": \"T3 start needs project or cwd\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "t3",
+            "op": "create",
+            "message": "T3 start needs project or cwd",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/bad-cwd",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": "missing-cwd",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"headless start cwd does not exist\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "headless start cwd does not exist",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/bad-harness",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "bogus",
+        "cwd": ".",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+          "code": -32602,
+          "message": "\"harness\" must be one of t3, claude, codex, omp, pi, hermes, grok, devin, muse"
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/unknown-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "provider": "bogus-provider"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/empty-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "provider": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/unknown-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "model": "bogus-model"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/empty-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "model": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_selection\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"Everett cannot verify this selection before launch; claude may substitute or clamp it.\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_selection",
+            "harness": "claude",
+            "op": "create",
+            "message": "Everett cannot verify this selection before launch; claude may substitute or clamp it.",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/unknown-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "effort": "bogus"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"unknown effort \\\"bogus\\\"\",\n  \"accepted\": [\n    \"minimal\",\n    \"low\",\n    \"medium\",\n    \"high\",\n    \"xhigh\",\n    \"max\",\n    \"ultra\"\n  ]\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "unknown effort \"bogus\"",
+            "accepted": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/start/hop/empty-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "effort": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"claude\",\n  \"op\": \"create\",\n  \"message\": \"unknown effort \\\"\\\"\",\n  \"accepted\": [\n    \"minimal\",\n    \"low\",\n    \"medium\",\n    \"high\",\n    \"xhigh\",\n    \"max\",\n    \"ultra\"\n  ]\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "claude",
+            "op": "create",
+            "message": "unknown effort \"\"",
+            "accepted": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/targetless",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"unsupported_operation\",\n  \"harness\": \"unknown\",\n  \"op\": \"wake\",\n  \"message\": \"everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "unsupported_operation",
+            "harness": "unknown",
+            "op": "wake",
+            "message": "everett_control wake is only a T3 thread nudge; use everett_send mode=inbox to queue or send to resume",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/blank-target",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake",
+        "session": " "
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "--to needs a session id prefix or name."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/zero-timeout",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake",
+        "timeout": 0
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"wake\",\n  \"message\": \"timeout must be a finite number greater than zero\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "wake",
+            "message": "timeout must be a finite number greater than zero",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/unknown-provider",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake",
+        "provider": "bogus-provider"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/empty-model",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake",
+        "model": ""
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
+      "name": "matrix/wake/hop/unknown-effort",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": true,
+      "muse": false,
+      "arguments": {
+        "action": "wake",
+        "effort": "bogus"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"code\": \"invalid_request\",\n  \"harness\": \"unknown\",\n  \"op\": \"create\",\n  \"message\": \"provider/model/effort are create-only selection fields; omit them from non-start actions\",\n  \"accepted\": []\n}"
+            }
+          ],
+          "isError": true,
+          "structuredContent": {
+            "code": "invalid_request",
+            "harness": "unknown",
+            "op": "create",
+            "message": "provider/model/effort are create-only selection fields; omit them from non-start actions",
+            "accepted": []
+          }
+        }
+      }
+    },
+    {
       "name": "control/wake/targetless",
       "interface": "mcp",
       "tool": "everett_control",

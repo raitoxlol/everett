@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use crate::adapters::t3_cli;
 use crate::capability::{ControlError, Op, Selection, Support};
 use crate::error::{EverettError, Result};
-use crate::run_state::{Event, RunState};
+use crate::run_state::{Evidence, RunState};
 use crate::session::Session;
 
 /// Upper bound for a `--wait` T3 turn or a headless start.
@@ -266,13 +266,22 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
     match intent.action {
         Action::Start => {
             let support = spec.map(|spec| spec.ops.create).unwrap_or(Support::Impossible("unknown control harness"));
-            support_allowed(harness, Op::Create, support)
+            support_allowed(harness, Op::Create, support)?;
+            crate::send::hop_env_for_recipient(resolved.caller)?;
+            Ok(())
         }
         Action::Send => {
             if harness != "t3" && resolved.session.is_none() {
                 return Err(invalid(harness, Op::Steer, "send needs session or thread"));
             }
+            // On the base wire, headless text validation precedes every refusal.
+            if harness != "t3" && intent.text.trim().is_empty() {
+                return Err(EverettError::new(2, "\"text\" must not be empty"));
+            }
             crate::send::hop_env_for_recipient(resolved.caller)?;
+            if harness == "t3" && intent.text.trim().is_empty() {
+                return Err(EverettError::new(2, "text must not be empty."));
+            }
             let (op, support) = if harness == "t3" {
                 (Op::Steer, spec.map(|spec| spec.ops.steer))
             } else {
@@ -282,8 +291,10 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             if harness != "t3" && binding == CallerBinding::Unbound {
                 return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
             }
-            if intent.text.trim().is_empty() {
-                return Err(EverettError::new(2, if harness == "t3" { "text must not be empty." } else { "\"text\" must not be empty" }));
+            if harness != "t3" {
+                if let Some(session) = resolved.session.as_ref() {
+                    crate::send::refuse_self(session, Some(resolved.caller.id))?;
+                }
             }
             Ok(())
         }
@@ -294,6 +305,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                     harness, Op::Wake, support.reason().unwrap_or("wake is only a T3 thread nudge"),
                 )));
             }
+            crate::send::hop_env_for_recipient(resolved.caller)?;
             Ok(())
         }
         Action::Read => {
@@ -377,27 +389,38 @@ fn thread_for(thread: &str, session: Option<&Session>) -> Option<String> {
     session.and_then(crate::adapters::t3code::thread_id)
 }
 
-fn step(state: RunState, event: Event) -> RunState {
-    state.advance(event).expect("receipt evidence is emitted in lifecycle order")
+fn nonempty<'a>(receipt: &'a Value, key: &str) -> Option<&'a str> {
+    receipt.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
 }
 
-fn accepted_state() -> RunState {
-    step(step(RunState::Queued, Event::DispatchConfirmed), Event::Accepted)
-}
-
-fn t3_run_state(receipt: &Value, waited: bool) -> RunState {
-    let delivered = step(RunState::Queued, Event::DispatchConfirmed);
-    let accepted = accepted_state();
-    let Some(status) = receipt.get("status").and_then(Value::as_str) else {
-        return delivered;
-    };
-    // A wait receipt's `waiting` is thread-level: T3 also exits this way when an
-    // earlier run needs input, so it is not evidence about the run just sent.
-    if waited && status == "waiting" {
-        return accepted;
+/// Direct evidence in a validated T3 receipt. Incidental delivery, pickup and
+/// thread-level fields are deliberately not evidence about this run.
+pub fn t3_evidence(receipt: &Value, waited: bool) -> Vec<Evidence> {
+    let mut evidence = Vec::new();
+    if let Some(message_id) = nonempty(receipt, "messageId") {
+        evidence.push(Evidence::Queued { message_id: message_id.into() });
     }
-    let reply = receipt.get("reply").and_then(Value::as_str).is_some_and(|reply| !reply.is_empty());
-    RunState::t3_status(status, reply).unwrap_or(accepted)
+    if let Some(run_id) = nonempty(receipt, "runId") {
+        evidence.push(Evidence::Dispatched { run_id: run_id.into() });
+        if waited {
+            let reply_observed = nonempty(receipt, "reply").is_some();
+            if let Some(observed) = nonempty(receipt, "status")
+                .and_then(|status| Evidence::run_status(run_id, status, reply_observed))
+            {
+                evidence.push(observed);
+            }
+        }
+    }
+    evidence
+}
+
+fn with_evidence_state(mut value: Value, evidence: &[Evidence]) -> Value {
+    if let Some(state) = RunState::fold_evidence(evidence) {
+        if let Some(map) = value.as_object_mut() {
+            map.insert("state".into(), json!(state));
+        }
+    }
+    value
 }
 
 fn threads(auth: &Authorized<'_>) -> Result<Value> {
@@ -442,15 +465,15 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
         }
         args.extend([project, intent.text.as_str()]);
         let result = t3_json(&args, clamp_timeout(intent.timeout, intent.wait)?, Some((t3_cli::Dispatch::Start, intent.wait)))?;
-        let state = t3_run_state(&result, intent.wait);
-        return Ok(json!({"via": "t3", "started": true, "waited": intent.wait, "state": state, "result": result}));
+        let evidence = t3_evidence(&result, intent.wait);
+        return Ok(with_evidence_state(json!({"via": "t3", "started": true, "waited": intent.wait, "result": result}), &evidence));
     }
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
     let timeout = clamp_timeout(intent.timeout, true)?;
     let r = crate::send::spawn_for_recipient(&intent.harness, &intent.text, cwd, timeout, Some(&env), caller)?;
-    let state = RunState::synchronous(!r.reply.trim().is_empty());
-    Ok(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
-              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply, "state": state}))
+    let evidence = [Evidence::ProcessExited { code: 0, reply_observed: !r.reply.trim().is_empty() }];
+    Ok(with_evidence_state(json!({"via": "headless", "started": true, "waited": true, "harness": r.harness,
+              "session_id": r.session_id, "cwd": r.cwd, "reply": r.reply}), &evidence))
 }
 
 /// The hop count a delivery from `caller` carries; errors at the hop limit.
@@ -467,30 +490,18 @@ fn ping_failure(failure: crate::send::PingFailure) -> EverettError {
     }
 }
 
-fn ping_run_state(out: &Map<String, Value>) -> RunState {
-    let reply = out.get("reply").and_then(Value::as_str).unwrap_or("");
-    if out.contains_key("command") {
-        RunState::synchronous(!reply.trim().is_empty())
-    } else if out.get("delivered").and_then(Value::as_bool) == Some(true) {
-        accepted_state()
-    } else if out.get("message_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
-        || out.get("pinged").and_then(Value::as_bool) == Some(true) {
-        step(RunState::Queued, Event::DispatchConfirmed)
-    } else {
-        RunState::Queued
-    }
-}
-
 fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
     let session = auth.session().ok_or_else(|| EverettError::new(2, "send needs session or thread"))?;
     let caller = auth.caller();
     let caller_id = (caller.id != crate::inbox::HUMAN).then_some(caller.id);
     let caller_harness = (!caller.harness.is_empty()).then_some(caller.harness);
     let timeout = clamp_timeout(auth.timeout(), auth.wait())?;
-    let mut out = crate::send::ping_with_binding(session, auth.text(), timeout, caller_id, caller_harness, None)
+    let outcome = crate::send::ping_with_binding_evidence(session, auth.text(), timeout, caller_id, caller_harness, None)
         .map_err(ping_failure)?;
-    let state = ping_run_state(&out);
-    out.insert("state".into(), json!(state));
+    let mut out = outcome.receipt;
+    if let Some(state) = RunState::fold_evidence(&outcome.evidence) {
+        out.insert("state".into(), json!(state));
+    }
     out.insert("session".into(), Value::Object(crate::mcp::session_brief(session)));
     out.insert("decision".into(), json!("SESSION"));
     out.insert("router".into(), json!("direct"));
@@ -523,8 +534,8 @@ fn send_t3_authorized(auth: &Authorized<'_>, text: &str) -> Result<Value> {
     }
     args.extend([thread, text]);
     let result = t3_json(&args, timeout, Some((t3_cli::Dispatch::Send(thread), intent.wait)))?;
-    let state = t3_run_state(&result, intent.wait);
-    Ok(json!({"via": "t3", "thread": thread, "sent": true, "waited": intent.wait, "state": state, "result": result}))
+    let evidence = t3_evidence(&result, intent.wait);
+    Ok(with_evidence_state(json!({"via": "t3", "thread": thread, "sent": true, "waited": intent.wait, "result": result}), &evidence))
 }
 
 /// Send text into a validated T3 thread target.
@@ -653,7 +664,6 @@ mod tests {
         assert!(error.message.contains("does not match"), "{error}");
     }
 
-
     #[test]
     fn unbound_cannot_authorize_a_non_t3_send() {
         let identity = Map::new();
@@ -661,26 +671,12 @@ mod tests {
         let mut intent = Intent::new(Action::Send);
         intent.session = "target".into();
         intent.text = "go".into();
-        let authorized = intent
-            .resolve_with_session(&identity, Some(session))
-            .unwrap()
-            .authorize(CallerBinding::Unbound);
+        let authorized = intent.resolve_with_session(&identity, Some(session)).unwrap().authorize(CallerBinding::Unbound);
         let error = match authorized {
             Err(error) => error,
             Ok(_) => panic!("unbound caller authorized a non-T3 send"),
         };
         assert!(error.message.contains("host-bound MCP session"), "{error}");
-    }
-
-    #[test]
-    fn inbox_pickup_receipts_for_claude_and_omp_are_not_completed() {
-        for receipt in [
-            json!({"mode":"ping","transport":"omp-extension","delivered":true,"queued":false,"message_id":"m1","reply":null,"wake":{"state":"extension_pending"}}),
-            json!({"mode":"ping","delivered":true,"queued":false,"message_id":"m1","reply":null,"wake":{"state":"prompt_sent"}}),
-        ] {
-            let out = receipt.as_object().unwrap();
-            assert_eq!(ping_run_state(out), RunState::Accepted, "{receipt}");
-        }
     }
 
     #[test]

@@ -720,19 +720,34 @@ fn control_intent(args: &Map<String, Value>) -> std::result::Result<crate::contr
     Ok(intent)
 }
 
+enum ControlPreflightError {
+    Tool(EverettError),
+    Params(String),
+}
+
+impl From<ToolFailure> for ControlPreflightError {
+    fn from(failure: ToolFailure) -> Self {
+        match failure {
+            ToolFailure::Tool(error) => Self::Tool(error),
+            ToolFailure::Params(message) => Self::Params(message),
+            ToolFailure::Ping(failure) => Self::Tool(failure.error),
+        }
+    }
+}
+
 fn control_pipeline<'a>(
     args: &Map<String, Value>,
     identity: &'a Map<String, Value>,
-) -> std::result::Result<crate::control::Authorized<'a>, ToolFailure> {
+) -> std::result::Result<crate::control::Authorized<'a>, ControlPreflightError> {
     let intent = control_intent(args)?;
     let action = intent.action();
     let legacy_params = |error: EverettError| {
         if action == crate::control::Action::Send
             && (error.message == "send needs session or thread" || error.message == "\"text\" must not be empty")
         {
-            ToolFailure::Params(error.message)
+            ControlPreflightError::Params(error.message)
         } else {
-            ToolFailure::Tool(error)
+            ControlPreflightError::Tool(error)
         }
     };
     let binding = if identity.get("session_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
@@ -2210,13 +2225,9 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
     let authorized = if name == "everett_control" {
         match control_pipeline(&args, &identity) {
             Ok(authorized) => Some(authorized),
-            Err(ToolFailure::Tool(error)) => return Ok(tool_result(error_data(&error.message), true)),
-            Err(ToolFailure::Params(message)) => {
+            Err(ControlPreflightError::Tool(error)) => return Ok(tool_result(error_data(&error.message), true)),
+            Err(ControlPreflightError::Params(message)) => {
                 return Err(json!({"code": INVALID_PARAMS, "message": message}));
-            }
-            Err(ToolFailure::Ping(failure)) => {
-                let data = failure.recovery_receipt().unwrap_or_else(|| error_data(&failure.error.message));
-                return Ok(tool_result(data, true));
             }
         }
     } else {

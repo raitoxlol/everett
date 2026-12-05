@@ -12,6 +12,7 @@ use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
+use crate::run_state::Evidence;
 use crate::execution::{child_env, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
@@ -804,10 +805,34 @@ pub(crate) fn validate_ping(text: &str, timeout: f64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct PingOutcome {
+    pub(crate) receipt: Map<String, Value>,
+    pub(crate) evidence: Vec<Evidence>,
+}
+
+fn inbox_evidence(out: &Map<String, Value>, pickup: bool) -> Vec<Evidence> {
+    let mut evidence = Vec::new();
+    if let Some(message_id) = out.get("message_id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        evidence.push(Evidence::Queued { message_id: message_id.into() });
+    }
+    if pickup {
+        evidence.push(Evidence::InboxPickup);
+    }
+    evidence
+}
+
 pub(crate) fn ping_with_binding(
     session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
     binding: Option<&inbox::t3_dispatch::Binding>,
 ) -> std::result::Result<Map<String, Value>, PingFailure> {
+    ping_with_binding_evidence(session, text, timeout, caller, caller_harness, binding)
+        .map(|outcome| outcome.receipt)
+}
+
+pub(crate) fn ping_with_binding_evidence(
+    session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
+    binding: Option<&inbox::t3_dispatch::Binding>,
+) -> std::result::Result<PingOutcome, PingFailure> {
     let identity = caller_identity();
     let caller_recipient = Recipient::caller_as(&identity, caller, caller_harness);
     require_local_prompt_for(caller_recipient)?;
@@ -853,7 +878,8 @@ pub(crate) fn ping_with_binding(
         out.remove("poll_session_id");
         out.remove("pickup_note");
         out.insert("note".into(), json!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; consumption and reply are not confirmed."));
-        return Ok(out);
+        let evidence = inbox_evidence(&out, true);
+        return Ok(PingOutcome { receipt: out, evidence });
     }
     delivery_for(session, "ping", None, caller_recipient)?;
     if transport == PingTransport::OmpExtension {
@@ -866,7 +892,8 @@ pub(crate) fn ping_with_binding(
         out.insert("pinged".into(), json!(false));
         out.insert("wake".into(), json!({"state":"extension_pending"}));
         out.insert("note".into(), json!("Accepted by the live OMP watcher transport. Nudge, consumption, and reply are not confirmed."));
-        return Ok(out);
+        let evidence = inbox_evidence(&out, true);
+        return Ok(PingOutcome { receipt: out, evidence });
     }
     if transport == PingTransport::Attached {
         let prepared = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
@@ -879,7 +906,8 @@ pub(crate) fn ping_with_binding(
                 out.insert("mode".into(), json!("ping"));
                 out.insert("pinged".into(), json!(true));
                 out.insert("note".into(), json!("Immediate native nudge sent. The durable inbox is retained; consumption and reply are not confirmed."));
-                Ok(out)
+                let evidence = inbox_evidence(&out, true);
+                Ok(PingOutcome { receipt: out, evidence })
             }
             outcome => Err(PingFailure {
                 error: EverettError::new(
@@ -892,8 +920,10 @@ pub(crate) fn ping_with_binding(
     } else {
         let env = hop_env_for_recipient(caller_recipient)?;
         let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        Ok(serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
-            "delivered":true,"command":result.command,"reply":result.reply})).unwrap())
+        let reply_observed = !result.reply.trim().is_empty();
+        let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
+            "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
+        Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0, reply_observed }] })
     }
 }
 

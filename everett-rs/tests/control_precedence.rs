@@ -32,6 +32,7 @@ fn cli_row(name: &str, argv: &[&str], muse: bool) -> Row {
 
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
+    let mut hop_indexes = Vec::new();
     let mut row = |name: &str, tool: &'static str, bound: bool, args: Value| {
         rows.push(Row {
             name: name.to_string(), interface: "mcp", tool, bound, hops: false, muse: false,
@@ -78,6 +79,78 @@ fn rows() -> Vec<Row> {
     row("control/send/unbound-nont3-valid-target", "everett_control", false, json!({"action":"send","session":"target","text":"x","timeout":5}));
     row("control/send/unbound-missing-target-zero-timeout", "everett_control", false, json!({"action":"send","text":"x","timeout":0}));
 
+    let send_invalids = [
+        "valid", "blank-text", "missing-target", "blank-target", "zero-timeout",
+        "unknown-provider", "empty-provider", "unknown-model", "empty-model", "unknown-effort", "empty-effort",
+    ];
+    for (refusal, bound, target) in [("hop", true, "target"), ("unbound", false, "target"), ("self", true, "caller")] {
+        for invalid in send_invalids {
+            let mut args = json!({"action":"send","text":"x"});
+            if invalid != "missing-target" {
+                args["session"] = json!(if invalid == "blank-target" { " " } else { target });
+            }
+            match invalid {
+                "blank-text" => args["text"] = json!(" "),
+                "zero-timeout" => args["timeout"] = json!(0),
+                "unknown-provider" => args["provider"] = json!("bogus-provider"),
+                "empty-provider" => args["provider"] = json!(""),
+                "unknown-model" => args["model"] = json!("bogus-model"),
+                "empty-model" => args["model"] = json!(""),
+                "unknown-effort" => args["effort"] = json!("bogus"),
+                "empty-effort" => args["effort"] = json!(""),
+                _ => {}
+            }
+            let index = row(&format!("matrix/send/{refusal}/{invalid}"), "everett_control", bound, args);
+            if refusal == "hop" { hop_indexes.push(index); }
+        }
+    }
+
+    let start_invalids = [
+        "blank-text", "zero-timeout", "missing-destination", "bad-cwd", "bad-harness",
+        "unknown-provider", "empty-provider", "unknown-model", "empty-model", "unknown-effort", "empty-effort",
+    ];
+    let valid_start_hop = row("matrix/start/hop/valid", "everett_control", true,
+        json!({"action":"start","harness":"claude","cwd":".","text":"x"}));
+    hop_indexes.push(valid_start_hop);
+    let valid_wake_hop = row("matrix/wake/hop/valid", "everett_control", true,
+        json!({"action":"wake","thread":"thread-1"}));
+    hop_indexes.push(valid_wake_hop);
+
+    for invalid in start_invalids {
+        let mut args = json!({"action":"start","harness":"claude","cwd":".","text":"x"});
+        match invalid {
+            "blank-text" => args["text"] = json!(" "),
+            "zero-timeout" => args["timeout"] = json!(0),
+            "missing-destination" => {
+                args["harness"] = json!("t3");
+                args.as_object_mut().unwrap().remove("cwd");
+            }
+            "bad-cwd" => args["cwd"] = json!("missing-cwd"),
+            "bad-harness" => args["harness"] = json!("bogus"),
+            "unknown-provider" => args["provider"] = json!("bogus-provider"),
+            "empty-provider" => args["provider"] = json!(""),
+            "unknown-model" => args["model"] = json!("bogus-model"),
+            "empty-model" => args["model"] = json!(""),
+            "unknown-effort" => args["effort"] = json!("bogus"),
+            "empty-effort" => args["effort"] = json!(""),
+            _ => {}
+        }
+        let index = row(&format!("matrix/start/hop/{invalid}"), "everett_control", true, args);
+        hop_indexes.push(index);
+    }
+
+    for (invalid, args) in [
+        ("targetless", json!({"action":"wake"})),
+        ("blank-target", json!({"action":"wake","session":" "})),
+        ("zero-timeout", json!({"action":"wake","timeout":0})),
+        ("unknown-provider", json!({"action":"wake","provider":"bogus-provider"})),
+        ("empty-model", json!({"action":"wake","model":""})),
+        ("unknown-effort", json!({"action":"wake","effort":"bogus"})),
+    ] {
+        let index = row(&format!("matrix/wake/hop/{invalid}"), "everett_control", true, args);
+        hop_indexes.push(index);
+    }
+
     row("control/wake/targetless", "everett_control", true, json!({"action":"wake"}));
     row("control/wake/targetless-zero-timeout", "everett_control", true, json!({"action":"wake","timeout":0}));
     row("control/wake/unbound-targetless", "everett_control", false, json!({"action":"wake"}));
@@ -117,9 +190,11 @@ fn rows() -> Vec<Row> {
     let hop_nont3 = row("control/send/hop-limit-unbound-nont3", "everett_control", false,
         json!({"action":"send","session":"target","text":"x","timeout":5}));
     let muse_read = row("control/read/muse", "everett_control", true, json!({"action":"read","session":"m-1"}));
-    rows[hop_t3].hops = true;
-    rows[hop_nont3].hops = true;
     rows[muse_read].muse = true;
+    hop_indexes.extend([hop_t3, hop_nont3]);
+    for index in hop_indexes {
+        rows[index].hops = true;
+    }
 
     rows.push(cli_row("cli/control/threads-missing-launcher", &["control", "threads"], false));
     rows.push(cli_row("cli/control/capabilities-bad-harness", &["control", "capabilities", "--harness", "bogus"], false));
@@ -136,13 +211,16 @@ fn seed(home: &Path) {
     common::native_mcp_account(home);
     let session = home.join(".codex/sessions/2026/11/14/target.jsonl");
     fs::create_dir_all(session.parent().unwrap()).unwrap();
-    let rows = [
-        json!({"type":"session_meta","payload":{"id":"target","cwd":home,"timestamp":"2026-11-14T00:00:00Z"}}),
+    let rows = |id: &str| [
+        json!({"type":"session_meta","payload":{"id":id,"cwd":home,"timestamp":"2026-11-14T00:00:00Z"}}),
         json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ready"}]}}),
     ];
-    fs::write(&session, rows.iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+    fs::write(&session, rows("target").iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+    let caller_session = home.join(".codex/sessions/2026/11/14/caller.jsonl");
+    fs::write(&caller_session, rows("caller").iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
     fs::File::open(&session).unwrap().set_modified(old).unwrap();
+    fs::File::open(&caller_session).unwrap().set_modified(old).unwrap();
 }
 
 fn seed_muse(home: &Path) {
