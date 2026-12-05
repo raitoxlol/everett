@@ -42,6 +42,10 @@ class _TrackedSession:
 
 # Re-arm well inside Everett's 24h liveness TTL so an idle session stays pingable.
 REARM_SECONDS = 600.0
+# Refused nudges retry on every poll at first, then back off (doubling, capped) so a host
+# that keeps refusing (for example without allow_gateway_injection) is not hit every second.
+QUICK_RETRIES = 3
+MAX_RETRY_SECONDS = 30.0
 
 
 def _wakeable(item: "_TrackedSession") -> bool:
@@ -70,6 +74,8 @@ class InboxWakeWatcher:
         self._profile_trackers = profile_trackers
         self._arm = arm
         self._armed_at: dict[str, float] = {}
+        # session_id -> (consecutive refusals, monotonic time of the next allowed attempt)
+        self._refused: dict[str, tuple[int, float]] = {}
         self._lock = threading.Lock()
         self._session_locks: dict[str, list[Any]] = {}
         self._sessions: dict[str, _TrackedSession] = {}
@@ -166,6 +172,7 @@ class InboxWakeWatcher:
             with self._lock:
                 self._sessions.pop(session_id, None)
                 self._armed_at.pop(session_id, None)
+                self._refused.pop(session_id, None)
             self._profile_trackers.clear_session(session_id)
 
     def poll_once(self) -> int:
@@ -206,6 +213,10 @@ class InboxWakeWatcher:
                 if not notice:
                     continue
                 with self._lock:
+                    refusals, retry_at = self._refused.get(session_id, (0, 0.0))
+                if time.monotonic() < retry_at:
+                    continue
+                with self._lock:
                     if self._sessions.get(session_id) is not item:
                         continue
                 try:
@@ -220,6 +231,14 @@ class InboxWakeWatcher:
                     # Uncertain delivery after raising: claim to avoid double-nudging.
                     tracker.mark_claimed(item.session_id, fresh_ids)
                     continue
+                with self._lock:
+                    if accepted:
+                        self._refused.pop(session_id, None)
+                    else:
+                        refusals += 1
+                        delay = 0.0 if refusals <= QUICK_RETRIES else min(
+                            MAX_RETRY_SECONDS, self._poll_seconds * 2 ** (refusals - QUICK_RETRIES))
+                        self._refused[session_id] = (refusals, time.monotonic() + delay)
                 if accepted:
                     tracker.mark_claimed(item.session_id, fresh_ids)
                     nudged += 1
@@ -246,3 +265,4 @@ class InboxWakeWatcher:
             self._sessions.clear()
             self._session_locks.clear()
             self._armed_at.clear()
+            self._refused.clear()

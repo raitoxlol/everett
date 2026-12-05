@@ -943,6 +943,34 @@ class NativePluginUnitTests(unittest.TestCase):
                               profile_home=root / "hermes", installation=FIXTURE_INSTALLATION)
                 self.assertEqual(armed.count("hermes-cli"), 3)
 
+    def test_live_wake_backs_off_after_repeated_refusals_and_resets_on_accept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sid = "hermes-refused"
+            _write_private_inbox(root, sid, [{"id": "m611", "to": sid, "from": "local", "text": "hi", "ts": time.time()}], bound=True)
+            ctx = FakeContext(inject_return=False)
+            with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
+                watcher = WAKE_MOD.InboxWakeWatcher(
+                    ctx, poll_seconds=1.0,
+                    profile_trackers=INBOX_MOD.ProfileInboxTrackers(lambda sid, home: FIXTURE_INSTALLATION),
+                )
+                self.addCleanup(watcher.stop)
+                watcher.track(sid, session_key="agent:main:desktop:1", platform="desktop", profile_home=root / "hermes")
+                clock = [1000.0]
+                with patch.object(WAKE_MOD.time, "monotonic", side_effect=lambda: clock[0]):
+                    for _ in range(WAKE_MOD.QUICK_RETRIES + 1):
+                        self.assertEqual(watcher.poll_once(), 0)
+                    attempts = len(ctx.injected)
+                    self.assertEqual(attempts, WAKE_MOD.QUICK_RETRIES + 1)
+                    # Backed off: the next poll in the same second does not retry.
+                    self.assertEqual(watcher.poll_once(), 0)
+                    self.assertEqual(len(ctx.injected), attempts)
+                    # After the delay it retries, and an accept delivers and resets the backoff.
+                    clock[0] += WAKE_MOD.MAX_RETRY_SECONDS
+                    ctx.inject_return = True
+                    self.assertEqual(watcher.poll_once(), 1)
+                    self.assertEqual(len(ctx.injected), attempts + 1)
+
     def test_live_wake_is_on_by_default_and_arms_with_the_wake_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
