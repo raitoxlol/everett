@@ -1049,7 +1049,8 @@ class NativePluginUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             calls: list[list[str]] = []
-            ctx = FakeContext(settings={}, cwd=str(root))
+            # Only `live_wake` is left unset; the fake binary keeps the test off the runner's PATH.
+            ctx = FakeContext(settings={"binary": str(_write_fake_everett(root))}, cwd=str(root))
             with patch.dict(os.environ, {"EVERETT_HOME": str(root), "HOME": str(root)}, clear=False):
                 os.environ.pop("EVERETT_SEND", None)
                 os.environ.pop("HERMES_PLUGIN_HOST_PROCESS", None)
