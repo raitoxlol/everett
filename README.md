@@ -779,6 +779,10 @@ Run `everett login` in the client's Everett profile before calling tools. Regist
 the client. Even `everett_whoami` and `everett_agent_relay(action="diagnose")` require
 account verification. For offline diagnostics, use terminal `everett relay diagnose`.
 
+Everett is listed on [Glama](https://glama.ai/mcp/servers/raitoxlol/everett), where you can browse its tools and quality score.
+
+<a href="https://glama.ai/mcp/servers/raitoxlol/everett"><img alt="Everett MCP server on Glama" src="https://glama.ai/mcp/servers/raitoxlol/everett/badges/card.svg" width="380" /></a>
+
 Hermes Agent users should install the [native Hermes plugin](plugins/everett-hermes/README.md)
 for per-session tool binding and native Hermes commands and hooks. It uses the installed binary
 and the same account check; the manual MCP entry is a more limited alternative.
