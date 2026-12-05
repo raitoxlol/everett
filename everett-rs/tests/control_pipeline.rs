@@ -224,6 +224,37 @@ fn busy_codex_ping_fails_in_authorize_before_log() {
 }
 
 #[test]
+fn codex_ping_outside_git_passes_skip_git_repo_check() {
+    let fx = fixture();
+    let work = fx.home().join("outside-git");
+    fs::create_dir(&work).unwrap();
+    let id = "codex-outside-git-target";
+    codex_session_in(&fx, id, &work.to_string_lossy());
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+seen=
+for arg in "$@"; do
+  if [ "$arg" = --skip-git-repo-check ]; then seen=1; fi
+done
+if [ -z "$seen" ]; then
+  echo 'Error: Not inside a git repository' >&2
+  exit 9
+fi
+printf '%s\n' 'outside git answer'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["state"], "completed", "{receipt}");
+    assert_eq!(receipt["reply"], "outside git answer", "{receipt}");
+}
+
+#[test]
 fn headless_exit_zero_reports_completed_without_classifying_reply() {
     for (stdout_script, last_message, start_reply, resume_reply) in [
         (
@@ -344,6 +375,38 @@ printf '%s\n' 'plain answer'
 "#, &tmpdir);
     assert_ne!(result["isError"], true, "{result}");
     assert!(!fx.home().join("codex-output-mode").exists(), "resume created a last-message file: {result}");
+}
+
+#[test]
+fn codex_start_creates_last_message_file_owner_only() {
+    let fx = fixture();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+umask 022
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$out" ]; then
+  printf 'private answer' > "$out"
+  cp -p "$out" "$HOME/codex-output-copy"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+    let mode = fs::metadata(fx.home().join("codex-output-copy")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
 }
 
 #[test]

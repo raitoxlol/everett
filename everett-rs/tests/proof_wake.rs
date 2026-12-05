@@ -356,9 +356,15 @@ fn resume_fixture() -> Fixture {
     executable(&f, "bin/codex", r#"#!/bin/sh
 printf '%s\n' "$$" > "$HOME/resume-pid"
 printf '%s\n' "$@" > "$HOME/resume-argv"
-target=$3
+target=
 out=
-if [ "$3" = -o ] || [ "$3" = --output-last-message ]; then target=$5; out=$4; fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    resume) target=$2; shift 2 ;;
+    -o|--output-last-message) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
 IFS= read -r line < "$HOME/.everett/inbox/$target.jsonl"
 token=${line#*Reply through Everett with exactly: }
 token=${token%%\"*}
