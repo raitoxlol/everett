@@ -33,10 +33,57 @@ fn action_schema_names_stay_in_wire_order() {
 }
 
 #[test]
-fn send_t3_wrapper_rejects_a_non_t3_target_before_execution() {
-    let session = everett::session::Session::new("codex", "target", ".", "", "", 0.0);
-    let error = everett::control::send_t3("", Some(&session), "x", false, None, Some("caller")).unwrap_err();
-    assert!(error.message.contains("No T3 thread resolves"), "{error}");
+fn send_t3_wrapper_rejects_a_non_t3_target_before_preparation() {
+    if std::env::var_os("CONTROL_T3_WRAPPER_CHILD").is_some() {
+        let session = everett::session::Session::new("codex", "target", ".", "", "", 0.0);
+        let error = everett::control::send_t3("", Some(&session), "x", false, None, Some("caller")).unwrap_err();
+        assert!(error.message.contains("No T3 thread resolves"), "{error}");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "send_t3_wrapper_rejects_a_non_t3_target_before_preparation", "--nocapture"])
+        .env_clear().env("PATH", "/definitely-missing-everett-test-bin").env("CONTROL_T3_WRAPPER_CHILD", "1")
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn missing_launchers_fail_in_authorize_before_log() {
+    let fx = fixture();
+    let empty = fx.home().join("empty-bin");
+    fs::create_dir(&empty).unwrap();
+    let path = empty.to_string_lossy().into_owned();
+    let missing_t3 = fx.home().join("missing-t3").to_string_lossy().into_owned();
+    let env = [("PATH", path.as_str()), ("EVERETT_T3_BIN", missing_t3.as_str()), ("EVERETT_SESSION_ID", "caller")];
+    for args in [
+        json!({"action":"threads"}),
+        json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}),
+    ] {
+        let result = mcp_calls(&fx, &[], &env, &[("everett_control", args)]).remove(0);
+        assert_eq!(result["isError"], true, "{result}");
+        assert_no_control_call_log(&fx);
+    }
+
+    let server_bin = fx.home().join("server-bin");
+    fs::create_dir(&server_bin).unwrap();
+    let claude = server_bin.join("claude");
+    fs::write(&claude, "#!/bin/sh\necho unexpected\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = fx.home().join("target-cwd");
+    fs::create_dir(&target).unwrap();
+    let result = mcp_calls(&fx, &[], &[("PATH", "server-bin"), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"claude","cwd":target,"text":"x","timeout":5}))]).remove(0);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("`claude` is not on PATH"), "{result}");
+    assert_no_control_call_log(&fx);
+}
+
+#[test]
+fn dispatch_state_migration_is_documented() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    let delivery = fs::read_to_string(root.join("docs/message-delivery.md")).unwrap();
+    assert!(changelog.contains("dispatch_state") && changelog.contains("dispatch_unconfirmed"), "CHANGELOG migration note missing");
+    assert!(delivery.contains("dispatch_state") && delivery.contains("dispatch_unconfirmed"), "delivery migration note missing");
 }
 
 #[test]

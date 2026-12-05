@@ -178,7 +178,10 @@ fn native_ping_fixture(outcome: &str) -> common::Fixture {
 printf '%s\n' "$1" >> "$HOME/claude-calls"
 case "$1" in
   --version)
-    if [ "$(cat "$HOME/wake-outcome")" = prepare-failure ]; then echo '2.0.0 (Claude Code)';
+    if [ -f "$HOME/version-flip" ]; then
+      n=$(cat "$HOME/version-count" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$HOME/version-count"
+      if [ "$n" -eq 1 ]; then echo '2.1.285 (Claude Code)'; else echo '2.0.0 (Claude Code)'; fi
+    elif [ "$(cat "$HOME/wake-outcome")" = prepare-failure ]; then echo '2.0.0 (Claude Code)';
     else echo '2.1.285 (Claude Code)'; fi ;;
   agents) cat "$HOME/claude-agents.json" ;;
   --resume)
@@ -273,13 +276,18 @@ fn native_ping_cli_and_mcp_attach_failure_retains_inbox() {
 #[test]
 fn unsupported_claude_version_releases_wake_lock_and_second_valid_wake_succeeds() {
     let f = native_ping_fixture("prepare-failure");
+    f.write("version-flip", "1");
     let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
     let call = || common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
         &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
     let refused = call();
     assert_eq!(refused["isError"], true, "{refused}");
     let lock = f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock"));
-    assert!(!lock.exists(), "refusal left a wake lock behind");
+    assert!(lock.exists(), "failed preparation must not unlink the shared wake lock");
+    let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&file).is_ok(), "refusal left the wake lock held");
+    drop(file);
+    std::fs::remove_file(f.home().join("version-flip")).unwrap();
     f.write("wake-outcome", "success");
     let accepted = call();
     assert_ne!(accepted["isError"], true, "{accepted}");

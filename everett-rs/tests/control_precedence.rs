@@ -202,6 +202,12 @@ fn rows() -> Vec<Row> {
         json!({"action":"send","session":"removed-target","text":"x","timeout":5}));
     row("control/read/devin-sqlite", "everett_control", true,
         json!({"action":"read","session":"d-sqlite"}));
+    row("control/threads/missing-launcher", "everett_control", true,
+        json!({"action":"threads"}));
+    row("control/start/t3-missing-launcher", "everett_control", true,
+        json!({"action":"start","harness":"t3","project":"/work/p","text":"x"}));
+    row("control/start/missing-harness-launcher", "everett_control", true,
+        json!({"action":"start","harness":"claude","cwd":".","text":"x","timeout":5}));
 
     for (suffix, bound) in [("bound", true), ("unbound", false)] {
         row(&format!("control/send/attached-codex-{suffix}"), "everett_control", bound,
@@ -306,6 +312,8 @@ fn command(binary: &Path, fixture: &Fixture, row: &Row) -> Command {
     }
     let path = if row.name == "control/send/removed-cwd" {
         format!("{}:{}", fixture.home().join("bin").display(), common::HERMETIC_PATH)
+    } else if row.name == "control/start/missing-harness-launcher" {
+        fixture.home().join("empty-bin").to_string_lossy().into_owned()
     } else {
         common::HERMETIC_PATH.to_string()
     };
@@ -314,6 +322,9 @@ fn command(binary: &Path, fixture: &Fixture, row: &Row) -> Command {
         .env("EVERETT_NOTIFY", "none").env("EVERETT_HOP_LIMIT", "on")
         .env("PATH", path)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if row.name.contains("missing-launcher") {
+        command.env("EVERETT_T3_BIN", fixture.home().join("missing-t3"));
+    }
     if row.bound {
         command.env("EVERETT_SESSION_ID", "caller").env("EVERETT_HARNESS_NAME", "claude");
     }

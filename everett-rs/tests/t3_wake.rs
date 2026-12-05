@@ -104,6 +104,7 @@ printf '%s\n' '{"threadId":"t3-thread","messageId":"message-1","runId":"run-1","
     let result = send::ping_as(&session(), BODY, 30.0, Some("caller"), Some("claude")).unwrap();
     assert_eq!(result["delivered"], true, "{result:?}");
     assert_eq!(result["queued"], false, "{result:?}");
+    assert!(result["note"].as_str().unwrap().contains("Pickup is confirmed; reply is not confirmed"), "{result:?}");
 }
 
 #[test]

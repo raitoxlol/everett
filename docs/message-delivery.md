@@ -163,6 +163,9 @@ or `everett_sent(to=...)`: both return up to 50 recent requests for the current 
 newest first. Use `everett status MESSAGE_ID` / `everett_status` before retrying.
 If T3 dispatch or Claude attachment fails after Everett writes the inbox request,
 JSON CLI output and MCP tool errors include the retained `message_id` for recovery.
+Recovery receipts report transport uncertainty as `dispatch_state: "dispatch_unconfirmed"`;
+`state` remains the evidence-backed run state (`queued` for a retained inbox request).
+Migrate readers that treated `state` as transport uncertainty.
 For a still-queued T3 request, `everett retry MESSAGE_ID` / `everett_retry` reuses that
 request rather than creating another inbox item. Everett reuses confirmed dispatch receipts.
 If dispatch is unconfirmed, follow the error's recovery instructions. Some failures direct you

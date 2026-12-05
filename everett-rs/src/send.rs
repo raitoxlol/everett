@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::adapters::{external, grok as grok_adapter, hermes};
 
 use crate::error::{EverettError, Result};
-use crate::proc::{ps_commands, run_capture_os, which, RunOutput};
+use crate::proc::{ps_commands, run_capture_os, RunOutput};
 use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
@@ -155,13 +155,18 @@ pub fn wait_idle_with(
 }
 
 pub fn require_harness(harness: &str, env: Option<&ChildEnv>) -> Result<()> {
+    require_harness_in(harness, Path::new("."), env)
+}
+
+pub(crate) fn require_harness_in(harness: &str, cwd: &Path, env: Option<&ChildEnv>) -> Result<()> {
     let path = env
         .and_then(|env| env.get("PATH"))
         .and_then(|path| path.to_str())
         .map(str::to_owned)
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_else(|| ":/bin:/usr/bin".to_string());
-    if which(harness, &path).is_none() {
+    let pathext = std::env::var("PATHEXT").ok();
+    if crate::proc::which_in(harness, &path, cwd, pathext.as_deref()).is_none() {
         return Err(EverettError::new(
             5,
             format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness),
@@ -540,7 +545,7 @@ pub(crate) fn spawn_for_recipient(
         .join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple()))
         .to_string_lossy().to_string();
     let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
-    require_harness(harness, env)?;
+    require_harness_in(harness, Path::new(cwd), env)?;
     let command = prepared.argv.clone();
     let started = now();
     let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
@@ -861,15 +866,7 @@ pub(crate) fn ping_with_binding(
     session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
     binding: Option<&inbox::t3_dispatch::Binding>,
 ) -> std::result::Result<Map<String, Value>, PingFailure> {
-    ping_with_binding_evidence(session, text, timeout, caller, caller_harness, binding)
-        .map(|outcome| outcome.receipt)
-}
-
-pub(crate) fn ping_with_binding_evidence(
-    session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
-    binding: Option<&inbox::t3_dispatch::Binding>,
-) -> std::result::Result<PingOutcome, PingFailure> {
-    ping_execute(session, text, timeout, caller, caller_harness, binding, None)
+    ping_execute(session, text, timeout, caller, caller_harness, binding, None).map(|outcome| outcome.receipt)
 }
 
 pub(crate) fn ping_execute(
@@ -923,7 +920,8 @@ pub(crate) fn ping_execute(
         out.remove("pickup");
         out.remove("poll_session_id");
         out.remove("pickup_note");
-        out.insert("note".into(), json!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; consumption and reply are not confirmed."));
+        let confirmation = if picked_up { "Pickup is confirmed; reply is not confirmed." } else { "consumption and reply are not confirmed." };
+        out.insert("note".into(), json!(format!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; {confirmation}")));
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }

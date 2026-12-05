@@ -3875,6 +3875,94 @@
       }
     },
     {
+      "name": "control/threads/missing-launcher",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "threads"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "T3 Code CLI (t3) is unavailable. Set EVERETT_T3_BIN or install t3 on PATH or in ~/.t3/bin."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/start/t3-missing-launcher",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "start",
+        "harness": "t3",
+        "project": "/work/p",
+        "text": "x"
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "T3 Code CLI (t3) is unavailable. Set EVERETT_T3_BIN or install t3 on PATH or in ~/.t3/bin."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "control/start/missing-harness-launcher",
+      "interface": "mcp",
+      "tool": "everett_control",
+      "bound": true,
+      "hops": false,
+      "muse": false,
+      "attached": false,
+      "allow_call_log": false,
+      "arguments": {
+        "action": "start",
+        "harness": "claude",
+        "cwd": ".",
+        "text": "x",
+        "timeout": 5
+      },
+      "argv": [],
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "`claude` is not on PATH. Install its CLI, then run `everett doctor`."
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
       "name": "control/send/attached-codex-bound",
       "interface": "mcp",
       "tool": "everett_control",

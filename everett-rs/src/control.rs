@@ -264,6 +264,9 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             let support = spec.map(|spec| spec.ops.create).unwrap_or(Support::Impossible("unknown control harness"));
             support_allowed(harness, Op::Create, support)?;
             crate::send::hop_env_for_recipient(resolved.caller)?;
+            if harness == "t3" { t3_bin()?; } else {
+                crate::send::require_harness_in(harness, std::path::Path::new(if intent.cwd.is_empty() { "." } else { &intent.cwd }), None)?;
+            }
         }
         Action::Send => {
             if harness != "t3" && resolved.session.is_none() {
@@ -283,7 +286,9 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 (Op::Resume, spec.map(|spec| spec.ops.resume))
             };
             support_allowed(harness, op, support.unwrap_or(Support::Impossible("Everett has no verified control capability for this harness")))?;
-            if harness != "t3" {
+            if harness == "t3" {
+                t3_bin()?;
+            } else {
                 let session = resolved.session.as_ref().expect("non-T3 send target was checked");
                 let caller_harness = (!resolved.caller.harness.is_empty()).then_some(resolved.caller.harness);
                 let timeout = clamp_timeout(intent.timeout, intent.wait)?;
@@ -303,6 +308,7 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 )));
             }
             crate::send::hop_env_for_recipient(resolved.caller)?;
+            t3_bin()?;
         }
         Action::Read => {
             if resolved.thread.is_empty() && resolved.session.is_none() {
@@ -318,8 +324,13 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             }
             let support = spec.map(|spec| spec.ops.read).unwrap_or(Support::Impossible("Everett has no verified control capability for this harness"));
             support_allowed(harness, Op::Read, support)?;
+            if harness == "t3" { t3_bin()?; }
         }
-        Action::Threads | Action::Capabilities => {}
+        Action::Threads => { t3_bin()?; }
+        Action::Capabilities => {
+            if intent.markdown && !intent.harness.is_empty() { return Err(EverettError::new(2, "--markdown renders the complete matrix and cannot be combined with --harness")); }
+            if !intent.harness.is_empty() { crate::capability::capabilities_json(Some(&intent.harness)).map_err(|error| error.everett())?; }
+        }
         Action::Stop => unreachable!("stop is rejected before resolution"),
     }
     Ok(None)
@@ -440,9 +451,6 @@ fn threads(auth: &Authorized<'_>) -> Result<Value> {
 fn capabilities(auth: &Authorized<'_>) -> Result<Value> {
     let intent = &auth.0.resolved.intent;
     if intent.markdown {
-        if !intent.harness.is_empty() {
-            return Err(EverettError::new(2, "--markdown renders the complete matrix and cannot be combined with --harness"));
-        }
         return Ok(Value::String(crate::capability::markdown()));
     }
     let harness = &intent.harness;
@@ -579,11 +587,11 @@ pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, 
     intent.text = text.to_string();
     intent.wait = wait;
     intent.timeout = timeout;
-    let authorized = intent.resolve_with_session(&identity, session.cloned())?.authorize(CallerBinding::LocalHuman)?;
-    if !authorized.is_t3() {
+    let resolved = intent.resolve_with_session(&identity, session.cloned())?;
+    if resolved.harness != "t3" {
         return Err(EverettError::new(4, "No T3 thread resolves to this target."));
     }
-    execute(&authorized)
+    execute(&resolved.authorize(CallerBinding::LocalHuman)?)
 }
 
 fn read(auth: &Authorized<'_>) -> Result<Value> {
@@ -644,6 +652,10 @@ mod tests {
         assert!(clamp_timeout(Some(f64::NAN), true).is_err());
     }
 
+    #[test]
+    fn capabilities_input_is_authorized() {
+        let mut i = Intent::new(Action::Capabilities); i.harness = "claude".into(); i.markdown = true; assert!(i.resolve(&Map::new()).unwrap().authorize(CallerBinding::LocalHuman).is_err());
+    }
     #[test]
     fn unbound_cannot_authorize_a_non_t3_send() {
         let identity = Map::new();

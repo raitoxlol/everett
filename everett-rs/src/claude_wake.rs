@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
@@ -256,15 +256,8 @@ pub(crate) fn preflight_version(session: &Session) -> Result<()> {
 
 pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<PreparedWake> {
     validate_target(session)?;
-    let (lock, lock_path) = wake_lock(&session.id)?;
-    let (binary, cwd, target_pid) = match verify_background_agent(session, runner) {
-        Ok(verified) => verified,
-        Err(error) => {
-            drop(lock);
-            let _ = fs::remove_file(lock_path);
-            return Err(error);
-        }
-    };
+    let lock = wake_lock(&session.id)?;
+    let (binary, cwd, target_pid) = verify_background_agent(session, runner)?;
     Ok(PreparedWake {
         binary,
         session_id: session.id.clone(),
@@ -328,7 +321,7 @@ fn verify_background_agent(session: &Session, runner: &dyn WakeRunner) -> Result
     Ok((binary, cwd, target_pid))
 }
 
-fn wake_lock(session_id: &str) -> Result<(File, PathBuf)> {
+fn wake_lock(session_id: &str) -> Result<File> {
     let home = std::env::var_os("HOME").filter(|path| !path.is_empty());
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|path| !path.is_empty()));
@@ -338,7 +331,7 @@ fn wake_lock(session_id: &str) -> Result<(File, PathBuf)> {
 }
 
 #[cfg(unix)]
-fn wake_lock_at(home: &Path, session_id: &str) -> Result<(File, PathBuf)> {
+fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
     let lock_dir = home.join(".everett").join("wake-locks");
     fs::create_dir_all(&lock_dir).map_err(|e| reject(format!("cannot prepare wake lock: {e}")))?;
     fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700))
@@ -353,19 +346,18 @@ fn wake_lock_at(home: &Path, session_id: &str) -> Result<(File, PathBuf)> {
         .map_err(|e| reject(format!("cannot prepare wake lock: {e}")))?;
     lock.try_lock_exclusive()
         .map_err(|_| reject("a wake is already in progress for this Claude session."))?;
-    Ok((lock, lock_path))
+    Ok(lock)
 }
 
 #[cfg(windows)]
-fn wake_lock_at(home: &Path, session_id: &str) -> Result<(File, PathBuf)> {
+fn wake_lock_at(home: &Path, session_id: &str) -> Result<File> {
     let dir = home.join(".everett").join("wake-locks");
     crate::storage::private_dir(&dir)?;
-    let path = dir.join(format!("{session_id}.lock"));
-    let file = crate::storage::open_private_lock(&path)
+    let file = crate::storage::open_private_lock(&dir.join(format!("{session_id}.lock")))
         .map_err(|error| reject(format!("cannot prepare wake lock: {error}")))?;
     fs2::FileExt::try_lock_exclusive(&file)
         .map_err(|_| reject("a wake is already in progress for this Claude session."))?;
-    Ok((file, path))
+    Ok(file)
 }
 
 pub fn wake(prepared: &PreparedWake, message_id: &str) -> WakeOutcome {
