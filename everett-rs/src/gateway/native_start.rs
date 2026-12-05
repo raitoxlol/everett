@@ -446,7 +446,7 @@ pub(super) async fn status(
         .map_err(|_| "native status unavailable")?;
     let state = observed.as_ref().ok().and_then(|value| {
         let run_id = receipt["run_id"].as_str()?;
-        let observation = Evidence::run_status(run_id, value["status"].as_str()?, value["reply_confirmed"] == true)?;
+        let observation = Evidence::run_status(run_id, value["status"].as_str()?)?;
         RunState::fold_evidence(&[Evidence::Dispatched { run_id: run_id.into() }, observation])
     });
     // The compatibility booleans describe only this poll. `state` folds only
