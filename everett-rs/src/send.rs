@@ -805,17 +805,46 @@ pub(crate) fn validate_ping(text: &str, timeout: f64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct PingOutcome {
-    pub(crate) receipt: Map<String, Value>,
-    pub(crate) evidence: Vec<Evidence>,
+pub(crate) struct PreparedPing {
+    transport: PingTransport, attached: Option<crate::claude_wake::PreparedWake>,
 }
 
-fn inbox_evidence(out: &Map<String, Value>, pickup: bool) -> Vec<Evidence> {
+/// Resolve the immediate target kind without queueing.
+pub(crate) fn prepare_ping_target(
+    session: &Session, caller: Recipient<'_>,
+) -> Result<PingTransport> {
+    let delivery = delivery_for(session, "ping", None, caller)?;
+    let Delivery::Ping { transport, .. } = delivery else {
+        return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
+    };
+    Ok(transport)
+}
+
+/// Validate ping input and resolve the attachable native target after caller policy has passed.
+pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transport: PingTransport, caller_harness: Option<&str>) -> Result<PreparedPing> {
+    validate_ping(text, timeout)?;
+    if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
+        return Err(EverettError::new(2, "External callers are inbox-only."));
+    }
+    let attached = if transport == PingTransport::Attached {
+        Some(crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
+            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?)
+    } else {
+        None
+    };
+    Ok(PreparedPing { transport, attached })
+}
+
+pub(crate) struct PingOutcome {
+    pub(crate) receipt: Map<String, Value>, pub(crate) evidence: Vec<Evidence>,
+}
+
+fn inbox_evidence(out: &Map<String, Value>) -> Vec<Evidence> {
     let mut evidence = Vec::new();
     if let Some(message_id) = out.get("message_id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
         evidence.push(Evidence::Queued { message_id: message_id.into() });
     }
-    if pickup {
+    if out.get("delivered").and_then(Value::as_bool) == Some(true) {
         evidence.push(Evidence::InboxPickup);
     }
     evidence
@@ -833,12 +862,19 @@ pub(crate) fn ping_with_binding_evidence(
     session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
     binding: Option<&inbox::t3_dispatch::Binding>,
 ) -> std::result::Result<PingOutcome, PingFailure> {
+    ping_execute(session, text, timeout, caller, caller_harness, binding, None)
+}
+
+pub(crate) fn ping_execute(
+    session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
+    binding: Option<&inbox::t3_dispatch::Binding>, prepared_ping: Option<&PreparedPing>,
+) -> std::result::Result<PingOutcome, PingFailure> {
     let identity = caller_identity();
     let caller_recipient = Recipient::caller_as(&identity, caller, caller_harness);
     require_local_prompt_for(caller_recipient)?;
     refuse_self(session, caller)?;
     validate_ping(text, timeout)?;
-    let transport = ping_transport(session, None);
+    let transport = prepared_ping.map(|prepared| prepared.transport).unwrap_or_else(|| ping_transport(session, None));
     if transport == PingTransport::T3 {
         let resolved;
         let binding = match binding {
@@ -878,7 +914,7 @@ pub(crate) fn ping_with_binding_evidence(
         out.remove("poll_session_id");
         out.remove("pickup_note");
         out.insert("note".into(), json!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; consumption and reply are not confirmed."));
-        let evidence = inbox_evidence(&out, true);
+        let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }
     delivery_for(session, "ping", None, caller_recipient)?;
@@ -892,21 +928,27 @@ pub(crate) fn ping_with_binding_evidence(
         out.insert("pinged".into(), json!(false));
         out.insert("wake".into(), json!({"state":"extension_pending"}));
         out.insert("note".into(), json!("Accepted by the live OMP watcher transport. Nudge, consumption, and reply are not confirmed."));
-        let evidence = inbox_evidence(&out, true);
+        let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }
     if transport == PingTransport::Attached {
-        let prepared = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
-            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
+        let fallback;
+        let prepared = if let Some(prepared) = prepared_ping.and_then(|prepared| prepared.attached.as_ref()) {
+            prepared
+        } else {
+            fallback = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
+                format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
+            &fallback
+        };
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
-        match crate::claude_wake::wake(&prepared, mid) {
+        match crate::claude_wake::wake(prepared, mid) {
             crate::claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } => {
                 out.insert("wake".into(), json!({"state":"prompt_sent","client_pid":client_pid,"target_pid":target_pid}));
                 out.insert("mode".into(), json!("ping"));
                 out.insert("pinged".into(), json!(true));
                 out.insert("note".into(), json!("Immediate native nudge sent. The durable inbox is retained; consumption and reply are not confirmed."));
-                let evidence = inbox_evidence(&out, true);
+                let evidence = inbox_evidence(&out);
                 Ok(PingOutcome { receipt: out, evidence })
             }
             outcome => Err(PingFailure {

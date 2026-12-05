@@ -11,11 +11,9 @@ pub enum RunState {
 /// One direct executor observation; receipts never infer state from incidental payload fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Evidence {
-    Queued { message_id: String },
-    Dispatched { run_id: String },
+    Queued { message_id: String }, Dispatched { run_id: String },
     RunStatus { run_id: String, status: String, reply_observed: bool },
-    ProcessExited { code: i32, reply_observed: bool },
-    InboxPickup,
+    ProcessExited { code: i32, reply_observed: bool }, InboxPickup,
 }
 
 impl Evidence {
@@ -68,7 +66,9 @@ impl RunState {
             (S::Delivered, E::Accepted) => S::Accepted,
             (S::Accepted, E::Started) => S::Running,
             (S::Running, E::ApprovalRequested) => S::AwaitingApproval,
-            (S::AwaitingApproval, E::Resumed) => S::Running,
+            (S::Running, E::Accepted) | (S::Running, E::Started) | (S::Running, E::Resumed) => S::Running,
+            (S::AwaitingApproval, E::Accepted) | (S::AwaitingApproval, E::ApprovalRequested) => S::AwaitingApproval,
+            (S::AwaitingApproval, E::Started) | (S::AwaitingApproval, E::Resumed) => S::Running,
             (S::Running, E::Completed) => S::Completed,
             (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Failed) => S::Failed,
             (S::Queued | S::Delivered | S::Accepted | S::Running | S::AwaitingApproval, E::Cancelled) => S::Cancelled,

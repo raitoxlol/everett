@@ -1,9 +1,7 @@
 //! Owner-local control over agent sessions: capabilities, list, start, send and read.
 //!
-//! Control execution is typestates: raw input becomes an [`Intent`], identity and
-//! target resolution produce a [`Resolved`], and only authorization can produce an
-//! [`Authorized`]. Executors accept `&Authorized`, so they cannot be called with
-//! input that skipped lineage, capability, destination, timeout or selection checks.
+//! Typestate control execution: [`Intent`] resolves to [`Resolved`], then [`authorize`](Resolved::authorize)
+//! proves lineage, capability, destination, timeout, selection and ping preparation before [`Authorized`] exists.
 
 use serde_json::{json, Map, Value};
 
@@ -78,9 +76,7 @@ impl Intent {
 
     pub(crate) fn action(&self) -> Action { self.action }
 
-    /// Resolve the host caller and target. The lineage check is deliberately
-    /// first: remote-derived text must not reach a launcher probe, validation
-    /// oracle, inbox, hop record or spawn path.
+    /// Resolve caller and target; remote-derived text is refused before any probe or state write.
     pub fn resolve(self, identity: &Map<String, Value>) -> Result<Resolved<'_>> {
         self.resolve_inner(identity, None)
     }
@@ -117,18 +113,17 @@ pub struct Resolved<'a> {
 
 impl<'a> Resolved<'a> {
     pub fn authorize(self, binding: CallerBinding) -> Result<Authorized<'a>> {
-        validate_operation(&self, binding)?;
-        Ok(Authorized(Inner { resolved: self }))
+        let ping = validate_operation(&self, binding)?;
+        Ok(Authorized(Inner { resolved: self, ping }))
     }
 }
 
 struct Inner<'a> {
     resolved: Resolved<'a>,
+    ping: Option<crate::send::PreparedPing>,
 }
 
-/// Proof that control input passed lineage, capability, destination, timeout
-/// and selection validation. The tuple field is private, so code outside this
-/// module cannot forge it:
+/// Proof of control authorization. The private tuple field cannot be forged outside this module:
 ///
 /// ```compile_fail
 /// let _ = everett::control::Authorized(todo!());
@@ -151,6 +146,7 @@ impl<'a> Authorized<'a> {
     pub(crate) fn timeout(&self) -> Option<f64> { self.0.resolved.intent.timeout }
     pub(crate) fn wait(&self) -> bool { self.0.resolved.intent.wait }
     pub(crate) fn text(&self) -> &str { &self.0.resolved.intent.text }
+    pub(crate) fn prepared_ping(&self) -> Option<&crate::send::PreparedPing> { self.0.ping.as_ref() }
 }
 
 fn typed(error: ControlError) -> EverettError {
@@ -259,7 +255,7 @@ fn support_allowed(harness: &str, op: Op, support: Support) -> Result<()> {
     }
 }
 
-fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<()> {
+fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result<Option<crate::send::PreparedPing>> {
     let intent = &resolved.intent;
     let harness = resolved.harness.as_str();
     let spec = crate::capability::spec(harness);
@@ -268,7 +264,6 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
             let support = spec.map(|spec| spec.ops.create).unwrap_or(Support::Impossible("unknown control harness"));
             support_allowed(harness, Op::Create, support)?;
             crate::send::hop_env_for_recipient(resolved.caller)?;
-            Ok(())
         }
         Action::Send => {
             if harness != "t3" && resolved.session.is_none() {
@@ -288,15 +283,17 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 (Op::Resume, spec.map(|spec| spec.ops.resume))
             };
             support_allowed(harness, op, support.unwrap_or(Support::Impossible("Everett has no verified control capability for this harness")))?;
-            if harness != "t3" && binding == CallerBinding::Unbound {
-                return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
-            }
             if harness != "t3" {
-                if let Some(session) = resolved.session.as_ref() {
-                    crate::send::refuse_self(session, Some(resolved.caller.id))?;
+                let session = resolved.session.as_ref().expect("non-T3 send target was checked");
+                let caller_harness = (!resolved.caller.harness.is_empty()).then_some(resolved.caller.harness);
+                let timeout = clamp_timeout(intent.timeout, intent.wait)?;
+                crate::send::refuse_self(session, Some(resolved.caller.id))?;
+                let transport = crate::send::prepare_ping_target(session, resolved.caller)?;
+                if binding == CallerBinding::Unbound {
+                    return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
                 }
+                return Ok(Some(crate::send::prepare_ping(session, &intent.text, timeout, transport, caller_harness)?));
             }
-            Ok(())
         }
         Action::Wake => {
             let support = crate::capability::control_wake_support(harness);
@@ -306,7 +303,6 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 )));
             }
             crate::send::hop_env_for_recipient(resolved.caller)?;
-            Ok(())
         }
         Action::Read => {
             if resolved.thread.is_empty() && resolved.session.is_none() {
@@ -316,19 +312,12 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 return Err(EverettError::new(4, "read is not supported for muse sessions yet."));
             }
             let support = spec.map(|spec| spec.ops.read).unwrap_or(Support::Impossible("Everett has no verified control capability for this harness"));
-            support_allowed(harness, Op::Read, support)
+            support_allowed(harness, Op::Read, support)?;
         }
-        Action::Threads | Action::Capabilities => Ok(()),
+        Action::Threads | Action::Capabilities => {}
         Action::Stop => unreachable!("stop is rejected before resolution"),
     }
-}
-
-fn require_action(auth: &Authorized<'_>, action: Action) -> Result<()> {
-    if auth.action() == action {
-        Ok(())
-    } else {
-        Err(EverettError::new(2, "authorized control operation does not match this executor"))
-    }
+    Ok(None)
 }
 
 fn t3_bin() -> Result<String> {
@@ -393,23 +382,34 @@ fn nonempty<'a>(receipt: &'a Value, key: &str) -> Option<&'a str> {
     receipt.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
 }
 
-/// Direct evidence in a validated T3 receipt. Incidental delivery, pickup and
-/// thread-level fields are deliberately not evidence about this run.
-pub fn t3_evidence(receipt: &Value, waited: bool) -> Vec<Evidence> {
+fn run_status_evidence(receipt: &Value, run_id: &str, waited: bool) -> Option<Evidence> {
+    if !waited { return None; }
+    let reply_observed = nonempty(receipt, "reply").is_some();
+    nonempty(receipt, "status").and_then(|status| Evidence::run_status(run_id, status, reply_observed))
+}
+
+/// Evidence in a validated T3 launch receipt; thread-only or unrelated message metadata is not run evidence.
+pub fn t3_start_evidence(receipt: &Value, waited: bool) -> Vec<Evidence> {
     let mut evidence = Vec::new();
-    if let Some(message_id) = nonempty(receipt, "messageId") {
+    if let Some(run_id) = nonempty(receipt, "runId") {
+        evidence.push(Evidence::Dispatched { run_id: run_id.into() });
+        evidence.extend(run_status_evidence(receipt, run_id, waited));
+    }
+    evidence
+}
+
+/// Evidence in a validated T3 send receipt; only waited receipts carry run-specific status evidence.
+pub fn t3_send_evidence(receipt: &Value, waited: bool) -> Vec<Evidence> {
+    let mut evidence = Vec::new();
+    if let Some(message_id) = nonempty(receipt, "messageId").filter(|_| !waited) {
         evidence.push(Evidence::Queued { message_id: message_id.into() });
+    }
+    if !waited && receipt.get("delivery").and_then(Value::as_str) == Some("queued") {
+        return evidence;
     }
     if let Some(run_id) = nonempty(receipt, "runId") {
         evidence.push(Evidence::Dispatched { run_id: run_id.into() });
-        if waited {
-            let reply_observed = nonempty(receipt, "reply").is_some();
-            if let Some(observed) = nonempty(receipt, "status")
-                .and_then(|status| Evidence::run_status(run_id, status, reply_observed))
-            {
-                evidence.push(observed);
-            }
-        }
+        evidence.extend(run_status_evidence(receipt, run_id, waited));
     }
     evidence
 }
@@ -424,7 +424,6 @@ fn with_evidence_state(mut value: Value, evidence: &[Evidence]) -> Value {
 }
 
 fn threads(auth: &Authorized<'_>) -> Result<Value> {
-    require_action(auth, Action::Threads)?;
     let project = &auth.0.resolved.intent.project;
     let mut args = vec!["thread", "list", "--json"];
     if !project.is_empty() {
@@ -434,7 +433,6 @@ fn threads(auth: &Authorized<'_>) -> Result<Value> {
 }
 
 fn capabilities(auth: &Authorized<'_>) -> Result<Value> {
-    require_action(auth, Action::Capabilities)?;
     let intent = &auth.0.resolved.intent;
     if intent.markdown {
         if !intent.harness.is_empty() {
@@ -448,7 +446,6 @@ fn capabilities(auth: &Authorized<'_>) -> Result<Value> {
 }
 
 fn start(auth: &Authorized<'_>) -> Result<Value> {
-    require_action(auth, Action::Start)?;
     let intent = &auth.0.resolved.intent;
     let caller = auth.caller();
     let env = crate::send::hop_env_for_recipient(caller)?;
@@ -465,7 +462,7 @@ fn start(auth: &Authorized<'_>) -> Result<Value> {
         }
         args.extend([project, intent.text.as_str()]);
         let result = t3_json(&args, clamp_timeout(intent.timeout, intent.wait)?, Some((t3_cli::Dispatch::Start, intent.wait)))?;
-        let evidence = t3_evidence(&result, intent.wait);
+        let evidence = t3_start_evidence(&result, intent.wait);
         return Ok(with_evidence_state(json!({"via": "t3", "started": true, "waited": intent.wait, "result": result}), &evidence));
     }
     let cwd = if intent.cwd.is_empty() { "." } else { &intent.cwd };
@@ -496,7 +493,8 @@ fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
     let caller_id = (caller.id != crate::inbox::HUMAN).then_some(caller.id);
     let caller_harness = (!caller.harness.is_empty()).then_some(caller.harness);
     let timeout = clamp_timeout(auth.timeout(), auth.wait())?;
-    let outcome = crate::send::ping_with_binding_evidence(session, auth.text(), timeout, caller_id, caller_harness, None)
+    let prepared = auth.prepared_ping().expect("authorized non-T3 send carries a prepared ping");
+    let outcome = crate::send::ping_execute(session, auth.text(), timeout, caller_id, caller_harness, None, Some(prepared))
         .map_err(ping_failure)?;
     let mut out = outcome.receipt;
     if let Some(state) = RunState::fold_evidence(&outcome.evidence) {
@@ -534,19 +532,17 @@ fn send_t3_authorized(auth: &Authorized<'_>, text: &str) -> Result<Value> {
     }
     args.extend([thread, text]);
     let result = t3_json(&args, timeout, Some((t3_cli::Dispatch::Send(thread), intent.wait)))?;
-    let evidence = t3_evidence(&result, intent.wait);
+    let evidence = t3_send_evidence(&result, intent.wait);
     Ok(with_evidence_state(json!({"via": "t3", "thread": thread, "sent": true, "waited": intent.wait, "result": result}), &evidence))
 }
 
 /// Send text into a validated T3 thread target.
 fn send(auth: &Authorized<'_>) -> Result<Value> {
-    require_action(auth, Action::Send)?;
     let text = auth.0.resolved.intent.text.clone();
     send_t3_authorized(auth, &text)
 }
 
 fn wake(auth: &Authorized<'_>) -> Result<Value> {
-    require_action(auth, Action::Wake)?;
     let text = &auth.0.resolved.intent.text;
     let default_text;
     let text = if text.trim().is_empty() {
@@ -558,8 +554,7 @@ fn wake(auth: &Authorized<'_>) -> Result<Value> {
     send_t3_authorized(auth, text)
 }
 
-/// Compatibility wrapper for existing in-crate and test callers. It still runs
-/// the same typestate pipeline; execution itself only accepts `Authorized`.
+/// Compatibility wrapper that still resolves, authorizes, then executes through the typestate pipeline.
 pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, timeout: Option<f64>,
                caller: Option<&str>) -> Result<Value> {
     let mut identity = crate::host::caller_identity();
@@ -587,7 +582,6 @@ pub fn send_t3(thread: &str, session: Option<&Session>, text: &str, wait: bool, 
 }
 
 fn read(auth: &Authorized<'_>) -> Result<Value> {
-    require_action(auth, Action::Read)?;
     let messages = auth.0.resolved.intent.messages.clamp(1, MAX_MESSAGES);
     if !auth.thread().is_empty() {
         let thread = auth.thread();
@@ -609,9 +603,7 @@ fn read(auth: &Authorized<'_>) -> Result<Value> {
     }))
 }
 
-/// Execute exactly the operation this authorization was issued for. The
-/// individual executors are private, so a handle for one operation cannot be
-/// carried into another operation's entry point.
+/// Execute exactly the operation this authorization was issued for.
 pub fn execute(auth: &Authorized<'_>) -> Result<Value> {
     match auth.action() {
         Action::Threads => threads(auth),
@@ -648,23 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn action_schema_names_stay_in_wire_order() {
-        assert_eq!(Action::names(), vec!["threads", "capabilities", "start", "send", "wake", "read", "stop"]);
-    }
-
-    #[test]
-    fn read_authorized_handle_cannot_reach_wake() {
-        let mut identity = Map::new();
-        identity.insert("session_id".into(), json!("caller"));
-        identity.insert("harness".into(), json!("claude"));
-        let mut intent = Intent::new(Action::Read);
-        intent.thread = "thread-1".into();
-        let authorized = intent.resolve(&identity).unwrap().authorize(CallerBinding::LocalHuman).unwrap();
-        let error = wake(&authorized).unwrap_err();
-        assert!(error.message.contains("does not match"), "{error}");
-    }
-
-    #[test]
     fn unbound_cannot_authorize_a_non_t3_send() {
         let identity = Map::new();
         let session = Session::new("codex", "target", ".", "", "", 0.0);
@@ -679,10 +654,4 @@ mod tests {
         assert!(error.message.contains("host-bound MCP session"), "{error}");
     }
 
-    #[test]
-    fn send_t3_wrapper_rejects_a_non_t3_target_before_execution() {
-        let session = Session::new("codex", "target", ".", "", "", 0.0);
-        let error = send_t3("", Some(&session), "x", false, None, Some("caller")).unwrap_err();
-        assert!(error.message.contains("No T3 thread resolves"), "{error}");
-    }
 }

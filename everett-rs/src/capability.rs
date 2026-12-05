@@ -173,8 +173,6 @@ const MUSE: HarnessSpec = harness_spec(
     "Muse Code 1.4.25: --help, exec --help, resume --help",
 );
 
-const HEADLESS: &[HarnessSpec] = &[CLAUDE, CODEX, OMP, PI, HERMES, GROK, DEVIN, MUSE];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeTransportKind {
     T3Binding, OmpWatcher, ClaudeNative, None,
@@ -213,10 +211,6 @@ pub fn send_ping_wake_support(harness: &str) -> Support {
     }
 }
 
-pub fn spec(harness: &str) -> Option<&'static HarnessSpec> {
-    if harness == "t3" { Some(&T3) } else { HEADLESS.iter().find(|spec| spec.harness == harness) }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlHarness {
     T3, Claude, Codex, Omp, Pi, Hermes, Grok, Devin, Muse,
@@ -238,6 +232,13 @@ impl ControlHarness {
         Self::ALL.iter().copied().find(|harness| harness.as_str() == value)
     }
 
+    fn spec(self) -> &'static HarnessSpec {
+        match self {
+            Self::T3 => &T3, Self::Claude => &CLAUDE, Self::Codex => &CODEX, Self::Omp => &OMP,
+            Self::Pi => &PI, Self::Hermes => &HERMES, Self::Grok => &GROK, Self::Devin => &DEVIN, Self::Muse => &MUSE,
+        }
+    }
+
     pub fn names() -> Vec<&'static str> {
         Self::ALL.iter().map(|harness| harness.as_str()).collect()
     }
@@ -247,8 +248,12 @@ pub fn control_harnesses() -> Vec<&'static str> {
     ControlHarness::names()
 }
 
+pub fn spec(harness: &str) -> Option<&'static HarnessSpec> {
+    ControlHarness::parse(harness).map(ControlHarness::spec)
+}
+
 fn specs() -> impl Iterator<Item = &'static HarnessSpec> {
-    std::iter::once(&T3).chain(HEADLESS.iter())
+    ControlHarness::ALL.iter().map(|harness| harness.spec())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +309,7 @@ pub fn unverifiable_selection_reason(harness: &str) -> String {
 
 /// The one selection seam: every non-empty create-time selection fails closed today.
 pub fn validate(harness: &str, selection: &Selection) -> std::result::Result<(), ControlError> {
-    if ControlHarness::parse(harness).is_none() || spec(harness).is_none() {
+    if spec(harness).is_none() {
         return Err(ControlError::new(
             ControlCode::InvalidRequest,
             harness,

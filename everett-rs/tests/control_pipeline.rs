@@ -26,6 +26,19 @@ fn call(fx: &common::Fixture, t3: &str, args: Value) -> Value {
         &[("everett_control", args)]).remove(0)
 }
 
+
+#[test]
+fn action_schema_names_stay_in_wire_order() {
+    assert_eq!(everett::control::Action::names(), vec!["threads", "capabilities", "start", "send", "wake", "read", "stop"]);
+}
+
+#[test]
+fn send_t3_wrapper_rejects_a_non_t3_target_before_execution() {
+    let session = everett::session::Session::new("codex", "target", ".", "", "", 0.0);
+    let error = everett::control::send_t3("", Some(&session), "x", false, None, Some("caller")).unwrap_err();
+    assert!(error.message.contains("No T3 thread resolves"), "{error}");
+}
+
 #[test]
 fn t3_control_receipts_report_the_evidenced_run_state() {
     let fx = fixture();
@@ -33,6 +46,8 @@ fn t3_control_receipts_report_the_evidenced_run_state() {
 
     let started = tool_json(&call(&fx, &t3, json!({"action":"start","project":"/work/p","text":"build it"})));
     assert_eq!(started["state"], "delivered", "{started}");
+    let waited_start = tool_json(&call(&fx, &t3, json!({"action":"start","project":"/work/p","text":"build it","wait":true})));
+    assert_eq!(waited_start["state"], "completed", "{waited_start}");
 
     let sent = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"next step"})));
     assert_eq!(sent["state"], "delivered", "{sent}");
@@ -46,11 +61,23 @@ fn t3_control_receipts_report_the_evidenced_run_state() {
 fn t3_launch_without_a_run_id_omits_run_state() {
     let fx = fixture();
     let t3 = fake_t3(&fx, 0);
-    let receipt = json!({"threadId":THREAD,"projectId":"project-1","runId":null});
+    let receipt = json!({"threadId":THREAD,"projectId":"project-1","runId":null,"messageId":"message-1"});
     fs::write(&t3, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
     fs::set_permissions(&t3, fs::Permissions::from_mode(0o700)).unwrap();
     let result = tool_json(&call(&fx, &t3, json!({"action":"start","project":"/work/p","text":"build it","wait":true})));
     assert!(result.get("state").is_none(), "{result}");
+}
+
+
+#[test]
+fn t3_delivery_queued_reports_queued_not_delivered() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 0);
+    let receipt = json!({"threadId":THREAD,"messageId":"message-1","runId":"run-1","status":"queued","delivery":"queued"});
+    fs::write(&t3, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
+    fs::set_permissions(&t3, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"next step"})));
+    assert_eq!(result["state"], "queued", "{result}");
 }
 
 fn error_json(result: &Value) -> Value {

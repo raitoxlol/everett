@@ -417,31 +417,22 @@ pub(crate) fn session_brief(s: &Session) -> Map<String, Value> {
     b
 }
 
+fn string_arg(args: &Map<String, Value>, key: &str, required: bool) -> std::result::Result<String, String> {
+    match args.get(key) {
+        None | Some(Value::Null) if required => Err(format!("\"{}\" is required", key)),
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(v)) if required && v.trim().is_empty() => Err(format!("\"{}\" must not be empty", key)),
+        Some(Value::String(v)) => Ok(v.clone()),
+        _ => Err(format!("\"{}\" must be a string", key)),
+    }
+}
+
 fn str_arg(
     args: &Map<String, Value>,
     key: &str,
     required: bool,
 ) -> std::result::Result<String, ToolFailure> {
-    match args.get(key) {
-        None | Some(Value::Null) => {
-            if required {
-                Err(ToolFailure::Params(format!("\"{}\" is required", key)))
-            } else {
-                Ok(String::new())
-            }
-        }
-        Some(Value::String(v)) => {
-            if required && v.trim().is_empty() {
-                Err(ToolFailure::Params(format!(
-                    "\"{}\" must not be empty",
-                    key
-                )))
-            } else {
-                Ok(v.clone())
-            }
-        }
-        _ => Err(ToolFailure::Params(format!("\"{}\" must be a string", key))),
-    }
+    string_arg(args, key, required).map_err(ToolFailure::Params)
 }
 
 fn hours_arg(args: &Map<String, Value>) -> std::result::Result<f64, ToolFailure> {
@@ -635,28 +626,37 @@ fn tool_route(
     Ok(out)
 }
 
+enum ControlPreflightError {
+    Tool(EverettError),
+    Params(String),
+}
+
+fn control_str_arg(args: &Map<String, Value>, key: &str, required: bool) -> std::result::Result<String, ControlPreflightError> {
+    string_arg(args, key, required).map_err(ControlPreflightError::Params)
+}
+
 fn control_error(
     code: crate::capability::ControlCode,
     harness: &str,
     op: crate::capability::Op,
     message: impl Into<String>,
     accepted: Vec<String>,
-) -> ToolFailure {
-    ToolFailure::Tool(crate::capability::ControlError::new(code, harness, op, message, accepted).everett())
+) -> ControlPreflightError {
+    ControlPreflightError::Tool(crate::capability::ControlError::new(code, harness, op, message, accepted).everett())
 }
 
-fn selection_string(args: &Map<String, Value>, key: &str) -> std::result::Result<Option<String>, ToolFailure> {
+fn selection_string(args: &Map<String, Value>, key: &str) -> std::result::Result<Option<String>, ControlPreflightError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        _ => Err(ToolFailure::Params(format!("\"{key}\" must be a string"))),
+        _ => Err(ControlPreflightError::Params(format!("\"{key}\" must be a string"))),
     }
 }
 
 fn parse_selection(
     args: &Map<String, Value>,
     harness: &str,
-) -> std::result::Result<crate::capability::Selection, ToolFailure> {
+) -> std::result::Result<crate::capability::Selection, ControlPreflightError> {
     let provider = selection_string(args, "provider")?;
     let model = selection_string(args, "model")?;
     let effort = match selection_string(args, "effort")? {
@@ -674,13 +674,13 @@ fn parse_selection(
     Ok(crate::capability::Selection { provider, model, effort })
 }
 
-fn control_intent(args: &Map<String, Value>) -> std::result::Result<crate::control::Intent, ToolFailure> {
+fn control_intent(args: &Map<String, Value>) -> std::result::Result<crate::control::Intent, ControlPreflightError> {
     use crate::control::{Action, Intent};
-    let action = str_arg(args, "action", true)?;
+    let action = control_str_arg(args, "action", true)?;
     let Some(action) = Action::parse(&action) else {
-        return Err(ToolFailure::Params(format!("unknown action {action:?}")));
+        return Err(ControlPreflightError::Params(format!("unknown action {action:?}")));
     };
-    let harness = str_arg(args, "harness", false)?;
+    let harness = control_str_arg(args, "harness", false)?;
     let selected = ["provider", "model", "effort"].iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
     let selection = if action == Action::Start {
         let schema_harness = if harness.is_empty() { "unknown" } else { &harness };
@@ -695,44 +695,29 @@ fn control_intent(args: &Map<String, Value>) -> std::result::Result<crate::contr
     let wait = match args.get("wait") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        _ => return Err(ToolFailure::Params("\"wait\" must be a boolean".into())),
+        _ => return Err(ControlPreflightError::Params("\"wait\" must be a boolean".into())),
     };
     let timeout = match args.get("timeout") {
         None | Some(Value::Null) => None,
         Some(v) if !v.is_boolean() && v.as_f64().is_some() => v.as_f64(),
-        _ => return Err(ToolFailure::Params("\"timeout\" must be a number".into())),
+        _ => return Err(ControlPreflightError::Params("\"timeout\" must be a number".into())),
     };
     let mut intent = Intent::new(action);
-    intent.session = str_arg(args, "session", false)?;
-    intent.thread = str_arg(args, "thread", false)?;
-    intent.text = str_arg(args, "text", false)?;
+    intent.session = control_str_arg(args, "session", false)?;
+    intent.thread = control_str_arg(args, "thread", false)?;
+    intent.text = control_str_arg(args, "text", false)?;
     intent.harness = harness;
-    intent.project = str_arg(args, "project", false)?;
-    intent.cwd = str_arg(args, "cwd", false)?;
-    intent.title = str_arg(args, "title", false)?;
-    intent.worktree = str_arg(args, "worktree", false)?;
-    intent.branch = str_arg(args, "branch", false)?;
+    intent.project = control_str_arg(args, "project", false)?;
+    intent.cwd = control_str_arg(args, "cwd", false)?;
+    intent.title = control_str_arg(args, "title", false)?;
+    intent.worktree = control_str_arg(args, "worktree", false)?;
+    intent.branch = control_str_arg(args, "branch", false)?;
     intent.selection = selection;
     intent.selection_present = selected;
     intent.wait = wait;
     intent.timeout = timeout;
     intent.messages = args.get("messages").and_then(Value::as_u64).unwrap_or(10) as usize;
     Ok(intent)
-}
-
-enum ControlPreflightError {
-    Tool(EverettError),
-    Params(String),
-}
-
-impl From<ToolFailure> for ControlPreflightError {
-    fn from(failure: ToolFailure) -> Self {
-        match failure {
-            ToolFailure::Tool(error) => Self::Tool(error),
-            ToolFailure::Params(message) => Self::Params(message),
-            ToolFailure::Ping(failure) => Self::Tool(failure.error),
-        }
-    }
 }
 
 fn control_pipeline<'a>(

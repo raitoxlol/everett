@@ -19,6 +19,8 @@ struct Row {
     bound: bool,
     hops: bool,
     muse: bool,
+    attached: bool,
+    allow_call_log: bool,
     args: Value,
     argv: Vec<String>,
 }
@@ -26,6 +28,7 @@ struct Row {
 fn cli_row(name: &str, argv: &[&str], muse: bool) -> Row {
     Row {
         name: name.to_string(), interface: "cli", tool: "", bound: false, hops: false, muse,
+        attached: false, allow_call_log: false,
         args: Value::Null, argv: argv.iter().map(|arg| arg.to_string()).collect(),
     }
 }
@@ -36,7 +39,7 @@ fn rows() -> Vec<Row> {
     let mut row = |name: &str, tool: &'static str, bound: bool, args: Value| {
         rows.push(Row {
             name: name.to_string(), interface: "mcp", tool, bound, hops: false, muse: false,
-            args, argv: Vec::new(),
+            attached: false, allow_call_log: false, args, argv: Vec::new(),
         });
         rows.len() - 1
     };
@@ -185,6 +188,21 @@ fn rows() -> Vec<Row> {
     row("send/spawn-blank-cwd-zero-timeout", "everett_send", true, json!({"text":"x","spawn":true,"harness":"bogus","dir":" ","timeout":0}));
     row("send/invalid-mode", "everett_send", true, json!({"text":"x","to":"target","mode":"bogus"}));
 
+    for (suffix, bytes) in [("64k-minus-1", 65_535usize), ("64k", 65_536usize), ("64k-plus-1", 65_537usize)] {
+        let text = if bytes % 2 == 0 {
+            "é".repeat(bytes / 2)
+        } else {
+            format!("x{}", "é".repeat((bytes - 1) / 2))
+        };
+        assert_eq!(text.len(), bytes);
+        row(&format!("control/send/multibyte-{suffix}"), "everett_control", true,
+            json!({"action":"send","session":"target","text":text,"timeout":5}));
+    }
+    for (suffix, bound) in [("bound", true), ("unbound", false)] {
+        row(&format!("control/send/attached-codex-{suffix}"), "everett_control", bound,
+            json!({"action":"send","session":"target","text":"x","timeout":5}));
+    }
+
     let hop_t3 = row("control/send/hop-limit-blank-t3-text", "everett_control", true,
         json!({"action":"send","thread":"thread-1","text":" "}));
     let hop_nont3 = row("control/send/hop-limit-unbound-nont3", "everett_control", false,
@@ -204,6 +222,10 @@ fn rows() -> Vec<Row> {
     rows.push(cli_row("cli/control/wake-not-a-cli-action", &["control", "wake"], false));
     rows.push(cli_row("cli/control/stop-not-a-cli-action", &["control", "stop"], false));
 
+    for row in &mut rows {
+        row.allow_call_log = matches!(row.name.as_str(), "control/send/multibyte-64k-minus-1" | "control/send/multibyte-64k");
+        row.attached = row.name.starts_with("control/send/attached-codex-");
+    }
     rows
 }
 
@@ -221,6 +243,12 @@ fn seed(home: &Path) {
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
     fs::File::open(&session).unwrap().set_modified(old).unwrap();
     fs::File::open(&caller_session).unwrap().set_modified(old).unwrap();
+}
+
+fn seed_attached(home: &Path) {
+    let live = home.join(".everett/inbox/live");
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join("target.json"), json!({"pid":std::process::id(),"harness":"codex","ts":everett::session::now()}).to_string()).unwrap();
 }
 
 fn seed_muse(home: &Path) {
@@ -326,7 +354,8 @@ fn control_and_send_match_9470270_precedence_rows() {
             let fixture = fixture();
             seed(&fixture.home());
             if row.muse { seed_muse(&fixture.home()); }
-            json!({"name":row.name,"interface":row.interface,"tool":row.tool,"bound":row.bound,"hops":row.hops,"muse":row.muse,"arguments":row.args,"argv":row.argv,"response":call(&binary, &fixture, row)})
+            if row.attached { seed_attached(&fixture.home()); }
+            json!({"name":row.name,"interface":row.interface,"tool":row.tool,"bound":row.bound,"hops":row.hops,"muse":row.muse,"attached":row.attached,"allow_call_log":row.allow_call_log,"arguments":row.args,"argv":row.argv,"response":call(&binary, &fixture, row)})
         }).collect::<Vec<_>>();
         fs::write(fixture_file(), serde_json::to_string_pretty(&json!({"base":BASE,"rows":generated})).unwrap() + "\n").unwrap();
         return;
@@ -344,11 +373,14 @@ fn control_and_send_match_9470270_precedence_rows() {
         assert_eq!(expected["bound"], row.bound, "{} binding drifted", row.name);
         assert_eq!(expected["hops"], row.hops, "{} hop setup drifted", row.name);
         assert_eq!(expected["muse"], row.muse, "{} muse setup drifted", row.name);
+        assert_eq!(expected["attached"], row.attached, "{} attached setup drifted", row.name);
+        assert_eq!(expected["allow_call_log"], row.allow_call_log, "{} log expectation drifted", row.name);
         assert_eq!(expected["arguments"], row.args, "{} arguments drifted; regenerate the fixture", row.name);
         assert_eq!(expected["argv"], json!(row.argv), "{} argv drifted; regenerate the fixture", row.name);
         let fixture = fixture();
         seed(&fixture.home());
         if row.muse { seed_muse(&fixture.home()); }
+        if row.attached { seed_attached(&fixture.home()); }
         let before = everett_files(&fixture.home());
         let actual = call(&binary, &fixture, row);
         if actual != expected["response"] {
@@ -357,7 +389,7 @@ fn control_and_send_match_9470270_precedence_rows() {
         let after = everett_files(&fixture.home());
         let unexpected = after.iter().filter(|path| path.as_str() != ".everett/mcp.log" && !before.contains(*path)).collect::<Vec<_>>();
         let log = fs::read_to_string(fixture.home().join(".everett/mcp.log")).unwrap_or_default();
-        let call_logged = row.interface == "mcp" && row.tool == "everett_control" && log.contains("\"event\":\"call\"");
+        let call_logged = row.interface == "mcp" && row.tool == "everett_control" && !row.allow_call_log && log.contains("\"event\":\"call\"");
         if !unexpected.is_empty() || call_logged {
             side_effects.push(format!("{}: unexpected {unexpected:?}, call-logged {}", row.name, call_logged));
         }
