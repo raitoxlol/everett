@@ -203,6 +203,10 @@ pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
     env
 }
 
+pub(crate) fn codex_output_path() -> String {
+    std::env::temp_dir().join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple())).to_string_lossy().into_owned()
+}
+
 /// Headless command that starts a NEW session with this request.
 pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Vec<String>> {
     if crate::harness::EXTERNAL.contains(&harness) {

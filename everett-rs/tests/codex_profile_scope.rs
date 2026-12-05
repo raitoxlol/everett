@@ -686,7 +686,7 @@ fn codex_resume_fixture() -> Fixture {
         .unwrap();
     let codex = fx.write(
         "codex",
-        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CODEX_HOME\"\n",
+        "#!/bin/sh\nout=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o|--output-last-message) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -n \"$out\" ]; then printf '%s\\n' \"$PWD\" \"$CODEX_HOME\" > \"$out\"; fi\nprintf '%s\\n' \"$PWD\" \"$CODEX_HOME\"\n",
     );
     fs::set_permissions(codex, fs::Permissions::from_mode(0o700)).unwrap();
     fx
@@ -785,7 +785,7 @@ fn retarget_resume_profile(fx: &Fixture) -> PathBuf {
     fs::set_permissions(ps, fs::Permissions::from_mode(0o700)).unwrap();
     let codex = fx.write(
         "codex",
-        "#!/bin/sh\nprintf '%s\\n' \"$PWD\"\ncd \"$CODEX_HOME\" && pwd -P\n",
+        "#!/bin/sh\nout=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o|--output-last-message) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -n \"$out\" ]; then { printf '%s\\n' \"$PWD\"; cd \"$CODEX_HOME\" && pwd -P; } > \"$out\"; fi\nprintf '%s\\n' \"$PWD\"\ncd \"$CODEX_HOME\" && pwd -P\n",
     );
     fs::set_permissions(codex, fs::Permissions::from_mode(0o700)).unwrap();
 

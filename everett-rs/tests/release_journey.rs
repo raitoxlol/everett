@@ -264,7 +264,20 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     assert_eq!(cast["sent"], 1, "{cast}");
 
     // A child that reads stdin must see EOF while the MCP pipe stays open.
-    home.stub("codex", "#!/bin/sh\nin=$(cat)\nprintf '{\"stdin\":\"%s\",\"thread_id\":\"verify-spawned\"}\\n' \"$in\"\n");
+    home.stub("codex", r#"#!/bin/sh
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+in=$(cat)
+reply=$(printf '{"stdin":"%s","thread_id":"verify-spawned"}\n' "$in")
+printf '%s' "$reply"
+[ -n "$out" ] && printf '%s' "$reply" > "$out"
+exit 0
+"#);
     let peer = root.join(".codex/sessions/2026/01/01/verify-codex.jsonl");
     std::fs::create_dir_all(peer.parent().unwrap()).unwrap();
     let codex_task = "Repair sqlite backup restoration";

@@ -248,12 +248,6 @@ pub(crate) fn preflight(session: &Session) -> Result<()> {
     verify_background_agent(session, &SystemWakeRunner).map(|_| ())
 }
 
-pub(crate) fn preflight_version(session: &Session) -> Result<()> {
-    validate_target(session)?;
-    versioned_binary(session, &SystemWakeRunner)?;
-    Ok(())
-}
-
 pub fn prepare_with(session: &Session, runner: &dyn WakeRunner) -> Result<PreparedWake> {
     validate_target(session)?;
     let (binary, cwd, _) = verify_background_agent(session, runner)?;

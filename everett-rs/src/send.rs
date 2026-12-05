@@ -14,7 +14,7 @@ use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
 use crate::run_state::{Evidence, RunState};
-use crate::execution::{child_env, ChildEnv, HeadlessCommand};
+use crate::execution::{child_env, codex_output_path, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
 pub struct SendResult {
@@ -320,7 +320,7 @@ fn send_with_for(
 ) -> Result<SendResult> {
     require_local_prompt_for(caller)?;
     let mut child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
-    let command = resume_command(session, text, Some(&child))?;
+    let mut command = resume_command(session, text, Some(&child))?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "--timeout must be a finite number greater than zero."));
     }
@@ -331,8 +331,23 @@ fn send_with_for(
     // Hermes opens the database itself. Check again after waiting, as close to
     // launching it as possible.
     verify_hermes_resume(session, &child)?;
+    let receipt_command = display_resume_command(session, command.clone());
+    let output_file = (session.harness == "codex").then(|| {
+        let path = codex_output_path();
+        command.insert(3, "-o".into());
+        command.insert(4, path.clone());
+        path
+    });
     let result = runner(&command, Some(&session.cwd), &child, timeout)
-        .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", session.harness, e)))?;
+        .map_err(|e| EverettError::new(5, format!("Could not start {}: {}", session.harness, e)));
+    let final_message = output_file.as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if let Some(path) = output_file {
+        let _ = std::fs::remove_file(path);
+    }
+    let result = result?;
     if result.timed_out {
         return Err(EverettError::new(
             5,
@@ -362,10 +377,16 @@ fn send_with_for(
             format!("{} exited with status {}.", session.harness, result.code),
         ));
     }
+    let reply = if session.harness == "codex" {
+        final_message.unwrap_or_default()
+    } else {
+        result.stdout.trim().to_string()
+    };
+    let reply_observed = !reply.is_empty();
     Ok(SendResult {
-        command: display_resume_command(session, command),
-        reply_observed: final_reply_observed(&session.harness, &result.stdout),
-        reply: result.stdout.trim().to_string(),
+        command: receipt_command,
+        reply_observed,
+        reply,
     })
 }
 
@@ -555,9 +576,7 @@ pub(crate) fn spawn_for_recipient(
     } else {
         String::new()
     };
-    let out_file = std::env::temp_dir()
-        .join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple()))
-        .to_string_lossy().to_string();
+    let out_file = codex_output_path();
     let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
     validate_process_args(harness, &prepared.argv)?;
     let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
@@ -576,9 +595,12 @@ pub(crate) fn spawn_for_recipient(
             Err(EverettError::new(6, format!("{} exited {}.", harness, result.code)))
         }
     } else {
-        let final_message = prepared.output().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
-        let observed = final_message.is_some() || final_reply_observed(harness, &result.stdout);
-        let reply = final_message.unwrap_or_else(|| result.stdout.trim().to_string());
+        let reply = if harness == "codex" {
+            prepared.output().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()).unwrap_or_default()
+        } else {
+            result.stdout.trim().to_string()
+        };
+        let observed = !reply.is_empty();
         Ok((reply, observed))
     };
     drop(prepared);
@@ -599,16 +621,6 @@ pub(crate) fn spawn_for_recipient(
     })
 }
 
-
-fn final_reply_observed(harness: &str, stdout: &str) -> bool {
-    match harness {
-        "codex" => stdout.lines()
-            .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
-            .any(|row| !crate::adapters::codex::assistant_text(&row, true).trim().is_empty()),
-        "claude" | "omp" | "pi" | "hermes" | "grok" | "devin" => !stdout.trim().is_empty(),
-        _ => false,
-    }
-}
 
 pub const MODES: &[&str] = &["ping", "auto", "resume", "inbox"];
 pub fn inbox_hooked(harness: &str) -> bool {
@@ -861,7 +873,6 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     let attached = if transport == PingTransport::Attached {
         let unavailable = |error: EverettError| EverettError::new(4,
             format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message));
-        crate::claude_wake::preflight_version(session).map_err(unavailable)?;
         Some(crate::claude_wake::prepare(session).map_err(unavailable)?)
     } else {
         None
