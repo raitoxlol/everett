@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-hero-light.svg" />
-    <img alt="Everett: MCP coordination for coding agents" src="brand/assets/everett-hero-light.svg" width="560" />
+    <img alt="Everett: MCP coordination for Claude Code, Codex and other coding agents" src="brand/assets/everett-hero-light.svg" width="560" />
   </picture>
 </p>
 
@@ -16,7 +16,7 @@
   <a href="https://github.com/raitoxlol/everett/releases"><img alt="Release" src="https://img.shields.io/github/v/release/raitoxlol/everett?style=flat-square&color=b64f1a&labelColor=242825" /></a>
   <a href="https://github.com/raitoxlol/everett/actions/workflows/rust.yml"><img alt="Rust CI" src="https://img.shields.io/github/actions/workflow/status/raitoxlol/everett/rust.yml?style=flat-square&label=CI&labelColor=242825&color=216b4c" /></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-b64f1a?style=flat-square&labelColor=242825" />
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-5d625d?style=flat-square&labelColor=242825" />
+  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20x64-5d625d?style=flat-square&labelColor=242825" />
   <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-24%20tools-b64f1a?style=flat-square&labelColor=242825" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-216b4c?style=flat-square&labelColor=242825" /></a>
 </p>
@@ -33,7 +33,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-# Everett: MCP coordination for coding agents
+# Everett: MCP coordination for Claude Code, Codex and other coding agents
 
 | Area | Current support and limits |
 | --- | --- |
@@ -57,6 +57,7 @@ Discovery, inbox pickup, and wake support vary by harness and session type; the 
 ## Quickstart
 
 Everett is one native binary for macOS, Linux, and Windows x64. Have at least one harness CLI on your PATH.
+Everett is not published on crates.io, PyPI, or npm. The packages named `everett` on those registries are unrelated projects.
 Local CLI sessions, routing, inboxes, hooks, MCP registration, and SSH peers need no account.
 Calling Everett MCP tools requires `everett login` in the same Everett profile.
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
@@ -64,18 +65,33 @@ The hosted relay is `https://relay.raitox.tech`. Account identity stays
 account policy. The repository's public deployment profile enables separate
 GitHub account namespaces; self-hosted deployments can restrict enrollment to one owner.
 
-### Windows x64
+### macOS and Linux
 
-Download the Windows zip and its SHA-256 checksum from [the release page](https://github.com/raitoxlol/everett/releases).
-Extract `everett.exe` to a folder on your PATH. When working from a source checkout, you can also use the PowerShell installer.
+The installer downloads the latest release, verifies its checksum, and installs to `~/.local/bin`.
+Onboarding then configures local agents without browser sign-in:
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```bash
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+everett onboard --yes --no-backfill
+everett doctor
 ```
 
-The installer verifies the archive and places the executable at
-`$env:LOCALAPPDATA\Everett\bin\everett.exe`. Add that folder to your PATH or
-pass the full path when registering Everett with your harness.
+Rerun the installer to update.
+
+### Windows x64
+
+The PowerShell installer downloads the latest release, verifies its checksum, and places the executable at
+`$env:LOCALAPPDATA\Everett\bin\everett.exe`:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/raitoxlol/everett/main/install.ps1 -OutFile everett-install.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\everett-install.ps1
+```
+
+Add that folder to your PATH or pass the full path when registering Everett with your harness.
+Then run `everett onboard --yes --no-backfill` and `everett doctor`. Rerun the installer to update.
+To install by hand, download the Windows zip and its SHA-256 checksum from [the latest release](https://github.com/raitoxlol/everett/releases/latest).
 
 Run `everett login` for MCP access, then register Everett in Claude Code with
 `claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
@@ -88,21 +104,7 @@ For tunnel watch, use a runtime env file whose access list grants access only
 to your Windows account and SYSTEM. If Windows forcibly terminates the
 watchdog while it starts a client, a suspended client process may remain.
 
-To install and configure local agents without browser sign-in:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh   # ~/.local/bin
-export PATH="$HOME/.local/bin:$PATH"
-everett onboard --yes --no-backfill
-everett doctor
-```
-
-Or via Homebrew or Cargo:
-
-```bash
-brew tap raitoxlol/tap && brew install everett
-cargo install --locked --git https://github.com/raitoxlol/everett everett   # from source
-```
+### What onboarding changes
 
 `onboard --yes --no-backfill` backs up and applies the default hook and MCP registrations
 for detected agents without an interactive review. It skips older session cards and does
@@ -131,9 +133,18 @@ See [MCP caller identity](docs/mcp-identity.md) and the
 [per-platform identity support matrix](docs/identity.md).
 No router key or model call is needed for this setup. Codex may ask you to enable/trust its hooks.
 
-The Quickstart downloads the installer from rolling `main` and installs the latest
-release binary. To reproduce a release, replace both `vX.Y.Z` placeholders below
-with the same published tag:
+### Other install methods
+
+Homebrew installs from the project tap. The tap can trail the latest release.
+
+```bash
+brew install raitoxlol/tap/everett
+```
+
+From source, with a Rust toolchain: `cargo install --locked --git https://github.com/raitoxlol/everett everett`
+builds `main`. From a checkout, use `cargo install --locked --path everett-rs`.
+
+To reproduce a specific release, replace both `vX.Y.Z` placeholders with the same published tag:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/vX.Y.Z/install.sh -o everett-install.sh
@@ -141,13 +152,9 @@ EVERETT_VERSION=vX.Y.Z sh everett-install.sh
 export PATH="$HOME/.local/bin:$PATH"
 everett --version
 ```
+
 Pinning only `EVERETT_VERSION` still runs the installer from the URL you downloaded.
-
-`install.sh` verifies the release checksum; `EVERETT_VERSION=vX.Y.Z` pins a release and
-`EVERETT_INSTALL_DIR` changes the target directory. Rerun it to update.
-
-From source (needs a Rust toolchain): `cargo install --locked --git https://github.com/raitoxlol/everett everett`,
-or `cargo install --locked --path everett-rs` from a checkout.
+`EVERETT_INSTALL_DIR` changes the install directory. On Windows, pass `-Version vX.Y.Z` to the PowerShell installer.
 
 **Upgrading from the retired Python package (pipx).** Install the binary, then run
 `everett install-hooks --apply` and `everett install-mcp --apply`. They back up each file and replace
@@ -213,8 +220,8 @@ everett onboard --yes --jev-key-env MY_KEY  # save a Jev key from an env var (va
 everett onboard --yes --schedule-merge      # also schedule nightly `everett trunk merge`
 ```
 
-**Smarter routing (optional).** Jev ([typesafe.ai](https://typesafe.ai)) picks the right session
-when many are running; without it, routing matches session terms locally without network calls.
+**Optional Jev routing.** Routing runs locally by default and makes no network calls.
+Jev ([typesafe.ai](https://typesafe.ai)) is an optional third-party router that needs a Jev API key (`TYPESAFE_API_KEY`).
 Harness resumes and LLM memory merges use their model providers. The onboarding step offers
 "paste a key" or "skip" -- if a key is already found
 (`TYPESAFE_API_KEY` or `~/.everett/config.toml`), it shows "Jev key found ✓
@@ -785,7 +792,7 @@ and the same account check; the manual MCP entry is a more limited alternative.
 
 Everett is mostly used by agents. `everett mcp` is a native Rust stdio MCP server (JSON-RPC 2.0, protocol versions 2025-06-18, 2025-03-26, and 2024-11-05), so MCP-capable harnesses get Everett as native tools:
 
-**Jev first.** Call `everett_send` with just `text`; do not call `everett_ls` and hand-pick a target session. Without `to`, Everett routes the request itself (Jev when a key is configured, else the local matcher) before delivering it, and the response reports the decision -- router, chosen session, confidence -- so you can tell the user e.g. "jev picked \[claude\] ~/src/api". Pass `to` only when the user named a specific session or you are replying to one; it skips routing. On an ambiguous `ASK` decision nothing is sent -- the response carries `candidates` (close sessions) to disambiguate, then send again with `to`. `everett_ls` is for a quick overview of what sessions are doing, not for picking a send target.
+**Let Everett route.** Call `everett_send` with just `text`; do not call `everett_ls` and hand-pick a target session. Without `to`, Everett routes the request itself (Jev when a key is configured, else the local matcher) before delivering it, and the response reports the decision -- router, chosen session, confidence -- so you can tell the user e.g. "jev picked \[claude\] ~/src/api". Pass `to` only when the user named a specific session or you are replying to one; it skips routing. On an ambiguous `ASK` decision nothing is sent -- the response carries `candidates` (close sessions) to disambiguate, then send again with `to`. `everett_ls` is for a quick overview of what sessions are doing, not for picking a send target.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -971,10 +978,10 @@ cargo test --locked              # exercises synthetic stores and loopback servi
 status subscriptions and global/project memory. Point it at a packaged binary with
 `EVERETT_VERIFY_BINARY=/path/to/everett cargo test --locked --test release_journey`.
 See the [verification skill](.agents/skills/verify-everett/SKILL.md).
-GitHub Actions checks the minimum Rust version and exercises release builds on macOS and Linux. These checks use fixtures. Live provider and hosted delivery evidence is tracked separately in the [acceptance notes](docs/v2.2-proof-bar.md).
+GitHub Actions checks the minimum Rust version and exercises release builds on macOS, Linux, and Windows x64. These checks use fixtures. Live provider and hosted delivery evidence is tracked separately in the [acceptance notes](docs/v2.2-proof-bar.md).
 
-Release tags publish prebuilt binaries for macOS (arm64, x86_64) and Linux (static musl,
-x86_64, aarch64), each with a `.sha256`, plus a rendered Homebrew formula (`everett.rb`).
+Release tags publish prebuilt binaries for macOS (arm64, x86_64), Linux (static musl,
+x86_64, aarch64), and Windows x64 (zip), each with a `.sha256`, plus a rendered Homebrew formula (`everett.rb`).
 
 The gateway uses the official Rust MCP SDK for private stdio and authenticated loopback HTTP.
 See the [owner-bound gateway setup](docs/gateway.md).
