@@ -18,11 +18,17 @@ extern "system" {
     fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
 }
 
+// Everett launches harnesses with an allowlisted environment, so fixture data
+// travels in files beside this executable rather than in environment variables.
+fn fixture_file(name: &str) -> std::path::PathBuf {
+    env::current_exe().unwrap().parent().unwrap().join(name)
+}
+
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => println!("2.1.330 (Claude Code fixture)"),
-        Some("agents") => println!("{}", env::var("EVERETT_WAKE_FIXTURE_AGENT").unwrap()),
+        Some("agents") => print!("{}", std::fs::read_to_string(fixture_file("fixture-agents.json")).unwrap()),
         Some("--resume") => {
             assert_eq!(args.len(), 3);
             assert_eq!(args[1], "12345678-1234-4321-8765-123456789abc");
@@ -34,7 +40,7 @@ fn main() {
                 .read(true).write(true).open("CONOUT$").unwrap();
             let mut mode = 0;
             assert_ne!(unsafe { GetConsoleMode(console.as_raw_handle(), &mut mode) }, 0);
-            let path = env::var("EVERETT_WAKE_FIXTURE_CONNECTOR").unwrap();
+            let path = std::fs::read_to_string(fixture_file("fixture-connector-path.txt")).unwrap();
             std::fs::write(path, process::id().to_string()).unwrap();
             writeln!(console, "Sent your prompt to the background session (12345678)").unwrap();
             loop { thread::sleep(Duration::from_secs(60)); }
@@ -88,12 +94,12 @@ def run_wake(exe, root, claude, project, daemon):
         LOCALAPPDATA=str(root / "AppData" / "Local"), Path=str(claude.parent),
         EVERETT_HOME=str(root), EVERETT_ROUTER="local", EVERETT_NOTIFY="none",
         ANTHROPIC_API_KEY="fixture-never-forward-this",
-        EVERETT_WAKE_FIXTURE_CONNECTOR=str(connector),
-        EVERETT_WAKE_FIXTURE_AGENT=json.dumps([{
-            "sessionId": SESSION, "pid": daemon.pid, "cwd": str(project),
-            "kind": "background", "state": "done", "status": "idle",
-        }]),
     )
+    (claude.parent / "fixture-connector-path.txt").write_text(str(connector), encoding="utf-8")
+    (claude.parent / "fixture-agents.json").write_text(json.dumps([{
+        "sessionId": SESSION, "pid": daemon.pid, "cwd": str(project),
+        "kind": "background", "state": "done", "status": "idle",
+    }]), encoding="utf-8")
     run = subprocess.run(
         [str(claude), "launch-everett", str(exe), "send", "--to", SESSION, "--mode", "inbox", "--wake", "--json",
          "untrusted message body"],
