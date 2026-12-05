@@ -111,7 +111,8 @@ configure both because they expose duplicate tools.
 Restart configured clients and run `everett ls`. Doctor checks registered launchers and lists next steps.
 Run `everett login`, restart each MCP client, and ask it to call `everett_ls`. A returned list,
 even empty, verifies the tool.
-See [MCP caller identity](docs/mcp-identity.md).
+See [MCP caller identity](docs/mcp-identity.md) and the
+[per-platform identity support matrix](docs/identity.md).
 No router key or model call is needed for this setup. Codex may ask you to enable/trust its hooks.
 
 The Quickstart downloads the installer from rolling `main` and installs the latest

@@ -10,7 +10,7 @@ See [native MCP sign-in](auth.md#native-mcp-sign-in).
 | Harness | How it binds | Setup |
 | --- | --- | --- |
 | Claude Code | `CLAUDE_CODE_SESSION_ID` in the MCP process env | `everett install-mcp --claude --apply` |
-| Codex | per-call `_meta.threadId` (Unreleased) | `everett install-mcp --codex --apply` |
+| Codex | launch env first, then per-call `_meta.threadId` for local stdio (2.0.0) | `everett install-mcp --codex --apply` |
 | Grok CLI 1.0.4+ | `GROK_SESSION_ID` | `everett install-mcp --grok --apply` |
 | Muse Code | `MUSE_SESSION_ID` (Unreleased) | `everett install-mcp --muse --apply` |
 | Pi | Everett's extension exposes tools through Pi's `registerTool` API and starts a session-bound MCP bridge with `EVERETT_SESSION_ID` (Unreleased) | `everett install-hooks --pi --apply`; do not also list Everett in `~/.pi/agent/mcp.json` |
