@@ -498,12 +498,13 @@ pub(super) fn busy_checkpoint_store_degrades_within_deadline_without_state() {
 }
 
 pub(super) fn checkpoint_persistence_stays_off_poll_latency_path() {
-    let fixture = run_fixture(&["completed","completed","completed","completed","completed"], false);
+    let modes = vec!["completed"; 70];
+    let fixture = run_fixture(&modes, false);
     fixture.start();
     let stalled_checkpoint = ensure_test_checkpoint_table(&fixture.c.home);
     stalled_checkpoint.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let mut samples = vec![];
-    for _ in 0..5 {
+    for _ in 0..70 {
         let began = Instant::now();
         let completed = fixture.status();
         samples.push(began.elapsed());
@@ -511,6 +512,7 @@ pub(super) fn checkpoint_persistence_stays_off_poll_latency_path() {
     }
     samples.sort();
     stalled_checkpoint.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(persisted_states(&fixture.c.home, 1), 1);
     println!("RUN_STATE_POLL_MEDIAN_MS={:.3}", samples[samples.len()/2].as_secs_f64()*1000.0);
     assert!(samples[samples.len()/2] < Duration::from_millis(20), "median poll latency {:?} in {samples:?}", samples[samples.len()/2]);
 }
