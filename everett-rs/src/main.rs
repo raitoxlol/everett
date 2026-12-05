@@ -550,6 +550,15 @@ enum ControlCmd {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Print the control capability matrix as JSON or Markdown
+    Capabilities {
+        /// Restrict output to one harness
+        #[arg(long)]
+        harness: Option<String>,
+        /// Render the committed Markdown document
+        #[arg(long)]
+        markdown: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1088,6 +1097,9 @@ fn main() {
         }
         Cmd::Control { action: ControlCmd::Threads { project } } => {
             cli::cmd_control_threads(project.as_deref().unwrap_or_default())
+        }
+        Cmd::Control { action: ControlCmd::Capabilities { harness, markdown } } => {
+            cli::cmd_control_capabilities(harness.as_deref().unwrap_or_default(), markdown)
         }
         Cmd::Ls {
             json,

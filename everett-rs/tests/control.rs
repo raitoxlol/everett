@@ -43,9 +43,9 @@ fn t3_threads_start_send_and_read_use_the_t3_cli() {
     assert_eq!(argv(&fx), ["thread", "list", "--json", "--project", "/work/p"]);
 
     let r = tool_json(&call(&fx, &t3, json!({"action":"start","project":"/work/p","text":"build it",
-        "title":"T","provider":"codex","model":"gpt","worktree":"main","branch":"b","wait":true})));
+        "title":"T","worktree":"main","branch":"b","wait":true})));
     assert_eq!((r["via"].clone(), r["started"].clone(), r["result"]["threadId"].clone()), (json!("t3"), json!(true), json!(THREAD)), "{r}");
-    assert_eq!(argv(&fx), ["thread", "start", "--json", "--title", "T", "--provider", "codex", "--model", "gpt",
+    assert_eq!(argv(&fx), ["thread", "start", "--json", "--title", "T",
         "--worktree", "main", "--branch", "b", "--wait", "/work/p", "build it"]);
 
     let r = tool_json(&call(&fx, &t3, json!({"action":"send","thread":THREAD,"text":"next step"})));
@@ -128,7 +128,7 @@ fn t3_failure_and_bad_arguments_are_errors() {
 }
 
 #[test]
-fn read_returns_any_harness_transcript_tail_and_stop_is_explicit() {
+fn read_returns_any_harness_transcript_tail_and_stop_is_removed() {
     let fx = fixture();
     let t3 = fake_t3(&fx, 0);
     let cwd = fx.home().to_string_lossy().into_owned();
@@ -147,9 +147,9 @@ fn read_returns_any_harness_transcript_tail_and_stop_is_explicit() {
 
     let r = call(&fx, &t3, json!({"action":"stop","session":CLAUDE}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(r.to_string().contains("not supported for claude"), "{r}");
-    let r = call(&fx, &t3, json!({"action":"stop","thread":THREAD}));
-    assert!(r.to_string().contains("not supported for t3"), "{r}");
+    assert_eq!(r["structuredContent"]["code"], "unsupported_operation", "{r}");
+    assert_eq!(r["structuredContent"]["op"], "cancel", "{r}");
+    assert!(r["structuredContent"]["message"].as_str().unwrap_or("").contains("action=capabilities"), "{r}");
 }
 
 #[test]
@@ -207,12 +207,30 @@ fn remote_derived_caller_is_refused_for_every_action() {
     let t3 = fake_t3(&fx, 0);
     common::claude_inbox_owner(&fx.home(), "caller");
     fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
-    for action in ["threads", "read", "stop", "start", "send", "wake"] {
+    for action in ["threads", "read", "capabilities", "start", "send", "wake"] {
         let r = call(&fx, &t3, json!({"action": action, "thread": THREAD, "project":"/work/p", "text":"must not dispatch"}));
         assert_eq!(r["isError"], true, "{action}: {r}");
         assert!(r.to_string().contains("Remote-derived"), "{action}: {r}");
     }
     assert!(!fx.home().join("t3-argv").exists(), "t3 must not run for a remote-derived caller");
+}
+
+#[test]
+fn remote_derived_caller_is_authorized_before_preflight_or_capability_data() {
+    let fx = fixture();
+    let t3 = fake_t3(&fx, 0);
+    common::claude_inbox_owner(&fx.home(), "caller");
+    fx.write(".everett/inbox/relay-context/claude/caller.json", &json!({"hops": 1}).to_string());
+    for args in [
+        json!({"action":"start","harness":"codex","cwd":"/","text":"x","model":"gpt"}),
+        json!({"action":"capabilities"}),
+    ] {
+        let r = call(&fx, &t3, args);
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.to_string().contains("Remote-derived"), "{r}");
+        assert!(!r.to_string().contains("unsupported_selection"), "{r}");
+        assert!(!r.to_string().contains("harnesses"), "{r}");
+    }
 }
 
 #[test]
@@ -280,6 +298,8 @@ fn invalid_control_timeout_never_dispatches_or_queues() {
     }
     assert!(!fx.home().join("t3-argv").exists());
     assert!(!fx.home().join(format!(".everett/inbox/{CLAUDE}.jsonl")).exists());
+    let log = fs::read_to_string(fx.home().join(".everett/mcp.log")).unwrap_or_default();
+    assert!(!log.contains("\"event\":\"call\""), "invalid timeout logged: {log}");
 }
 
 #[test]

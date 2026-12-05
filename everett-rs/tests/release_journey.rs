@@ -289,7 +289,7 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     for (name, args) in [
         ("everett_agent_send", json!({"agent":"a".repeat(64),"session":"recipient","harness":"pi","text":"hello","idempotency_key":"key"})),
         ("everett_agent_status", json!({"message_id":"message"})),
-        ("everett_control", json!({"action":"stop"})),
+        ("everett_control", json!({"action":"wake","session":"verify-worker"})),
     ] {
         let result = wire.request("tools/call",Some(json!({"name":name,"arguments":args})));
         assert_eq!(result["isError"],true,"{name}: {result}");

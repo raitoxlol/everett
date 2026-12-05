@@ -83,6 +83,7 @@ def _control_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | No
         parts = [part for part in (
             f"provider {_first(args, 'provider')}" if _first(args, "provider") else "",
             f"model {_first(args, 'model')}" if _first(args, "model") else "",
+            f"effort {_first(args, 'effort')}" if _first(args, "effort") else "",
             f"title {_first(args, 'title')!r}" if _first(args, "title") else "",
         ) if part]
         if parts:

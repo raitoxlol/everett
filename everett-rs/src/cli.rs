@@ -1553,6 +1553,23 @@ pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, ho
     print_control_result(result)
 }
 
+pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
+    if let Err(error) = crate::send::require_local_prompt(None) {
+        return print_control_result(Err(error));
+    }
+    if markdown {
+        if harness.is_empty() {
+            print!("{}", crate::capability::markdown());
+            0
+        } else {
+            eprintln!("everett: --markdown renders the complete matrix and cannot be combined with --harness");
+            2
+        }
+    } else {
+        print_control_result(crate::control::capabilities(harness))
+    }
+}
+
 fn print_control_result(result: crate::error::Result<Value>) -> i32 {
     match result {
         Ok(value) => {

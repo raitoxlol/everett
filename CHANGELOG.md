@@ -6,6 +6,10 @@
 
 - Native gateway start receipts now distinguish `caller_requested` (the explicit caller fields, with omissions as null), `configured` (the owner-approved selection Everett dispatched), and attested `effective` execution metadata with `effective_source`. `requested` remains for one release as a deprecated alias of `configured`; migrate receipt readers to `caller_requested` and `configured`. Receipts written by earlier gateway versions remain readable but are not promoted to attested execution. New request-ID fingerprints include raw optional-field presence, so exact retries must use the same omission or explicit-value shape.
 - Gateway `everett_whoami` now reports a deterministic per-connection tool `catalog` fingerprint and sorted tool names. Hosted readiness diagnostics compare the client's cached catalog with it and report missing or extra tools so operators know when to refresh the connector catalog.
+- Make `everett_control` capability-aware: `capabilities` reports the verified per-harness operation/selection matrix and T3 launcher availability; `start` validates `provider`/`model`/`effort` before side effects. Provider, model, and effort selection are unsupported for every headless harness and local T3: `Everett cannot verify this selection before launch; <harness> may substitute or clamp it.` T3 users should use the attested T3 MCP gateway path instead (#330).
+- Validate `everett_control` selection input before per-call MCP logging, target resolution, T3 hop recording, or dispatch. `everett_broadcast` documents sequential partial delivery and reports typed per-target failures (#330).
+- Narrow `everett_control wake` to real T3 thread nudges. Migration: for other sessions use `everett_send` with `mode: "inbox"` to queue explicitly or `send` to resume (#330).
+- Mark Muse resume unsupported: `muse exec --session-id` assigns an id rather than continuing prior context, while `muse resume` is interactive and accepts no prompt (#330).
 
 ### Fixed
 
@@ -15,6 +19,10 @@
 ### Security
 
 - Stop passing credential-bearing `EVERETT_*` environment variables to spawned harnesses and helper tools; only explicitly allowlisted operational settings are inherited. `EVERETT_NOTIFY_COMMAND` is not inherited by spawned agents; move it to the profile `notify_command` setting for nested Everett notifications.
+
+### Removed
+
+- Remove executable `everett_control action=stop`; legacy stop calls now receive a typed `unsupported_operation` error pointing at `action=capabilities` because Everett cannot verify cancellation of sessions it does not own (#330).
 
 ## 2.6.0 (2026-12-04)
 

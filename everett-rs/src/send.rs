@@ -84,14 +84,11 @@ pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
             ])
         }
         "grok" => Ok(vec!["grok".into(), "--resume".into(), session.id.clone(), "-p".into(), text.into()]),
-        "muse" => Ok(vec![
-            "muse".into(),
-            "exec".into(),
-            "--session-id".into(),
-            session.id.clone(),
-            "--allow-workspace-switch".into(),
-            text.into(),
-        ]),
+        "muse" => Err(crate::capability::ControlError::unsupported_operation(
+            "muse",
+            crate::capability::Op::Resume,
+            "muse exec --session-id only assigns a session id; muse resume is interactive and accepts no prompt",
+        ).everett()),
         "devin" => Ok(vec!["devin".into(), "--resume".into(), session.id.clone(), "--print".into(), text.into()]),
         other => Err(EverettError::new(2, format!("Unsupported harness: {}", other))),
     }
@@ -590,7 +587,9 @@ pub(crate) fn spawn_for_recipient(
 
 
 pub const MODES: &[&str] = &["ping", "auto", "resume", "inbox"];
-pub const INBOX_HARNESSES: &[&str] = &["claude", "codex", "grok", "omp"];
+pub fn inbox_hooked(harness: &str) -> bool {
+    crate::capability::spec(harness).map(|spec| spec.hooked).unwrap_or(false)
+}
 
 /// A harness process is attached to this session right now (its TUI is open or it is mid-run).
 pub fn attached(session: &Session, ps_out: Option<&str>) -> bool {
@@ -616,14 +615,15 @@ pub enum PingTransport {
 pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport {
     if external::is_external(&session.harness) {
         PingTransport::InboxOnly
-    } else if session.source == "t3code" {
+    } else if crate::capability::session_is_t3_bound(session) {
         PingTransport::T3
     } else if session.harness == "hermes"
         && (session.hermes_installation.is_none()
             || (!session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str())))
     {
         PingTransport::InboxOnly
-    } else if crate::omp_wake::available(session) {
+    } else if crate::capability::wake_transport_kind(&session.harness) == crate::capability::WakeTransportKind::OmpWatcher
+        && crate::omp_wake::available(session) {
         PingTransport::OmpExtension
     } else if attached(session, ps_out) {
         if session.harness == "hermes" { PingTransport::InboxOnly } else { PingTransport::Attached }
@@ -732,7 +732,8 @@ pub(crate) fn delivery_for(
     if mode == "ping" {
         require_local_prompt_for(caller)?;
         if matches!(transport, PingTransport::InboxOnly | PingTransport::T3)
-            || (session.harness != "claude" && transport == PingTransport::Attached) {
+            || (crate::capability::wake_transport_kind(&session.harness) != crate::capability::WakeTransportKind::ClaudeNative
+                && transport == PingTransport::Attached) {
             return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
         }
         return Ok(Delivery::Ping { transport, binding: None });
@@ -1062,7 +1063,7 @@ pub(crate) fn send_inbox_with_options(
     result.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
     result.insert("reply_inbox".into(), json!(sender));
     result.insert("reply".into(), Value::Null);
-    result.insert("hooked".into(), json!(INBOX_HARNESSES.contains(&session.harness.as_str())));
+    result.insert("hooked".into(), json!(inbox_hooked(&session.harness)));
     result.insert("wake".into(), json!(false));
     if let Some(webhook) = webhook {
         result.insert("webhook".into(), webhook);
