@@ -445,6 +445,16 @@ the exact thread, project, run and provider, and returns only selected run metad
 transcript items and thread-card model/status are discarded. Status calls do not
 update receipts, dispatch, grant destinations, wake or control runs.
 
+Reconciliation adds `state` only as a per-poll statement of what that poll
+proved, exactly like `completion_confirmed`: the attested dispatch seed from
+the receipt is folded with this poll's own definitive T3 status. Missing,
+malformed, out-of-window, unknown or otherwise unverifiable observations omit
+`state`; it never falls back to a lower state. Callers needing stickiness keep
+the last terminal state they saw. A T3 rollback appears as T3 currently
+reports it. Legacy dispatch-only receipts omit `state`; null-run launches
+remain unconfirmed dispatch failures. The compatibility booleans are likewise
+poll-local; no field inherits evidence from an earlier poll.
+
 The response keeps `receipt` and `reconciliation` separate. Launch receipts carry
 `configured_provider`, `effective_provider` (null for CLI), configured/effective
 runtime mode (omitted when no runtime pin is configured), and `receipt_mode`;

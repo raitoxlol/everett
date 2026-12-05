@@ -8,6 +8,8 @@ mod directory;
 mod events_acceptance;
 #[path = "gateway_native/identity_diagnostics.rs"]
 mod identity_diagnostics;
+#[path = "gateway_native/run_state.rs"]
+mod run_state;
 #[path = "gateway_native/whoami_provenance.rs"]
 mod whoami_provenance;
 mod common;
@@ -1944,6 +1946,16 @@ const CASES: &[Case] = &[
     ("legacy_backend_directory_keeps_the_old_request_shape", legacy_backend_directory_keeps_the_old_request_shape),
     ("owner_agent_permission_journey", owner_agent_permission_journey),
     ("hosted_start_checks_model_effort_and_effective_receipt", hosted_start_checks_model_effort_and_effective_receipt),
+    ("gateway_run_state_failed_status_reports_failed", run_state::failed_status_reports_failed),
+    ("gateway_run_state_waiting_wire_status_maps_to_accepted_not_awaiting_approval", run_state::waiting_wire_status_maps_to_accepted_not_awaiting_approval),
+    ("gateway_run_state_missing_or_unknown_after_completed_omits_state_even_after_restart", run_state::missing_or_unknown_after_completed_omits_state_even_after_restart),
+    ("gateway_run_state_legacy_receipt_omits_run_state", run_state::legacy_receipt_omits_run_state),
+    ("gateway_run_state_thread_only_launch_omits_run_state", run_state::thread_only_launch_omits_run_state),
+    ("gateway_run_state_public_booleans_match_ac9fd83", run_state::public_booleans_match_ac9fd83),
+    ("gateway_run_state_missing_or_unavailable_journal_matches_ac9fd83_and_creates_nothing", run_state::missing_or_unavailable_journal_matches_ac9fd83_and_creates_nothing),
+    ("gateway_run_state_rollback_is_reported_as_the_current_poll_state", run_state::rollback_is_reported_as_the_current_poll_state),
+    ("gateway_run_state_start_retry_returns_the_cached_receipt", run_state::start_retry_returns_the_cached_receipt),
+    ("gateway_run_state_poll_adds_no_sqlite_or_file_io", run_state::poll_adds_no_sqlite_or_file_io),
     ("fixed_gateway_legacy_pickup_stays_dormant_after_registration", fixed_gateway_legacy_pickup_stays_dormant_after_registration),
     ("gateway_rejects_backends_without_recipient_bound_pickup", gateway_rejects_backends_without_recipient_bound_pickup),
     ("dot_picks_up_only_the_event_message_and_replies", dot_picks_up_only_the_event_message_and_replies),
@@ -2267,8 +2279,16 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
                             result["recentRuns"][0]["status"] = json!(match scenario { 1 => "running", 2 => "completed", _ => "failed" });
                         }
                         if scenario == 4 { result["recentRuns"] = json!([]); }
+                        if (5..=7).contains(&scenario) {
+                            result["recentRuns"][0]["startedAt"] = json!("2026-11-27T00:00:00Z");
+                            result["recentRuns"][0]["executedModel"] = json!("provider-reported-model");
+                            result["recentRuns"][0]["status"] = json!("completed");
+                        }
                         if scenario == 5 { result["thread"]["projectId"] = json!("foreign-project"); }
                         if scenario == 6 { result["recentRuns"][0]["providerInstanceId"] = json!("foreign-provider"); }
+                        if scenario == 7 { result["recentRuns"][0]["runId"] = json!("other-run"); }
+                        if scenario == 8 { result["recentRuns"][0]["status"] = json!("invented-status"); }
+                        if scenario == 9 { result["recentRuns"][0]["status"] = json!({"not":"a-status-string"}); }
                         json!({"structuredContent":result})
                     }
                     other => panic!("unexpected tool {other}"),
@@ -2390,7 +2410,6 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(status()["reconciliation"]["diagnostic"], "no_accepted_run");
     assert_eq!(native_outcome(&call(args.clone())), old_unconfirmed, "unconfirmed origin-shape receipts must replay unchanged");
     journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
-    let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let queued = status();
     assert_eq!(queued["reconciliation"]["pickup_confirmed"],false);
     let mut changed_pin = cfg.clone();
@@ -2404,9 +2423,12 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
     assert_eq!(historical["receipt"]["configured_runtime_mode"], "full-access");
     assert_eq!(historical["reconciliation"]["pickup_confirmed"], false);
     assert_eq!(queued["reconciliation"]["completion_confirmed"],false);
-    for scenario in 1..=6 {
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![old_shape.to_string(), origin_fingerprint]).unwrap();
+    let journal_before = std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    for scenario in 1..=9 {
         status_mode.store(scenario, Ordering::Relaxed);
         let observed = status();
+        assert_eq!(observed["receipt"], old_shape, "origin-shape receipt must survive status polling");
         let evidence = &observed["reconciliation"];
         assert_eq!(evidence["reply_confirmed"],false);
         assert!(!observed.to_string().contains("private transcript"));
@@ -2415,9 +2437,27 @@ fn hosted_start_checks_model_effort_and_effective_receipt() {
             assert_eq!(evidence["executed_model"],"provider-reported-model");
             assert_eq!(evidence["completion_confirmed"],scenario == 2);
             assert_eq!(evidence["terminal_confirmed"],scenario >= 2);
-        } else { assert!(evidence["diagnostic"].is_string()); }
+            assert_eq!(evidence["state"], match scenario { 1 => "running", 2 => "completed", _ => "failed" }, "{observed}");
+            if scenario == 2 {
+                assert_eq!(std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap(),journal_before,"first completion must not rewrite the receipt");
+            }
+        } else {
+            let diagnostic = match scenario {
+                4 | 7 => "t3_accepted_run_not_in_status_window",
+                5 => "t3_run_scope_mismatch",
+                6 => "t3_run_provider_mismatch",
+                _ => "t3_run_status_invalid",
+            };
+            assert_eq!(evidence["diagnostic"], diagnostic, "{observed}");
+            for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
+                assert_eq!(evidence[key], false, "ac9fd83 {key}: {observed}");
+            }
+            assert!(evidence.get("terminal_confirmed").is_none(), "ac9fd83 diagnostics omit terminal_confirmed: {observed}");
+            assert!(evidence.get("state").is_none(), "unverified terminal evidence must omit state: {observed}");
+        }
     }
     assert_eq!(std::fs::read(c.home.join(".everett/gateway-starts.sqlite")).unwrap(),journal_before);
+    journal.execute("UPDATE starts SET result=?1,fingerprint=?2", rusqlite::params![response.to_string(), modern_fingerprint]).unwrap();
     status_mode.store(0, Ordering::Relaxed);
     let before = reads.load(Ordering::Relaxed);
     let other = native_identity(port,"status-other-registration-123456789");
