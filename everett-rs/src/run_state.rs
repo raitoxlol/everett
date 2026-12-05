@@ -26,7 +26,7 @@ impl Evidence {
     }
 
     /// Events this observation adds after the preceding evidence.
-    fn events(&self) -> Vec<Event> {
+    pub(crate) fn events(&self) -> Vec<Event> {
         use Event as E;
         match self {
             Self::Queued { .. } => vec![],

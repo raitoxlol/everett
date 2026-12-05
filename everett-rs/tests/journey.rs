@@ -655,13 +655,15 @@ fn round_20_exact_spellings_with_no_query_keys_still_exclude_context() {
 #[test]
 fn round_20_jev_retains_auto_card_coordinator_filter_and_role() {
     let fx = fixture();
+    let coordinator = "00000000-0000-4000-8000-0000000000c1";
+    let resume = "00000000-0000-4000-8000-0000000000c2";
     let project = fx.home().join("dispatch-lab");
     std::fs::create_dir(&project).unwrap();
-    write_claude_session_in(&fx, "c-1", &["zirconium"], None, &project);
-    write_claude_session(&fx, "c-2", &["zirconium"], None);
-    set_claude_activity(&fx, "c-1", 1800);
-    set_claude_activity(&fx, "c-2", 3600);
-    fx.write(".everett/cards/c-1.md", "<!-- everett:auto -->\nWhat: Coordinator\nState: Ready\n");
+    write_claude_session_in(&fx, coordinator, &["zirconium"], None, &project);
+    write_claude_session(&fx, resume, &["zirconium"], None);
+    set_claude_activity(&fx, coordinator, 1800);
+    set_claude_activity(&fx, resume, 3600);
+    fx.write(&format!(".everett/cards/{coordinator}.md"), "<!-- everett:auto -->\nWhat: Coordinator\nState: Ready\n");
     fx.write(".everett/config.toml", "typesafe_api_key = \"fixture\"\n");
     let path = claude_argv_stub(&fx);
     let run = |query, url: &str| {
@@ -687,14 +689,14 @@ fn round_20_jev_retains_auto_card_coordinator_filter_and_role() {
         assert_eq!(route["router"], "jev", "{evidence}");
         assert_eq!(route["decision"], "SESSION", "{evidence}");
         assert_eq!(route["confidence"], 0.9, "{evidence}");
-        assert_eq!(route["session"]["id"], "c-2", "{evidence}");
+        assert_eq!(route["session"]["id"], resume, "{evidence}");
     }
-    assert_eq!(argv, "--resume\nc-2\n--print\nzirconium\n", "{evidence}");
+    assert_eq!(argv, format!("--resume\n{resume}\n--print\nzirconium\n"), "{evidence}");
     for route in [&project_cli, &project_mcp] {
         assert_eq!(route["decision"], "ASK", "{evidence}");
         assert_eq!(route["confidence"], 0.5, "{evidence}");
         let suggested = route["suggested"].as_str().unwrap();
-        assert!(suggested.starts_with("id=c-1 "), "{evidence}");
+        assert!(suggested.starts_with(&format!("id={coordinator} ")), "{evidence}");
         assert!(suggested.contains(" role=coordinator "), "{evidence}");
     }
     assert_cli_mcp_route(&fx, "zirconium", "ASK", 0.55, None);

@@ -25,7 +25,7 @@ use tokio::{
 
 use super::{Binding, OAuthAgent, MAX_RESULT};
 use crate::adapters::t3_cli::{self, Dispatch};
-use crate::run_state::{Evidence, RunState};
+use crate::run_state::{Evidence, Event, RunState};
 
 mod t3_mcp;
 
@@ -407,7 +407,7 @@ pub(super) async fn status(
     if !crate::storage::path_is_private(&path) {
         return Err(STORE_ERROR.into());
     }
-    let mut con = journal(binding)?;
+    let con = journal(binding)?;
     let raw: String = con
         .query_row(
             "SELECT result FROM starts WHERE scope=?1 AND request_key=?2",
@@ -441,26 +441,28 @@ pub(super) async fn status(
             json!({"receipt":receipt,"reconciliation":{"source":null,"diagnostic":"thread_only_no_run","pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}}),
         );
     };
-    // Linearize the T3 read and its append. A delayed response from an older
-    // poll is otherwise stale rollback evidence when it commits after completion.
+    // Read, poll, and compare-and-swap: the slow T3 network read never holds a
+    // journal write lock, and its sequence detects stale responses after races.
+    let (base_checkpoint, base_row) = read_checkpoint(&con, &scope, &request_key)?;
     let copy = receipt.clone();
     let duration = Duration::from_secs_f64(binding.timeout);
-    let key = request_key.clone();
-    let scope_key = scope.clone();
-    let (observed, checkpoint) = tokio::task::spawn_blocking(move || {
-        let tx = con
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| STORE_ERROR)?;
-        let observed = t3_mcp::reconcile(&selected, &copy, duration);
-        let observation = observed.as_ref().ok().and_then(|value| {
-            Evidence::run_status(&run_id, value["status"].as_str()?, value["reply_confirmed"] == true)
-        });
-        let checkpoint = persist_run_evidence(&tx, &scope_key, &key, &run_id, observation)?;
-        tx.commit().map_err(|_| STORE_ERROR)?;
-        Ok::<_, String>((observed, checkpoint))
+    let (observed_seq, observed) = tokio::task::spawn_blocking(move || {
+        (observation_seq(), t3_mcp::reconcile(&selected, &copy, duration))
     })
     .await
-    .map_err(|_| "native status unavailable")??;
+    .map_err(|_| "native status unavailable")?;
+    let observation = observed.as_ref().ok().and_then(|value| {
+        Evidence::run_status(&run_id, value["status"].as_str()?, value["reply_confirmed"] == true)
+    });
+    let checkpoint = persist_checkpoint(
+        &con,
+        &scope,
+        &request_key,
+        &run_id,
+        (base_checkpoint, base_row),
+        observation.as_ref(),
+        observed_seq,
+    )?;
     let state = checkpoint.state;
     let mut reconciliation = observed.unwrap_or_else(|code| json!({"source":null,"diagnostic":code,"pickup_confirmed":false,"completion_confirmed":false,"reply_confirmed":false}));
     // Public booleans remain poll-local for compatibility. Historical terminal
@@ -722,13 +724,51 @@ fn hash(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
 }
 
-// The start journal is the existing durable store for this evidence. An
-// IMMEDIATE SQLite transaction is the atomic write unit; a parallel file cache
-// could disagree with the receipt journal across a crash.
-#[derive(Serialize, Deserialize)]
+// The start journal persists one bounded fold checkpoint per request, never a log.
+#[derive(Clone, Serialize, Deserialize)]
 struct RunEvidenceCheckpoint {
-    state: Option<RunState>,
-    evidence: Vec<Evidence>,
+    state: Option<RunState>, epoch: u64, seen_events: Vec<Event>, terminal: bool,
+    consistent: bool, version: u64, last_observed_seq: u64,
+}
+
+impl RunEvidenceCheckpoint {
+    fn empty() -> Self {
+        Self { state: None, epoch: 0, seen_events: vec![], terminal: false, consistent: true, version: 0, last_observed_seq: 0 }
+    }
+
+    fn seeded(run_id: &str) -> Self {
+        let mut checkpoint = Self::empty();
+        checkpoint.fold(&Evidence::Dispatched { run_id: run_id.into() });
+        checkpoint.version = 1;
+        checkpoint
+    }
+
+    fn fold(&mut self, evidence: &Evidence) {
+        if active_evidence(evidence) && self.terminal {
+            self.epoch += 1;
+            self.state = Some(if self.seen_events.contains(&Event::DispatchConfirmed) { RunState::Delivered } else { RunState::Queued });
+            self.seen_events.retain(|event| *event == Event::DispatchConfirmed);
+            self.consistent = true;
+            self.terminal = false;
+        }
+        if !self.consistent { return; }
+        let mut state = self.state.unwrap_or(RunState::Queued);
+        let mut events = evidence.events();
+        if state == RunState::AwaitingApproval
+            && matches!(evidence, Evidence::RunStatus { status, .. } if matches!(status.as_str(), "running" | "completed"))
+        {
+            events.insert(0, Event::Resumed);
+        }
+        for event in events {
+            if self.seen_events.contains(&event) { continue; }
+            match state.advance(event) {
+                Ok(next) => { state = next; self.seen_events.push(event); }
+                Err(_) => { self.consistent = false; self.state = None; return; }
+            }
+        }
+        self.state = Some(state);
+        self.terminal = matches!(state, RunState::Completed | RunState::Failed | RunState::Cancelled | RunState::Replied);
+    }
 }
 
 fn active_evidence(evidence: &Evidence) -> bool {
@@ -737,66 +777,96 @@ fn active_evidence(evidence: &Evidence) -> bool {
         "awaiting_approval" | "approval_required" | "needs_input" | "waiting_for_answer"))
 }
 
-fn decode_checkpoint(stored: Option<&str>) -> Result<RunEvidenceCheckpoint, String> {
-    let Some(stored) = stored else {
-        return Ok(RunEvidenceCheckpoint { state: None, evidence: Vec::new() });
-    };
-    if let Ok(evidence) = serde_json::from_str::<Vec<Evidence>>(stored) {
-        return Ok(RunEvidenceCheckpoint { state: RunState::fold_evidence(&evidence), evidence });
+fn decode_checkpoint(stored: &str, version: u64) -> Result<RunEvidenceCheckpoint, String> {
+    let value: Value = serde_json::from_str(stored).map_err(|_| STORE_ERROR)?;
+    let legacy = if value.is_array() { Some(value.clone()) } else { value.get("evidence").cloned() };
+    if let Some(value) = legacy {
+        let evidence: Vec<Evidence> = serde_json::from_value(value).map_err(|_| STORE_ERROR)?;
+        let mut checkpoint = RunEvidenceCheckpoint::empty();
+        for item in evidence { checkpoint.fold(&item); }
+        checkpoint.version = version;
+        return Ok(checkpoint);
     }
-    serde_json::from_str(stored).map_err(|_| STORE_ERROR.into())
+    let mut checkpoint: RunEvidenceCheckpoint = serde_json::from_value(value).map_err(|_| STORE_ERROR)?;
+    checkpoint.version = version;
+    Ok(checkpoint)
 }
 
-// Bounded checkpoint: keep the folded state plus the small suffix still needed
-// to recognize rollback. Consistent terminal evidence is itself causal, so one
-// terminal observation is sufficient; active epochs retain a bounded suffix.
-fn compact_checkpoint(mut checkpoint: RunEvidenceCheckpoint) -> RunEvidenceCheckpoint {
-    const ACTIVE_LIMIT: usize = 32;
-    if matches!(checkpoint.state, Some(RunState::Completed | RunState::Failed | RunState::Cancelled | RunState::Replied)) {
-        if let Some(last) = checkpoint.evidence.last().cloned() {
-            checkpoint.evidence = vec![checkpoint.evidence[0].clone(), last];
-        }
-    } else if checkpoint.evidence.len() > ACTIVE_LIMIT + 1 {
-        let split = checkpoint.evidence.len() - ACTIVE_LIMIT;
-        let mut compacted = vec![checkpoint.evidence[0].clone()];
-        compacted.extend(checkpoint.evidence.split_off(split));
-        checkpoint.evidence = compacted;
-    }
-    checkpoint
-}
-
-fn persist_run_evidence(
-    tx: &rusqlite::Transaction<'_>,
-    scope: &str,
-    request_key: &str,
-    run_id: &str,
-    observation: Option<Evidence>,
-) -> Result<RunEvidenceCheckpoint, String> {
-    let stored: Option<String> = tx
-        .query_row("SELECT evidence FROM start_evidence WHERE scope=?1 AND request_key=?2", params![scope, request_key], |r| r.get(0))
+fn read_checkpoint(con: &Connection, scope: &str, request_key: &str) -> Result<(RunEvidenceCheckpoint, bool), String> {
+    let row: Option<(String, u64)> = con
+        .query_row(
+            "SELECT evidence,version FROM start_evidence WHERE scope=?1 AND request_key=?2",
+            params![scope, request_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
         .map_err(|_| STORE_ERROR)?;
-    let mut checkpoint = decode_checkpoint(stored.as_deref())?;
-    if let Some(observation) = observation {
-        if checkpoint.evidence.is_empty() {
-            checkpoint.evidence.push(Evidence::Dispatched { run_id: run_id.into() });
-        }
-        // Once terminal evidence is contradictory, only active rollback evidence
-        // can start a new epoch; extra terminal observations add no information.
-        let useful = checkpoint.state.is_some() || active_evidence(&observation);
-        if useful && checkpoint.evidence.last() != Some(&observation) {
-            checkpoint.evidence.push(observation);
-        }
-    }
-    checkpoint.state = RunState::fold_evidence(&checkpoint.evidence);
-    checkpoint = compact_checkpoint(checkpoint);
-    let encoded = serde_json::to_string(&checkpoint).map_err(|_| STORE_ERROR)?;
+    Ok(match row {
+        Some((stored, version)) => (decode_checkpoint(&stored, version)?, true),
+        None => (RunEvidenceCheckpoint::empty(), false),
+    })
+}
+
+fn observation_seq() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64).unwrap_or(1)
+}
+
+fn write_checkpoint(
+    con: &Connection, scope: &str, request_key: &str, candidate: &RunEvidenceCheckpoint, row_exists: bool,
+) -> Result<bool, String> {
+    let next = candidate.version + 1;
+    let mut stored = candidate.clone();
+    stored.version = next;
+    let encoded = serde_json::to_string(&stored).map_err(|_| STORE_ERROR)?;
     if encoded.len() > MAX_RESULT { return Err(STORE_ERROR.into()); }
-    if stored.as_deref() != Some(encoded.as_str()) {
-        tx.execute("INSERT OR REPLACE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)", params![scope, request_key, encoded])
-            .map_err(|_| STORE_ERROR)?;
+    let changed = if row_exists {
+        con.execute(
+            "UPDATE start_evidence SET evidence=?3,version=?4 WHERE scope=?1 AND request_key=?2 AND version=?5",
+            params![scope, request_key, encoded, next, candidate.version],
+        )
+    } else {
+        con.execute(
+            "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence,version) VALUES(?1,?2,?3,?4)",
+            params![scope, request_key, encoded, next],
+        )
     }
-    Ok(checkpoint)
+    .map_err(|_| STORE_ERROR)?;
+    Ok(changed == 1)
+}
+
+fn persist_checkpoint(
+    con: &Connection, scope: &str, request_key: &str, run_id: &str,
+    base: (RunEvidenceCheckpoint, bool), observation: Option<&Evidence>, observed_seq: u64,
+) -> Result<RunEvidenceCheckpoint, String> {
+    let (mut base, mut row_exists) = base;
+    for _ in 0..8 {
+        let mut candidate = base.clone();
+        if candidate.seen_events.is_empty() {
+            candidate.fold(&Evidence::Dispatched { run_id: run_id.into() });
+        }
+        if let Some(observation) = observation {
+            if observed_seq <= candidate.last_observed_seq { return Ok(candidate); }
+            candidate.last_observed_seq = observed_seq;
+            candidate.fold(observation);
+        }
+        if write_checkpoint(con, scope, request_key, &candidate, row_exists)? {
+            candidate.version += 1;
+            return Ok(candidate);
+        }
+        let reread = read_checkpoint(con, scope, request_key)?;
+        base = reread.0;
+        row_exists = reread.1;
+        if !row_exists { return Err(STORE_ERROR.into()); }
+    }
+    Err(STORE_ERROR.into())
+}
+
+fn evidence_has_version(con: &Connection) -> Result<bool, String> {
+    let columns = con.prepare("PRAGMA table_info(start_evidence)").map_err(|_| STORE_ERROR)?
+        .query_map([], |row| row.get::<_, String>(1)).map_err(|_| STORE_ERROR)?
+        .collect::<Result<Vec<_>, _>>().map_err(|_| STORE_ERROR)?;
+    Ok(columns.iter().any(|column| column == "version"))
 }
 
 fn journal(binding: &Binding) -> Result<Connection, String> {
@@ -835,7 +905,12 @@ fn journal(binding: &Binding) -> Result<Connection, String> {
         PRIMARY KEY(scope,request_key));
         CREATE TABLE IF NOT EXISTS start_evidence (
         scope TEXT NOT NULL, request_key TEXT NOT NULL, evidence TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(scope,request_key));").map_err(|_| STORE_ERROR)?;
+    if !evidence_has_version(&con)? {
+        let migrated = con.execute("ALTER TABLE start_evidence ADD COLUMN version INTEGER NOT NULL DEFAULT 0", []).is_ok();
+        if !migrated && !evidence_has_version(&con)? { return Err(STORE_ERROR.into()); }
+    }
     Ok(con)
 }
 
@@ -1016,10 +1091,10 @@ pub(super) async fn start(
     .map_err(|_| STORE_ERROR)?;
     if policy.mcp_endpoint.is_some() {
         if let Some(run_id) = result["run_id"].as_str() {
-            let evidence = serde_json::to_string(&[Evidence::Dispatched { run_id: run_id.into() }])
+            let evidence = serde_json::to_string(&RunEvidenceCheckpoint::seeded(run_id))
                 .map_err(|_| STORE_ERROR)?;
             tx.execute(
-                "INSERT OR REPLACE INTO start_evidence(scope,request_key,evidence) VALUES(?1,?2,?3)",
+                "INSERT OR IGNORE INTO start_evidence(scope,request_key,evidence,version) VALUES(?1,?2,?3,1)",
                 params![scope, request_key, evidence],
             )
             .map_err(|_| STORE_ERROR)?;

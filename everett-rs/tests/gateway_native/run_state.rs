@@ -108,7 +108,8 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                             json!({"structuredContent":{
                                 "projectId":args["projectId"], "threadId":"run-state-thread",
                                 "runId":if thread_only { Value::Null } else { json!("run-1") },
-                                "status":"queued", "modelSelection":args["modelSelection"]
+                                "status":args["message"].as_str().and_then(|message| message.strip_prefix("launch-status:")).unwrap_or("queued"),
+                                "modelSelection":args["modelSelection"]
                             }})
                         }
                         "t3_thread_read" => {
@@ -125,8 +126,10 @@ fn run_fixture(modes: &[&str], thread_only: bool) -> RunFixture {
                             let mut released = lock.lock().unwrap();
                             while !*released { released = wake.wait(released).unwrap(); }
                         }
-                        let status = if mode == "unknown" {
+                            let status = if mode == "unknown" {
                                 "invented-status"
+                            } else if mode == "stale-running" {
+                                "running"
                             } else {
                                 mode.as_str()
                             };
@@ -202,15 +205,15 @@ pub(super) fn completed_survives_missing_observation_and_restart() {
 }
 
 pub(super) fn rollback_follows_active_evidence_and_never_disagrees() {
-    let fixture = run_fixture(&["completed", "waiting_for_answer", "completed"], false);
+    let fixture = run_fixture(&["completed", "running", "completed"], false);
     fixture.start();
     let completed = fixture.status();
     assert_eq!(completed["state"], "completed", "{completed}");
     assert_eq!(completed["completion_confirmed"], true);
     let rolled_back = fixture.status();
-    assert_eq!(rolled_back["status"], "waiting_for_answer", "{rolled_back}");
+    assert_eq!(rolled_back["status"], "running", "{rolled_back}");
     assert_eq!(rolled_back["completion_confirmed"], false, "{rolled_back}");
-    assert_eq!(rolled_back["state"], "awaiting_approval", "{rolled_back}");
+    assert_eq!(rolled_back["state"], "running", "{rolled_back}");
     assert_ne!(rolled_back["state"], "completed", "{rolled_back}");
     let completed_again = fixture.status();
     assert_eq!(completed_again["state"], "completed", "{completed_again}");
@@ -261,34 +264,52 @@ pub(super) fn thread_only_launch_omits_run_state() {
 
 
 pub(super) fn public_booleans_match_ac9fd83() {
-    let fixture = run_fixture(&["completed", "missing", "completed", "failed", "missing", "running"], false);
+    let statuses = [
+        "preparing", "queued", "starting", "running", "waiting", "completed", "failed",
+        "cancelled", "interrupted", "rolled_back", "missing", "waiting_for_answer",
+    ];
+    let fixture = run_fixture(&statuses, false);
     fixture.start();
-    let completed = fixture.status();
-    assert_eq!(completed["terminal_confirmed"], true);
-    assert_eq!(completed["completion_confirmed"], true);
-    assert_eq!(completed["reply_confirmed"], false);
-    let missing = fixture.status();
-    for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
-        assert_eq!(missing[key], false, "ac9fd83 poll-local {key}: {missing}");
+    for expected in statuses {
+        let poll = fixture.status();
+        if expected == "missing" || expected == "waiting_for_answer" {
+            assert_eq!(
+                poll["diagnostic"],
+                if expected == "missing" { "t3_accepted_run_not_in_status_window" } else { "t3_run_status_invalid" },
+                "{poll}"
+            );
+            for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
+                assert_eq!(poll[key], false, "ac9fd83 poll-local {key}: {poll}");
+            }
+            assert!(poll.get("terminal_confirmed").is_none(), "ac9fd83 diagnostics omit terminal_confirmed: {poll}");
+        } else {
+            assert_eq!(poll["status"], expected, "{poll}");
+            assert_eq!(poll["pickup_confirmed"], true, "{poll}");
+            assert_eq!(
+                poll["terminal_confirmed"],
+                matches!(expected, "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"),
+                "{poll}"
+            );
+            assert_eq!(poll["completion_confirmed"], expected == "completed", "{poll}");
+            assert_eq!(poll["reply_confirmed"], false, "{poll}");
+        }
     }
-    assert!(missing.get("terminal_confirmed").is_none(), "ac9fd83 diagnostics omit terminal_confirmed: {missing}");
-    let again = fixture.status();
-    assert_eq!(again["completion_confirmed"], true);
-    let failed = fixture.status();
-    assert_eq!(failed["terminal_confirmed"], true);
-    assert_eq!(failed["completion_confirmed"], false);
-    let missing_failed = fixture.status();
-    for key in ["pickup_confirmed", "completion_confirmed", "reply_confirmed"] {
-        assert_eq!(missing_failed[key], false, "ac9fd83 poll-local {key}: {missing_failed}");
-    }
-    assert!(missing_failed.get("terminal_confirmed").is_none());
-    let running = fixture.status();
-    assert_eq!(running["pickup_confirmed"], true);
-    assert_eq!(running["terminal_confirmed"], false);
-    assert_eq!(running["completion_confirmed"], false);
     let thread_only = run_fixture(&[], true);
     let receipt = native_outcome(&native_call(thread_only.port, 'a', "everett_start", thread_only.args.clone()));
     assert_eq!(receipt["dispatch_confirmed"], false, "{receipt}");
+    let launch_fixture = run_fixture(&[], false);
+    for (index, status) in [
+        "preparing", "queued", "starting", "running", "waiting", "completed", "waiting_for_answer",
+    ].iter().enumerate() {
+        let mut args = launch_fixture.args.clone();
+        args["request_id"] = json!(format!("launch-parity-{index:02}-xxxxxxxxxxxxxxxx"));
+        args["text"] = json!(format!("launch-status:{status}"));
+        let receipt = native_outcome(&native_call(launch_fixture.port, 'a', "everett_start", args));
+        assert_eq!(receipt["dispatch_confirmed"], *status != "waiting_for_answer", "{status}: {receipt}");
+        if *status == "waiting_for_answer" {
+            assert_eq!(receipt["diagnostic"], "destination_mismatch_or_missing_run", "{receipt}");
+        }
+    }
 }
 
 pub(super) fn checkpoint_accepts_completion_at_size_cap() {
@@ -321,20 +342,85 @@ pub(super) fn stale_running_cannot_roll_back_completed() {
     let mut seen = lock.lock().unwrap();
     while !*seen { seen = wake.wait(seen).unwrap(); }
     drop(seen);
+    // The watchdog prevents a regression from deadlocking this test. In the
+    // correct implementation the completed poll returns before release is set.
     let release = fixture.release.clone();
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
+    let watchdog = std::thread::spawn(move || {
         let (lock, wake) = &*release;
-        *lock.lock().unwrap() = true;
-        wake.notify_all();
+        let mut released = lock.lock().unwrap();
+        if !*released {
+            let (guard, _) = wake.wait_timeout(released, Duration::from_secs(2)).unwrap();
+            released = guard;
+            if !*released {
+                *released = true;
+                wake.notify_all();
+            }
+        }
     });
     let second = fixture.status();
     assert_eq!(second["state"], "completed", "{second}");
-    releaser.join().unwrap();
+    let (lock, wake) = &*fixture.release;
+    *lock.lock().unwrap() = true;
+    wake.notify_all();
+    watchdog.join().unwrap();
     let first = first.join().unwrap();
-    assert!(first["reconciliation"].is_object(), "{first}");
+    assert_eq!(first["reconciliation"]["status"], "running", "{first}");
     let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
     let stored: String = journal.query_row("SELECT evidence FROM start_evidence", [], |row| row.get(0)).unwrap();
     let checkpoint: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(checkpoint["state"], "completed", "{stored}");
+    assert_eq!(checkpoint["epoch"], 0, "stale running must be discarded before rollback: {stored}");
+}
+
+
+pub(super) fn active_epoch_survives_missing_polls_without_truncation() {
+    let modes = std::iter::once("completed")
+        .chain(std::iter::once("running"))
+        .chain((0..40).flat_map(|i| [if i % 2 == 0 { "queued" } else { "starting" }]))
+        .chain(["missing", "missing"])
+        .collect::<Vec<_>>();
+    let fixture = run_fixture(&modes, false);
+    fixture.start();
+    for expected in ["completed", "running"] { assert_eq!(fixture.status()["state"], expected); }
+    for _ in 0..40 { fixture.status(); }
+    fixture.status();
+    let missing = fixture.status();
+    assert_eq!(missing["state"], "running", "{missing}");
+}
+
+pub(super) fn preupgrade_receipt_seeds_dispatch_before_first_completion() {
+    let fixture = run_fixture(&["completed"], false);
+    fixture.start();
+    let journal = rusqlite::Connection::open(fixture.c.home.join(".everett/gateway-starts.sqlite")).unwrap();
+    journal.execute("DELETE FROM start_evidence", []).unwrap();
+    drop(journal);
+    let completed = fixture.status();
+    assert_eq!(completed["state"], "completed", "{completed}");
+}
+
+pub(super) fn slow_poll_does_not_block_unrelated_receipt_write() {
+    let fixture = run_fixture(&["stale-running"], false);
+    fixture.start();
+    let port = fixture.port;
+    let identity = fixture.identity["identity_handle"].clone();
+    let request = fixture.args["request_id"].clone();
+    let slow_poll = std::thread::spawn(move || {
+        native_call(port, 'a', "everett_start_status", json!({"identity_handle":identity,"request_id":request}))
+    });
+    let (lock, wake) = &*fixture.started;
+    let mut seen = lock.lock().unwrap();
+    while !*seen { seen = wake.wait(seen).unwrap(); }
+    drop(seen);
+    let mut args = fixture.args.clone();
+    args["request_id"] = json!("run-state-unrelated-request-123456789");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let port = fixture.port;
+    std::thread::spawn(move || tx.send(native_call(port, 'a', "everett_start", args)).unwrap());
+    let response = rx.recv_timeout(Duration::from_secs(2)).expect("unrelated launch blocked by slow poll");
+    assert_eq!(native_outcome(&response)["dispatch_confirmed"], true);
+    let (lock, wake) = &*fixture.release;
+    *lock.lock().unwrap() = true;
+    wake.notify_all();
+    let slow_response = slow_poll.join().unwrap();
+    assert_eq!(success(&slow_response)["reconciliation"]["status"], "running", "{slow_response}");
 }

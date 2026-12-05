@@ -86,7 +86,7 @@ pub(super) fn launch(
         || !receipt["runId"].as_str().is_some_and(valid_receipt_id)
         || !matches!(
             receipt["status"].as_str(),
-            Some("preparing" | "queued" | "starting" | "running" | "waiting" | "waiting_for_answer" | "completed")
+            Some("preparing" | "queued" | "starting" | "running" | "waiting" | "completed")
         )
     {
         return Err(LaunchError::Unconfirmed(
@@ -205,10 +205,6 @@ pub(super) fn reconcile(
                 | "starting"
                 | "running"
                 | "waiting"
-                | "awaiting_approval"
-                | "approval_required"
-                | "needs_input"
-                | "waiting_for_answer"
                 | "completed"
                 | "failed"
                 | "cancelled"
