@@ -302,13 +302,19 @@ fn codex_reply_root() -> std::io::Result<PathBuf> {
     utf8_path(&root, "Codex reply directory")?;
     require_private_directory(&everett, "Everett private directory")?;
     require_private_directory(&root, "Codex reply directory")?;
+    crate::storage::trusted_directory_chain(&root)?;
     Ok(root)
 }
+
+#[cfg(unix)]
+type CodexReplyDirectory = tempfile::TempDir;
+#[cfg(windows)]
+type CodexReplyDirectory = crate::storage::PrivateTempDir;
 
 struct CodexReply {
     path: PathBuf,
     arg: String,
-    _directory: tempfile::TempDir,
+    _directory: CodexReplyDirectory,
 }
 
 impl CodexReply {
@@ -321,7 +327,10 @@ impl CodexReply {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
+        #[cfg(unix)]
         let directory = builder.tempdir_in(&root)?;
+        #[cfg(windows)]
+        let directory = crate::storage::create_private_tempdir(&root)?;
         require_private_directory(directory.path(), "Codex reply directory")?;
         let path = directory.path().join("reply.txt");
         let arg = utf8_path(&path, "Codex reply file")?;
@@ -373,6 +382,31 @@ mod tests {
                 assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_rejects_a_writable_ancestor_before_launch() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_rejects_a_writable_ancestor_before_launch") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let home = shared.join("home");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = codex_reply_root();
+        std::env::remove_var("EVERETT_HOME");
+        let error = match result {
+            Ok(_) => panic!("created a Codex reply root through a writable ancestor"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
     }
 
     #[cfg(unix)]

@@ -6,7 +6,7 @@ use std::os::windows::{
     fs::{MetadataExt, OpenOptionsExt},
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
@@ -15,8 +15,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, RtlNtStatusToDosError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS,
-        INVALID_HANDLE_VALUE, STATUS_SUCCESS,
+        LocalFree, RtlNtStatusToDosError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_ALL,
+        GENERIC_WRITE, INVALID_HANDLE_VALUE, STATUS_SUCCESS,
     },
     Security::{
         Authorization::{
@@ -27,18 +27,19 @@ use windows_sys::Win32::{
         GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid, TokenUser,
         WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        INHERIT_ONLY_ACE, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileType, MoveFileExW, ReOpenFile, CREATE_NEW,
+        CreateDirectoryW, CreateFileW, GetFileType, MoveFileExW, ReOpenFile, CREATE_NEW, DELETE,
         FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SECURITY_SQOS_PRESENT,
         WRITE_DAC, WRITE_OWNER,
     },
     System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS},
+        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS},
         Threading::{GetCurrentProcess, OpenProcessToken},
         IO::IO_STATUS_BLOCK,
     },
@@ -188,15 +189,13 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
         private_dir(parent)?;
     }
     let descriptor = descriptor(true)?;
-    let wide = wide_path(path)?;
-    let attributes = security_attributes(&descriptor);
-    // New directories have the private DACL as soon as they exist.
-    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } != 0 {
+    // New directories have the private DACL and explicit current-user owner as soon as they exist.
+    if let Err(error) = create_directory(path, &descriptor) {
+        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(error);
+        }
+    } else {
         return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
-        return Err(error);
     }
     let file = open_for_permissions(path, true)
         .map_err(|e| io::Error::other(format!("open existing private directory: {e}")))?;
@@ -205,6 +204,57 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     }
     set_private(&file, &descriptor)
         .map_err(|e| io::Error::other(format!("apply private directory ACL: {e}")))
+}
+
+fn create_directory(path: &Path, descriptor: &LocalAllocation) -> io::Result<()> {
+    let wide = wide_path(path)?;
+    let attributes = security_attributes(descriptor);
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(super) fn private_temp_dir(parent: &Path) -> io::Result<PrivateTempDir> {
+    let descriptor = descriptor(true)?;
+    for _ in 0..64 {
+        let path = parent.join(format!("reply-{}", uuid::Uuid::new_v4().simple()));
+        match create_directory(&path, &descriptor) {
+            Ok(()) => {
+                let valid = (|| {
+                    let file = open_for_permissions(&path, true)?;
+                    verify_private_creation(&file, volume_flags)
+                })();
+                if let Err(error) = valid {
+                    let _ = std::fs::remove_dir_all(&path);
+                    return Err(error);
+                }
+                return Ok(PrivateTempDir { path });
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a private reply directory",
+    ))
 }
 
 pub(super) fn protect_file(path: &Path) -> io::Result<()> {
@@ -499,6 +549,62 @@ impl FileSecurity {
     }
 }
 
+const SYSTEM_SID: &str = "S-1-5-18";
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+const DIRECTORY_WRITE_MASK: u32 = DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+fn trusted_principal(sid: &str, user: &str) -> bool {
+    sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID || sid == TRUSTED_INSTALLER_SID
+}
+
+impl FileSecurity {
+    fn has_trusted_directory_dacl(&self, user: &str) -> io::Result<bool> {
+        if self.dacl.is_null() {
+            return Ok(false);
+        }
+        for index in 0..u32::from(unsafe { (*self.dacl).AceCount }) {
+            let mut ace = null_mut();
+            if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            match u32::from(header.AceType) {
+                ACCESS_ALLOWED_ACE_TYPE => {}
+                ACCESS_DENIED_ACE_TYPE => continue,
+                _ => return Ok(false),
+            }
+            if (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                return Ok(false);
+            }
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            let mask = unsafe { (*ace).Mask };
+            let sid = unsafe { std::ptr::addr_of_mut!((*ace).SidStart).cast() };
+            if mask & DIRECTORY_WRITE_MASK != 0 && !trusted_principal(&sid_string(sid)?, user) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(super) fn directory_is_trusted(file: &File) -> io::Result<bool> {
+    let security = file_security(file)?;
+    let user = user_sid()?;
+    Ok(trusted_principal(&sid_string(security.owner)?, &user)
+        && security.has_trusted_directory_dacl(&user)?)
+}
+
 pub(super) fn is_private(file: &File) -> io::Result<bool> {
     let security = file_security(file)?;
     let user = user_sid()?;
@@ -678,6 +784,36 @@ mod tests {
         .expect_err("returned a writable temporary file with an unprotected DACL");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read_dir(parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn private_temp_dir_uses_the_current_user_owner() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = private_temp_dir(parent.path()).unwrap();
+        let path = directory.path().to_path_buf();
+        let file = open_for_permissions(&path, true).unwrap();
+        let security = file_security(&file).unwrap();
+        assert_eq!(sid_string(security.owner).unwrap(), user_sid().unwrap());
+        assert!(is_private(&file).unwrap());
+        drop(file);
+        drop(directory);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn trusted_directory_dacl_allows_read_but_not_write_for_everyone() {
+        let parent = tempfile::tempdir().unwrap();
+        let sid = user_sid().unwrap();
+        for (name, everyone_access, trusted) in [("read", "GRGX", true), ("write", "GW", false)] {
+            let path = parent.path().join(name);
+            let descriptor = descriptor_from_sddl(&format!(
+                "O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;{everyone_access};;;WD)"
+            ))
+            .unwrap();
+            create_directory(&path, &descriptor).unwrap();
+            let file = open_for_permissions(&path, true).unwrap();
+            assert_eq!(directory_is_trusted(&file).unwrap(), trusted, "{name}");
+        }
     }
 
     #[test]

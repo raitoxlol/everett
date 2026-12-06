@@ -3,7 +3,12 @@ use std::io;
 
 #[cfg(target_os = "macos")]
 pub(super) fn grants_beyond_owner(file: &File, owner: u32) -> io::Result<bool> {
-    darwin::grants_beyond_owner(file, owner)
+    darwin::grants_beyond_owner(file, owner, false)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn write_grants_beyond_owner(file: &File, owner: u32) -> io::Result<bool> {
+    darwin::grants_beyond_owner(file, owner, true)
 }
 
 #[cfg(target_os = "macos")]
@@ -18,6 +23,22 @@ mod darwin {
     const ACL_EXTENDED_DENY: c_int = 2;
     const ACL_MAX_ENTRIES: c_int = 128;
     const ID_TYPE_UID: c_int = 0;
+    const ACL_WRITE_DATA: u64 = 1 << 2;
+    const ACL_DELETE: u64 = 1 << 4;
+    const ACL_APPEND_DATA: u64 = 1 << 5;
+    const ACL_DELETE_CHILD: u64 = 1 << 6;
+    const ACL_WRITE_ATTRIBUTES: u64 = 1 << 8;
+    const ACL_WRITE_EXTATTRIBUTES: u64 = 1 << 10;
+    const ACL_WRITE_SECURITY: u64 = 1 << 12;
+    const ACL_CHANGE_OWNER: u64 = 1 << 13;
+    const ACL_WRITE_MASK: u64 = ACL_WRITE_DATA
+        | ACL_DELETE
+        | ACL_APPEND_DATA
+        | ACL_DELETE_CHILD
+        | ACL_WRITE_ATTRIBUTES
+        | ACL_WRITE_EXTATTRIBUTES
+        | ACL_WRITE_SECURITY
+        | ACL_CHANGE_OWNER;
 
     unsafe extern "C" {
         fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
@@ -37,7 +58,7 @@ mod darwin {
         }
     }
 
-    pub(super) fn grants_beyond_owner(file: &File, owner: u32) -> io::Result<bool> {
+    pub(super) fn grants_beyond_owner(file: &File, owner: u32, write_only: bool) -> io::Result<bool> {
         unsafe { *libc::__error() = 0 };
         let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
         if acl.is_null() {
@@ -73,7 +94,8 @@ mod darwin {
             if unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if mask == 0 {
+            let relevant = if write_only { mask & ACL_WRITE_MASK != 0 } else { mask != 0 };
+            if !relevant {
                 continue;
             }
             let qualifier = unsafe { acl_get_qualifier(entry) };
@@ -106,5 +128,10 @@ mod darwin {
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn grants_beyond_owner(_file: &File, _owner: u32) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn write_grants_beyond_owner(_file: &File, _owner: u32) -> io::Result<bool> {
     Ok(false)
 }

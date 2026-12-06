@@ -1,11 +1,25 @@
 #![cfg(windows)]
 
 use std::fs;
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::null_mut;
 
 use everett::{session, timefmt};
 use serde_json::{json, Value};
+use windows_sys::Win32::{
+    Security::{
+        GetTokenInformation, IsWellKnownSid, SetTokenInformation, TokenGroups, TokenOwner,
+        WinBuiltinAdministratorsSid, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_GROUPS,
+        TOKEN_OWNER, TOKEN_QUERY,
+    },
+    System::{
+        SystemServices::SE_GROUP_OWNER,
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
+};
 
 // Compile these settings tests without the unrelated Unix-only library tests.
 #[path = "../src/install/settings.rs"]
@@ -272,6 +286,104 @@ fn smb_settings_updates_report_manual_install_without_staging() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn token_information(token: &OwnedHandle, class: i32) -> io::Result<Vec<usize>> {
+    let mut bytes = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut bytes) };
+    if bytes == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buffer)
+}
+
+struct DefaultOwnerGuard {
+    token: OwnedHandle,
+    original: Vec<usize>,
+}
+
+impl Drop for DefaultOwnerGuard {
+    fn drop(&mut self) {
+        let original = unsafe { (*self.original.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+        let restore = TOKEN_OWNER { Owner: original };
+        let _ = unsafe {
+            SetTokenInformation(
+                self.token.as_raw_handle(),
+                TokenOwner,
+                (&restore as *const TOKEN_OWNER).cast(),
+                std::mem::size_of::<TOKEN_OWNER>() as u32,
+            )
+        };
+    }
+}
+
+fn group_default_owner_guard() -> io::Result<DefaultOwnerGuard> {
+    let mut raw = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            &mut raw,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let original = token_information(&token, TokenOwner)?;
+    let groups = token_information(&token, TokenGroups)?;
+    let groups = unsafe { &*groups.as_ptr().cast::<TOKEN_GROUPS>() };
+    let entries = groups.Groups.as_ptr();
+    let mut fallback = null_mut();
+    let mut selected = null_mut();
+    for index in 0..groups.GroupCount as usize {
+        let entry: &SID_AND_ATTRIBUTES = unsafe { &*entries.add(index) };
+        if entry.Attributes & SE_GROUP_OWNER as u32 == 0 {
+            continue;
+        }
+        if fallback.is_null() {
+            fallback = entry.Sid;
+        }
+        if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0 {
+            selected = entry.Sid;
+            break;
+        }
+    }
+    if selected.is_null() {
+        selected = fallback;
+    }
+    if selected.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "token has no owner-capable group for the group-owner fixture",
+        ));
+    }
+    let owner = TOKEN_OWNER { Owner: selected };
+    if unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            (&owner as *const TOKEN_OWNER).cast(),
+            std::mem::size_of::<TOKEN_OWNER>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(DefaultOwnerGuard { token, original })
+}
+
 fn build_native_codex_stub(directory: &Path) -> PathBuf {
     let source = directory.join("codex-stub.rs");
     let executable = directory.join("codex.exe");
@@ -298,6 +410,139 @@ fn main() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     executable
+}
+
+fn build_reply_capture_codex_stub(directory: &Path) -> PathBuf {
+    let source = directory.join("codex-reply-stub.rs");
+    let executable = directory.join("codex.exe");
+    fs::write(
+        &source,
+        r###"
+use std::path::{Path, PathBuf};
+
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut output = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-o" || args[index] == "--output-last-message" {
+            output = args.get(index + 1).cloned();
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    if let Some(output) = output {
+        std::fs::write(&output, "private answer").unwrap();
+        let parent = Path::new(&output).parent().unwrap().to_path_buf();
+        let capture = PathBuf::from(std::env::var_os("HOME").unwrap()).join("codex-reply-capture");
+        let probe = PathBuf::from(std::env::var_os("HOME").unwrap()).join("default-owner-probe");
+        std::fs::write(&probe, "probe").unwrap();
+        let script = "$acl = Get-Acl -LiteralPath $env:EVERETT_REPLY_PARENT; $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $probeOwner = (Get-Acl -LiteralPath $env:EVERETT_OWNER_PROBE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value; [IO.File]::WriteAllText($env:EVERETT_REPLY_CAPTURE, $owner + [Environment]::NewLine + $user + [Environment]::NewLine + $env:EVERETT_REPLY_PATH + [Environment]::NewLine + $probeOwner)";
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("EVERETT_REPLY_PARENT", &parent)
+            .env("EVERETT_REPLY_PATH", &output)
+            .env("EVERETT_REPLY_CAPTURE", &capture)
+            .env("EVERETT_OWNER_PROBE", &probe)
+            .status()
+            .unwrap();
+        assert!(status.success(), "PowerShell ACL capture failed");
+    }
+    println!("stdout noise");
+}
+"###,
+    )
+    .unwrap();
+    let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg(source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    executable
+}
+
+const GROUP_OWNER_CHILD: &str = "EVERETT_TEST_GROUP_DEFAULT_OWNER_CHILD";
+
+#[test]
+fn codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token() {
+    if std::env::var_os(GROUP_OWNER_CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(GROUP_OWNER_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "group-owner child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let _guard = group_default_owner_guard().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let codex_home = directory.path().join("codex-home");
+    let cwd = directory.path().join("cwd");
+    let bin = directory.path().join("bin");
+    for path in [&home, &codex_home, &cwd, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    build_reply_capture_codex_stub(&bin);
+
+    let mut command = everett(&home, &codex_home);
+    command
+        .env("PATH", &bin)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&cwd)
+        .arg("--json");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "everett send failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let capture = fs::read_to_string(home.join("codex-reply-capture")).unwrap();
+    let lines = capture.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4, "{capture:?}");
+    assert_eq!(
+        lines[0], lines[1],
+        "reply directory owner was not the current user: {capture:?}"
+    );
+    assert_ne!(
+        lines[3], lines[1],
+        "the lifecycle did not run under a group-default owner token: {capture:?}"
+    );
+    let reply = PathBuf::from(lines[2]);
+    let root = home.join(".everett").join("codex-replies");
+    assert!(
+        reply.starts_with(&root),
+        "reply escaped {root:?}: {reply:?}"
+    );
+    let relative = reply.strip_prefix(&root).unwrap();
+    assert_eq!(relative.components().count(), 2, "{reply:?}");
+    assert!(!reply.exists(), "reply file survived cleanup");
+    assert!(
+        !reply.parent().unwrap().exists(),
+        "private reply directory survived cleanup"
+    );
 }
 
 #[test]

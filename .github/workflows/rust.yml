@@ -90,6 +90,8 @@ jobs:
           storage::windows::tests::private_temp_file_rejects_volume_without_persistent_acls
           storage::windows::tests::private_temp_file_rejects_unapplied_acl
           storage::windows::tests::private_temp_file_rejects_unprotected_dacl
+          storage::windows::tests::private_temp_dir_uses_the_current_user_owner
+          storage::windows::tests::trusted_directory_dacl_allows_read_but_not_write_for_everyone
       - name: Test Windows private saves and retirement over SMB
         shell: pwsh
         run: |
