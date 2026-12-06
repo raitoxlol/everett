@@ -278,8 +278,15 @@ fn private_temp_file_with(
         )
         .map(|(file, _)| file)
     })?;
+    verify_private_creation(temp.as_file(), volume_flags)?;
+    Ok(temp)
+}
+
+fn verify_private_creation(
+    file: &File,
+    volume_flags: impl FnOnce(&File) -> io::Result<u32>,
+) -> io::Result<()> {
     // FAT can accept the create call without applying the descriptor.
-    let file = temp.as_file();
     if volume_flags(file)? & FILE_PERSISTENT_ACLS == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -294,10 +301,43 @@ fn private_temp_file_with(
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "private temporary file owner or DACL verification failed",
+            "private file owner or DACL verification failed",
         ));
     }
-    Ok(temp)
+    Ok(())
+}
+
+pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
+    create_private_file_with(path, volume_flags)
+}
+
+fn create_private_file_with(
+    path: &Path,
+    volume_flags: impl FnOnce(&File) -> io::Result<u32>,
+) -> io::Result<File> {
+    let descriptor = descriptor(false)?;
+    let (file, _) = open_with_descriptor(
+        path,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        CREATE_NEW,
+        &descriptor,
+    )?;
+    let valid = (|| {
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(io::Error::other("expected a disk file"));
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        verify_private_creation(&file, volume_flags)
+    })();
+    if let Err(error) = valid {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 fn volume_flags(file: &File) -> io::Result<u32> {
@@ -598,6 +638,26 @@ mod tests {
             .expect_err("returned a writable temporary file with an Everyone ACE");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn create_private_file_returns_a_verified_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reply");
+        let file = create_private_file(&path).unwrap();
+        assert!(is_private(&file).unwrap());
+        drop(file);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn create_private_file_rejects_volume_without_persistent_acls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reply");
+        let error = create_private_file_with(&path, |_| Ok(0))
+            .expect_err("returned a writable file on a volume without persistent ACLs");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!path.exists());
     }
 
     #[test]

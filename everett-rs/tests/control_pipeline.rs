@@ -410,6 +410,48 @@ printf '%s\n' 'stdout noise'
 }
 
 #[test]
+fn codex_start_with_relative_tmpdir_uses_one_absolute_private_output() {
+    let fx = fixture();
+    let target = fx.home().join("target-cwd");
+    fs::create_dir(&target).unwrap();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+umask 022
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$out" > "$HOME/codex-output-path"
+if [ -n "$out" ]; then
+  printf 'private answer' > "$out"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("TMPDIR", "."), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"codex","cwd":target,"text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let output = fs::read_to_string(fx.home().join("codex-output-path")).unwrap();
+    let output = std::path::PathBuf::from(output.trim());
+    assert!(output.is_absolute(), "Codex received a relative output path: {}", output.display());
+    assert!(!output.exists(), "output cleanup followed a different path: {}", output.display());
+    let leaked = fs::read_dir(&target).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("everett-codex-"))
+        .collect::<Vec<_>>();
+    assert!(leaked.is_empty(), "Codex created a second reply file in its cwd: {leaked:?}");
+}
+
+#[test]
 fn dispatch_state_migration_is_documented() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();

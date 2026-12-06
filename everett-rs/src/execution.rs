@@ -251,21 +251,32 @@ pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str
 }
 
 #[cfg(unix)]
-fn create_private_output(path: &Path) -> std::io::Result<()> {
+fn create_private_output_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    Ok(())
+        .open(path)
 }
 
 #[cfg(windows)]
+fn create_private_output_file(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::storage::create_private_file(path)
+}
+
 fn create_private_output(path: &Path) -> std::io::Result<()> {
-    crate::storage::open_private_lock(path)?;
-    Ok(())
+    let file = create_private_output_file(path)?;
+    if crate::storage::file_is_private(&file) {
+        return Ok(());
+    }
+    drop(file);
+    let _ = std::fs::remove_file(path);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Codex reply file is not private",
+    ))
 }
 
 pub(crate) struct HeadlessCommand {
@@ -276,16 +287,21 @@ pub(crate) struct HeadlessCommand {
 impl HeadlessCommand {
     pub fn new(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Self> {
         let out_file = if harness == "codex" { out_file } else { "" };
-        let argv = spawn_command(harness, text, session_id, out_file)?;
-        let output = if out_file.is_empty() {
-            None
-        } else {
-            let path = PathBuf::from(out_file);
-            create_private_output(&path).map_err(|error| {
+        let mut output = None;
+        let mut output_arg = String::new();
+        if !out_file.is_empty() {
+            let path = std::path::absolute(Path::new(out_file)).map_err(|error| {
+                EverettError::new(5, format!("Could not resolve the Codex reply file path: {error}"))
+            })?;
+            output_arg = path.to_string_lossy().into_owned();
+            output = Some(path);
+        }
+        let argv = spawn_command(harness, text, session_id, &output_arg)?;
+        if let Some(path) = &output {
+            create_private_output(path).map_err(|error| {
                 EverettError::new(5, format!("Could not create the private Codex reply file: {error}"))
             })?;
-            Some(path)
-        };
+        }
         Ok(Self { argv, output })
     }
 
@@ -320,6 +336,22 @@ mod tests {
                 assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_output_rejects_an_inherited_acl_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "nobody allow read,file_inherit"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod could not write the inherited ACL fixture");
+        let path = dir.path().join("reply");
+        let error = create_private_output(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!path.exists());
     }
 
     #[test]

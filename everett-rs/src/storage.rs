@@ -3,11 +3,13 @@ use std::io::Write;
 #[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 mod file_version;
 pub(crate) use file_version::FileVersion;
 
+#[cfg(unix)]
+mod unix_acl;
 #[cfg(windows)]
 mod windows;
 
@@ -74,7 +76,11 @@ fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
 pub(crate) fn file_is_private(file: &File) -> bool {
     #[cfg(unix)]
     {
-        file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o077 == 0)
+        file.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta.permissions().mode() & 0o077 == 0
+                && !unix_acl::grants_beyond_owner(file, meta.uid()).unwrap_or(true)
+        })
     }
     #[cfg(windows)]
     {
@@ -236,6 +242,11 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+
+#[cfg(windows)]
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
+    windows::create_private_file(path)
+}
 
 #[cfg(windows)]
 pub(crate) fn open_private_lock(path: &Path) -> std::io::Result<File> {
