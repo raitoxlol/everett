@@ -452,6 +452,57 @@ printf '%s\n' 'stdout noise'
 }
 
 #[test]
+fn codex_start_reply_stays_in_a_private_directory_outside_tmpdir() {
+    let fx = fixture();
+    let attacker_tmp = tempfile::tempdir().unwrap();
+    fs::set_permissions(attacker_tmp.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+umask 022
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$out" > "$HOME/codex-output-path"
+if [ -n "$out" ]; then
+  parent=$(dirname "$out")
+  root=$(dirname "$parent")
+  parent_mode=$(stat -c %a "$parent" 2>/dev/null || stat -f %Lp "$parent")
+  root_mode=$(stat -c %a "$root" 2>/dev/null || stat -f %Lp "$root")
+  printf '%s\n%s\n' "$parent_mode" "$root_mode" > "$HOME/codex-output-dir-modes"
+  printf 'private answer' > "$out"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let tmpdir = attacker_tmp.path().to_string_lossy().into_owned();
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("TMPDIR", &tmpdir), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let output = fs::read_to_string(fx.home().join("codex-output-path")).unwrap();
+    let output = std::path::PathBuf::from(output.trim());
+    let root = fx.home().join(".everett").join("codex-replies");
+    assert!(output.starts_with(&root), "Codex reply escaped the private root: {}", output.display());
+    assert!(!output.starts_with(attacker_tmp.path()), "Codex reply stayed in attacker-writable TMPDIR: {}", output.display());
+    let relative = output.strip_prefix(&root).unwrap();
+    assert_eq!(relative.components().count(), 2, "reply must sit in a per-command private directory: {}", output.display());
+    assert_eq!(relative.file_name().and_then(|name| name.to_str()), Some("reply.txt"));
+    assert!(!output.parent().unwrap().exists(), "private reply directory was not cleaned up: {}", output.display());
+    assert_eq!(fs::read_to_string(fx.home().join("codex-output-dir-modes")).unwrap().lines().collect::<Vec<_>>(), ["700", "700"]);
+    assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(root.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+#[test]
 fn dispatch_state_migration_is_documented() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();

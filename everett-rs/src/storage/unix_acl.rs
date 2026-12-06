@@ -49,7 +49,7 @@ mod darwin {
             };
         }
         let _acl = OwnedAcl(acl);
-        let euid = unsafe { libc::geteuid() } as u32;
+        let euid = unsafe { libc::geteuid() };
         for index in 0..ACL_MAX_ENTRIES {
             let mut entry = std::ptr::null_mut();
             if unsafe { acl_get_entry(acl, index, &mut entry) } != 0 {

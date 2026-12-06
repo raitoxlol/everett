@@ -773,8 +773,7 @@ pub fn merge_llm(
         .replace("{current}", &shown)
         .replace("{items}", &lines);
     let work = tempfile::tempdir().map_err(|e| EverettError::new(5, format!("{} merge failed to run: {}", llm, e)))?;
-    let out_file = work.path().join("out.txt").to_string_lossy().to_string();
-    let prepared = HeadlessCommand::new(llm, &prompt, "", &out_file)?;
+    let prepared = HeadlessCommand::new(llm, &prompt, "")?;
     let command = &prepared.argv;
     let env = child_env(&HashMap::new());
     let result = runner(command, Some(&work.path().to_string_lossy()), &env, timeout)

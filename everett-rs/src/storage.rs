@@ -73,6 +73,42 @@ fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
     Ok(file)
 }
 
+fn open_directory(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_ANONYMOUS,
+            SECURITY_SQOS_PRESENT,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
+        };
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::other("expected a disk directory"));
+        }
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other("refusing to open a reparse point"));
+        }
+    }
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::other("expected a directory"));
+    }
+    Ok(file)
+}
+
 pub(crate) fn file_is_private(file: &File) -> bool {
     #[cfg(unix)]
     {
@@ -100,6 +136,23 @@ pub(crate) fn protect_file(path: &Path) -> std::io::Result<()> {
 
 pub(crate) fn path_is_private(path: &Path) -> bool {
     open_regular_read(path).is_ok_and(|file| file_is_private(&file))
+}
+
+pub(crate) fn path_is_private_directory(path: &Path) -> bool {
+    open_directory(path).is_ok_and(|file| {
+        #[cfg(unix)]
+        {
+            file.metadata().is_ok_and(|meta| {
+                meta.is_dir()
+                    && meta.permissions().mode() & 0o077 == 0
+                    && !unix_acl::grants_beyond_owner(&file, meta.uid()).unwrap_or(true)
+            })
+        }
+        #[cfg(windows)]
+        {
+            windows::is_private(&file).unwrap_or(false)
+        }
+    })
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
@@ -284,5 +337,25 @@ mod tests {
         fs::write(&record, "record").unwrap();
         std::os::unix::fs::symlink(record, &symlink).unwrap();
         assert!(open_regular_read(&symlink).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_probe_requires_a_private_real_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(path_is_private_directory(&private));
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!path_is_private_directory(&private));
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let symlink = dir.path().join("symlink");
+        std::os::unix::fs::symlink(&private, &symlink).unwrap();
+        assert!(!path_is_private_directory(&symlink));
+        let file = dir.path().join("file");
+        fs::write(&file, "not a directory").unwrap();
+        assert!(!path_is_private_directory(&file));
     }
 }

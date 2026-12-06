@@ -203,10 +203,6 @@ pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
     env
 }
 
-pub(crate) fn codex_output_path() -> String {
-    std::env::temp_dir().join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple())).to_string_lossy().into_owned()
-}
-
 /// Headless command that starts a NEW session with this request.
 pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Vec<String>> {
     if crate::harness::EXTERNAL.contains(&harness) {
@@ -279,42 +275,83 @@ fn create_private_output(path: &Path) -> std::io::Result<()> {
     ))
 }
 
+fn utf8_path(path: &Path, description: &str) -> std::io::Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{description} is not valid UTF-8"),
+        )
+    })
+}
+
+fn require_private_directory(path: &Path, description: &str) -> std::io::Result<()> {
+    crate::storage::private_dir_io(path)?;
+    if crate::storage::path_is_private_directory(path) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("{description} is not private"),
+    ))
+}
+
+fn codex_reply_root() -> std::io::Result<PathBuf> {
+    let everett = std::path::absolute(crate::session::home().join(".everett"))?;
+    let root = everett.join("codex-replies");
+    utf8_path(&everett, "Codex reply directory")?;
+    utf8_path(&root, "Codex reply directory")?;
+    require_private_directory(&everett, "Everett private directory")?;
+    require_private_directory(&root, "Codex reply directory")?;
+    Ok(root)
+}
+
+struct CodexReply {
+    path: PathBuf,
+    arg: String,
+    _directory: tempfile::TempDir,
+}
+
+impl CodexReply {
+    fn create() -> std::io::Result<Self> {
+        let root = codex_reply_root()?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("reply-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(&root)?;
+        require_private_directory(directory.path(), "Codex reply directory")?;
+        let path = directory.path().join("reply.txt");
+        let arg = utf8_path(&path, "Codex reply file")?;
+        let path = PathBuf::from(&arg);
+        create_private_output(&path)?;
+        Ok(Self { path, arg, _directory: directory })
+    }
+}
+
 pub(crate) struct HeadlessCommand {
     pub argv: Vec<String>,
-    output: Option<PathBuf>,
+    output: Option<CodexReply>,
 }
 
 impl HeadlessCommand {
-    pub fn new(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Self> {
-        let out_file = if harness == "codex" { out_file } else { "" };
-        let mut output = None;
-        let mut output_arg = String::new();
-        if !out_file.is_empty() {
-            let path = std::path::absolute(Path::new(out_file)).map_err(|error| {
-                EverettError::new(5, format!("Could not resolve the Codex reply file path: {error}"))
-            })?;
-            output_arg = path.to_string_lossy().into_owned();
-            output = Some(path);
-        }
-        let argv = spawn_command(harness, text, session_id, &output_arg)?;
-        if let Some(path) = &output {
-            create_private_output(path).map_err(|error| {
+    pub fn new(harness: &str, text: &str, session_id: &str) -> Result<Self> {
+        let output = if harness == "codex" {
+            Some(CodexReply::create().map_err(|error| {
                 EverettError::new(5, format!("Could not create the private Codex reply file: {error}"))
-            })?;
-        }
+            })?)
+        } else {
+            None
+        };
+        let output_arg = output.as_ref().map(|output| output.arg.as_str()).unwrap_or("");
+        let argv = spawn_command(harness, text, session_id, output_arg)?;
         Ok(Self { argv, output })
     }
 
     pub fn output(&self) -> Option<String> {
-        self.output.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| !text.is_empty())
-    }
-}
-
-impl Drop for HeadlessCommand {
-    fn drop(&mut self) {
-        if let Some(path) = &self.output {
-            let _ = std::fs::remove_file(path);
-        }
+        self.output.as_ref().and_then(|output| std::fs::read_to_string(&output.path).ok()).filter(|text| !text.is_empty())
     }
 }
 
@@ -336,6 +373,38 @@ mod tests {
                 assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_rejects_a_non_utf8_path_before_creating_anything() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_rejects_a_non_utf8_path_before_creating_anything") {
+            return;
+        }
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(OsString::from_vec(b"cwd-\xff".to_vec()));
+        match std::fs::create_dir(&raw) {
+            Ok(()) => {}
+            Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("{} cannot host the raw-byte test fixture: {error}", raw.display());
+                return;
+            }
+            Err(error) => panic!("cannot create raw-byte fixture {raw:?}: {error}"),
+        }
+        let original = std::env::current_dir().unwrap();
+        std::env::set_var("EVERETT_HOME", ".");
+        std::env::set_current_dir(&raw).unwrap();
+        let result = CodexReply::create();
+        std::env::set_current_dir(original).unwrap();
+        std::env::remove_var("EVERETT_HOME");
+        let error = match result {
+            Ok(_) => panic!("created a Codex reply through a non-UTF-8 path"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+        assert!(!raw.join(".everett").exists());
     }
 
     #[cfg(target_os = "macos")]
