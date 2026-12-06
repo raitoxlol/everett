@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- Resume eligible idle local Codex sessions outside Git repositories, matching headless start (#346).
+
+### Security
+
+- Verify private temporary reply storage before starting Codex headlessly, and refuse to launch if it cannot be prepared. Shared-core locks also prepare private memory directories before use (#346).
+
 ## 2.6.1 (2026-12-06)
 
 ### Changed

@@ -122,10 +122,14 @@ polling pass instead — use it when you want pickup, not interruption. See
 [Delivery policy](/message-delivery/) and [Agent support and wake](/agent-support/) for which
 agents support live wake.
 
+An idle local Codex session can be pinged even when its working directory is
+outside a Git repository.
+
 ## 7. Read the reply
 
-Replies use `reply_to` and land in the sender's inbox — the inbox of the session or terminal
-that sent the request:
+Headless ping returns captured output inline. For an inbox-mode send, the
+recipient replies with `reply_to`, and the correlated reply lands in the inbox of
+the sending session or terminal:
 
 ```sh
 everett inbox --peek            # what is waiting, without marking it read
@@ -140,7 +144,7 @@ correlated reply exists. A queued message is not a read receipt.
 ## Expected result
 
 A request sent from Claude Code (or your terminal on its behalf) is routed to the matching
-Codex session, delivered by ping or inbox, and the Codex session's reply returns to the
+Codex session. Headless ping returns output inline; inbox mode can return a reply to the
 sender's inbox with a correlated message ID. Verified live on 2.4.0: an inbox-mode send was
 picked up by the receiving session's hook and a `reply` returned a new message ID
 (`m…` → `m…`). Headless resume delivery was verified in earlier release checks; per-agent wake

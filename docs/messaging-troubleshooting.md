@@ -72,6 +72,11 @@ See [message delivery policy](message-delivery.md) for receipt semantics and
 Use the [agent support table](agent-support.md) for the current capability of each
 harness. A process being alive does not establish a supported wake transport.
 
+An idle local Codex session can be pinged outside a Git repository. If a new
+headless Codex run cannot create its private reply file, check that Everett's
+home is in a trusted location on a filesystem that supports private permissions.
+See [Headless Codex](message-delivery.md#headless-codex).
+
 T3 pings require the owning thread and the T3 CLI. Resume the thread through T3;
 a provider CLI resume would fork its context. OMP requires a fresh extension lease
 bound to the live process. Attached Claude pings require a full session UUID, an
