@@ -54,6 +54,7 @@ class PackageTests(unittest.TestCase):
             declared_hooks,
             [
                 "pre_tool_call",
+                "pre_tool_authorize",
                 "on_session_start",
                 "on_session_end",
                 "on_session_finalize",

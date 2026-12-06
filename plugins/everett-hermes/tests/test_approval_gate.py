@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
@@ -75,12 +76,16 @@ def _hook(ctx):
 
 
 class ApprovalHookTests(unittest.TestCase):
-    def _registered(self, cwd: str = "/work/project"):
+    def _registered(self, cwd: str = "/work/project", *, final_authorization: bool = False):
         ctx = FakeContext(settings={"binary": "/nonexistent/everett"}, cwd=cwd)
         bypass_guard = patch.object(PLUGIN, "approval_bypass_disabled", return_value=True)
         bypass_guard.start()
         self.addCleanup(bypass_guard.stop)
-        PLUGIN.register(ctx)
+        host = ModuleType("hermes_cli.plugins")
+        if final_authorization:
+            host.SUPPORTS_FINAL_TOOL_AUTHORIZATION = True
+        with patch.dict(sys.modules, {"hermes_cli.plugins": host}):
+            PLUGIN.register(ctx)
         self.addCleanup(ctx.unload)
         return ctx
 
@@ -202,10 +207,18 @@ class ApprovalHookTests(unittest.TestCase):
             tool_name="everett_broadcast", args={"text": "x", "targets": ["hermes-9"], "mode": "inbox"},
         ))
 
+    def test_final_authorization_keeps_ordinary_ping_and_blocks_other_run_starts(self):
+        ctx = self._registered(final_authorization=True)
+        self.assertNotIn("pre_tool_call", ctx.hooks)
+        self.assertIn("pre_tool_authorize", ctx.hooks)
+        self._assert_standing_permission(ctx, ctx.hooks["pre_tool_authorize"][0])
+
     def test_standing_permission_allows_only_ordinary_pings(self):
         ctx = self._registered()
+        self._assert_standing_permission(ctx, _hook(ctx))
+
+    def _assert_standing_permission(self, ctx, hook):
         ctx.settings["allow_ping_without_prompt"] = True
-        hook = _hook(ctx)
         with patch.object(PLUGIN, "approval_bypass_disabled", return_value=False):
             for override in ({}, {"mode": "ping"}):
                 with self.subTest(override=override):
@@ -224,7 +237,10 @@ class ApprovalHookTests(unittest.TestCase):
                 with self.subTest(name=name, args=args):
                     self.assertEqual(hook(tool_name=name, args=args)["action"], "block")
         with patch.dict(os.environ, {"EVERETT_SEND": "1"}):
-            self.assertEqual(hook(tool_name="everett_send", args={"text": "hi"})["action"], "block")
+            for override in ({}, {"mode": "ping"}):
+                with self.subTest(headless=True, override=override):
+                    verdict = hook(tool_name="everett_send", args={"text": "hi", **override})
+                    self.assertEqual(verdict["action"], "block")
 
     def test_t3_wake_retry_requires_approval(self):
         hook = _hook(self._registered())

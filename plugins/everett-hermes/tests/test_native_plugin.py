@@ -272,9 +272,13 @@ class NativePluginUnitTests(unittest.TestCase):
 
         self.assertEqual(len(ctx.tools), 24)
         self.assertEqual(ctx.tools["everett_whoami"]["toolset"], "everett")
+        hooks = set(ctx.hooks)
+        auth_hooks = hooks & {"pre_tool_call", "pre_tool_authorize"}
+        self.assertEqual(len(auth_hooks), 1)
         self.assertEqual(
-            set(ctx.hooks.keys()),
-            {"pre_tool_call", "on_session_start", "on_session_end", "on_session_finalize", "on_session_reset", "on_session_delete", "pre_llm_call", "transform_tool_result", "pre_verify"},
+            hooks - auth_hooks,
+            {"on_session_start", "on_session_end", "on_session_finalize", "on_session_reset", "on_session_delete",
+             "pre_llm_call", "transform_tool_result", "pre_verify"},
         )
         self.assertIn("everett", ctx.prompt_sections)
         self.assertEqual(ctx.prompt_sections["everett"]["position"], "after_memory")
