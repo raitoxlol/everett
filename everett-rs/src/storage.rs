@@ -19,7 +19,7 @@ mod windows;
 pub(crate) use windows::PrivateTempDir;
 #[cfg(all(windows, test))]
 pub(crate) use windows::write_legacy_outgoing_fixture;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use fs2::FileExt;
 
@@ -162,39 +162,98 @@ pub(crate) fn path_is_private_directory(path: &Path) -> bool {
 /// Verify every directory in an absolute path as a real directory whose entry cannot be
 /// replaced by another local user. Root-owned sticky shared directories such as `/tmp` are
 /// acceptable because their sticky bit prevents replacement of entries owned by others.
-pub(crate) fn trusted_directory_chain(path: &Path) -> std::io::Result<()> {
+pub(crate) fn trusted_canonical_directory_chain(path: &Path) -> std::io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "trusted directory chain is not absolute",
         ));
     }
-    if path.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+    if path.components().any(|component| matches!(component, Component::ParentDir)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "trusted directory chain contains `..`",
         ));
     }
-    #[cfg(unix)]
-    {
-        // Resolve trusted symbolic links such as macOS `/var`, then validate both the
-        // resolved directory chain and every symlink entry in the spelling Everett uses.
-        let resolved = path.canonicalize()?;
-        for directory in resolved.ancestors() {
-            if !trusted_directory(directory)? {
-                return Err(untrusted_directory(directory));
-            }
-        }
-        for directory in path.ancestors() {
-            if !trusted_directory_entry(directory)? {
-                return Err(untrusted_directory(directory));
-            }
+    let resolved = path.canonicalize()?;
+    for directory in resolved.ancestors() {
+        if !trusted_directory(directory)? {
+            return Err(untrusted_directory(directory));
         }
     }
+    #[cfg(unix)]
+    validate_resolution_chain(path)?;
     #[cfg(windows)]
     for directory in path.ancestors() {
         if !trusted_directory(directory)? {
             return Err(untrusted_directory(directory));
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn validate_resolution_chain(path: &Path) -> std::io::Result<()> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+
+    fn components(path: &Path) -> VecDeque<OsString> {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                Component::CurDir | Component::RootDir => None,
+                Component::Prefix(_) => None,
+            })
+            .collect()
+    }
+
+    let mut pending = components(path);
+    let mut current = PathBuf::from("/");
+    let mut symlinks = 0_u32;
+    while let Some(component) = pending.pop_front() {
+        if component == ".." {
+            current.pop();
+            continue;
+        }
+        current.push(&component);
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            symlinks += 1;
+            if symlinks > 40 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "too many symbolic links while validating a directory chain",
+                ));
+            }
+            let owner = metadata.uid();
+            if owner != 0 && owner != unsafe { libc::geteuid() } {
+                return Err(untrusted_directory(&current));
+            }
+            if let Some(parent) = current.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                if !trusted_directory(parent)? {
+                    return Err(untrusted_directory(parent));
+                }
+            }
+            let target = fs::read_link(&current)?;
+            current.pop();
+            if target.is_absolute() {
+                current = PathBuf::from("/");
+            }
+            let target_components: Vec<_> = components(&target).into_iter().collect();
+            for component in target_components.into_iter().rev() {
+                pending.push_front(component);
+            }
+            continue;
+        }
+        if !metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("directory ancestor is not a directory: {}", current.display()),
+            ));
+        }
+        if !trusted_directory(&current)? {
+            return Err(untrusted_directory(&current));
         }
     }
     Ok(())
@@ -205,16 +264,6 @@ fn untrusted_directory(directory: &Path) -> std::io::Error {
         std::io::ErrorKind::PermissionDenied,
         format!("directory ancestor is writable or replaceable: {}", directory.display()),
     )
-}
-
-#[cfg(unix)]
-fn trusted_directory_entry(path: &Path) -> std::io::Result<bool> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        let owner = metadata.uid();
-        return Ok(owner == 0 || owner == unsafe { libc::geteuid() });
-    }
-    trusted_directory(path)
 }
 
 #[cfg(unix)]
@@ -244,6 +293,16 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 /// Directory fsync is supported on both Linux and macOS; no Linux-only flags.
 #[cfg(unix)]
 pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
+    private_dir_impl(path, true)
+}
+
+#[cfg(unix)]
+pub(crate) fn private_dir_leaf_io(path: &Path) -> std::io::Result<()> {
+    private_dir_impl(path, false)
+}
+
+#[cfg(unix)]
+fn private_dir_impl(path: &Path, create_parents: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let existing = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -262,7 +321,13 @@ pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| std::io::Error::other("missing directory parent"))?;
         if !parent.is_dir() {
-            private_dir_io(parent)?;
+            if !create_parents {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "private directory parent is missing",
+                ));
+            }
+            private_dir_impl(parent, true)?;
         }
         match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => (),
@@ -290,6 +355,11 @@ pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
     windows::private_dir(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn private_dir_leaf_io(path: &Path) -> std::io::Result<()> {
+    windows::private_dir_leaf(path)
 }
 
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -446,7 +516,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn trusted_directory_chain_accepts_a_user_owned_link_in_a_private_parent() {
+    fn trusted_canonical_directory_chain_accepts_a_user_owned_link_in_a_private_parent() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         let home = target.join("home");
@@ -454,7 +524,45 @@ mod tests {
         fs::create_dir(&home).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        trusted_directory_chain(&link.join("home")).unwrap();
+        let validated = trusted_canonical_directory_chain(&link.join("home")).unwrap();
+        assert_eq!(validated, home.canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_canonical_directory_chain_resolves_chained_intermediate_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("real-home");
+        let links = dir.path().join("links");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&links).unwrap();
+        let intermediate = links.join("intermediate");
+        std::os::unix::fs::symlink(&home, &intermediate).unwrap();
+        let outer = dir.path().join("outer");
+        std::os::unix::fs::symlink(&intermediate, &outer).unwrap();
+
+        let validated = trusted_canonical_directory_chain(&outer).unwrap();
+        assert_eq!(validated, home.canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_canonical_directory_chain_rejects_an_intermediate_link_in_writable_storage() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("real-home");
+        let shared = dir.path().join("shared");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let intermediate = shared.join("intermediate");
+        std::os::unix::fs::symlink(&home, &intermediate).unwrap();
+        let outer = dir.path().join("outer");
+        std::os::unix::fs::symlink(&intermediate, &outer).unwrap();
+
+        let error = trusted_canonical_directory_chain(&outer).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
     }
 
     #[cfg(unix)]

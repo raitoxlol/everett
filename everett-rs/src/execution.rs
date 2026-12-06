@@ -284,26 +284,35 @@ fn utf8_path(path: &Path, description: &str) -> std::io::Result<String> {
     })
 }
 
-fn require_private_directory(path: &Path, description: &str) -> std::io::Result<()> {
-    crate::storage::private_dir_io(path)?;
-    if crate::storage::path_is_private_directory(path) {
-        return Ok(());
+fn prepare_private_directory(path: &Path, description: &str) -> std::io::Result<PathBuf> {
+    utf8_path(path, description)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing directory parent"))?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing directory name")
+    })?;
+    let canonical_parent = crate::storage::trusted_canonical_directory_chain(parent)?;
+    let path = canonical_parent.join(name);
+    utf8_path(&path, description)?;
+    crate::storage::private_dir_leaf_io(&path)?;
+    if !crate::storage::path_is_private_directory(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{description} is not private"),
+        ));
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        format!("{description} is not private"),
-    ))
+    let canonical = crate::storage::trusted_canonical_directory_chain(&path)?;
+    utf8_path(&canonical, description)?;
+    Ok(canonical)
 }
 
 fn codex_reply_root() -> std::io::Result<PathBuf> {
     let everett = std::path::absolute(crate::session::home().join(".everett"))?;
+    let everett = prepare_private_directory(&everett, "Everett private directory")?;
     let root = everett.join("codex-replies");
-    utf8_path(&everett, "Codex reply directory")?;
-    utf8_path(&root, "Codex reply directory")?;
-    require_private_directory(&everett, "Everett private directory")?;
-    require_private_directory(&root, "Codex reply directory")?;
-    crate::storage::trusted_directory_chain(&root)?;
-    Ok(root)
+    prepare_private_directory(&root, "Codex reply directory")
 }
 
 #[cfg(unix)]
@@ -331,8 +340,14 @@ impl CodexReply {
         let directory = builder.tempdir_in(&root)?;
         #[cfg(windows)]
         let directory = crate::storage::create_private_tempdir(&root)?;
-        require_private_directory(directory.path(), "Codex reply directory")?;
-        let path = directory.path().join("reply.txt");
+        let directory_path = crate::storage::trusted_canonical_directory_chain(directory.path())?;
+        if !crate::storage::path_is_private_directory(&directory_path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Codex reply directory is not private",
+            ));
+        }
+        let path = directory_path.join("reply.txt");
         let arg = utf8_path(&path, "Codex reply file")?;
         let path = PathBuf::from(&arg);
         create_private_output(&path)?;
@@ -407,6 +422,42 @@ mod tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
         assert!(error.to_string().contains("writable or replaceable"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_validates_redirected_ancestors_before_repairing_permissions() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_validates_redirected_ancestors_before_repairing_permissions") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let target = dir.path().join("target");
+        let everett = target.join(".everett");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&everett).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&everett, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = shared.join("home-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &link);
+        let result = codex_reply_root();
+        std::env::remove_var("EVERETT_HOME");
+        let error = match result {
+            Ok(_) => panic!("created or repaired a Codex reply root through a redirected ancestor"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&everett).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "validation failure still chmodded the redirected .everett directory"
+        );
     }
 
     #[cfg(unix)]

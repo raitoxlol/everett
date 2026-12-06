@@ -182,11 +182,25 @@ fn open_for_permissions(path: &Path, directory: bool) -> io::Result<File> {
 }
 
 pub(super) fn private_dir(path: &Path) -> io::Result<()> {
+    private_dir_impl(path, true)
+}
+
+pub(super) fn private_dir_leaf(path: &Path) -> io::Result<()> {
+    private_dir_impl(path, false)
+}
+
+fn private_dir_impl(path: &Path, create_parents: bool) -> io::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
     {
-        private_dir(parent)?;
+        if !create_parents {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "private directory parent is missing",
+            ));
+        }
+        private_dir_impl(parent, true)?;
     }
     let descriptor = descriptor(true)?;
     // New directories have the private DACL and explicit current-user owner as soon as they exist.
@@ -203,7 +217,16 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     set_private(&file, &descriptor)
-        .map_err(|e| io::Error::other(format!("apply private directory ACL: {e}")))
+        .map_err(|e| io::Error::other(format!("apply private directory ACL: {e}")))?;
+    repair_private_owner(&file)
+        .map_err(|e| io::Error::other(format!("repair private directory owner: {e}")))?;
+    if is_private(&file).unwrap_or(false) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "private directory verification failed",
+    ))
 }
 
 fn create_directory(path: &Path, descriptor: &LocalAllocation) -> io::Result<()> {

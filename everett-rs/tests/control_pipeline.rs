@@ -490,7 +490,7 @@ printf '%s\n' 'stdout noise'
 
     let output = fs::read_to_string(fx.home().join("codex-output-path")).unwrap();
     let output = std::path::PathBuf::from(output.trim());
-    let root = fx.home().join(".everett").join("codex-replies");
+    let root = fx.home().join(".everett").join("codex-replies").canonicalize().unwrap();
     assert!(output.starts_with(&root), "Codex reply escaped the private root: {}", output.display());
     assert!(!output.starts_with(attacker_tmp.path()), "Codex reply stayed in attacker-writable TMPDIR: {}", output.display());
     let relative = output.strip_prefix(&root).unwrap();
@@ -500,6 +500,72 @@ printf '%s\n' 'stdout noise'
     assert_eq!(fs::read_to_string(fx.home().join("codex-output-dir-modes")).unwrap().lines().collect::<Vec<_>>(), ["700", "700"]);
     assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(fs::metadata(root.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+#[test]
+fn codex_start_uses_the_canonical_reply_path_through_chained_symlinks() {
+    let fx = fixture();
+    let real_home = fx.home().join("real-home");
+    let links = fx.home().join("links");
+    let target = fx.home().join("target-cwd");
+    fs::create_dir(&real_home).unwrap();
+    fs::create_dir(&links).unwrap();
+    fs::create_dir(&target).unwrap();
+    let intermediate = links.join("intermediate-home");
+    std::os::unix::fs::symlink(&real_home, &intermediate).unwrap();
+    let outer = fx.home().join("outer-home");
+    std::os::unix::fs::symlink(&intermediate, &outer).unwrap();
+
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$out" > "$HOME/codex-canonical-output-path"
+if [ -n "$out" ]; then
+  printf 'canonical private answer' > "$out"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let mut command = common::fixture_command(&fx.home());
+    command
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&target)
+        .arg("--json")
+        .env("EVERETT_HOME", &outer)
+        .env("PATH", &path);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "everett send failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["reply"], "canonical private answer", "{receipt}");
+
+    let output = fs::read_to_string(fx.home().join("codex-canonical-output-path")).unwrap();
+    let output = std::path::PathBuf::from(output.trim());
+    let root = real_home.canonicalize().unwrap().join(".everett").join("codex-replies");
+    assert!(
+        output.starts_with(&root),
+        "Codex did not receive the validated canonical reply root {}: {}",
+        root.display(),
+        output.display()
+    );
+    assert!(!output.starts_with(&outer), "Codex received the unchecked outer symlink spelling: {}", output.display());
+    assert!(!output.starts_with(&links), "Codex received an unchecked intermediate symlink spelling: {}", output.display());
+    assert!(!output.exists(), "canonical reply file survived cleanup: {}", output.display());
+    assert!(!output.parent().unwrap().exists(), "canonical reply directory survived cleanup: {}", output.display());
 }
 
 #[test]

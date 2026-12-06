@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     Security::{
         GetTokenInformation, IsWellKnownSid, SetTokenInformation, TokenGroups, TokenOwner,
         WinBuiltinAdministratorsSid, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_GROUPS,
-        TOKEN_OWNER, TOKEN_QUERY,
+        TOKEN_OWNER, TOKEN_QUERY, PSID,
     },
     System::{
         SystemServices::SE_GROUP_OWNER,
@@ -328,7 +328,15 @@ impl Drop for DefaultOwnerGuard {
     }
 }
 
-fn group_default_owner_guard() -> io::Result<DefaultOwnerGuard> {
+#[derive(Clone, Copy)]
+enum GroupOwnerSelection {
+    Any,
+    Administrators,
+}
+
+fn group_default_owner_guard(
+    selection: GroupOwnerSelection,
+) -> io::Result<Option<DefaultOwnerGuard>> {
     let mut raw = null_mut();
     if unsafe {
         OpenProcessToken(
@@ -345,8 +353,8 @@ fn group_default_owner_guard() -> io::Result<DefaultOwnerGuard> {
     let groups = token_information(&token, TokenGroups)?;
     let groups = unsafe { &*groups.as_ptr().cast::<TOKEN_GROUPS>() };
     let entries = groups.Groups.as_ptr();
-    let mut fallback = null_mut();
-    let mut selected = null_mut();
+    let mut fallback: PSID = null_mut();
+    let mut administrators: PSID = null_mut();
     for index in 0..groups.GroupCount as usize {
         let entry: &SID_AND_ATTRIBUTES = unsafe { &*entries.add(index) };
         if entry.Attributes & SE_GROUP_OWNER as u32 == 0 {
@@ -356,18 +364,17 @@ fn group_default_owner_guard() -> io::Result<DefaultOwnerGuard> {
             fallback = entry.Sid;
         }
         if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0 {
-            selected = entry.Sid;
-            break;
+            administrators = entry.Sid;
         }
     }
+    let selected = match selection {
+        GroupOwnerSelection::Any => {
+            if administrators.is_null() { fallback } else { administrators }
+        }
+        GroupOwnerSelection::Administrators => administrators,
+    };
     if selected.is_null() {
-        selected = fallback;
-    }
-    if selected.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "token has no owner-capable group for the group-owner fixture",
-        ));
+        return Ok(None);
     }
     let owner = TOKEN_OWNER { Owner: selected };
     if unsafe {
@@ -381,7 +388,76 @@ fn group_default_owner_guard() -> io::Result<DefaultOwnerGuard> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(DefaultOwnerGuard { token, original })
+    Ok(Some(DefaultOwnerGuard { token, original }))
+}
+
+fn powershell_value(script: &str, envs: &[(&str, &Path)]) -> String {
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "PowerShell security query failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn owner_and_current_user(path: &Path) -> (String, String) {
+    let output = powershell_value(
+        "$acl = Get-Acl -LiteralPath $env:EVERETT_ACL_PATH; $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; [Console]::Out.Write($owner + [Environment]::NewLine + $user)",
+        &[("EVERETT_ACL_PATH", path)],
+    );
+    let mut lines = output.lines();
+    let owner = lines.next().unwrap().to_owned();
+    let user = lines.next().unwrap().to_owned();
+    assert!(lines.next().is_none(), "unexpected security query output: {output}");
+    (owner, user)
+}
+
+fn security_descriptor_sddl(path: &Path) -> String {
+    powershell_value(
+        "$acl = Get-Acl -LiteralPath $env:EVERETT_ACL_PATH; [Console]::Out.Write($acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All))",
+        &[("EVERETT_ACL_PATH", path)],
+    )
+}
+
+fn grant_world_read(path: &Path) {
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(RX)"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create the world-readable DACL fixture:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn create_junction(link: &Path, target: &Path) {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:EVERETT_JUNCTION -Target $env:EVERETT_JUNCTION_TARGET | Out-Null",
+        ])
+        .env("EVERETT_JUNCTION", link)
+        .env("EVERETT_JUNCTION_TARGET", target);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "could not create the junction fixture:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn build_native_codex_stub(directory: &Path) -> PathBuf {
@@ -420,6 +496,17 @@ fn build_reply_capture_codex_stub(directory: &Path) -> PathBuf {
         r###"
 use std::path::{Path, PathBuf};
 
+fn acl_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut output = None;
@@ -441,7 +528,7 @@ fn main() {
         let script = "$acl = Get-Acl -LiteralPath $env:EVERETT_REPLY_PARENT; $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $probeOwner = (Get-Acl -LiteralPath $env:EVERETT_OWNER_PROBE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value; [IO.File]::WriteAllText($env:EVERETT_REPLY_CAPTURE, $owner + [Environment]::NewLine + $user + [Environment]::NewLine + $env:EVERETT_REPLY_PATH + [Environment]::NewLine + $probeOwner)";
         let status = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("EVERETT_REPLY_PARENT", &parent)
+            .env("EVERETT_REPLY_PARENT", acl_path(&parent))
             .env("EVERETT_REPLY_PATH", &output)
             .env("EVERETT_REPLY_CAPTURE", &capture)
             .env("EVERETT_OWNER_PROBE", &probe)
@@ -488,7 +575,9 @@ fn codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token() {
         return;
     }
 
-    let _guard = group_default_owner_guard().unwrap();
+    let _guard = group_default_owner_guard(GroupOwnerSelection::Any)
+        .unwrap()
+        .expect("token has no owner-capable group for the group-owner fixture");
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().join("home");
     let codex_home = directory.path().join("codex-home");
@@ -531,7 +620,7 @@ fn codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token() {
         "the lifecycle did not run under a group-default owner token: {capture:?}"
     );
     let reply = PathBuf::from(lines[2]);
-    let root = home.join(".everett").join("codex-replies");
+    let root = home.join(".everett").join("codex-replies").canonicalize().unwrap();
     assert!(
         reply.starts_with(&root),
         "reply escaped {root:?}: {reply:?}"
@@ -542,6 +631,140 @@ fn codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token() {
     assert!(
         !reply.parent().unwrap().exists(),
         "private reply directory survived cleanup"
+    );
+}
+
+const GROUP_OWNER_UPGRADE_CHILD: &str = "EVERETT_TEST_GROUP_OWNER_UPGRADE_CHILD";
+
+#[test]
+fn codex_reply_lifecycle_upgrades_an_existing_group_owned_everett_dir() {
+    if std::env::var_os(GROUP_OWNER_UPGRADE_CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_reply_lifecycle_upgrades_an_existing_group_owned_everett_dir",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(GROUP_OWNER_UPGRADE_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "group-owner upgrade child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let Some(_guard) = group_default_owner_guard(GroupOwnerSelection::Administrators).unwrap()
+    else {
+        eprintln!("Administrators is not an owner-capable group in this token; skipping the legacy-owner upgrade fixture");
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let codex_home = directory.path().join("codex-home");
+    let cwd = directory.path().join("cwd");
+    let bin = directory.path().join("bin");
+    for path in [&home, &codex_home, &cwd, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    build_reply_capture_codex_stub(&bin);
+
+    let everett_dir = home.join(".everett");
+    fs::create_dir(&everett_dir).unwrap();
+    let (original_owner, user) = owner_and_current_user(&everett_dir);
+    assert_eq!(
+        original_owner, "S-1-5-32-544",
+        "the fixture did not create an Administrators-owned .everett: user {user}, owner {original_owner}"
+    );
+
+    let mut command = everett(&home, &codex_home);
+    command
+        .env("PATH", &bin)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&cwd)
+        .arg("--json");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "everett send failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let (repaired_owner, current_user) = owner_and_current_user(&everett_dir);
+    assert_eq!(
+        repaired_owner, current_user,
+        "existing .everett owner was not upgraded to the current user"
+    );
+    let capture = fs::read_to_string(home.join("codex-reply-capture")).unwrap();
+    let lines = capture.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4, "{capture:?}");
+    assert_eq!(lines[0], lines[1], "reply directory owner was not the current user: {capture:?}");
+    assert_ne!(
+        lines[3], lines[1],
+        "the lifecycle did not run under a group-default owner token: {capture:?}"
+    );
+    let reply = PathBuf::from(lines[2]);
+    let root = everett_dir.join("codex-replies").canonicalize().unwrap();
+    assert!(reply.starts_with(&root), "reply escaped {root:?}: {reply:?}");
+    assert!(!reply.exists(), "reply file survived cleanup");
+    assert!(
+        !reply.parent().unwrap().exists(),
+        "private reply directory survived cleanup"
+    );
+}
+
+#[test]
+fn codex_reply_dacl_repair_waits_for_ancestor_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let everett_dir = target.join(".everett");
+    let junction = directory.path().join("junction-home");
+    let codex_home = directory.path().join("codex-home");
+    let cwd = directory.path().join("cwd");
+    let bin = directory.path().join("bin");
+    for path in [&target, &everett_dir, &codex_home, &cwd, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    grant_world_read(&everett_dir);
+    let before = security_descriptor_sddl(&everett_dir);
+    create_junction(&junction, &target);
+
+    let mut command = everett(&junction, &codex_home);
+    command
+        .env("PATH", &bin)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&cwd)
+        .arg("--json");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "send unexpectedly followed the junction into reply setup:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        security_descriptor_sddl(&everett_dir),
+        before,
+        "validation failure still rewrote the redirected .everett DACL"
+    );
+    assert!(
+        !everett_dir.join("codex-replies").exists(),
+        "validation failure still created codex-replies through the junction"
     );
 }
 
