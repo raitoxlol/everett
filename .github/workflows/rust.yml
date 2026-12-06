@@ -84,6 +84,7 @@ jobs:
           relay::tests::per_agent_key_paths_and_exact_idempotent_ciphertext_retry
           relay::tests::generated_thread_retries_reject_unsafe_records_before_mutation
           relay::thread::tests::private_retry_record_reuses_exact_pair_and_rejects_changed_text
+          storage::windows::tests::private_dir_repairs_existing_legacy_group_owner
           storage::windows::tests::legacy_owner_repair_rejects_enabled_non_admin_group
           storage::windows::tests::create_private_file_returns_a_verified_private_file
           storage::windows::tests::create_private_file_rejects_volume_without_persistent_acls

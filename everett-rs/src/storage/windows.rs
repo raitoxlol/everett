@@ -10,13 +10,18 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use windows_sys::Wdk::Storage::FileSystem::{
-    FileFsAttributeInformation, NtQueryVolumeInformationFile, FILE_FS_ATTRIBUTE_INFORMATION,
+use windows_sys::Wdk::{
+    Foundation::OBJECT_ATTRIBUTES,
+    Storage::FileSystem::{
+        FileFsAttributeInformation, NtOpenFile, NtQueryVolumeInformationFile,
+        FILE_DIRECTORY_FILE, FILE_FS_ATTRIBUTE_INFORMATION, FILE_NON_DIRECTORY_FILE,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+    },
 };
 use windows_sys::Win32::{
     Foundation::{
         LocalFree, RtlNtStatusToDosError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_ALL,
-        GENERIC_WRITE, INVALID_HANDLE_VALUE, STATUS_SUCCESS,
+        GENERIC_WRITE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, STATUS_SUCCESS, UNICODE_STRING,
     },
     Security::{
         Authorization::{
@@ -30,13 +35,13 @@ use windows_sys::Win32::{
         INHERIT_ONLY_ACE, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileType, MoveFileExW, ReOpenFile, CREATE_NEW, DELETE,
+        CreateDirectoryW, CreateFileW, GetFileType, MoveFileExW, CREATE_NEW, DELETE,
         FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
         FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SECURITY_SQOS_PRESENT,
-        WRITE_DAC, WRITE_OWNER,
+        SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS},
@@ -634,6 +639,46 @@ pub(super) fn is_private(file: &File) -> io::Result<bool> {
     Ok(private_sid(&sid_string(security.owner)?, &user) && security.has_private_dacl(&user)?)
 }
 
+fn reopen_for_owner(file: &File) -> io::Result<OwnedHandle> {
+    let object_type = if file.metadata()?.is_dir() {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let mut terminator = 0u16;
+    let name = UNICODE_STRING {
+        Length: 0,
+        MaximumLength: std::mem::size_of::<u16>() as u16,
+        Buffer: &mut terminator,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: file.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let mut handle = null_mut();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            WRITE_OWNER | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut io_status,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            object_type | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 pub(super) fn repair_private_owner(file: &File) -> io::Result<()> {
     let security = file_security(file)?;
     let user = user_sid()?;
@@ -663,18 +708,7 @@ pub(super) fn repair_private_owner(file: &File) -> io::Result<()> {
     }
     // Request WRITE_OWNER on the same file object so a path replacement
     // cannot redirect the repair or the subsequent read.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            WRITE_OWNER,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let writable_owner = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let writable_owner = reopen_for_owner(file)?;
     let result = unsafe {
         SetSecurityInfo(
             writable_owner.as_raw_handle(),
@@ -728,6 +762,33 @@ pub(crate) fn write_legacy_outgoing_fixture(path: &Path, bytes: &[u8], shared: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_legacy_private_directory_fixture(path: &Path) {
+        let sid = user_sid().unwrap();
+        let descriptor =
+            descriptor_from_sddl(&format!("O:BAD:(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")).unwrap();
+        create_directory(path, &descriptor).unwrap();
+        let file = open_for_permissions(path, true).unwrap();
+        let security = file_security(&file).unwrap();
+        assert_eq!(sid_string(security.owner).unwrap(), ADMINISTRATORS_SID);
+        assert!(!security.has_protected_dacl().unwrap());
+    }
+
+    #[test]
+    fn private_dir_repairs_existing_legacy_group_owner() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("legacy");
+        write_legacy_private_directory_fixture(&path);
+
+        private_dir(&path).unwrap();
+        private_dir(&path).unwrap();
+
+        let file = open_for_permissions(&path, true).unwrap();
+        let security = file_security(&file).unwrap();
+        assert_eq!(sid_string(security.owner).unwrap(), user_sid().unwrap());
+        assert!(security.has_protected_dacl().unwrap());
+        assert!(is_private(&file).unwrap());
+    }
 
     #[test]
     #[ignore = "requires an ACL-capable SMB share"]
