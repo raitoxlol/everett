@@ -287,6 +287,15 @@ fn create_directory(path: &Path, descriptor: &LocalAllocation) -> io::Result<()>
     Ok(())
 }
 
+#[cfg(test)]
+fn create_directory_with_inherited_acl(path: &Path) -> io::Result<()> {
+    let wide = wide_path(path)?;
+    if unsafe { CreateDirectoryW(wide.as_ptr(), null()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) struct PrivateTempDir {
     path: PathBuf,
 }
@@ -1046,8 +1055,7 @@ mod tests {
         let container_file = create_directory_fixture(&container, &inherited_source, true);
         drop(container_file);
         let inherited = container.join("core");
-        let owner_only = descriptor_from_sddl(&format!("O:{sid}D:(A;;FA;;;{sid})")).unwrap();
-        create_directory(&inherited, &owner_only).unwrap();
+        create_directory_with_inherited_acl(&inherited).unwrap();
         let inherited_file = open_for_permissions(&inherited, true).unwrap();
         let inherited_security = file_security(&inherited_file).unwrap();
         assert_eq!(
