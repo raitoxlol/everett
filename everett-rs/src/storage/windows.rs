@@ -33,13 +33,15 @@ use windows_sys::Win32::{
         WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         INHERIT_ONLY_ACE, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     },
     Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, GetFileType, MoveFileExW, CREATE_NEW, DELETE,
         FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATION_DISPOSITION,
         FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SECURITY_SQOS_PRESENT,
         SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     },
@@ -140,7 +142,7 @@ fn descriptor_from_sddl(sddl: &str) -> io::Result<LocalAllocation> {
     Ok(LocalAllocation(descriptor))
 }
 
-fn set_private(file: &File, descriptor: &LocalAllocation) -> io::Result<()> {
+fn set_dacl(file: &File, descriptor: &LocalAllocation, protected: bool) -> io::Result<()> {
     let mut present = 0;
     let mut dacl = null_mut();
     let mut defaulted = 0;
@@ -153,11 +155,16 @@ fn set_private(file: &File, descriptor: &LocalAllocation) -> io::Result<()> {
     if present == 0 || dacl.is_null() {
         return Err(io::Error::other("missing private access control list"));
     }
+    let inheritance = if protected {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
     let result = unsafe {
         SetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | inheritance,
             null_mut(),
             null_mut(),
             dacl,
@@ -168,6 +175,10 @@ fn set_private(file: &File, descriptor: &LocalAllocation) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
     Ok(())
+}
+
+fn set_private(file: &File, descriptor: &LocalAllocation) -> io::Result<()> {
+    set_dacl(file, descriptor, true)
 }
 
 fn open_for_permissions(path: &Path, directory: bool) -> io::Result<File> {
@@ -218,6 +229,12 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> io::Result<()> {
     }
     let file = open_for_permissions(path, true)
         .map_err(|e| io::Error::other(format!("open existing private directory: {e}")))?;
+    if !directory_is_trusted(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "existing private directory is not trusted",
+        ));
+    }
     if is_private(&file).unwrap_or(false) {
         return Ok(());
     }
@@ -584,6 +601,9 @@ const TRUSTED_INSTALLER_SID: &str =
 const DIRECTORY_WRITE_MASK: u32 = DELETE
     | WRITE_DAC
     | WRITE_OWNER
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
     | FILE_DELETE_CHILD
     | FILE_WRITE_ATTRIBUTES
     | GENERIC_WRITE
@@ -763,21 +783,47 @@ pub(crate) fn write_legacy_outgoing_fixture(path: &Path, bytes: &[u8], shared: b
 mod tests {
     use super::*;
 
+    fn create_directory_fixture(
+        path: &Path,
+        descriptor: &LocalAllocation,
+        protected: bool,
+    ) -> File {
+        create_directory(path, descriptor).unwrap();
+        let file = open_for_permissions(path, true).unwrap();
+        set_dacl(&file, descriptor, protected).unwrap();
+        file
+    }
+
+    fn write_trusted_container_fixture(path: &Path) {
+        let sid = user_sid().unwrap();
+        let descriptor = descriptor_from_sddl(&format!(
+            "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+        ))
+        .unwrap();
+        let file = create_directory_fixture(path, &descriptor, true);
+        let security = file_security(&file).unwrap();
+        assert_eq!(sid_string(security.owner).unwrap(), sid);
+        assert!(security.has_protected_dacl().unwrap());
+        assert!(directory_is_trusted(&file).unwrap());
+    }
+
     fn write_legacy_private_directory_fixture(path: &Path) {
         let sid = user_sid().unwrap();
         let descriptor =
             descriptor_from_sddl(&format!("O:BAD:(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")).unwrap();
-        create_directory(path, &descriptor).unwrap();
-        let file = open_for_permissions(path, true).unwrap();
+        let file = create_directory_fixture(path, &descriptor, false);
         let security = file_security(&file).unwrap();
         assert_eq!(sid_string(security.owner).unwrap(), ADMINISTRATORS_SID);
         assert!(!security.has_protected_dacl().unwrap());
+        assert!(directory_is_trusted(&file).unwrap());
     }
 
     #[test]
     fn private_dir_repairs_existing_legacy_group_owner() {
         let parent = tempfile::tempdir().unwrap();
-        let path = parent.path().join("legacy");
+        let container = parent.path().join("container");
+        write_trusted_container_fixture(&container);
+        let path = container.join("legacy");
         write_legacy_private_directory_fixture(&path);
 
         private_dir(&path).unwrap();
@@ -788,6 +834,28 @@ mod tests {
         assert_eq!(sid_string(security.owner).unwrap(), user_sid().unwrap());
         assert!(security.has_protected_dacl().unwrap());
         assert!(is_private(&file).unwrap());
+    }
+
+    #[test]
+    fn private_dir_rejects_untrusted_existing_directory_before_repair() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("shared");
+        let sid = user_sid().unwrap();
+        let descriptor = descriptor_from_sddl(&format!(
+            "O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;GW;;;WD)"
+        ))
+        .unwrap();
+        let before = create_directory_fixture(&path, &descriptor, true);
+        assert!(!directory_is_trusted(&before).unwrap());
+        drop(before);
+
+        let error = private_dir(&path)
+            .expect_err("repaired an existing directory writable by Everyone");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        let after = open_for_permissions(&path, true).unwrap();
+        assert!(!directory_is_trusted(&after).unwrap());
+        assert!(!is_private(&after).unwrap());
     }
 
     #[test]
@@ -888,14 +956,21 @@ mod tests {
     fn trusted_directory_dacl_allows_read_but_not_write_for_everyone() {
         let parent = tempfile::tempdir().unwrap();
         let sid = user_sid().unwrap();
-        for (name, everyone_access, trusted) in [("read", "GRGX", true), ("write", "GW", false)] {
+        for (name, everyone_access, trusted) in [
+            ("read", "GRGX", true),
+            ("generic-write", "GW", false),
+            ("add-file", "0x00000002", false),
+            ("add-subdirectory", "0x00000004", false),
+            ("write-extended-attributes", "0x00000010", false),
+            ("delete-child", "0x00000040", false),
+            ("write-attributes", "0x00000100", false),
+        ] {
             let path = parent.path().join(name);
             let descriptor = descriptor_from_sddl(&format!(
                 "O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;{everyone_access};;;WD)"
             ))
             .unwrap();
-            create_directory(&path, &descriptor).unwrap();
-            let file = open_for_permissions(&path, true).unwrap();
+            let file = create_directory_fixture(&path, &descriptor, true);
             assert_eq!(directory_is_trusted(&file).unwrap(), trusted, "{name}");
         }
     }
