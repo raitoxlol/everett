@@ -32,7 +32,7 @@ use windows_sys::Win32::{
         GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid, TokenUser,
         WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        INHERIT_ONLY_ACE, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        INHERIT_ONLY_ACE, INHERITED_ACE, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
         UNPROTECTED_DACL_SECURITY_INFORMATION,
     },
     Storage::FileSystem::{
@@ -50,6 +50,12 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, OpenProcessToken},
         IO::IO_STATUS_BLOCK,
     },
+};
+
+#[cfg(test)]
+use windows_sys::Win32::{
+    Security::{SID_AND_ATTRIBUTES, TOKEN_GROUPS, TokenGroups},
+    System::SystemServices::SE_GROUP_OWNER,
 };
 
 struct LocalAllocation(*mut c_void);
@@ -198,14 +204,31 @@ fn open_for_permissions(path: &Path, directory: bool) -> io::Result<File> {
 }
 
 pub(super) fn private_dir(path: &Path) -> io::Result<()> {
-    private_dir_impl(path, true)
+    private_dir_impl(path, true, ExistingDirectoryPolicy::RequireTrusted)
 }
 
 pub(super) fn private_dir_leaf(path: &Path) -> io::Result<()> {
-    private_dir_impl(path, false)
+    private_dir_impl(path, false, ExistingDirectoryPolicy::RequireTrusted)
 }
 
-fn private_dir_impl(path: &Path, create_parents: bool) -> io::Result<()> {
+/// Initialize or repair a memory-store directory. Memory contents are never used as a
+/// process launch path, so a directory whose broad access came only from ACL inheritance
+/// can be pinned and tightened in place. Explicit untrusted mutation rights still fail.
+pub(super) fn private_memory_dir(path: &Path) -> io::Result<()> {
+    private_dir_impl(path, true, ExistingDirectoryPolicy::RepairInherited)
+}
+
+#[derive(Clone, Copy)]
+enum ExistingDirectoryPolicy {
+    RequireTrusted,
+    RepairInherited,
+}
+
+fn private_dir_impl(
+    path: &Path,
+    create_parents: bool,
+    existing_policy: ExistingDirectoryPolicy,
+) -> io::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
@@ -216,7 +239,7 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> io::Result<()> {
                 "private directory parent is missing",
             ));
         }
-        private_dir_impl(parent, true)?;
+        private_dir_impl(parent, true, existing_policy)?;
     }
     let descriptor = descriptor(true)?;
     // New directories have the private DACL and explicit current-user owner as soon as they exist.
@@ -231,7 +254,15 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("open existing private directory: {e}")))?;
     let security = file_security(&file)?;
     let user = user_sid()?;
-    if !existing_private_directory_needs_repair(&security, &user)? {
+    let needs_repair = match existing_policy {
+        ExistingDirectoryPolicy::RequireTrusted => {
+            existing_private_directory_needs_repair(&security, &user)?
+        }
+        ExistingDirectoryPolicy::RepairInherited => {
+            inherited_memory_directory_needs_repair(&security, &user)?
+        }
+    };
+    if !needs_repair {
         return Ok(());
     }
     set_private(&file, &descriptor)
@@ -622,39 +653,56 @@ fn trusted_principal(sid: &str, user: &str) -> bool {
 }
 
 impl FileSecurity {
-    fn has_trusted_directory_dacl_with_mask(
+    /// Return whether an ACE grants mutation rights to an untrusted principal, and
+    /// whether the broadest such grant was explicitly written rather than inherited.
+    fn untrusted_directory_access_with_mask(
         &self,
         user: &str,
         untrusted_mask: u32,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<bool>> {
         if self.dacl.is_null() {
-            return Ok(false);
+            return Ok(Some(true));
         }
+        let mut inherited = false;
         for index in 0..u32::from(unsafe { (*self.dacl).AceCount }) {
             let mut ace = null_mut();
             if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            let flags = u32::from(header.AceFlags);
+            if flags & INHERIT_ONLY_ACE != 0 {
                 continue;
             }
             match u32::from(header.AceType) {
                 ACCESS_ALLOWED_ACE_TYPE => {}
                 ACCESS_DENIED_ACE_TYPE => continue,
-                _ => return Ok(false),
+                _ => return Ok(Some(true)),
             }
             if (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
-                return Ok(false);
+                return Ok(Some(true));
             }
             let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
             let mask = unsafe { (*ace).Mask };
             let sid = unsafe { std::ptr::addr_of_mut!((*ace).SidStart).cast() };
             if mask & untrusted_mask != 0 && !trusted_principal(&sid_string(sid)?, user) {
-                return Ok(false);
+                if flags & INHERITED_ACE == 0 {
+                    return Ok(Some(true));
+                }
+                inherited = true;
             }
         }
-        Ok(true)
+        Ok(inherited.then_some(false))
+    }
+
+    fn has_trusted_directory_dacl_with_mask(
+        &self,
+        user: &str,
+        untrusted_mask: u32,
+    ) -> io::Result<bool> {
+        Ok(self
+            .untrusted_directory_access_with_mask(user, untrusted_mask)?
+            .is_none())
     }
 
     fn has_trusted_directory_dacl(&self, user: &str) -> io::Result<bool> {
@@ -692,6 +740,31 @@ fn existing_private_directory_needs_repair(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "existing private directory owner is not repairable",
+        ));
+    }
+    Ok(true)
+}
+
+fn inherited_memory_directory_needs_repair(
+    security: &FileSecurity,
+    user: &str,
+) -> io::Result<bool> {
+    if security_is_private(security, user)? && security.has_protected_dacl()? {
+        return Ok(false);
+    }
+    if !private_owner_is_eligible(security.owner, user)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "existing memory directory owner is not repairable",
+        ));
+    }
+    if security
+        .untrusted_directory_access_with_mask(user, DIRECTORY_WRITE_MASK)?
+        == Some(true)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "existing memory directory has explicit untrusted mutation rights",
         ));
     }
     Ok(true)
@@ -817,6 +890,43 @@ fn is_legacy_owner(owner: PSID) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn legacy_owner_fixture_capable() -> bool {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return false;
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut bytes = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), TokenGroups, null_mut(), 0, &mut bytes) };
+    if bytes == 0 {
+        return false;
+    }
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenGroups,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let groups = unsafe { &*buffer.as_ptr().cast::<TOKEN_GROUPS>() };
+    for index in 0..groups.GroupCount as usize {
+        let entry: &SID_AND_ATTRIBUTES = unsafe { &*groups.Groups.as_ptr().add(index) };
+        if entry.Attributes & SE_GROUP_OWNER as u32 != 0
+            && unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn write_legacy_outgoing_fixture(path: &Path, bytes: &[u8], shared: bool) {
     use std::io::Write;
 
@@ -904,6 +1014,10 @@ mod tests {
 
     #[test]
     fn private_dir_repairs_existing_legacy_group_owner() {
+        if !legacy_owner_fixture_capable() {
+            eprintln!("Administrators is not owner-capable in this token; skipping the legacy-owner fixture");
+            return;
+        }
         let parent = tempfile::tempdir().unwrap();
         let container = parent.path().join("container");
         write_trusted_container_fixture(&container);
@@ -918,6 +1032,57 @@ mod tests {
         assert_eq!(sid_string(security.owner).unwrap(), user_sid().unwrap());
         assert!(security.has_protected_dacl().unwrap());
         assert!(is_private(&file).unwrap());
+    }
+
+    #[test]
+    fn private_memory_dir_repairs_inherited_but_not_explicit_untrusted_access() {
+        let parent = tempfile::tempdir().unwrap();
+        let container = parent.path().join("container");
+        let sid = user_sid().unwrap();
+        let inherited_source = descriptor_from_sddl(&format!(
+            "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;WD)"
+        ))
+        .unwrap();
+        let container_file = create_directory_fixture(&container, &inherited_source, true);
+        drop(container_file);
+        let inherited = container.join("core");
+        let owner_only = descriptor_from_sddl(&format!("O:{sid}D:(A;;FA;;;{sid})")).unwrap();
+        create_directory(&inherited, &owner_only).unwrap();
+        let inherited_file = open_for_permissions(&inherited, true).unwrap();
+        let inherited_security = file_security(&inherited_file).unwrap();
+        assert_eq!(
+            inherited_security
+                .untrusted_directory_access_with_mask(&sid, DIRECTORY_WRITE_MASK)
+                .unwrap(),
+            Some(false),
+            "fixture did not inherit the Everyone-write ACE"
+        );
+        drop(inherited_file);
+
+        let strict_error = private_dir(&inherited)
+            .expect_err("strict repair accepted an inherited Everyone-write DACL");
+        assert_eq!(strict_error.kind(), io::ErrorKind::PermissionDenied);
+        private_memory_dir(&inherited).unwrap();
+        private_memory_dir(&inherited).unwrap();
+        let repaired = open_for_permissions(&inherited, true).unwrap();
+        let security = file_security(&repaired).unwrap();
+        assert!(security.has_protected_dacl().unwrap());
+        assert!(is_private(&repaired).unwrap());
+        drop(repaired);
+
+        let explicit = container.join("explicit");
+        let explicit_descriptor = descriptor_from_sddl(&format!(
+            "O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;WD)"
+        ))
+        .unwrap();
+        create_directory_fixture(&explicit, &explicit_descriptor, false);
+        let error = private_memory_dir(&explicit)
+            .expect_err("memory repair accepted explicit Everyone-write access");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("explicit untrusted mutation rights"),
+            "{error}"
+        );
     }
 
     #[test]

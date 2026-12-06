@@ -429,6 +429,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn codex_reply_accepts_an_owner_writable_search_only_home() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_accepts_an_owner_writable_search_only_home") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = CodexReply::create();
+        std::env::remove_var("EVERETT_HOME");
+        let home_mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = result.unwrap();
+        assert!(
+            reply.path.starts_with(home.canonicalize().unwrap()),
+            "reply escaped the owner-writable search-only home: {:?}",
+            reply.path
+        );
+        assert!(crate::storage::path_is_private_directory(reply.path.parent().unwrap()));
+        assert_eq!(home_mode, 0o300, "reply setup changed the Everett home mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_accepts_an_existing_private_store_in_a_search_only_home() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_accepts_an_existing_private_store_in_a_search_only_home") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let everett = home.join(".everett");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&everett).unwrap();
+        std::fs::set_permissions(&everett, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = CodexReply::create();
+        std::env::remove_var("EVERETT_HOME");
+        let home_mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = result.unwrap();
+        assert!(
+            reply.path.starts_with(home.canonicalize().unwrap()),
+            "reply escaped the search-only home: {:?}",
+            reply.path
+        );
+        assert!(crate::storage::path_is_private_directory(reply.path.parent().unwrap()));
+        assert_eq!(home_mode, 0o111, "reply setup changed the Everett home mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn codex_reply_rejects_a_writable_ancestor_before_launch() {
         if !crate::test_support::isolated("execution::tests::codex_reply_rejects_a_writable_ancestor_before_launch") {
             return;

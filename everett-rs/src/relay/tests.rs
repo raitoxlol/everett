@@ -1450,6 +1450,10 @@ fn reconciliation_recovers_legacy_group_owned_outgoing() {
     ) {
         return;
     }
+    if !crate::storage::legacy_owner_fixture_capable() {
+        eprintln!("Administrators is not owner-capable in this token; skipping legacy outgoing fixture");
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("EVERETT_HOME", home.path());
     let dir = root().join("outgoing");
@@ -4843,6 +4847,10 @@ fn explicit_send_retry_rejects_shared_receipt_before_enqueue() {
     ) {
         return;
     }
+    if cfg!(windows) && !crate::storage::legacy_owner_fixture_capable() {
+        eprintln!("Administrators is not owner-capable in this token; skipping legacy shared receipt fixture");
+        return;
+    }
     std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
     let home = tempfile::tempdir().unwrap();
     let (sender, recipient) = cross_org_devices();
@@ -4915,6 +4923,10 @@ fn thread_retry_attempts_retire_only_after_backend_success() {
     if !crate::test_support::isolated(
         "relay::tests::thread_retry_attempts_retire_only_after_backend_success",
     ) {
+        return;
+    }
+    if cfg!(windows) && !crate::storage::legacy_owner_fixture_capable() {
+        eprintln!("Administrators is not owner-capable in this token; skipping legacy thread retry fixture");
         return;
     }
     std::env::set_var("EVERETT_AUTH_PROVIDER", "cloudflare");
@@ -5116,6 +5128,10 @@ fn generated_thread_retries_reject_unsafe_records_before_mutation() {
         let bytes = fs::read(&path).unwrap();
         for case in record_cases {
             if case == "symlink" && cfg!(windows) {
+                continue;
+            }
+            if case == "shared" && cfg!(windows) && !crate::storage::legacy_owner_fixture_capable() {
+                eprintln!("Administrators is not owner-capable in this token; skipping the legacy shared record case");
                 continue;
             }
             match case {

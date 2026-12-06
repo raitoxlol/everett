@@ -76,7 +76,7 @@ impl FactStore {
                 .map_err(error)?;
             #[cfg(windows)]
             let _file = {
-                crate::storage::private_dir(path.parent().expect("core database has a parent"))?;
+                super::ensure_core_private()?;
                 crate::storage::open_private_lock(&path).map_err(error)?
             };
             #[cfg(unix)]

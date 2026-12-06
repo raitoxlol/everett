@@ -36,8 +36,16 @@ pub const LEARN_LINE: &str =
 
 struct FileLock(std::fs::File);
 
+fn ensure_core_private() -> Result<()> {
+    let core = core_dir();
+    if let Some(everett) = core.parent() {
+        crate::storage::private_memory_dir(everett)?;
+    }
+    crate::storage::private_memory_dir(&core)
+}
+
 fn locked(name: &str, blocking: bool) -> Result<FileLock> {
-    let _ = fs::create_dir_all(core_dir());
+    ensure_core_private()?;
     #[cfg(unix)]
     let f = OpenOptions::new()
         .create(true)

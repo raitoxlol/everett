@@ -5,7 +5,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 
 mod file_version;
 pub(crate) use file_version::FileVersion;
@@ -18,7 +18,11 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::PrivateTempDir;
 #[cfg(all(windows, test))]
-pub(crate) use windows::write_legacy_outgoing_fixture;
+pub(crate) use windows::{legacy_owner_fixture_capable, write_legacy_outgoing_fixture};
+#[cfg(all(unix, test))]
+pub(crate) fn legacy_owner_fixture_capable() -> bool {
+    true
+}
 use std::path::{Component, Path, PathBuf};
 
 use fs2::FileExt;
@@ -78,11 +82,6 @@ fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open_directory(path: &Path) -> std::io::Result<File> {
-    open_directory_unix(path, libc::O_NOFOLLOW | libc::O_DIRECTORY)
-}
-
-#[cfg(unix)]
 fn open_directory_search(path: &Path) -> std::io::Result<File> {
     open_directory_unix(path, directory_search_flags())
 }
@@ -112,6 +111,95 @@ fn open_directory_unix(path: &Path, flags: i32) -> std::io::Result<File> {
         return Err(std::io::Error::other("expected a directory"));
     }
     Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn openat_directory(directory: &File, flags: i32) -> std::io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr().cast(),
+            flags,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::other("expected a directory"));
+    }
+    Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn chmod_directory_handle(directory: &File, mode: u32) -> std::io::Result<()> {
+    // The pinned O_PATH descriptor cannot itself be chmodded on older glibc. The
+    // procfs magic link names that same pinned object; it cannot be re-pointed.
+    fs::set_permissions(
+        format!("/proc/self/fd/{}", directory.as_raw_fd()),
+        fs::Permissions::from_mode(mode),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn chmod_directory_handle(directory: &File, mode: u32) -> std::io::Result<()> {
+    if unsafe { libc::fchmod(directory.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn chmod_directory_handle(directory: &File, mode: u32) -> std::io::Result<()> {
+    if unsafe { libc::fchmod(directory.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Open a data-capable fd for the same directory pinned by a search/metadata fd.
+/// Search-only directories owned by the current user are given back their owner-read
+/// bit only for the pinned openat probe, then restored before fsyncing.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn directory_data_fd(directory: &File) -> std::io::Result<File> {
+    let flags = libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_RDONLY;
+    match openat_directory(directory, flags) {
+        Ok(file) => Ok(file),
+        Err(error) if error.raw_os_error() != Some(libc::EACCES) => Err(error),
+        Err(error) => {
+            let metadata = directory.metadata()?;
+            let mode = metadata.permissions().mode() & 0o7777;
+            if metadata.uid() != unsafe { libc::geteuid() } || mode & 0o400 != 0 {
+                return Err(error);
+            }
+            chmod_directory_handle(directory, mode | 0o400)?;
+            let opened = openat_directory(directory, flags);
+            let restored = chmod_directory_handle(directory, mode);
+            restored?;
+            opened
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn directory_data_fd(directory: &File) -> std::io::Result<File> {
+    let fd = unsafe { libc::dup(directory.as_raw_fd()) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &File) -> std::io::Result<()> {
+    directory_data_fd(directory)?.sync_all()
 }
 
 #[cfg(windows)]
@@ -177,7 +265,11 @@ pub(crate) fn path_is_private(path: &Path) -> bool {
 }
 
 pub(crate) fn path_is_private_directory(path: &Path) -> bool {
-    open_directory(path).is_ok_and(|file| {
+    #[cfg(unix)]
+    let opened = open_directory_search(path);
+    #[cfg(windows)]
+    let opened = open_directory(path);
+    opened.is_ok_and(|file| {
         #[cfg(unix)]
         {
             file.metadata().is_ok_and(|meta| {
@@ -323,6 +415,12 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     private_dir_io(path).map_err(io_error)
 }
 
+/// Private storage for the memory core. On Windows this may tighten inherited ACLs on
+/// an owner-eligible existing directory; Codex reply paths use the stricter `private_dir`.
+pub(crate) fn private_memory_dir(path: &Path) -> Result<()> {
+    private_memory_dir_io(path).map_err(io_error)
+}
+
 /// Persist each new directory's link in its parent, not just its contents.
 /// Directory fsync is supported on both Linux and macOS; no Linux-only flags.
 #[cfg(unix)]
@@ -349,6 +447,7 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
     };
+    let mut sync_parent = false;
     if !existing {
         let parent = path
             .parent()
@@ -363,6 +462,7 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> std::io::Result<()> {
             }
             private_dir_impl(parent, true)?;
         }
+        sync_parent = true;
         match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -374,14 +474,15 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    let directory = open_directory(path)?;
+    let directory = open_directory_search(path)?;
     let mode = directory.metadata()?.permissions().mode() & 0o700;
-    if unsafe { libc::fchmod(directory.as_raw_fd(), mode as libc::mode_t) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    directory.sync_all()?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        File::open(parent)?.sync_all()?;
+    chmod_directory_handle(&directory, mode)?;
+    sync_directory(&directory)?;
+    if sync_parent {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent = open_directory_search(parent)?;
+            sync_directory(&parent)?;
+        }
     }
     Ok(())
 }
@@ -394,6 +495,16 @@ pub(crate) fn private_dir_io(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn private_dir_leaf_io(path: &Path) -> std::io::Result<()> {
     windows::private_dir_leaf(path)
+}
+
+#[cfg(unix)]
+fn private_memory_dir_io(path: &Path) -> std::io::Result<()> {
+    private_dir_io(path)
+}
+
+#[cfg(windows)]
+fn private_memory_dir_io(path: &Path) -> std::io::Result<()> {
+    windows::private_memory_dir(path)
 }
 
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -429,7 +540,9 @@ pub(crate) fn sync_published_parent(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn parent_directory(path: &Path) -> Result<File> {
-    File::open(path.parent().ok_or_else(|| bad("missing parent"))?).map_err(io_error)
+    let parent = path.parent().ok_or_else(|| bad("missing parent"))?;
+    let directory = open_directory_search(parent).map_err(io_error)?;
+    directory_data_fd(&directory).map_err(io_error)
 }
 
 #[cfg(all(unix, test))]
@@ -524,6 +637,32 @@ pub(crate) fn open_private_append(path: &Path) -> std::io::Result<File> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[cfg(unix)]
+    struct ModeRestore {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl ModeRestore {
+        fn new(path: &Path, mode: u32) -> Self {
+            let original = fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self { path: path.to_path_buf(), mode: original }
+        }
+
+        fn mode(&self) -> u32 {
+            fs::metadata(&self.path).unwrap().permissions().mode() & 0o7777
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeRestore {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode)).unwrap();
+        }
+    }
 
     #[test]
     fn regular_read_accepts_files_and_rejects_directories() {
@@ -661,6 +800,40 @@ mod tests {
         let error = trusted_canonical_directory_chain(&outer).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
         assert!(error.to_string().contains("writable or replaceable"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_creation_syncs_an_owner_writable_search_only_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("home");
+        fs::create_dir(&parent).unwrap();
+        let restore = ModeRestore::new(&parent, 0o300);
+        let private = parent.join(".everett");
+
+        private_dir_io(&private).unwrap();
+
+        assert_eq!(restore.mode(), 0o300, "parent fsync changed the search-only mode");
+        assert_eq!(fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(path_is_private_directory(&private));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_repair_accepts_search_only_leaf_and_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("home");
+        let private = parent.join(".everett");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&private).unwrap();
+        let restore_leaf = ModeRestore::new(&private, 0o300);
+        let restore_parent = ModeRestore::new(&parent, 0o111);
+
+        private_dir_io(&private).unwrap();
+
+        assert_eq!(restore_leaf.mode(), 0o300, "repair changed the leaf owner bits");
+        assert_eq!(restore_parent.mode(), 0o111, "repair changed the parent mode");
+        assert!(path_is_private_directory(&private));
     }
 
     #[cfg(unix)]

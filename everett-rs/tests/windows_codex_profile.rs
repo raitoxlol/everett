@@ -105,6 +105,28 @@ fn repair_removes_other_spellings_of_codex_home() {
 }
 
 #[test]
+fn learn_initializes_a_fresh_private_memory_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home with spaces");
+    let codex_home = directory.path().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&codex_home).unwrap();
+
+    let output = everett(&home, &codex_home)
+        .args(["learn", "Windows memory initialization fixture"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "learn failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(home.join(".everett/core/inbox.jsonl").is_file());
+    assert!(home.join(".everett/core/facts.sqlite3").is_file());
+}
+
+#[test]
 fn discovery_uses_the_readable_local_profile_when_normalization_is_denied() {
     let profile = tempfile::tempdir().unwrap();
     let path = std::path::absolute(profile.path()).unwrap();
@@ -711,9 +733,10 @@ fn codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token() {
         return;
     }
 
-    let _guard = group_default_owner_guard(GroupOwnerSelection::Any)
-        .unwrap()
-        .expect("token has no owner-capable group for the group-owner fixture");
+    let Some(_guard) = group_default_owner_guard(GroupOwnerSelection::Any).unwrap() else {
+        eprintln!("token has no owner-capable group for the group-owner fixture; skipping");
+        return;
+    };
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().join("home");
     let codex_home = directory.path().join("codex-home");
