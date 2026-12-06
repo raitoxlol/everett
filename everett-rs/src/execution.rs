@@ -401,6 +401,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn codex_reply_accepts_a_search_only_ancestor_around_an_owner_writable_home() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_accepts_a_search_only_ancestor_around_an_owner_writable_home") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let traverse = dir.path().join("traverse");
+        let home = traverse.join("home");
+        std::fs::create_dir(&traverse).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o111)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = CodexReply::create();
+        std::env::remove_var("EVERETT_HOME");
+        std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = result.unwrap();
+        assert!(
+            reply.path.starts_with(home.canonicalize().unwrap()),
+            "reply escaped the writable Everett home: {:?}",
+            reply.path
+        );
+        assert!(crate::storage::path_is_private_directory(reply.path.parent().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn codex_reply_rejects_a_writable_ancestor_before_launch() {
         if !crate::test_support::isolated("execution::tests::codex_reply_rejects_a_writable_ancestor_before_launch") {
             return;

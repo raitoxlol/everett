@@ -77,12 +77,47 @@ fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+fn open_directory(path: &Path) -> std::io::Result<File> {
+    open_directory_unix(path, libc::O_NOFOLLOW | libc::O_DIRECTORY)
+}
+
+#[cfg(unix)]
+fn open_directory_search(path: &Path) -> std::io::Result<File> {
+    open_directory_unix(path, directory_search_flags())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn directory_search_flags() -> i32 {
+    libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_PATH
+}
+
+#[cfg(target_os = "macos")]
+fn directory_search_flags() -> i32 {
+    libc::O_NOFOLLOW | libc::O_SEARCH
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn directory_search_flags() -> i32 {
+    libc::O_NOFOLLOW | libc::O_DIRECTORY
+}
+
+#[cfg(unix)]
+fn open_directory_unix(path: &Path, flags: i32) -> std::io::Result<File> {
+    let file = OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::other("expected a directory"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
 fn open_directory(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-    #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -94,7 +129,6 @@ fn open_directory(path: &Path) -> std::io::Result<File> {
             .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS);
     }
     let file = options.open(path)?;
-    #[cfg(windows)]
     {
         use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
@@ -268,7 +302,7 @@ fn untrusted_directory(directory: &Path) -> std::io::Error {
 
 #[cfg(unix)]
 fn trusted_directory(path: &Path) -> std::io::Result<bool> {
-    let file = open_directory(path)?;
+    let file = open_directory_search(path)?;
     let metadata = file.metadata()?;
     let mode = metadata.permissions().mode();
     let owner = metadata.uid();
@@ -543,6 +577,70 @@ mod tests {
 
         let validated = trusted_canonical_directory_chain(&outer).unwrap();
         assert_eq!(validated, home.canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_canonical_directory_chain_accepts_a_search_only_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let traverse = dir.path().join("traverse");
+        let home = traverse.join("home");
+        fs::create_dir(&traverse).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&traverse, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let result = trusted_canonical_directory_chain(&home);
+        fs::set_permissions(&traverse, fs::Permissions::from_mode(0o700)).unwrap();
+        let validated = result.unwrap();
+        assert_eq!(validated, home.canonicalize().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trusted_canonical_directory_chain_rejects_an_unsafe_acl_on_a_search_only_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let traverse = dir.path().join("traverse");
+        let home = traverse.join("home");
+        fs::create_dir(&traverse).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&traverse, fs::Permissions::from_mode(0o111)).unwrap();
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "nobody allow add_file"])
+            .arg(&traverse)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod could not write the search-only ACL fixture");
+
+        let result = trusted_canonical_directory_chain(&home);
+        let _ = std::process::Command::new("chmod")
+            .args(["-a#", "0"])
+            .arg(&traverse)
+            .status();
+        fs::set_permissions(&traverse, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_canonical_directory_chain_rejects_writable_home_below_a_search_only_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let traverse = dir.path().join("traverse");
+        let home = traverse.join("home");
+        fs::create_dir(&traverse).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&traverse, fs::Permissions::from_mode(0o111)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let result = trusted_canonical_directory_chain(&home);
+        fs::set_permissions(&traverse, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
     }
 
     #[cfg(unix)]

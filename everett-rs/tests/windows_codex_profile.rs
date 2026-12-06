@@ -1,8 +1,12 @@
 #![cfg(windows)]
 
+use std::ffi::c_void;
 use std::fs;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::{
+    ffi::OsStrExt,
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
@@ -10,10 +14,16 @@ use std::ptr::null_mut;
 use everett::{session, timefmt};
 use serde_json::{json, Value};
 use windows_sys::Win32::{
+    Foundation::{LocalFree, ERROR_SUCCESS},
     Security::{
+        Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+            GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
         GetTokenInformation, IsWellKnownSid, SetTokenInformation, TokenGroups, TokenOwner,
-        WinBuiltinAdministratorsSid, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_GROUPS,
-        TOKEN_OWNER, TOKEN_QUERY, PSID,
+        TokenUser, WinBuiltinAdministratorsSid, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SID_AND_ATTRIBUTES,
+        TOKEN_ADJUST_DEFAULT, TOKEN_GROUPS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, PSID,
     },
     System::{
         SystemServices::SE_GROUP_OWNER,
@@ -391,39 +401,134 @@ fn group_default_owner_guard(
     Ok(Some(DefaultOwnerGuard { token, original }))
 }
 
-fn powershell_value(script: &str, envs: &[(&str, &Path)]) -> String {
-    let mut command = Command::new("powershell.exe");
-    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    for (name, value) in envs {
-        command.env(name, value);
+struct LocalAllocation(*mut c_void);
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
     }
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "PowerShell security query failed:\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    assert!(!wide[..wide.len() - 1].contains(&0), "path contains NUL: {path:?}");
+    wide
+}
+
+fn wide_string(wide: *mut u16) -> String {
+    let mut len = 0;
+    while unsafe { *wide.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, len) })
+}
+
+fn sid_string(sid: PSID) -> io::Result<String> {
+    if sid.is_null() {
+        return Err(io::Error::other("missing security identifier"));
+    }
+    let mut wide = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _owned = LocalAllocation(wide.cast());
+    Ok(wide_string(wide))
+}
+
+fn current_user_sid() -> io::Result<String> {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let user = token_information(&token, TokenUser)?;
+    let user = unsafe { &*user.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+struct NamedSecurity {
+    owner: PSID,
+    descriptor: LocalAllocation,
+}
+
+fn named_security(path: &Path, sections: u32) -> io::Result<NamedSecurity> {
+    let wide = wide_path(path);
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            sections,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    Ok(NamedSecurity {
+        owner,
+        descriptor: LocalAllocation(descriptor),
+    })
+}
+
+fn owner_sid(path: &Path) -> io::Result<String> {
+    let security = named_security(path, OWNER_SECURITY_INFORMATION)?;
+    sid_string(security.owner)
 }
 
 fn owner_and_current_user(path: &Path) -> (String, String) {
-    let output = powershell_value(
-        "$acl = Get-Acl -LiteralPath $env:EVERETT_ACL_PATH; $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; [Console]::Out.Write($owner + [Environment]::NewLine + $user)",
-        &[("EVERETT_ACL_PATH", path)],
-    );
-    let mut lines = output.lines();
-    let owner = lines.next().unwrap().to_owned();
-    let user = lines.next().unwrap().to_owned();
-    assert!(lines.next().is_none(), "unexpected security query output: {output}");
+    let owner = owner_sid(path).expect("native owner query failed");
+    let user = current_user_sid().expect("native current-user query failed");
     (owner, user)
 }
 
 fn security_descriptor_sddl(path: &Path) -> String {
-    powershell_value(
-        "$acl = Get-Acl -LiteralPath $env:EVERETT_ACL_PATH; [Console]::Out.Write($acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All))",
-        &[("EVERETT_ACL_PATH", path)],
-    )
+    let sections = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let security = named_security(path, sections).expect("native security query failed");
+    let mut wide = null_mut();
+    let mut len = 0;
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            security.descriptor.0,
+            SDDL_REVISION_1,
+            sections,
+            &mut wide,
+            &mut len,
+        )
+    } == 0
+    {
+        panic!("native SDDL conversion failed: {}", io::Error::last_os_error());
+    }
+    let _owned = LocalAllocation(wide.cast());
+    wide_string(wide)
+}
+
+fn explicit_powershell(script: &str, envs: &[(&str, &Path)]) -> Command {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let executable = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let system_modules = system_root.join(r"System32\WindowsPowerShell\v1.0\Modules");
+    let program_modules = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join(r"WindowsPowerShell\Modules");
+    let module_path = std::env::join_paths([system_modules, program_modules]).unwrap();
+    let mut command = Command::new(executable);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PSModulePath", module_path);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
 }
 
 fn grant_world_read(path: &Path) {
@@ -441,16 +546,10 @@ fn grant_world_read(path: &Path) {
 }
 
 fn create_junction(link: &Path, target: &Path) {
-    let mut command = Command::new("powershell.exe");
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "New-Item -ItemType Junction -Path $env:EVERETT_JUNCTION -Target $env:EVERETT_JUNCTION_TARGET | Out-Null",
-        ])
-        .env("EVERETT_JUNCTION", link)
-        .env("EVERETT_JUNCTION_TARGET", target);
+    let mut command = explicit_powershell(
+        "$ErrorActionPreference = 'Stop'; Import-Module Microsoft.PowerShell.Management -ErrorAction Stop; New-Item -ItemType Junction -Path $env:EVERETT_JUNCTION -Target $env:EVERETT_JUNCTION_TARGET | Out-Null",
+        &[("EVERETT_JUNCTION", link), ("EVERETT_JUNCTION_TARGET", target)],
+    );
     let output = command.output().unwrap();
     assert!(
         output.status.success(),
@@ -525,16 +624,30 @@ fn main() {
         let capture = PathBuf::from(std::env::var_os("HOME").unwrap()).join("codex-reply-capture");
         let probe = PathBuf::from(std::env::var_os("HOME").unwrap()).join("default-owner-probe");
         std::fs::write(&probe, "probe").unwrap();
-        let script = "$acl = Get-Acl -LiteralPath $env:EVERETT_REPLY_PARENT; $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $probeOwner = (Get-Acl -LiteralPath $env:EVERETT_OWNER_PROBE).GetOwner([System.Security.Principal.SecurityIdentifier]).Value; [IO.File]::WriteAllText($env:EVERETT_REPLY_CAPTURE, $owner + [Environment]::NewLine + $user + [Environment]::NewLine + $env:EVERETT_REPLY_PATH + [Environment]::NewLine + $probeOwner)";
-        let status = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        let helper = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("everett-test-acl-helper.exe");
+        let output_capture = std::process::Command::new(helper)
+            .args([
+                "--exact",
+                "codex_reply_acl_capture_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env("EVERETT_REPLY_PARENT", acl_path(&parent))
             .env("EVERETT_REPLY_PATH", &output)
             .env("EVERETT_REPLY_CAPTURE", &capture)
             .env("EVERETT_OWNER_PROBE", &probe)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "PowerShell ACL capture failed");
+        assert!(
+            output_capture.status.success(),
+            "native ACL capture failed: {}{}",
+            String::from_utf8_lossy(&output_capture.stdout),
+            String::from_utf8_lossy(&output_capture.stderr)
+        );
     }
     println!("stdout noise");
 }
@@ -548,7 +661,30 @@ fn main() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    fs::copy(
+        std::env::current_exe().unwrap(),
+        directory.join("everett-test-acl-helper.exe"),
+    )
+    .unwrap();
     executable
+}
+
+#[test]
+fn codex_reply_acl_capture_helper() {
+    let Some(capture) = std::env::var_os("EVERETT_REPLY_CAPTURE") else {
+        return;
+    };
+    let parent = PathBuf::from(std::env::var_os("EVERETT_REPLY_PARENT").unwrap());
+    let output = PathBuf::from(std::env::var_os("EVERETT_REPLY_PATH").unwrap());
+    let probe = PathBuf::from(std::env::var_os("EVERETT_OWNER_PROBE").unwrap());
+    let owner = owner_sid(&parent).expect("native reply-parent owner query failed");
+    let user = current_user_sid().expect("native current-user query failed");
+    let probe_owner = owner_sid(&probe).expect("native default-owner probe query failed");
+    fs::write(
+        capture,
+        format!("{owner}\n{user}\n{}\n{probe_owner}", output.display()),
+    )
+    .unwrap();
 }
 
 const GROUP_OWNER_CHILD: &str = "EVERETT_TEST_GROUP_DEFAULT_OWNER_CHILD";
