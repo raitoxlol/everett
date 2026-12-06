@@ -47,7 +47,7 @@ pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
     }
     match session.harness.as_str() {
         "claude" => Ok(vec!["claude".into(), "--resume".into(), session.id.clone(), "--print".into(), text.into()]),
-        "codex" => Ok(vec!["codex".into(), "exec".into(), "resume".into(), session.id.clone(), text.into()]),
+        "codex" => Ok(vec!["codex".into(), "exec".into(), "--skip-git-repo-check".into(), "resume".into(), session.id.clone(), text.into()]),
         "omp" => Ok(vec!["omp".into(), "-r".into(), session.id.clone(), "-p".into(), text.into()]),
         "pi" => {
             if session.path.is_empty() {

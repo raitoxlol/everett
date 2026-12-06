@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{EverettError, Result};
@@ -250,6 +250,24 @@ pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str
     }
 }
 
+#[cfg(unix)]
+fn create_private_output(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_private_output(path: &Path) -> std::io::Result<()> {
+    crate::storage::open_private_lock(path)?;
+    Ok(())
+}
+
 pub(crate) struct HeadlessCommand {
     pub argv: Vec<String>,
     output: Option<PathBuf>,
@@ -258,10 +276,17 @@ pub(crate) struct HeadlessCommand {
 impl HeadlessCommand {
     pub fn new(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Self> {
         let out_file = if harness == "codex" { out_file } else { "" };
-        Ok(Self {
-            argv: spawn_command(harness, text, session_id, out_file)?,
-            output: (!out_file.is_empty()).then(|| PathBuf::from(out_file)),
-        })
+        let argv = spawn_command(harness, text, session_id, out_file)?;
+        let output = if out_file.is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(out_file);
+            create_private_output(&path).map_err(|error| {
+                EverettError::new(5, format!("Could not create the private Codex reply file: {error}"))
+            })?;
+            Some(path)
+        };
+        Ok(Self { argv, output })
     }
 
     pub fn output(&self) -> Option<String> {
