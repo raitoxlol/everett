@@ -36,8 +36,16 @@ pub const LEARN_LINE: &str =
 
 struct FileLock(std::fs::File);
 
+fn ensure_core_private() -> Result<()> {
+    let core = core_dir();
+    if let Some(everett) = core.parent() {
+        crate::storage::private_memory_dir(everett)?;
+    }
+    crate::storage::private_memory_dir(&core)
+}
+
 fn locked(name: &str, blocking: bool) -> Result<FileLock> {
-    let _ = fs::create_dir_all(core_dir());
+    ensure_core_private()?;
     #[cfg(unix)]
     let f = OpenOptions::new()
         .create(true)
@@ -773,8 +781,7 @@ pub fn merge_llm(
         .replace("{current}", &shown)
         .replace("{items}", &lines);
     let work = tempfile::tempdir().map_err(|e| EverettError::new(5, format!("{} merge failed to run: {}", llm, e)))?;
-    let out_file = work.path().join("out.txt").to_string_lossy().to_string();
-    let prepared = HeadlessCommand::new(llm, &prompt, "", &out_file)?;
+    let prepared = HeadlessCommand::new(llm, &prompt, "")?;
     let command = &prepared.argv;
     let env = child_env(&HashMap::new());
     let result = runner(command, Some(&work.path().to_string_lossy()), &env, timeout)

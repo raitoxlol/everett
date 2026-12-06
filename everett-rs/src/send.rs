@@ -14,7 +14,7 @@ use crate::session::{file_mtime, now, Session};
 use crate::{cards, inbox, paths};
 use crate::inbox::Recipient;
 use crate::run_state::{Evidence, RunState};
-use crate::execution::{child_env, codex_output_path, ChildEnv, HeadlessCommand};
+use crate::execution::{child_env, ChildEnv, HeadlessCommand};
 use crate::host::{caller_identity, caller_session_id};
 
 pub struct SendResult {
@@ -47,7 +47,7 @@ pub fn command_for(session: &Session, text: &str) -> Result<Vec<String>> {
     }
     match session.harness.as_str() {
         "claude" => Ok(vec!["claude".into(), "--resume".into(), session.id.clone(), "--print".into(), text.into()]),
-        "codex" => Ok(vec!["codex".into(), "exec".into(), "resume".into(), session.id.clone(), text.into()]),
+        "codex" => Ok(vec!["codex".into(), "exec".into(), "--skip-git-repo-check".into(), "resume".into(), session.id.clone(), text.into()]),
         "omp" => Ok(vec!["omp".into(), "-r".into(), session.id.clone(), "-p".into(), text.into()]),
         "pi" => {
             if session.path.is_empty() {
@@ -558,8 +558,7 @@ pub(crate) fn spawn_for_recipient(
     } else {
         String::new()
     };
-    let out_file = codex_output_path();
-    let prepared = HeadlessCommand::new(harness, text, &session_id, &out_file)?;
+    let prepared = HeadlessCommand::new(harness, text, &session_id)?;
     validate_process_args(harness, &prepared.argv)?;
     let child = env.cloned().unwrap_or_else(|| child_env(&HashMap::new()));
     require_harness_launcher(harness, cwd, &child)?;

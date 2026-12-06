@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{EverettError, Result};
@@ -203,10 +203,6 @@ pub fn child_env(extra: &HashMap<String, String>) -> ChildEnv {
     env
 }
 
-pub(crate) fn codex_output_path() -> String {
-    std::env::temp_dir().join(format!("everett-codex-{}.txt", uuid::Uuid::new_v4().simple())).to_string_lossy().into_owned()
-}
-
 /// Headless command that starts a NEW session with this request.
 pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Vec<String>> {
     if crate::harness::EXTERNAL.contains(&harness) {
@@ -250,30 +246,136 @@ pub fn spawn_command(harness: &str, text: &str, session_id: &str, out_file: &str
     }
 }
 
+#[cfg(unix)]
+fn create_private_output_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn create_private_output_file(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::storage::create_private_file(path)
+}
+
+fn create_private_output(path: &Path) -> std::io::Result<()> {
+    let file = create_private_output_file(path)?;
+    if crate::storage::file_is_private(&file) {
+        return Ok(());
+    }
+    drop(file);
+    let _ = std::fs::remove_file(path);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Codex reply file is not private",
+    ))
+}
+
+fn utf8_path(path: &Path, description: &str) -> std::io::Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{description} is not valid UTF-8"),
+        )
+    })
+}
+
+fn prepare_private_directory(path: &Path, description: &str) -> std::io::Result<PathBuf> {
+    utf8_path(path, description)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing directory parent"))?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing directory name")
+    })?;
+    let canonical_parent = crate::storage::trusted_canonical_directory_chain(parent)?;
+    let path = canonical_parent.join(name);
+    utf8_path(&path, description)?;
+    crate::storage::private_dir_leaf_io(&path)?;
+    if !crate::storage::path_is_private_directory(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{description} is not private"),
+        ));
+    }
+    let canonical = crate::storage::trusted_canonical_directory_chain(&path)?;
+    utf8_path(&canonical, description)?;
+    Ok(canonical)
+}
+
+fn codex_reply_root() -> std::io::Result<PathBuf> {
+    let everett = std::path::absolute(crate::session::home().join(".everett"))?;
+    let everett = prepare_private_directory(&everett, "Everett private directory")?;
+    let root = everett.join("codex-replies");
+    prepare_private_directory(&root, "Codex reply directory")
+}
+
+#[cfg(unix)]
+type CodexReplyDirectory = tempfile::TempDir;
+#[cfg(windows)]
+type CodexReplyDirectory = crate::storage::PrivateTempDir;
+
+struct CodexReply {
+    path: PathBuf,
+    arg: String,
+    _directory: CodexReplyDirectory,
+}
+
+impl CodexReply {
+    fn create() -> std::io::Result<Self> {
+        let root = codex_reply_root()?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("reply-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(unix)]
+        let directory = builder.tempdir_in(&root)?;
+        #[cfg(windows)]
+        let directory = crate::storage::create_private_tempdir(&root)?;
+        let directory_path = crate::storage::trusted_canonical_directory_chain(directory.path())?;
+        if !crate::storage::path_is_private_directory(&directory_path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Codex reply directory is not private",
+            ));
+        }
+        let path = directory_path.join("reply.txt");
+        let arg = utf8_path(&path, "Codex reply file")?;
+        let path = PathBuf::from(&arg);
+        create_private_output(&path)?;
+        Ok(Self { path, arg, _directory: directory })
+    }
+}
+
 pub(crate) struct HeadlessCommand {
     pub argv: Vec<String>,
-    output: Option<PathBuf>,
+    output: Option<CodexReply>,
 }
 
 impl HeadlessCommand {
-    pub fn new(harness: &str, text: &str, session_id: &str, out_file: &str) -> Result<Self> {
-        let out_file = if harness == "codex" { out_file } else { "" };
-        Ok(Self {
-            argv: spawn_command(harness, text, session_id, out_file)?,
-            output: (!out_file.is_empty()).then(|| PathBuf::from(out_file)),
-        })
+    pub fn new(harness: &str, text: &str, session_id: &str) -> Result<Self> {
+        let output = if harness == "codex" {
+            Some(CodexReply::create().map_err(|error| {
+                EverettError::new(5, format!("Could not create the private Codex reply file: {error}"))
+            })?)
+        } else {
+            None
+        };
+        let output_arg = output.as_ref().map(|output| output.arg.as_str()).unwrap_or("");
+        let argv = spawn_command(harness, text, session_id, output_arg)?;
+        Ok(Self { argv, output })
     }
 
     pub fn output(&self) -> Option<String> {
-        self.output.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| !text.is_empty())
-    }
-}
-
-impl Drop for HeadlessCommand {
-    fn drop(&mut self) {
-        if let Some(path) = &self.output {
-            let _ = std::fs::remove_file(path);
-        }
+        self.output.as_ref().and_then(|output| std::fs::read_to_string(&output.path).ok()).filter(|text| !text.is_empty())
     }
 }
 
@@ -295,6 +397,200 @@ mod tests {
                 assert!(!name.contains(marker), "{name} must never be added to the child allowlist");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_accepts_a_search_only_ancestor_around_an_owner_writable_home() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_accepts_a_search_only_ancestor_around_an_owner_writable_home") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let traverse = dir.path().join("traverse");
+        let home = traverse.join("home");
+        std::fs::create_dir(&traverse).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o111)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = CodexReply::create();
+        std::env::remove_var("EVERETT_HOME");
+        std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = result.unwrap();
+        assert!(
+            reply.path.starts_with(home.canonicalize().unwrap()),
+            "reply escaped the writable Everett home: {:?}",
+            reply.path
+        );
+        assert!(crate::storage::path_is_private_directory(reply.path.parent().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_accepts_an_owner_writable_search_only_home() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_accepts_an_owner_writable_search_only_home") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = CodexReply::create();
+        std::env::remove_var("EVERETT_HOME");
+        let home_mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = result.unwrap();
+        assert!(
+            reply.path.starts_with(home.canonicalize().unwrap()),
+            "reply escaped the owner-writable search-only home: {:?}",
+            reply.path
+        );
+        assert!(crate::storage::path_is_private_directory(reply.path.parent().unwrap()));
+        assert_eq!(home_mode, 0o300, "reply setup changed the Everett home mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_accepts_an_existing_private_store_in_a_search_only_home() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_accepts_an_existing_private_store_in_a_search_only_home") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let everett = home.join(".everett");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&everett).unwrap();
+        std::fs::set_permissions(&everett, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = CodexReply::create();
+        std::env::remove_var("EVERETT_HOME");
+        let home_mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = result.unwrap();
+        assert!(
+            reply.path.starts_with(home.canonicalize().unwrap()),
+            "reply escaped the search-only home: {:?}",
+            reply.path
+        );
+        assert!(crate::storage::path_is_private_directory(reply.path.parent().unwrap()));
+        assert_eq!(home_mode, 0o111, "reply setup changed the Everett home mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_rejects_a_writable_ancestor_before_launch() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_rejects_a_writable_ancestor_before_launch") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let home = shared.join("home");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("EVERETT_HOME", &home);
+        let result = codex_reply_root();
+        std::env::remove_var("EVERETT_HOME");
+        let error = match result {
+            Ok(_) => panic!("created a Codex reply root through a writable ancestor"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_validates_redirected_ancestors_before_repairing_permissions() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_validates_redirected_ancestors_before_repairing_permissions") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let target = dir.path().join("target");
+        let everett = target.join(".everett");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&everett).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&everett, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = shared.join("home-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        std::env::set_var("EVERETT_HOME", &link);
+        let result = codex_reply_root();
+        std::env::remove_var("EVERETT_HOME");
+        let error = match result {
+            Ok(_) => panic!("created or repaired a Codex reply root through a redirected ancestor"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("writable or replaceable"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&everett).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "validation failure still chmodded the redirected .everett directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_reply_rejects_a_non_utf8_path_before_creating_anything() {
+        if !crate::test_support::isolated("execution::tests::codex_reply_rejects_a_non_utf8_path_before_creating_anything") {
+            return;
+        }
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(OsString::from_vec(b"cwd-\xff".to_vec()));
+        match std::fs::create_dir(&raw) {
+            Ok(()) => {}
+            Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("{} cannot host the raw-byte test fixture: {error}", raw.display());
+                return;
+            }
+            Err(error) => panic!("cannot create raw-byte fixture {raw:?}: {error}"),
+        }
+        let original = std::env::current_dir().unwrap();
+        std::env::set_var("EVERETT_HOME", ".");
+        std::env::set_current_dir(&raw).unwrap();
+        let result = CodexReply::create();
+        std::env::set_current_dir(original).unwrap();
+        std::env::remove_var("EVERETT_HOME");
+        let error = match result {
+            Ok(_) => panic!("created a Codex reply through a non-UTF-8 path"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+        assert!(!raw.join(".everett").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_output_rejects_an_inherited_acl_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "nobody allow read,file_inherit"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod could not write the inherited ACL fixture");
+        let path = dir.path().join("reply");
+        let error = create_private_output(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!path.exists());
     }
 
     #[test]

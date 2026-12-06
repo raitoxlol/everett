@@ -772,7 +772,7 @@ fn headless_codex_resume_keeps_relative_home_after_chdir() {
     }
     assert_eq!(
         send["command"],
-        json!(["codex", "exec", "resume", CUSTOM_ID, "ship it"])
+        json!(["codex", "exec", "--skip-git-repo-check", "resume", CUSTOM_ID, "ship it"])
     );
     assert_resume_profile(&fx, send["reply"].as_str().unwrap());
 }
@@ -806,7 +806,7 @@ fn headless_codex_resume_keeps_discovered_home_after_alias_retarget() {
     let send: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(
         send["command"],
-        json!(["codex", "exec", "resume", CUSTOM_ID, "ship it"])
+        json!(["codex", "exec", "--skip-git-repo-check", "resume", CUSTOM_ID, "ship it"])
     );
     assert_eq!(
         alias.canonicalize().unwrap(),

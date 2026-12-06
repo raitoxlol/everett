@@ -1,11 +1,35 @@
 #![cfg(windows)]
 
+use std::ffi::c_void;
 use std::fs;
+use std::io;
+use std::os::windows::{
+    ffi::OsStrExt,
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::null_mut;
 
 use everett::{session, timefmt};
 use serde_json::{json, Value};
+use windows_sys::Win32::{
+    Foundation::{LocalFree, ERROR_SUCCESS},
+    Security::{
+        Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+            GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        GetTokenInformation, IsWellKnownSid, SetTokenInformation, TokenGroups, TokenOwner,
+        TokenUser, WinBuiltinAdministratorsSid, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SID_AND_ATTRIBUTES,
+        TOKEN_ADJUST_DEFAULT, TOKEN_GROUPS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, PSID,
+    },
+    System::{
+        SystemServices::SE_GROUP_OWNER,
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
+};
 
 // Compile these settings tests without the unrelated Unix-only library tests.
 #[path = "../src/install/settings.rs"]
@@ -78,6 +102,28 @@ fn repair_removes_other_spellings_of_codex_home() {
         })
         .unwrap();
     assert_eq!(fs::read(backup).unwrap(), conflicting.as_bytes());
+}
+
+#[test]
+fn learn_initializes_a_fresh_private_memory_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home with spaces");
+    let codex_home = directory.path().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&codex_home).unwrap();
+
+    let output = everett(&home, &codex_home)
+        .args(["learn", "Windows memory initialization fixture"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "learn failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(home.join(".everett/core/inbox.jsonl").is_file());
+    assert!(home.join(".everett/core/facts.sqlite3").is_file());
 }
 
 #[test]
@@ -272,6 +318,269 @@ fn smb_settings_updates_report_manual_install_without_staging() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn token_information(token: &OwnedHandle, class: i32) -> io::Result<Vec<usize>> {
+    let mut bytes = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut bytes) };
+    if bytes == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buffer)
+}
+
+struct DefaultOwnerGuard {
+    token: OwnedHandle,
+    original: Vec<usize>,
+}
+
+impl Drop for DefaultOwnerGuard {
+    fn drop(&mut self) {
+        let original = unsafe { (*self.original.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+        let restore = TOKEN_OWNER { Owner: original };
+        let _ = unsafe {
+            SetTokenInformation(
+                self.token.as_raw_handle(),
+                TokenOwner,
+                (&restore as *const TOKEN_OWNER).cast(),
+                std::mem::size_of::<TOKEN_OWNER>() as u32,
+            )
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GroupOwnerSelection {
+    Any,
+    Administrators,
+}
+
+fn group_default_owner_guard(
+    selection: GroupOwnerSelection,
+) -> io::Result<Option<DefaultOwnerGuard>> {
+    let mut raw = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            &mut raw,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let original = token_information(&token, TokenOwner)?;
+    let groups = token_information(&token, TokenGroups)?;
+    let groups = unsafe { &*groups.as_ptr().cast::<TOKEN_GROUPS>() };
+    let entries = groups.Groups.as_ptr();
+    let mut fallback: PSID = null_mut();
+    let mut administrators: PSID = null_mut();
+    for index in 0..groups.GroupCount as usize {
+        let entry: &SID_AND_ATTRIBUTES = unsafe { &*entries.add(index) };
+        if entry.Attributes & SE_GROUP_OWNER as u32 == 0 {
+            continue;
+        }
+        if fallback.is_null() {
+            fallback = entry.Sid;
+        }
+        if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0 {
+            administrators = entry.Sid;
+        }
+    }
+    let selected = match selection {
+        GroupOwnerSelection::Any => {
+            if administrators.is_null() { fallback } else { administrators }
+        }
+        GroupOwnerSelection::Administrators => administrators,
+    };
+    if selected.is_null() {
+        return Ok(None);
+    }
+    let owner = TOKEN_OWNER { Owner: selected };
+    if unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            (&owner as *const TOKEN_OWNER).cast(),
+            std::mem::size_of::<TOKEN_OWNER>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(DefaultOwnerGuard { token, original }))
+}
+
+struct LocalAllocation(*mut c_void);
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    assert!(!wide[..wide.len() - 1].contains(&0), "path contains NUL: {path:?}");
+    wide
+}
+
+fn wide_string(wide: *mut u16) -> String {
+    let mut len = 0;
+    while unsafe { *wide.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, len) })
+}
+
+fn sid_string(sid: PSID) -> io::Result<String> {
+    if sid.is_null() {
+        return Err(io::Error::other("missing security identifier"));
+    }
+    let mut wide = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _owned = LocalAllocation(wide.cast());
+    Ok(wide_string(wide))
+}
+
+fn current_user_sid() -> io::Result<String> {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let user = token_information(&token, TokenUser)?;
+    let user = unsafe { &*user.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+struct NamedSecurity {
+    owner: PSID,
+    descriptor: LocalAllocation,
+}
+
+fn named_security(path: &Path, sections: u32) -> io::Result<NamedSecurity> {
+    let wide = wide_path(path);
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            sections,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    Ok(NamedSecurity {
+        owner,
+        descriptor: LocalAllocation(descriptor),
+    })
+}
+
+fn owner_sid(path: &Path) -> io::Result<String> {
+    let security = named_security(path, OWNER_SECURITY_INFORMATION)?;
+    sid_string(security.owner)
+}
+
+fn owner_and_current_user(path: &Path) -> (String, String) {
+    let owner = owner_sid(path).expect("native owner query failed");
+    let user = current_user_sid().expect("native current-user query failed");
+    (owner, user)
+}
+
+fn security_descriptor_sddl(path: &Path) -> String {
+    let sections = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let security = named_security(path, sections).expect("native security query failed");
+    let mut wide = null_mut();
+    let mut len = 0;
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            security.descriptor.0,
+            SDDL_REVISION_1,
+            sections,
+            &mut wide,
+            &mut len,
+        )
+    } == 0
+    {
+        panic!("native SDDL conversion failed: {}", io::Error::last_os_error());
+    }
+    let _owned = LocalAllocation(wide.cast());
+    wide_string(wide)
+}
+
+fn explicit_powershell(script: &str, envs: &[(&str, &Path)]) -> Command {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let executable = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let system_modules = system_root.join(r"System32\WindowsPowerShell\v1.0\Modules");
+    let program_modules = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join(r"WindowsPowerShell\Modules");
+    let module_path = std::env::join_paths([system_modules, program_modules]).unwrap();
+    let mut command = Command::new(executable);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PSModulePath", module_path);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
+}
+
+fn grant_world_read(path: &Path) {
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(RX)"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create the world-readable DACL fixture:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn create_junction(link: &Path, target: &Path) {
+    let mut command = explicit_powershell(
+        "$ErrorActionPreference = 'Stop'; Import-Module Microsoft.PowerShell.Management -ErrorAction Stop; New-Item -ItemType Junction -Path $env:EVERETT_JUNCTION -Target $env:EVERETT_JUNCTION_TARGET | Out-Null",
+        &[("EVERETT_JUNCTION", link), ("EVERETT_JUNCTION_TARGET", target)],
+    );
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "could not create the junction fixture:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn build_native_codex_stub(directory: &Path) -> PathBuf {
     let source = directory.join("codex-stub.rs");
     let executable = directory.join("codex.exe");
@@ -298,6 +607,324 @@ fn main() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     executable
+}
+
+fn build_reply_capture_codex_stub(directory: &Path) -> PathBuf {
+    let source = directory.join("codex-reply-stub.rs");
+    let executable = directory.join("codex.exe");
+    fs::write(
+        &source,
+        r###"
+use std::path::{Path, PathBuf};
+
+fn acl_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut output = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-o" || args[index] == "--output-last-message" {
+            output = args.get(index + 1).cloned();
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    if let Some(output) = output {
+        std::fs::write(&output, "private answer").unwrap();
+        let parent = Path::new(&output).parent().unwrap().to_path_buf();
+        let capture = PathBuf::from(std::env::var_os("HOME").unwrap()).join("codex-reply-capture");
+        let probe = PathBuf::from(std::env::var_os("HOME").unwrap()).join("default-owner-probe");
+        std::fs::write(&probe, "probe").unwrap();
+        let helper = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("everett-test-acl-helper.exe");
+        let output_capture = std::process::Command::new(helper)
+            .args([
+                "--exact",
+                "codex_reply_acl_capture_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("EVERETT_REPLY_PARENT", acl_path(&parent))
+            .env("EVERETT_REPLY_PATH", &output)
+            .env("EVERETT_REPLY_CAPTURE", &capture)
+            .env("EVERETT_OWNER_PROBE", &probe)
+            .output()
+            .unwrap();
+        assert!(
+            output_capture.status.success(),
+            "native ACL capture failed: {}{}",
+            String::from_utf8_lossy(&output_capture.stdout),
+            String::from_utf8_lossy(&output_capture.stderr)
+        );
+    }
+    println!("stdout noise");
+}
+"###,
+    )
+    .unwrap();
+    let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg(source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::copy(
+        std::env::current_exe().unwrap(),
+        directory.join("everett-test-acl-helper.exe"),
+    )
+    .unwrap();
+    executable
+}
+
+#[test]
+fn codex_reply_acl_capture_helper() {
+    let Some(capture) = std::env::var_os("EVERETT_REPLY_CAPTURE") else {
+        return;
+    };
+    let parent = PathBuf::from(std::env::var_os("EVERETT_REPLY_PARENT").unwrap());
+    let output = PathBuf::from(std::env::var_os("EVERETT_REPLY_PATH").unwrap());
+    let probe = PathBuf::from(std::env::var_os("EVERETT_OWNER_PROBE").unwrap());
+    let owner = owner_sid(&parent).expect("native reply-parent owner query failed");
+    let user = current_user_sid().expect("native current-user query failed");
+    let probe_owner = owner_sid(&probe).expect("native default-owner probe query failed");
+    fs::write(
+        capture,
+        format!("{owner}\n{user}\n{}\n{probe_owner}", output.display()),
+    )
+    .unwrap();
+}
+
+const GROUP_OWNER_CHILD: &str = "EVERETT_TEST_GROUP_DEFAULT_OWNER_CHILD";
+
+#[test]
+fn codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token() {
+    if std::env::var_os(GROUP_OWNER_CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_reply_lifecycle_uses_user_owner_under_a_group_default_owner_token",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(GROUP_OWNER_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "group-owner child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let Some(_guard) = group_default_owner_guard(GroupOwnerSelection::Any).unwrap() else {
+        eprintln!("token has no owner-capable group for the group-owner fixture; skipping");
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let codex_home = directory.path().join("codex-home");
+    let cwd = directory.path().join("cwd");
+    let bin = directory.path().join("bin");
+    for path in [&home, &codex_home, &cwd, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    build_reply_capture_codex_stub(&bin);
+
+    let mut command = everett(&home, &codex_home);
+    command
+        .env("PATH", &bin)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&cwd)
+        .arg("--json");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "everett send failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let capture = fs::read_to_string(home.join("codex-reply-capture")).unwrap();
+    let lines = capture.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4, "{capture:?}");
+    assert_eq!(
+        lines[0], lines[1],
+        "reply directory owner was not the current user: {capture:?}"
+    );
+    assert_ne!(
+        lines[3], lines[1],
+        "the lifecycle did not run under a group-default owner token: {capture:?}"
+    );
+    let reply = PathBuf::from(lines[2]);
+    let root = home.join(".everett").join("codex-replies").canonicalize().unwrap();
+    assert!(
+        reply.starts_with(&root),
+        "reply escaped {root:?}: {reply:?}"
+    );
+    let relative = reply.strip_prefix(&root).unwrap();
+    assert_eq!(relative.components().count(), 2, "{reply:?}");
+    assert!(!reply.exists(), "reply file survived cleanup");
+    assert!(
+        !reply.parent().unwrap().exists(),
+        "private reply directory survived cleanup"
+    );
+}
+
+const GROUP_OWNER_UPGRADE_CHILD: &str = "EVERETT_TEST_GROUP_OWNER_UPGRADE_CHILD";
+
+#[test]
+fn codex_reply_lifecycle_upgrades_an_existing_group_owned_everett_dir() {
+    if std::env::var_os(GROUP_OWNER_UPGRADE_CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_reply_lifecycle_upgrades_an_existing_group_owned_everett_dir",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(GROUP_OWNER_UPGRADE_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "group-owner upgrade child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let Some(_guard) = group_default_owner_guard(GroupOwnerSelection::Administrators).unwrap()
+    else {
+        eprintln!("Administrators is not an owner-capable group in this token; skipping the legacy-owner upgrade fixture");
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let codex_home = directory.path().join("codex-home");
+    let cwd = directory.path().join("cwd");
+    let bin = directory.path().join("bin");
+    for path in [&home, &codex_home, &cwd, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    build_reply_capture_codex_stub(&bin);
+
+    let everett_dir = home.join(".everett");
+    fs::create_dir(&everett_dir).unwrap();
+    let (original_owner, user) = owner_and_current_user(&everett_dir);
+    assert_eq!(
+        original_owner, "S-1-5-32-544",
+        "the fixture did not create an Administrators-owned .everett: user {user}, owner {original_owner}"
+    );
+
+    let mut command = everett(&home, &codex_home);
+    command
+        .env("PATH", &bin)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&cwd)
+        .arg("--json");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "everett send failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let (repaired_owner, current_user) = owner_and_current_user(&everett_dir);
+    assert_eq!(
+        repaired_owner, current_user,
+        "existing .everett owner was not upgraded to the current user"
+    );
+    let capture = fs::read_to_string(home.join("codex-reply-capture")).unwrap();
+    let lines = capture.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4, "{capture:?}");
+    assert_eq!(lines[0], lines[1], "reply directory owner was not the current user: {capture:?}");
+    assert_ne!(
+        lines[3], lines[1],
+        "the lifecycle did not run under a group-default owner token: {capture:?}"
+    );
+    let reply = PathBuf::from(lines[2]);
+    let root = everett_dir.join("codex-replies").canonicalize().unwrap();
+    assert!(reply.starts_with(&root), "reply escaped {root:?}: {reply:?}");
+    assert!(!reply.exists(), "reply file survived cleanup");
+    assert!(
+        !reply.parent().unwrap().exists(),
+        "private reply directory survived cleanup"
+    );
+}
+
+#[test]
+fn codex_reply_dacl_repair_waits_for_ancestor_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let everett_dir = target.join(".everett");
+    let junction = directory.path().join("junction-home");
+    let codex_home = directory.path().join("codex-home");
+    let cwd = directory.path().join("cwd");
+    let bin = directory.path().join("bin");
+    for path in [&target, &everett_dir, &codex_home, &cwd, &bin] {
+        fs::create_dir(path).unwrap();
+    }
+    grant_world_read(&everett_dir);
+    let before = security_descriptor_sddl(&everett_dir);
+    create_junction(&junction, &target);
+
+    let mut command = everett(&junction, &codex_home);
+    command
+        .env("PATH", &bin)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&cwd)
+        .arg("--json");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "send unexpectedly followed the junction into reply setup:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        security_descriptor_sddl(&everett_dir),
+        before,
+        "validation failure still rewrote the redirected .everett DACL"
+    );
+    assert!(
+        !everett_dir.join("codex-replies").exists(),
+        "validation failure still created codex-replies through the junction"
+    );
 }
 
 #[test]

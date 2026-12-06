@@ -224,6 +224,37 @@ fn busy_codex_ping_fails_in_authorize_before_log() {
 }
 
 #[test]
+fn codex_ping_outside_git_passes_skip_git_repo_check() {
+    let fx = fixture();
+    let work = fx.home().join("outside-git");
+    fs::create_dir(&work).unwrap();
+    let id = "codex-outside-git-target";
+    codex_session_in(&fx, id, &work.to_string_lossy());
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+seen=
+for arg in "$@"; do
+  if [ "$arg" = --skip-git-repo-check ]; then seen=1; fi
+done
+if [ -z "$seen" ]; then
+  echo 'Error: Not inside a git repository' >&2
+  exit 9
+fi
+printf '%s\n' 'outside git answer'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"send","session":id,"text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["state"], "completed", "{receipt}");
+    assert_eq!(receipt["reply"], "outside git answer", "{receipt}");
+}
+
+#[test]
 fn headless_exit_zero_reports_completed_without_classifying_reply() {
     for (stdout_script, last_message, start_reply, resume_reply) in [
         (
@@ -344,6 +375,197 @@ printf '%s\n' 'plain answer'
 "#, &tmpdir);
     assert_ne!(result["isError"], true, "{result}");
     assert!(!fx.home().join("codex-output-mode").exists(), "resume created a last-message file: {result}");
+}
+
+#[test]
+fn codex_start_creates_last_message_file_owner_only() {
+    let fx = fixture();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+umask 022
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$out" ]; then
+  printf 'private answer' > "$out"
+  cp -p "$out" "$HOME/codex-output-copy"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+    let mode = fs::metadata(fx.home().join("codex-output-copy")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn codex_start_with_relative_tmpdir_uses_one_absolute_private_output() {
+    let fx = fixture();
+    let target = fx.home().join("target-cwd");
+    fs::create_dir(&target).unwrap();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+umask 022
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$out" > "$HOME/codex-output-path"
+if [ -n "$out" ]; then
+  printf 'private answer' > "$out"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("TMPDIR", "."), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"codex","cwd":target,"text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let output = fs::read_to_string(fx.home().join("codex-output-path")).unwrap();
+    let output = std::path::PathBuf::from(output.trim());
+    assert!(output.is_absolute(), "Codex received a relative output path: {}", output.display());
+    assert!(!output.exists(), "output cleanup followed a different path: {}", output.display());
+    let leaked = fs::read_dir(&target).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("everett-codex-"))
+        .collect::<Vec<_>>();
+    assert!(leaked.is_empty(), "Codex created a second reply file in its cwd: {leaked:?}");
+}
+
+#[test]
+fn codex_start_reply_stays_in_a_private_directory_outside_tmpdir() {
+    let fx = fixture();
+    let attacker_tmp = tempfile::tempdir().unwrap();
+    fs::set_permissions(attacker_tmp.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+umask 022
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$out" > "$HOME/codex-output-path"
+if [ -n "$out" ]; then
+  parent=$(dirname "$out")
+  root=$(dirname "$parent")
+  parent_mode=$(stat -c %a "$parent" 2>/dev/null || stat -f %Lp "$parent")
+  root_mode=$(stat -c %a "$root" 2>/dev/null || stat -f %Lp "$root")
+  printf '%s\n%s\n' "$parent_mode" "$root_mode" > "$HOME/codex-output-dir-modes"
+  printf 'private answer' > "$out"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let tmpdir = attacker_tmp.path().to_string_lossy().into_owned();
+    let result = mcp_calls(&fx, &[], &[("PATH", &path), ("TMPDIR", &tmpdir), ("EVERETT_SESSION_ID", "caller")],
+        &[("everett_control", json!({"action":"start","harness":"codex","cwd":".","text":"go","timeout":5}))]).remove(0);
+    assert_ne!(result["isError"], true, "{result}");
+    let receipt = tool_json(&result);
+    assert_eq!(receipt["reply"], "private answer", "{receipt}");
+
+    let output = fs::read_to_string(fx.home().join("codex-output-path")).unwrap();
+    let output = std::path::PathBuf::from(output.trim());
+    let root = fx.home().join(".everett").join("codex-replies").canonicalize().unwrap();
+    assert!(output.starts_with(&root), "Codex reply escaped the private root: {}", output.display());
+    assert!(!output.starts_with(attacker_tmp.path()), "Codex reply stayed in attacker-writable TMPDIR: {}", output.display());
+    let relative = output.strip_prefix(&root).unwrap();
+    assert_eq!(relative.components().count(), 2, "reply must sit in a per-command private directory: {}", output.display());
+    assert_eq!(relative.file_name().and_then(|name| name.to_str()), Some("reply.txt"));
+    assert!(!output.parent().unwrap().exists(), "private reply directory was not cleaned up: {}", output.display());
+    assert_eq!(fs::read_to_string(fx.home().join("codex-output-dir-modes")).unwrap().lines().collect::<Vec<_>>(), ["700", "700"]);
+    assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(root.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+#[test]
+fn codex_start_uses_the_canonical_reply_path_through_chained_symlinks() {
+    let fx = fixture();
+    let real_home = fx.home().join("real-home");
+    let links = fx.home().join("links");
+    let target = fx.home().join("target-cwd");
+    fs::create_dir(&real_home).unwrap();
+    fs::create_dir(&links).unwrap();
+    fs::create_dir(&target).unwrap();
+    let intermediate = links.join("intermediate-home");
+    std::os::unix::fs::symlink(&real_home, &intermediate).unwrap();
+    let outer = fx.home().join("outer-home");
+    std::os::unix::fs::symlink(&intermediate, &outer).unwrap();
+
+    let bin = fx.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, r#"#!/bin/sh
+out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output-last-message) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$out" > "$HOME/codex-canonical-output-path"
+if [ -n "$out" ]; then
+  printf 'canonical private answer' > "$out"
+fi
+printf '%s\n' 'stdout noise'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path = format!("{}:{}", bin.display(), common::HERMETIC_PATH);
+    let mut command = common::fixture_command(&fx.home());
+    command
+        .args(["send", "go", "--spawn", "--harness", "codex", "--dir"])
+        .arg(&target)
+        .arg("--json")
+        .env("EVERETT_HOME", &outer)
+        .env("PATH", &path);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "everett send failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["reply"], "canonical private answer", "{receipt}");
+
+    let output = fs::read_to_string(fx.home().join("codex-canonical-output-path")).unwrap();
+    let output = std::path::PathBuf::from(output.trim());
+    let root = real_home.canonicalize().unwrap().join(".everett").join("codex-replies");
+    assert!(
+        output.starts_with(&root),
+        "Codex did not receive the validated canonical reply root {}: {}",
+        root.display(),
+        output.display()
+    );
+    assert!(!output.starts_with(&outer), "Codex received the unchecked outer symlink spelling: {}", output.display());
+    assert!(!output.starts_with(&links), "Codex received an unchecked intermediate symlink spelling: {}", output.display());
+    assert!(!output.exists(), "canonical reply file survived cleanup: {}", output.display());
+    assert!(!output.parent().unwrap().exists(), "canonical reply directory survived cleanup: {}", output.display());
 }
 
 #[test]
