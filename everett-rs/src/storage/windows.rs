@@ -229,13 +229,9 @@ fn private_dir_impl(path: &Path, create_parents: bool) -> io::Result<()> {
     }
     let file = open_for_permissions(path, true)
         .map_err(|e| io::Error::other(format!("open existing private directory: {e}")))?;
-    if !directory_is_trusted(&file)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "existing private directory is not trusted",
-        ));
-    }
-    if is_private(&file).unwrap_or(false) {
+    let security = file_security(&file)?;
+    let user = user_sid()?;
+    if !existing_private_directory_needs_repair(&security, &user)? {
         return Ok(());
     }
     set_private(&file, &descriptor)
@@ -556,6 +552,10 @@ fn private_sid(sid: &str, user: &str) -> bool {
     sid == user || sid == "S-1-5-18"
 }
 
+fn private_owner_is_eligible(owner: PSID, user: &str) -> io::Result<bool> {
+    Ok(private_sid(&sid_string(owner)?, user) || is_legacy_owner(owner))
+}
+
 impl FileSecurity {
     fn has_private_dacl(&self, user: &str) -> io::Result<bool> {
         if self.dacl.is_null() {
@@ -608,13 +608,25 @@ const DIRECTORY_WRITE_MASK: u32 = DELETE
     | FILE_WRITE_ATTRIBUTES
     | GENERIC_WRITE
     | GENERIC_ALL;
+const ANCESTOR_REPLACE_OR_REDIRECT_MASK: u32 = DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_WRITE_DATA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES
+    | GENERIC_WRITE
+    | GENERIC_ALL;
 
 fn trusted_principal(sid: &str, user: &str) -> bool {
     sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID || sid == TRUSTED_INSTALLER_SID
 }
 
 impl FileSecurity {
-    fn has_trusted_directory_dacl(&self, user: &str) -> io::Result<bool> {
+    fn has_trusted_directory_dacl_with_mask(
+        &self,
+        user: &str,
+        untrusted_mask: u32,
+    ) -> io::Result<bool> {
         if self.dacl.is_null() {
             return Ok(false);
         }
@@ -638,25 +650,71 @@ impl FileSecurity {
             let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
             let mask = unsafe { (*ace).Mask };
             let sid = unsafe { std::ptr::addr_of_mut!((*ace).SidStart).cast() };
-            if mask & DIRECTORY_WRITE_MASK != 0 && !trusted_principal(&sid_string(sid)?, user) {
+            if mask & untrusted_mask != 0 && !trusted_principal(&sid_string(sid)?, user) {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+
+    fn has_trusted_directory_dacl(&self, user: &str) -> io::Result<bool> {
+        self.has_trusted_directory_dacl_with_mask(user, DIRECTORY_WRITE_MASK)
+    }
+
+    fn has_trusted_ancestor_dacl(&self, user: &str) -> io::Result<bool> {
+        self.has_trusted_directory_dacl_with_mask(user, ANCESTOR_REPLACE_OR_REDIRECT_MASK)
+    }
 }
 
-pub(super) fn directory_is_trusted(file: &File) -> io::Result<bool> {
+fn security_is_trusted_directory(security: &FileSecurity, user: &str) -> io::Result<bool> {
+    Ok(trusted_principal(&sid_string(security.owner)?, user)
+        && security.has_trusted_directory_dacl(user)?)
+}
+
+fn security_is_private(security: &FileSecurity, user: &str) -> io::Result<bool> {
+    Ok(private_sid(&sid_string(security.owner)?, user) && security.has_private_dacl(user)?)
+}
+
+fn existing_private_directory_needs_repair(
+    security: &FileSecurity,
+    user: &str,
+) -> io::Result<bool> {
+    if !security_is_trusted_directory(security, user)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "existing private directory is not trusted",
+        ));
+    }
+    if security_is_private(security, user)? {
+        return Ok(false);
+    }
+    if !private_owner_is_eligible(security.owner, user)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "existing private directory owner is not repairable",
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+fn directory_is_trusted(file: &File) -> io::Result<bool> {
+    let security = file_security(file)?;
+    let user = user_sid()?;
+    security_is_trusted_directory(&security, &user)
+}
+
+pub(super) fn directory_is_trusted_ancestor(file: &File) -> io::Result<bool> {
     let security = file_security(file)?;
     let user = user_sid()?;
     Ok(trusted_principal(&sid_string(security.owner)?, &user)
-        && security.has_trusted_directory_dacl(&user)?)
+        && security.has_trusted_ancestor_dacl(&user)?)
 }
 
 pub(super) fn is_private(file: &File) -> io::Result<bool> {
     let security = file_security(file)?;
     let user = user_sid()?;
-    Ok(private_sid(&sid_string(security.owner)?, &user) && security.has_private_dacl(&user)?)
+    security_is_private(&security, &user)
 }
 
 fn reopen_for_owner(file: &File) -> io::Result<OwnedHandle> {
@@ -782,6 +840,32 @@ pub(crate) fn write_legacy_outgoing_fixture(path: &Path, bytes: &[u8], shared: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_security_from_sddl(sddl: &str) -> FileSecurity {
+        let descriptor = descriptor_from_sddl(sddl).unwrap();
+        let mut owner = null_mut();
+        let mut owner_defaulted = 0;
+        assert_ne!(
+            unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut owner_defaulted) },
+            0
+        );
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut dacl_defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut dacl_defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        assert!(!dacl.is_null());
+        FileSecurity {
+            owner,
+            dacl,
+            descriptor,
+        }
+    }
 
     fn create_directory_fixture(
         path: &Path,
@@ -973,6 +1057,92 @@ mod tests {
             let file = create_directory_fixture(&path, &descriptor, true);
             assert_eq!(directory_is_trusted(&file).unwrap(), trusted, "{name}");
         }
+    }
+
+    #[test]
+    fn trusted_chain_accepts_a_normal_windows_root_profile_acl() {
+        let parent = tempfile::tempdir().unwrap();
+        let system_root = parent.path().join("system-root");
+        let users = system_root.join("Users");
+        let profile = users.join("owner");
+        let leaf = profile.join(".everett");
+        let root_descriptor = descriptor_from_sddl(
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)(A;OICIIO;GW;;;AU)(A;;0x00000004;;;AU)",
+        )
+        .unwrap();
+        let root = create_directory_fixture(&system_root, &root_descriptor, true);
+        assert!(directory_is_trusted_ancestor(&root).unwrap());
+        assert!(!directory_is_trusted(&root).unwrap());
+        drop(root);
+        write_trusted_container_fixture(&users);
+        write_trusted_container_fixture(&profile);
+        write_trusted_container_fixture(&leaf);
+
+        let validated = crate::storage::trusted_canonical_directory_chain(&leaf).unwrap();
+        assert_eq!(validated, leaf.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn trusted_ancestor_dacl_rejects_replacement_and_redirection_rights() {
+        let parent = tempfile::tempdir().unwrap();
+        let sid = user_sid().unwrap();
+        for (name, everyone_access, trusted) in [
+            ("read", "GRGX", true),
+            ("add-subdirectory", "0x00000004", true),
+            ("write-extended-attributes", "0x00000010", true),
+            ("add-file", "0x00000002", false),
+            ("write-attributes", "0x00000100", false),
+            ("delete", "0x00010000", false),
+            ("write-dac", "0x00040000", false),
+            ("write-owner", "0x00080000", false),
+            ("delete-child", "0x00000040", false),
+            ("generic-write", "GW", false),
+        ] {
+            let path = parent.path().join(name);
+            let descriptor = descriptor_from_sddl(&format!(
+                "O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;{everyone_access};;;WD)"
+            ))
+            .unwrap();
+            let file = create_directory_fixture(&path, &descriptor, true);
+            assert_eq!(directory_is_trusted_ancestor(&file).unwrap(), trusted, "{name}");
+        }
+    }
+
+    #[test]
+    fn private_owner_eligibility_rejects_unmigratable_owners_before_repair() {
+        let user = user_sid().unwrap();
+        let cases = vec![
+            (format!("O:{user}"), true, "current user"),
+            (format!("O:{SYSTEM_SID}"), true, "system"),
+            (format!("O:{ADMINISTRATORS_SID}"), true, "legacy administrators"),
+            (format!("O:{TRUSTED_INSTALLER_SID}"), false, "trusted installer"),
+            ("O:AU".to_owned(), false, "authenticated users"),
+        ];
+        for (sddl, expected, name) in cases {
+            let descriptor = descriptor_from_sddl(&sddl).unwrap();
+            let mut owner = null_mut();
+            let mut defaulted = 0;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) },
+                0
+            );
+            assert_eq!(
+                private_owner_is_eligible(owner, &user).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+
+        let private_dacl = format!("(A;;FA;;;{user})(A;;FA;;;SY)");
+        let installer = file_security_from_sddl(&format!(
+            "O:{TRUSTED_INSTALLER_SID}D:P{private_dacl}"
+        ));
+        let error = existing_private_directory_needs_repair(&installer, &user)
+            .expect_err("assessed a TrustedInstaller-owned leaf as repairable");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("owner is not repairable"), "{error}");
+        let legacy = file_security_from_sddl(&format!("O:BAD:P{private_dacl}"));
+        assert!(existing_private_directory_needs_repair(&legacy, &user).unwrap());
     }
 
     #[test]

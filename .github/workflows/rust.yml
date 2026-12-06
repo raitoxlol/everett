@@ -94,6 +94,9 @@ jobs:
           storage::windows::tests::private_temp_file_rejects_unprotected_dacl
           storage::windows::tests::private_temp_dir_uses_the_current_user_owner
           storage::windows::tests::trusted_directory_dacl_allows_read_but_not_write_for_everyone
+          storage::windows::tests::trusted_chain_accepts_a_normal_windows_root_profile_acl
+          storage::windows::tests::trusted_ancestor_dacl_rejects_replacement_and_redirection_rights
+          storage::windows::tests::private_owner_eligibility_rejects_unmigratable_owners_before_repair
       - name: Test Windows private saves and retirement over SMB
         shell: pwsh
         run: |

@@ -81,7 +81,7 @@ fn open_directory(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -282,7 +282,7 @@ fn trusted_directory(path: &Path) -> std::io::Result<bool> {
 
 #[cfg(windows)]
 fn trusted_directory(path: &Path) -> std::io::Result<bool> {
-    windows::directory_is_trusted(&open_directory(path)?)
+    windows::directory_is_trusted_ancestor(&open_directory(path)?)
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
@@ -578,6 +578,43 @@ mod tests {
 
         assert!(private_dir_io(&symlink).is_err(), "private repair followed a symlink");
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_probe_rejects_a_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::mkfifo(path.as_ptr(), 0o600) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let probe_path = fifo.clone();
+        let probe = std::thread::spawn(move || {
+            let _ = tx.send(path_is_private_directory(&probe_path));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(private) => assert!(!private),
+            Err(error) => {
+                let raw = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+                let writer = unsafe { libc::open(raw.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+                if writer >= 0 {
+                    unsafe { libc::close(writer) };
+                }
+                let _ = probe.join();
+                panic!("directory probe blocked on a FIFO: {error}");
+            }
+        }
     }
 
     #[cfg(unix)]
