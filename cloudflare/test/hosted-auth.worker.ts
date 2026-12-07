@@ -765,5 +765,62 @@ describe('Expiry cleanup indexing', () => {
     expect(limited.status).toBe(429);
     expect((await limited.json() as { error: string }).error).toBe('rate_limit');
   });
+
+  it('caps rotated refresh token retention to 24h while preserving replay revocation', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const initial = await (await exchange(await consent(browser))).json() as { access_token: string; refresh_token: string };
+    const before = Date.now();
+    const refreshed = await fetchWorker('/oauth/token', form({
+      grant_type: 'refresh_token',
+      refresh_token: initial.refresh_token,
+      client_id: client,
+      resource,
+    }));
+    expect(refreshed.status).toBe(200);
+    const next = await refreshed.json() as { access_token: string; refresh_token: string };
+    const usedRow = await runInDurableObject(auth, (_instance, state) =>
+      state.storage.sql.exec<{ expires_at: number }>("SELECT expires_at FROM oauth_tokens WHERE kind='refresh' AND used=1").one());
+    expect(usedRow.expires_at).toBeLessThanOrEqual(before + 86400000 + 10000);
+    expect(usedRow.expires_at).toBeGreaterThan(before + 86400000 - 60000);
+    // Replaying the rotated refresh token within 24h still revokes the active family.
+    const replay = await fetchWorker('/oauth/token', form({
+      grant_type: 'refresh_token',
+      refresh_token: initial.refresh_token,
+      client_id: client,
+      resource,
+    }));
+    expect(replay.status).toBe(400);
+    expect((await introspect(next.access_token)).active).toBe(false);
+  });
+
+  it('prunes oauth_tokens for revoked token families on revocation and cleanup', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const initial = await (await exchange(await consent(browser))).json() as { access_token: string; refresh_token: string };
+    expect((await fetchWorker('/oauth/revoke', form({ token: initial.refresh_token, client_id: client }))).status).toBe(200);
+    const afterRevoke = await runInDurableObject(auth, (_instance, state) => ({
+      tokens: state.storage.sql.exec<{ n: number }>('SELECT count(*) n FROM oauth_tokens').one().n,
+      revokedFamilies: state.storage.sql.exec<{ n: number }>('SELECT count(*) n FROM token_families WHERE revoked=1').one().n,
+    }));
+    expect(afterRevoke.revokedFamilies).toBe(1);
+    expect(afterRevoke.tokens).toBe(0);
+
+    // Pre-existing tokens left on a revoked family before this deploy are swept on cleanup using an index.
+    const plan = await runInDurableObject(auth, (_instance, state) => {
+      const fam = state.storage.sql.exec<{ id: string }>('SELECT id FROM token_families WHERE revoked=1 LIMIT 1').one().id;
+      state.storage.sql.exec("INSERT INTO oauth_tokens VALUES('legacy-revoked-tok','refresh',?,?,1)", fam, Date.now() + 86400000 * 20);
+      return state.storage.sql.exec('EXPLAIN QUERY PLAN SELECT t.rowid FROM oauth_tokens t JOIN token_families f ON f.id=t.family_id WHERE f.revoked=1 LIMIT 256')
+        .toArray().map(r => (r as { detail: string }).detail).join(' | ');
+    });
+    expect(plan).not.toMatch(/\bSCAN\b/);
+    // Trigger cleanup via a non-introspection/non-discovery route.
+    await fetchWorker('/enroll');
+    const remaining = await runInDurableObject(auth, (_instance, state) =>
+      state.storage.sql.exec<{ n: number }>('SELECT count(*) n FROM oauth_tokens').one().n);
+    expect(remaining).toBe(0);
+  });
 });
 
