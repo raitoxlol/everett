@@ -807,7 +807,9 @@ on hosts that support final-tool authorization. Older hosts still check earlier,
 hook. Check that your running Hermes host supports this feature before relying on approval of
 the final arguments. See the [plugin's approval policy](plugins/everett-hermes/README.md#security-model).
 
-Everett is mostly used by agents. `everett mcp` is a native Rust stdio MCP server (JSON-RPC 2.0, protocol versions 2025-06-18, 2025-03-26, and 2024-11-05), so MCP-capable harnesses get Everett as native tools:
+Everett is mostly used by agents. `everett mcp` is a native Rust stdio MCP server (JSON-RPC 2.0, protocol versions 2025-06-18, 2025-03-26, and 2024-11-05), so MCP-capable harnesses get Everett as native tools.
+
+After 2.6.1, the stdio server uses shorter initialization instructions and tool descriptions. Tool names, argument schemas (apart from descriptions), and annotations are unchanged. Results carry the same data in `structuredContent` where present. When `content[0].text` contains JSON, it is now compact, including for errors returned as JSON. Parse that JSON rather than relying on its whitespace. Plain-text error messages remain plain text.
 
 **Let Everett route.** Call `everett_send` with just `text`; do not call `everett_ls` and hand-pick a target session. Without `to`, Everett routes the request itself (Jev when a key is configured, else the local matcher) before delivering it, and the response reports the decision -- router, chosen session, confidence -- so you can tell the user e.g. "jev picked \[claude\] ~/src/api". Pass `to` only when the user named a specific session or you are replying to one; it skips routing. On an ambiguous `ASK` decision nothing is sent -- the response carries `candidates` (close sessions) to disambiguate, then send again with `to`. `everett_ls` is for a quick overview of what sessions are doing, not for picking a send target.
 

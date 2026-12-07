@@ -45,7 +45,9 @@ Discovery is `/.well-known/oauth-authorization-server`. Authorization code + S25
 - POST `/oauth/introspect`: form token plus private introspection bearer secret. Active result contains active, iss, aud, exp (seconds), scope, sub, everett_agent, everett_agent_name, client_id. Compatible with existing Rust gateway OAuth introspection contract.
 - POST `/oauth/revoke`: client-bound token revocation. Owner credential revocation also invalidates introspection and refresh immediately.
 
-Codes expire in five minutes; access tokens in 15 minutes; refresh families have a fixed 30-day lifetime. Refresh rotation is mandatory. Code or refresh replay revokes the family. Tokens are hashes at rest. Native relay credentials and OAuth gateway tokens are separate.
+Codes expire in five minutes; access tokens last up to 15 minutes; refresh families have a fixed 30-day lifetime. Refresh rotation is mandatory: clients must store the replacement refresh token after each successful refresh and use it for the next one. A rotated token is never valid again. Detected reuse of a code or refresh token revokes its family. Tokens are stored as hashes. Native relay credentials and OAuth gateway tokens are separate.
+
+Workers with the [HostedAuth cleanup update](https://github.com/raitoxlol/everett/pull/352) make newly rotated refresh-token records eligible for deletion 24 hours after rotation, or at their original expiry if sooner. This is a cleanup deadline for a used record, not a change to the lifetime of the current refresh token or its family. If the connector no longer has a valid refresh token, reconnect it through its usual authorization flow.
 
 ## Configuration and rollout boundary
 
