@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- HostedAuth uses fewer SQLite reads and writes. Newly rotated refresh-token records are eligible for cleanup after 24 hours or at their original expiry, whichever is earlier. Revocation now deletes affected OAuth token rows; bounded sweeps also prune rows from previously revoked families. The fixed 30-day refresh-family lifetime is unchanged (#352).
+- The stdio MCP server sends shorter startup instructions and tool descriptions, and uses compact JSON for text results. Tool names, schema constraints, annotations, and structured result data are unchanged. The Hermes fallback catalog uses the same shorter descriptions (#352).
+
 ## 2.6.1 (2026-12-06)
 
 ### Changed

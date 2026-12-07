@@ -38,6 +38,14 @@ HostedAuth checks expiry on read and authorization paths; physical row deletion 
 
 A sweep deletes at most 128 rows from each of `gh_states`, `owner_sessions`, `device_requests`, `auth_requests`, and `auth_codes`, plus 256 expired `oauth_tokens` and 128 `mesh_grants` beyond the mesh-history cutoff. It prunes stale `auth_rates` buckets once per minute window per live Durable Object instance. Expiry and window indexes support these bounded queries. Expired rows may remain stored, especially while traffic uses only discovery and introspection, and a backlog takes eligible requests and bounded sweeps to drain. Production savings from this change have not been measured.
 
+The [HostedAuth SQLite update](https://github.com/raitoxlol/everett/pull/352) landed on `main`; that does not establish which Worker version is active in production. In a Worker running the update:
+
+- Newly rotated refresh-token rows become eligible for the indexed expiry sweep after 24 hours, or at their original expiry if sooner. The deadline is not a promise of immediate deletion, and existing rows are not rewritten on upgrade. The fixed 30-day refresh-family lifetime is unchanged.
+- Revoking an OAuth token family or its agent deletes the associated OAuth token rows immediately. Each eligible sweep also removes up to 256 token rows from previously revoked families, separately from its expired-row batch.
+- Same-window rate-limit updates write fewer SQLite rows without changing the limits. Refresh and introspection reuse the account already verified for the request; public per-account token quota checks use indexes without changing quota limits.
+
+These changes reduce SQLite work, not the number of billable Durable Object requests. Production savings require deployment and measurement.
+
 ## Steady idle budget
 
 These are calculated ceilings assuming one cycle every five seconds, excluding HTTP latency, startup, retries, message traffic, login and alarms. They are not measured post-deployment savings.

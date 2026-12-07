@@ -263,6 +263,7 @@ discoverable to local agents.
 - `everett_identity`: creates, lists or revokes logical chat identities under this authorization.
 - `everett_whoami`: reads the identity selected by the private handle, or the legacy connection identity.
   Its `catalog` field contains `version`, the first 16 hexadecimal characters of the SHA-256 digest of the canonical JSON for this connection's exact `tools/list` result, and `tools`, the sorted tool names in that result. The same tool-list construction feeds both responses, so a grant change or stale client cache is directly comparable.
+  For owner-authorized agent bindings that use the native tool catalog, a description-only update can change `catalog.version` without changing the granted tool names or arguments.
 - `everett_core`: reads the granted global and fixed project core.
 - `everett_inbox`: reads only this binding's inbox. Existing backend semantics
   mark messages delivered unless `peek=true`; this is not a transactional work
