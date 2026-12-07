@@ -697,5 +697,73 @@ describe('Expiry cleanup indexing', () => {
     });
     for (const [table, plan] of Object.entries(plans)) expect(plan, table).toMatch(/SEARCH .* USING/);
   });
+
+  it('keeps warm OAuth introspection at <=5 SQLite reads and 1 SQLite write', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const { access_token } = await (await exchange(await consent(browser))).json() as { access_token: string };
+    expect((await introspect(access_token)).active).toBe(true);
+
+    await runInDurableObject(auth, (_instance, state) => {
+      const sql = state.storage.sql;
+      const orig = sql.exec.bind(sql);
+      const totals = { reads: 0, writes: 0 };
+      (state as unknown as { __meter?: typeof totals; __origExec?: typeof orig }).__meter = totals;
+      (state as unknown as { __origExec?: typeof orig }).__origExec = orig;
+      sql.exec = ((query: string, ...bindings: unknown[]) => {
+        const cursor = orig(query, ...bindings);
+        const toArray = cursor.toArray.bind(cursor);
+        let counted = false;
+        const count = () => {
+          if (counted) return;
+          counted = true;
+          totals.reads += cursor.rowsRead;
+          totals.writes += cursor.rowsWritten;
+        };
+        cursor.toArray = () => {
+          const rows = toArray();
+          count();
+          return rows;
+        };
+        if (/^(INSERT|UPDATE|DELETE)\b/i.test(query.trim())) count();
+        return cursor;
+      }) as typeof sql.exec;
+    });
+
+    const body = await introspect(access_token);
+    expect(body.active).toBe(true);
+    expect(body.everett_account).toBe(`github:${hostedConfig(bindings as unknown as HostedAuthEnv).ownerId}`);
+
+    const totals = await runInDurableObject(auth, (_instance, state) => {
+      const s = state as unknown as { __meter?: { reads: number; writes: number }; __origExec?: typeof state.storage.sql.exec };
+      if (s.__origExec) state.storage.sql.exec = s.__origExec;
+      return s.__meter!;
+    });
+    expect(totals.writes, `warm introspect writes=${totals.writes} reads=${totals.reads}`).toBe(1);
+    expect(totals.reads, `warm introspect reads=${totals.reads} writes=${totals.writes}`).toBe(5);
+  });
+
+  it('still enforces the exact per-minute rate limit after same-window updates', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const { access_token } = await (await exchange(await consent(browser))).json() as { access_token: string };
+    const window = Math.floor(Date.now() / 60000);
+    await runInDurableObject(auth, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO auth_rates VALUES('oauth-introspect',?,1199) ON CONFLICT(scope) DO UPDATE SET window=excluded.window,count=excluded.count", window);
+    });
+    expect((await introspect(access_token)).active).toBe(true);
+    const limited = await fetchWorker('/oauth/introspect', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${(bindings as unknown as HostedAuthEnv).EVERETT_OAUTH_INTROSPECTION_SECRET}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ token: access_token }).toString(),
+    });
+    expect(limited.status).toBe(429);
+    expect((await limited.json() as { error: string }).error).toBe('rate_limit');
+  });
 });
 

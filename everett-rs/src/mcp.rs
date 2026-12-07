@@ -24,20 +24,12 @@ const INTERNAL_ERROR: i64 = -32603;
 const MAX_TOOL_RESULT: usize = 240 * 1024;
 
 const INSTRUCTIONS: &str =
-    "Everett is the layer above every coding-agent session on this machine (Claude Code, Codex, OMP, Pi, Hermes, Grok CLI, Devin; OpenAI dots and Grok Bot reach it through the gateway). \
-     Run `everett login` once in the local Everett profile to enable these tools. \
-     To hand off work, call everett_send with just `text` describing the task and let Everett route it -- do not \
-     eyeball everett_ls and pick a target yourself. Only pass `to` when the user named a specific session, or when \
-     you are replying to one. everett_ls is for a quick overview of what other sessions are doing, not for picking \
-     a send target. everett_route is the read-only preview of that same routing decision, for when you want to see \
-     it before sending. Answer messages you receive with everett_send(reply_to=...). Use everett_learn to push \
-     durable facts that every session should know into the shared core, everett_core to read it, and \
-     everett_recall to search all learned facts. Keep your own \
-     card current with everett_card so others can route to you, and report done / blocked / needs-input with \
-     everett_event. everett_skill is the skill hub over the SKILL.md playbooks installed for every harness on this machine. \
-     When the user names a skill -- /hill-climb, /full-send, or \"use the X skill\" -- load it with \
-     everett_skill get and follow it. When a task could use a playbook, call everett_skill match with the task; \
-     it returns the one skill that fits, or none.";
+    "Everett coordinates coding-agent sessions on this machine. Run `everett login` once in this profile to enable tools. \
+     Hand off work with everett_send(text=...) and let Everett route it; pass `to` only for a user-named session or reply. \
+     Use everett_ls for overview (not picking a target), everett_route to preview routing, and everett_send(reply_to=...) to reply. \
+     Shared memory: everett_learn (save facts), everett_core (read/search/edit core), everett_recall (search memory.db). \
+     Update your card with everett_card; report status with everett_event. \
+     Skills: call everett_skill(action=\"get\", name=...) for named skills, or action=\"match\" with the task.";
 
 pub(crate) const EXACT_DESTINATION_IDS: &str = "everettExactDestinationIds";
 pub(crate) const RECIPIENT_BOUND_INBOX: &str = "everettVerifiedRecipientInbox";
@@ -66,7 +58,7 @@ fn s(desc: &str) -> Value {
 }
 
 fn hours_prop() -> Value {
-    json!({"type": "number", "description": "Look-back window in hours (default 72).", "minimum": 0})
+    json!({"type": "number", "description": "Look-back hours (default 72).", "minimum": 0})
 }
 
 pub fn tools() -> &'static Vec<Value> {
@@ -75,113 +67,113 @@ pub fn tools() -> &'static Vec<Value> {
         vec![
             json!({
                 "name": "everett_ls",
-                "description": "List recent coding-agent sessions on this machine (all harnesses), newest first, each with its card: what it is working on, state, next step. For overview only -- to see what the parallel sessions are doing. Do not use it to hand-pick a target session to send to; call everett_send with just the task text and let it route, or use everett_route to preview the routing decision.",
+                "description": "List recent local sessions (newest first) with cards for overview only; use everett_send to route tasks.",
                 "inputSchema": {"type": "object", "properties": {
                     "hours": hours_prop(),
-                    "all": {"type": "boolean", "description": "Include automation sessions, as with everett ls --all. Defaults to false."},
-                    "harness": {"type": "string", "enum": crate::harness::ALL, "description": "Only this harness."},
+                    "all": {"type": "boolean", "description": "Include automation sessions (default false)."},
+                    "harness": {"type": "string", "enum": crate::harness::ALL, "description": "Filter by harness."},
                 }, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_route",
-                "description": "Preview which existing session a request would continue, without sending anything. Returns decision SESSION (with the session), NEW (belongs to no session), or ASK (ambiguous; candidate sessions are given), plus a confidence and which router (jev or local) decided. Usually you want everett_send instead, which does this routing itself -- use everett_route only when you want to see the decision before committing to it.",
+                "description": "Dry-run routing preview: returns SESSION, NEW, or ASK with confidence and router without sending.",
                 "inputSchema": {"type": "object", "properties": {
-                    "text": s("The request, as you would send it."),
-                    "router": {"type": "string", "enum": ["local", "jev"], "description": "Default: jev if configured, else local."},
+                    "text": s("Request text to route."),
+                    "router": {"type": "string", "enum": ["local", "jev"], "description": "Default: jev if set, else local."},
                     "hours": hours_prop(),
                 }, "required": ["text"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_send",
-                "description": "Ping another session immediately. Pass text to route, or to for a user-named destination. An idle local target runs headless; a verified attached local Claude background session receives a fixed inbox nudge. T3 Code targets receive a fixed inbox nudge through t3 thread send, starting a turn or queuing the next turn when busy. pinged=true confirms dispatch, not inbox consumption or task completion. Unsupported immediate transports fail explicitly without queue fallback. Explicit mode=inbox retains legacy hooks/polling/remote queue delivery. reply_to queues a correlated answer. NEW starts a session only with spawn=true; ASK sends nothing. Host-bound caller identity, remote provenance and hop limits remain enforced.",
+                "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). Unsupported transports fail without queue fallback. Use mode=inbox for legacy/remote queue delivery, reply_to for replies, spawn=true to allow NEW.",
                 "inputSchema": {"type": "object", "properties": {
-                    "text": s("The request for the other session. Make it self-contained."),
-                    "to": s("Local session ID prefix, exact T3 thread ID, title, card, project, a directory target id:AGENT/HARNESS/SESSION, or a cross-org LOCAL@SCOPE inbox address. Remote transports currently require explicit legacy mode=inbox."),
-                    "idempotency_key": s("Stable key for an explicit remote send; reuse it only for the same request when delivery is uncertain."),
+                    "text": s("Self-contained request text."),
+                    "to": s("Session ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE (remote requires mode=inbox)."),
+                    "idempotency_key": s("Stable key for explicit remote sends."),
                     "hours": hours_prop(),
-                    "spawn": {"type": "boolean", "description": "Allow starting a NEW session when routing says NEW.", "default": false},
-                    "dir": s("Working directory for a spawned session."),
-                    "harness": {"type": "string", "enum": crate::harness::SPAWNABLE, "description": "Harness for a spawned session."},
-                    "timeout": {"type": "number", "description": "Seconds to wait for the reply (default 300).", "minimum": 1, "maximum": 1800},
-                    "mode": {"type": "string", "enum": crate::send::MODES, "description": "ping (default): immediate headless delivery, a verified local Claude native nudge, or a T3 thread inbox nudge. An unavailable transport is an error, never silent queue fallback. inbox is explicit legacy queue delivery; auto selects ping for T3 threads; resume is a compatibility mode."},
-                    "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Explicit inbox mode: seconds to wait for a reply (default 0). Does not ping or wake the target."},
-                    "reply_to": s("Answer this Everett message id; the reply goes to its sender."),
+                    "spawn": {"type": "boolean", "description": "Allow spawning NEW session.", "default": false},
+                    "dir": s("Working directory for spawned session."),
+                    "harness": {"type": "string", "enum": crate::harness::SPAWNABLE, "description": "Harness for spawned session."},
+                    "timeout": {"type": "number", "description": "Reply wait seconds (default 300).", "minimum": 1, "maximum": 1800},
+                    "mode": {"type": "string", "enum": crate::send::MODES, "description": "ping (default), inbox (legacy queue), auto, or resume."},
+                    "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Inbox mode reply wait seconds (default 0)."},
+                    "reply_to": s("Message ID to reply to."),
                 }, "required": ["text"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_directory",
-                "description": "Label exact destination IDs with readable context: kind (session, T3 Code thread, registered conversation, or bare inbox), project, title, host, availability and permitted actions. An owner-authorized gateway connection advertises this so remote clients can resolve a named existing session or T3 thread to the exact `to` for everett_send; locally it labels any IDs you already have.",
+                "description": "Label exact destination IDs with kind, project, title, host, availability, and permitted actions.",
                 "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "inputSchema": {"type": "object", "properties": {
-                    "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "string", "maxLength": 128}, "description": "Exact session, T3 thread or registered inbox IDs to label."},
-                    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "Return only entries with this exact (case-insensitive) name; duplicates come back as ambiguous."},
+                    "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "string", "maxLength": 128}, "description": "Exact destination IDs to label."},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "Exact case-insensitive name filter."},
                 }, "required": ["ids"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_inbox",
-                "description": "Read the Everett messages waiting for your session (requests, replies, events) and mark them delivered. Hooks normally inject these automatically; use this where they cannot.",
+                "description": "Read pending Everett messages for your session and mark delivered.",
                 "inputSchema": {"type": "object", "properties": {
-                    "peek": {"type": "boolean", "description": "Do not mark them delivered.", "default": false},
-                    "message_id": s("Read only this exact message id from your host-bound inbox."),
-                    "reply_to": s("Read only pending replies to this original Everett message ID."),
+                    "peek": {"type": "boolean", "description": "Leave unread.", "default": false},
+                    "message_id": s("Read only this message ID."),
+                    "reply_to": s("Read only replies to this message ID."),
                 }, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_sent",
-                "description": "List up to 50 recent local requests sent by your host-bound session, newest first. Returns message IDs, recipients and timestamps. Use an ID with everett_status.",
+                "description": "List up to 50 recent local requests sent by your session, newest first.",
                 "inputSchema": {"type": "object", "properties": {
-                    "to": s("List requests sent to this exact recipient session ID."),
+                    "to": s("Filter by exact recipient session ID."),
                 }, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_status",
-                "description": "Check pickup and recover a retained reply for a local Everett request you sent, even after reading your inbox. Use the message_id returned by everett_send. This leaves the reply unread if it is still pending.",
+                "description": "Check pickup and recover retained reply for a sent local message_id without marking unread replies read.",
                 "inputSchema": {"type": "object", "properties": {
-                    "message_id": s("The original local request's message_id."),
+                    "message_id": s("Sent request message_id."),
                 }, "required": ["message_id"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_retry",
-                "description": "Nudge the original T3 thread for a still-queued local ping you sent. Reuses the original Everett request. Check pickup and reply with everett_status.",
+                "description": "Re-nudge the T3 thread for a queued local ping using its original message_id.",
                 "inputSchema": {"type": "object", "properties": {
-                    "message_id": s("The original local T3 inbox request's message_id."),
+                    "message_id": s("Original T3 request message_id."),
                 }, "required": ["message_id"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_event",
-                "description": "Report what your session is doing so other sessions and the human stay aware: done (finished a task), blocked (cannot continue; say on what), needs-input (waiting on the human), or info. blocked and needs-input notify the human. Subscribers get it in their inbox. Call everett_subscribe to start following a session or project yourself.",
+                "description": "Report session status (done, blocked, needs-input, info). blocked/needs-input notify the human and subscribers.",
                 "inputSchema": {"type": "object", "properties": {
                     "kind": {"type": "string", "enum": crate::events::KINDS},
-                    "message": {"type": "string", "description": "One line, e.g. \"waiting on staging key\".", "maxLength": crate::events::MAX_TEXT},
-                    "project": s("Project name (default: the current folder's project)."),
+                    "message": {"type": "string", "description": "One-line status.", "maxLength": crate::events::MAX_TEXT},
+                    "project": s("Project name (default: cwd project)."),
                 }, "required": ["kind", "message"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_subscribe",
-                "description": "Follow another session or a whole project: its events (done, blocked, needs-input, info) arrive in your inbox and are injected at your next turn or tool call.",
+                "description": "Subscribe/unsubscribe to events from a session or project.",
                 "inputSchema": {"type": "object", "properties": {
-                    "target": s("Session id prefix or name, project name, \"project:<name>\", or \"*\"."),
+                    "target": s("Session ID/name, project, \"project:<name>\", or \"*\"."),
                     "unsubscribe": {"type": "boolean", "default": false},
                 }, "required": ["target"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_learn",
-                "description": "Store one fact (a decision, convention, gotcha, path, or command). Durable facts queue for the shared core. Optional ttl_seconds stores temporary facts only for local search until expiry; they never enter merge or injected context. Max 500 characters. Secrets are rejected. Use scope \"project\" for project-only facts. Each fact is also saved to the Teresis memory.db for everett_recall.",
+                "description": "Store one fact (max 500 chars; secrets rejected) in shared core and Teresis memory.db. Optional ttl_seconds makes it temporary/search-only.",
                 "inputSchema": {"type": "object", "properties": {
-                    "fact": {"type": "string", "description": "One self-contained fact.", "maxLength": crate::core::MAX_LEARNING},
-                    "project": s("Project name (default: the current folder's project)."),
+                    "fact": {"type": "string", "description": "Self-contained fact.", "maxLength": crate::core::MAX_LEARNING},
+                    "project": s("Project name (default: cwd project)."),
                     "scope": {"type": "string", "enum": ["global", "project"]},
-                    "key": {"type": "string", "maxLength": 100, "description": "Stable name for a fact that changes, such as user.editor; a new value replaces the old one in memory search."},
-                    "ttl_seconds": {"type":"integer", "minimum":1, "maximum":crate::core::MAX_TTL_SECONDS, "description":"Optional lifetime in whole seconds, up to one year. Temporary facts are search-only; existing permanent copies must be forgotten first."},
+                    "key": {"type": "string", "maxLength": 100, "description": "Stable key for replaceable facts."},
+                    "ttl_seconds": {"type":"integer", "minimum":1, "maximum":crate::core::MAX_TTL_SECONDS, "description":"Optional TTL in seconds (search-only)."},
                 }, "required": ["fact"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_recall",
-                "description": "Search durable memory (every learned fact, beyond the compact core) with word, stem and typo-tolerant matching. Reads the Teresis memory.db shared with other Teresis clients. Searches the project scope plus global by default.",
+                "description": "Search durable memory in Teresis memory.db (project + global by default) with stem and typo-tolerant matching.",
                 "annotations": {"readOnlyHint":false, "destructiveHint":false, "openWorldHint":false},
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "maxLength": crate::core::MAX_LEARNING},
-                    "project": s("Project name (default: the current folder's project)."),
+                    "project": s("Project name (default: cwd project)."),
                     "scope": {"type": "string", "enum": ["global", "project"]},
                     "limit": {"type":"integer", "minimum":1, "maximum":50, "default":5},
                     "explain": {"type": "boolean", "default": false},
@@ -189,132 +181,132 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_core",
-                "description": "Read the latest shared core, including during an active session. Default action is read. Local search uses BM25 over original accepted learnings beyond the compact core cap; query matches literal words, with global plus current/named project by default. Use forget or correct to remove an exact fact from active core, pending learnings, and search immediately. Matching ignores case and punctuation. Replacement facts use the same 500-character limit and secret filter as learn. Existing fact lookup has no learning-length cap. Mutation scope defaults to global, or project when project is supplied. History backups are retained. Restricted gateway connections can only read compact core.",
+                "description": "Read (default), BM25 search, forget, or correct facts in shared core and pending learnings.",
                 "annotations": {"readOnlyHint":false, "destructiveHint":true, "openWorldHint":false},
                 "inputSchema": {"type": "object", "properties": {
-                    "project": s("Project name (default: the current folder's project)."),
+                    "project": s("Project name (default: cwd project)."),
                     "action": {"type":"string", "enum":["read", "search", "forget", "correct"], "default":"read"},
-                    "query": {"type":"string", "description":"For search, up to 500 characters of literal search words. BM25 ranks accepted learnings beyond the injected core cap.", "maxLength":crate::core::MAX_LEARNING},
-                    "limit": {"type":"integer", "description":"Maximum search results, default 5.", "minimum":1, "maximum":20},
-                    "fact": {"type":"string", "description":"For forget or correct, copy the whole existing fact without its bullet marker. It may exceed the learning-length cap."},
-                    "replacement": {"type":"string", "description":"Required for correct. The replacement fact takes effect immediately.", "maxLength":crate::core::MAX_LEARNING},
+                    "query": {"type":"string", "description":"Literal search words (action=search).", "maxLength":crate::core::MAX_LEARNING},
+                    "limit": {"type":"integer", "description":"Max search results (default 5).", "minimum":1, "maximum":20},
+                    "fact": {"type":"string", "description":"Existing fact without bullet (forget/correct)."},
+                    "replacement": {"type":"string", "description":"Replacement fact (action=correct).", "maxLength":crate::core::MAX_LEARNING},
                     "scope": {"type":"string", "enum":["global", "project"]},
                 }, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_card",
-                "description": "Write YOUR session's card, which other agents use to route work to you. Use lines labeled What:, State:, and Next: (50 words total). Rewrite it when your topic or state changes.",
+                "description": "Write your session card (What/State/Next, <=50 words total) for routing.",
                 "inputSchema": {"type": "object", "properties": {
-                    "what": s("What this session is about."),
-                    "state": s("Where it stands now."),
-                    "next": s("The next step."),
+                    "what": s("Session topic."),
+                    "state": s("Current state."),
+                    "next": s("Next step."),
                 }, "required": ["what", "state", "next"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_skill",
-                "description": "The skill hub: list and read the SKILL.md playbooks installed for every harness on this machine (Claude Code, Codex, .agents, Devin plugins, project skills). action=match with task returns the one skill that fits what you are doing, or null -- prefer it to listing. action=get with name loads a skill the user named (/hill-climb, \"use the X skill\"); pass source to pick another harness's version. action=list with an optional query browses. Follow the returned instructions.",
+                "description": "Skill hub over installed SKILL.md playbooks. Prefer action=match(task) over list; use action=get(name) for named skills; action=list(query) browses.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["match", "get", "list"], "default": "list"},
-                    "task": s("What you are trying to do, for action=match."),
-                    "query": s("Filter list results by name or description."),
-                    "name": s("Skill name for action=get."),
-                    "source": s("Optional source for get: claude, codex, agents, devin, hermes, claude-plugins, devin-plugins, project, extra."),
+                    "task": s("Task description (action=match)."),
+                    "query": s("Filter (action=list)."),
+                    "name": s("Skill name (action=get)."),
+                    "source": s("Optional source: claude, codex, agents, devin, hermes, claude-plugins, devin-plugins, project, extra."),
                 }, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_whoami",
-                "description": "Your own session id and harness as Everett detects them, and how it detected them. Everett binds the caller from the host (EVERETT_SESSION_ID, the harness's own env, Codex request metadata, or the host process for `everett mcp --harness pi|omp|devin|hermes`); tool arguments cannot establish identity. If none is detected, `note` says how to set it up.",
+                "description": "Show host-bound caller session ID, harness, and detection source.",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_control",
-                "description": "Owner-local control. capabilities reports the operation matrix. start opens a T3 thread or headless session after rejecting unverifiable selections before side effects. send continues a T3 thread or pings another session. wake is only a T3 thread nudge. read returns transcript messages. Remote-derived callers are refused.",
+                "description": "Owner-local control: capabilities, start (T3/headless), send, wake (T3 nudge), read (transcript). Remote callers refused.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": crate::control::Action::names()},
-                    "session": s("Everett session id or unique prefix (any harness)."),
-                    "thread": s("T3 thread id, for T3 threads Everett does not list."),
+                    "session": s("Session ID or unique prefix."),
+                    "thread": s("T3 thread ID."),
                     "text": {"type": "string", "maxLength": 65536, "description": "Message for start/send/wake."},
                     "harness": {"type": "string", "enum": crate::capability::ControlHarness::names()},
-                    "project": s("T3 project id or a path inside it (threads/start)."),
-                    "cwd": s("Working directory for a headless start."),
+                    "project": s("T3 project ID or path."),
+                    "cwd": s("Working directory (headless start)."),
                     "title": s("T3 thread title."),
-                    "provider": s("Create-time provider selection; unsupported for every harness: <harness> may substitute or clamp it."),
-                    "model": s("Create-time model selection; unsupported for every harness: <harness> may substitute or clamp it."),
-                    "effort": {"type": "string", "description": "Create-time effort selection; unsupported for every harness: <harness> may substitute or clamp it."},
-                    "worktree": s("T3: start in a new worktree based on this ref."),
-                    "branch": s("T3: branch name for that worktree."),
-                    "wait": {"type": "boolean", "description": "Wait for the reply (T3 start/send). Headless starts always wait."},
-                    "messages": {"type": "integer", "minimum": 1, "maximum": 50, "description": "read: how many latest messages, default 10."},
-                    "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800, "description": "Seconds; default 30, or 600 when waiting."}
+                    "provider": s("Provider selection; unsupported for every harness: harness may substitute or clamp it."),
+                    "model": s("Model selection; unsupported for every harness: harness may substitute or clamp it."),
+                    "effort": {"type": "string", "description": "Effort selection; unsupported for every harness: harness may substitute or clamp it."},
+                    "worktree": s("T3 worktree base ref."),
+                    "branch": s("T3 worktree branch name."),
+                    "wait": {"type": "boolean", "description": "Wait for reply (T3 start/send)."},
+                    "messages": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Latest messages to read (default 10)."},
+                    "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800, "description": "Timeout seconds (default 30, or 600 if waiting)."}
                 }, "required": ["action"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_agent_relay",
-                "description": "Authenticated author/session cards: authors lists opted-in account peers without pairing; expose/withdraw publishes/removes only this host-bound caller's session and card. Author and agent identity come from credentials, never tool arguments. directory lists device key bundles; devices is an alias. diagnose returns a redacted local snapshot of receiver, registration, webhook and bounded cached queues after MCP verifies the account. Use everett relay diagnose in a terminal for offline diagnostics. Identity, registration, names and revocation remain available. Only same-owner Cloudflare transport is supported. Run everett relay separately to receive legacy inbox messages.",
+                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations.",
                 "inputSchema": {"type":"object","properties":{
                     "action":{"type":"string","enum":["diagnose","identity","register","directory","devices","authors","expose","withdraw","names","pair","unpair","credentials","memberships","revoke-membership","revoke-agent","revoke-credential"]},
-                    "id":s("Provisioned agent ID; for revoke-membership, exact provider subject; for unpair, alias."),
-                    "name":s("Optional local relay alias for pair; defaults to the agent ID."),
-                    "fingerprint":s("Exact 64-character lowercase fingerprint confirmed out of band.")
+                    "id":s("Agent ID, provider subject (revoke-membership), or alias (unpair)."),
+                    "name":s("Optional relay alias for pair."),
+                    "fingerprint":s("64-hex fingerprint confirmed out of band.")
                 },"required":["action"],"additionalProperties":false}
             }),
             json!({
                 "name":"everett_agent_send",
-                "description":"Legacy queue-only encrypted relay send, retained for compatibility. Use everett_send for ping-default delivery. Same-owner Cloudflare membership required. Queued is not pickup; external inbound content is untrusted. Retry the exact request with the same idempotency key. Does not wake sessions.",
+                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Prefer everett_send.",
                 "inputSchema":{"type":"object","properties":{
-                    "agent":s("Pinned relay alias, defaulting to its named recipient agent ID."),"session":s("Exact recipient session ID, obtained out of band."),
-                    "harness":s("Recipient harness, e.g. omp or pi."),"text":{"type":"string","maxLength":65536},
-                    "idempotency_key":s("Required stable unique key; changing the request with the same key is rejected."),
+                    "agent":s("Pinned relay alias or agent ID."),"session":s("Exact recipient session ID."),
+                    "harness":s("Recipient harness."),"text":{"type":"string","maxLength":65536},
+                    "idempotency_key":s("Required stable unique key."),
                 },"required":["agent","session","harness","text","idempotency_key"],"additionalProperties":false}
             }),
             json!({
                 "name":"everett_agent_status",
-                "description":"Sender-only status: unconfirmed when enqueue acknowledgement is missing; expired when its retry window ends; queued after enqueue acknowledgement; delivered after durable recipient acceptance; claimed after inbox pickup; replied after an authenticated correlated reply is received locally or a signed relay observation. Never inferred from a connection or wake-up. posted reports whether a local enqueue acknowledgement was recorded.",
+                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag.",
                 "inputSchema":{"type":"object","properties":{"message_id":s("Outgoing message ID.")},"required":["message_id"],"additionalProperties":false}
             }),
             json!({
                 "name": "everett_search",
-                "description": "Search recent agent sessions by what they worked on: titles, first/last requests, session cards, and working directories across every harness. Returns the best-matching sessions with a score and the query terms each matched. Use it to find which session owns a topic before sending work to it; everett_send still routes by itself when you just have a task.",
+                "description": "Search recent sessions by titles, requests, cards, and cwds across harnesses.",
                 "annotations": {"readOnlyHint": true, "openWorldHint": false},
                 "inputSchema": {"type": "object", "properties": {
-                    "query": {"type": "string", "description": "Words to look for in session titles, requests, and cards.", "maxLength": 500},
+                    "query": {"type": "string", "description": "Search terms.", "maxLength": 500},
                     "hours": hours_prop(),
-                    "harness": {"type": "string", "enum": crate::harness::ALL, "description": "Only this harness."},
-                    "all": {"type": "boolean", "description": "Include automation sessions. Defaults to false."},
+                    "harness": {"type": "string", "enum": crate::harness::ALL, "description": "Filter by harness."},
+                    "all": {"type": "boolean", "description": "Include automation sessions (default false)."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
                 }, "required": ["query"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_peers",
-                "description": "Paired remote devices. action=list (default) returns every paired SSH and relay peer with its transport config; action=sessions lists one peer's recent sessions over SSH (peer name required, harness/hours/all filter). Cloudflare peers have no remote ls; send to their sessions with everett_send instead.",
+                "description": "List paired SSH/relay peers (action=list) or one SSH peer's recent sessions (action=sessions).",
                 "annotations": {"readOnlyHint": true, "openWorldHint": true},
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["list", "sessions"], "default": "list"},
-                    "peer": s("Peer name for action=sessions."),
+                    "peer": s("Peer name (action=sessions)."),
                     "hours": hours_prop(),
                     "all": {"type": "boolean", "description": "Include automation sessions."},
-                    "harness": {"type": "string", "enum": crate::harness::ALL, "description": "Only this harness."},
+                    "harness": {"type": "string", "enum": crate::harness::ALL, "description": "Filter by harness."},
                 }, "additionalProperties": false},
             }),
             json!({
                 "name": "everett_broadcast",
-                "description": "Send one request to explicit session targets (max 16), sequentially through everett_send. Results are per target; one failure does not stop the rest and does not roll back earlier deliveries. Use everett_send for a routed single send.",
+                "description": "Send one request to up to 16 explicit targets sequentially through everett_send; one failure does not stop the rest and does not roll back earlier deliveries.",
                 "inputSchema": {"type": "object", "properties": {
-                    "text": {"type": "string", "description": "The request, sent verbatim to every target.", "maxLength": 65536},
-                    "targets": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string", "maxLength": 256}, "description": "Exact session ids, T3 thread ids, titles, cards, or peer/harness/session targets — same values everett_send accepts for `to`."},
-                    "mode": {"type": "string", "enum": crate::send::MODES, "description": "Delivery mode passed to each send (default ping)."},
-                    "timeout": {"type": "number", "minimum": 1, "maximum": 1800, "description": "Per-target reply wait in seconds (default 300)."},
-                    "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Explicit inbox mode: seconds to wait per target (default 0)."},
+                    "text": {"type": "string", "description": "Request text sent to each target.", "maxLength": 65536},
+                    "targets": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string", "maxLength": 256}, "description": "Target values accepted by everett_send `to`."},
+                    "mode": {"type": "string", "enum": crate::send::MODES, "description": "Delivery mode (default ping)."},
+                    "timeout": {"type": "number", "minimum": 1, "maximum": 1800, "description": "Per-target wait seconds (default 300)."},
+                    "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Inbox mode wait seconds (default 0)."},
                     "hours": hours_prop(),
                 }, "required": ["text", "targets"], "additionalProperties": false},
             }),
             json!({
                 "name": "everett_tasks",
-                "description": "The shared per-project task board at <project>/.everett/tasks.json, visible to every agent working in the project. action=list (default) shows open/claimed/done tasks; add creates one with title; claim marks it yours (owner is your session id); done closes it; remove deletes it. Check the board before duplicating work another session may already own.",
+                "description": "Shared project task board (<project>/.everett/tasks.json): list (default), add, claim, done, remove.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["list", "add", "claim", "done", "remove"], "default": "list"},
-                    "id": s("Task id like t3, for claim/done/remove."),
-                    "title": s("Task text for add."),
+                    "id": s("Task ID (claim/done/remove)."),
+                    "title": s("Task text (add)."),
                 }, "additionalProperties": false},
             }),
         ]
@@ -2268,9 +2260,9 @@ fn is_control_error(data: &Map<String, Value>) -> bool {
 fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let text = if is_error {
         data.get("error").and_then(|v| v.as_str()).map(str::to_string)
-            .unwrap_or_else(|| serde_json::to_string_pretty(&Value::Object(data.clone())).unwrap_or_default())
+            .unwrap_or_else(|| serde_json::to_string(&Value::Object(data.clone())).unwrap_or_default())
     } else {
-        serde_json::to_string_pretty(&Value::Object(data.clone())).unwrap_or_default()
+        serde_json::to_string(&Value::Object(data.clone())).unwrap_or_default()
     };
     let mut out = Map::new();
     out.insert("content".into(), json!([{"type": "text", "text": text}]));

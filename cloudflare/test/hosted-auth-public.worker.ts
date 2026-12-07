@@ -454,3 +454,26 @@ it('expiry sweeps read index entries, not live rows', async () => {
   // Without expires_at indexes each sweep scans all 64 live rows (192 total).
   expect(reads).toBeLessThanOrEqual(6);
 });
+
+it('per-account token quota uses indexes instead of scanning every oauth_tokens row', async () => {
+  const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+  const result = await runInDurableObject(auth, (_, state) => {
+    const sql = state.storage.sql, exp = Date.now() + 3600000;
+    sql.exec("INSERT INTO hosted_agents VALUES('ag-a','A','oauth',1,0,'github:1001')");
+    sql.exec("INSERT INTO hosted_agents VALUES('ag-b','B','oauth',1,0,'github:1002')");
+    sql.exec("INSERT INTO token_families VALUES('fam-a','ag-a','A','c','r',?,0)", exp);
+    sql.exec("INSERT INTO token_families VALUES('fam-b','ag-b','B','c','r',?,0)", exp);
+    for (let i = 0; i < 200; i++) {
+      sql.exec("INSERT INTO oauth_tokens VALUES(?,'refresh','fam-a',?,1)", `ta${i}`, exp);
+      sql.exec("INSERT INTO oauth_tokens VALUES(?,'refresh','fam-b',?,1)", `tb${i}`, exp);
+    }
+    const query = 'SELECT count(*) n FROM oauth_tokens t JOIN token_families f ON t.family_id=f.id JOIN hosted_agents a ON a.agent_id=f.agent_id WHERE a.account=?';
+    const plan = sql.exec(`EXPLAIN QUERY PLAN ${query}`, 'github:1001').toArray().map(r => (r as { detail: string }).detail).join(' | ');
+    const cursor = sql.exec<{ n: number }>(query, 'github:1001');
+    const n = cursor.toArray()[0].n;
+    return { n, reads: cursor.rowsRead, plan };
+  });
+  expect(result.n).toBe(200);
+  expect(result.plan).not.toMatch(/\bSCAN\b/);
+  expect(result.reads, `plan=${result.plan} reads=${result.reads}`).toBeLessThanOrEqual(210);
+});

@@ -1499,3 +1499,27 @@ fn explicit_remote_dispatch_is_bounded_and_gateway_cannot_gain_remote_power() {
     );
     gateway.close();
 }
+
+#[test]
+fn mcp_schema_and_tool_results_stay_compact() {
+    let fx = fixture();
+    let mut server = Server::start(&fx, &[("EVERETT_SESSION_ID", "compact-check")]);
+    let listed = server.request("tools/list", Some(json!({})));
+    let tools_bytes = serde_json::to_vec(&listed["result"]["tools"]).unwrap().len();
+    assert!(
+        tools_bytes <= 16_000,
+        "tools/list schema regressed to {tools_bytes} bytes"
+    );
+    let result = server.call("everett_ls", json!({}));
+    assert_eq!(result["isError"], false, "{result}");
+    let body = text(&result);
+    assert!(
+        !body.contains("\n  "),
+        "tool result text should be compact JSON: {body}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        result["structuredContent"]
+    );
+    server.close();
+}
