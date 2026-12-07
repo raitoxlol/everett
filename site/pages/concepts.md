@@ -135,6 +135,7 @@ restricted tool set. See [MCP gateway](/gateway/).
 | `~/.everett/core/` | Shared core, pending inbox, search store, history |
 | `~/.local/share/teresis/memory.db` | Every learned fact, shared with Teresis clients (path set by `EVERETT_MEMORY_DB`; see [Shared core](/shared-core/)) |
 | `~/.everett/spawned.jsonl` | Sessions Everett started headless |
+| `~/.everett/codex-replies/` | Private temporary reply capture for [headless Codex starts](/message-delivery/#headless-codex) |
 | `~/.everett/mcp.log` | MCP call log (names and status, never argument values) |
 | `~/.everett/cloudflare-auth.json` | Device credential (mode 0600) |
 | `~/.everett/relay-cloudflare/` | Relay keys and pins |

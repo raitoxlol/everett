@@ -391,7 +391,7 @@ transcripts support recent user/assistant reads; Devin SQLite sessions and Muse 
 | Harness | Resume (send) | New session (--spawn) |
 |---|---|---|
 | Claude Code | `claude --resume <id> --print <text>` | `claude --session-id <new uuid> --print <text>` |
-| Codex | `codex exec resume <id> <text>` | `codex exec --skip-git-repo-check -o <file> <text>` |
+| Codex | `codex exec --skip-git-repo-check resume <id> <text>` | `codex exec --skip-git-repo-check -o <file> <text>` |
 | OMP | `omp -r <id> -p <text>` | `omp -p <text>` |
 | Pi | `pi --session <file> -p <text>` | `pi -p <text>` |
 | Hermes Agent | `hermes -p <profile> chat --resume <id> -Q -q <text>` for verified, idle interactive sessions | `hermes chat -Q -q <text>` |
@@ -400,6 +400,9 @@ transcripts support recent user/assistant reads; Devin SQLite sessions and Muse 
 | Muse Code | unsupported: `muse exec --session-id` only assigns an id; interactive `muse resume` accepts no prompt | `muse exec <text>` |
 | T3 Code | Inbox; hooks where supported, otherwise explicit MCP polling; no CLI resume | not supported |
 | OpenAI dots / Grok Bot | Registered external inbox via owner-authorized MCP; no provider resume. Optional owner webhook nudge: [Wake a Grok Bot](#wake-a-grok-bot). | not supported |
+
+Headless Codex start and resume work outside Git repositories. Resume returns
+captured stdout; start uses a [private temporary reply file](docs/message-delivery.md#headless-codex).
 
 The harness appends the request and the reply to that session's history. Everett rechecks the selected Hermes database generation just before a headless launch. Use `--mode inbox` to pin delivery through pickup for both CLI and chat-platform sessions. Scripted Hermes runs (cron, oneshot, webhook) are hidden like other automated runs. Inside Hermes, the native plugin passes its active profile, so `everett ls`, search, routing and `send` discover only that profile's sessions. Cross-profile access is an owner opt-in (`[hermes] cross_profile = true` in `~/.everett/config.toml` or `EVERETT_HERMES_CROSS_PROFILE=1`), never a tool argument. Run outside Hermes with no profile passed, Everett keeps listing every local profile as before. Grok sessions are read from `~/.grok/sessions/<url-encoded cwd>/<id>/` (`summary.json` for id, folder, and title; `prompt_history.jsonl` for the typed requests). A Grok session counts as running while `~/.grok/active_sessions.json` names it with a live process id. Headless `grok -p` runs are hidden like other scripted runs. Devin CLI sessions are read from `sessions.db` under `$DEVIN_HOME`, else the platform data dir (`~/Library/Application Support/devin/cli` on macOS, `~/.local/share/devin/cli` on Linux): the `sessions` table gives id, folder, title, and activity; `message_nodes` gives the user asks when the CLI build has it, otherwise `transcripts/<id>.json` carries the listing. Hidden sessions are skipped. Devin has session-binding hooks but no inbox-injection hooks. Idle sessions use headless `devin --resume <id>`; open sessions require explicit MCP inbox polling. Muse Code sessions are read from `session-index.db` under `$MUSE_DATA_HOME`, else `$XDG_DATA_HOME/muse`, else `~/.local/share/muse`: the `sessions` table gives id, workspace folder, title, first prompt, and activity, and each session's `session.jsonl` log gives the latest user request.
 
@@ -748,6 +751,11 @@ Local MCP sessions can update memory immediately with `everett_core(action="forg
 Changes default to global scope. Pass `project="atlas"` for project scope, or `scope="project"` for the current project. Forget/correct also update exact matches in the searchable store, including facts dropped from the compact core. They do not match semantic paraphrases. A running merge makes either action fail with a retry message. File and search-store writes are separate: a storage error can leave a partial change; retry the same action after resolving the error to finish it. Generated vault mirrors update after a successful change. History backups stay intact and are never merge inputs. Gateway connections remain read-only for compact shared core and reject local search or mutation arguments.
 
 Every learned fact is also saved to `memory.db`, a SQLite database Everett shares with Python Teresis clients, and `everett recall "cost reports" --project orbit` (or the `everett_recall` MCP tool) searches all of them with word, stem, and typo-tolerant matching. The database lives at `EVERETT_MEMORY_DB`, else `$EVERETT_HOME/.local/share/teresis/memory.db`, else `$TERESIS_DB`, else `$XDG_DATA_HOME/teresis/memory.db`, else `~/.local/share/teresis/memory.db`; `EVERETT_MEMORY_DB=off` disables it. `everett learn --key user.editor` names a fact that changes, so a new value replaces the old one in memory search while `everett recall` still returns only the latest. Forget and correct through `everett_core` update memory.db too. Everett uses word and fuzzy matching only; it does not write vectors or rerank.
+
+Before taking a shared-core lock, Everett prepares private `~/.everett/` and
+`~/.everett/core/` directories. On Windows it can tighten inherited permissions
+on eligible existing memory directories. This does not change permissions on the
+separately configured Teresis database.
 
 Facts are stored in memory.db under scope `global` or `project/<project>`. Recall searches the current or named project plus `global` by default; `--scope project` searches only the project and `--scope global` only global. Outside a project, recall searches global. Writing to memory.db is best effort: a missing, locked, or broken file never fails `everett learn`, which prints a warning instead, and secrets are scrubbed before the copy is written. Gateway connections do not get `everett_recall`.
 
