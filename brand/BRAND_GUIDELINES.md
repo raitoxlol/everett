@@ -13,9 +13,9 @@ The visual identity below is locked. Future sessions, marketing assets, sites, a
 ## 1. Brand basics
 
 - **Name:** `everett` in lowercase for logo lockups and CLI contexts; `Everett` in prose and headings. Named after physicist Hugh Everett III (many-worlds): every coding-agent session branches from the same origin with its own history.
-- **Mission:** Give developers and their coding agents one neutral, local-first layer to see, reach, equip, and share memory across parallel sessions, whatever harness started them.
-- **Primary tagline:** One layer above all your coding-agent sessions.
-- **Functional subline:** Route requests, messages, skills, and shared memory across your coding-agent sessions with one native Rust binary.
+- **Mission:** Let people and their AI agents see every session, send tasks and messages between them, and share memory and skills across tools and machines.
+- **Primary tagline:** Let your agents talk to each other.
+- **Functional subline:** Route tasks, send messages and replies, and share skills and memory across your agent sessions with one native Rust binary.
 - **Design direction:** Everett dispatch desk (`DESIGN.md`). Warm paper surfaces, a dark charcoal rail, 1px rules, and one oxide-orange signal accent. Real session data owns the screen.
 
 ## 2. Five accuracy rules

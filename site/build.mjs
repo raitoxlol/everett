@@ -473,8 +473,8 @@ function homePage() {
     ${PI()}
     <p class="tag">documentation · v${esc(version)}</p>
     <h1>Everett docs</h1>
-    <p class="say">Many sessions. One mind.</p>
-    <p>Everything needed to install Everett, run it from the terminal, and let your agents use it through MCP: routing, messaging, events, shared memory, devices and integrations. Built from the <a class="u" href="${site.repo}" rel="noopener">repository</a>'s own docs.</p>
+    <p class="say">Let your agents talk to each other.</p>
+    <p>Everything you need to install Everett, use it in your terminal, and connect your agents over MCP: routing, messaging, status updates, shared memory, devices, and integrations. Built from the <a class="u" href="${site.repo}" rel="noopener">repository</a>'s own docs.</p>
     <div class="setup-actions"><a class="setup-primary" href="${root}quickstart/">Start with the quickstart <span aria-hidden="true">→</span></a><a class="u" href="${site.repo}" rel="noopener">View on GitHub ↗</a></div>
     <p class="setup-note">Agents: read <a class="u" href="${root}llms.txt">/llms.txt</a>. Every page has a Markdown twin at <code>/&lt;page&gt;.md</code>; <a class="u" href="${root}llms-full.txt">/llms-full.txt</a> is the whole site in one file.</p>
   </header>
@@ -532,7 +532,7 @@ function homePage() {
     ${footHtml(root)}
   </section>
 </main>`;
-  return layout({ root, title: 'Everett docs · many sessions, one mind', description: site.tagline, current: 'index', body, bodyClass: 'is-home', mdHref: `${root}index.md`, side: false, canonical: SITE_URL ? `${SITE_URL}/` : null });
+  return layout({ root, title: 'Everett docs · let your agents talk to each other', description: site.tagline, current: 'index', body, bodyClass: 'is-home', mdHref: `${root}index.md`, side: false, canonical: SITE_URL ? `${SITE_URL}/` : null });
 }
 
 
@@ -581,7 +581,7 @@ const llms = `# Everett
 
 > ${site.tagline}
 
-Everett is one native binary for macOS, Linux, and Windows x64 that discovers the sessions your coding-agent harnesses (Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, Muse Code; T3 Code as an overlay) already recorded, summarizes them with cards, routes requests between them, delivers messages and replies, records status events, and maintains a shared memory core. Agents use it through the \`everett mcp\` stdio server.
+Everett is one native binary for macOS, Linux, and Windows x64 that lets your AI agents talk to each other. It reads the sessions your agents (Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, Muse Code; T3 Code as an overlay) already record, keeps a short summary card for each, routes tasks to the right session, delivers messages and replies, tracks status events, and maintains shared memory. Agents use it through the \`everett mcp\` stdio server.
 
 How to read these docs as an agent:
 - Each entry below links to a Markdown version of the page. Every HTML page at /<slug>/ has a Markdown twin at /<slug>.md.
