@@ -423,6 +423,21 @@ fn everett_files(home: &Path) -> Vec<String> {
     out
 }
 
+/// MCP tool results carry the same JSON as `structuredContent` in `content[].text`.
+/// #352 switched that text from pretty-printed to compact JSON on purpose, so compare
+/// the parsed value instead of its whitespace.
+fn normalize_text_json(mut response: Value) -> Value {
+    if let Some(content) = response.pointer_mut("/result/content").and_then(Value::as_array_mut) {
+        for item in content {
+            let parsed = item.get("text").and_then(Value::as_str).and_then(|text| serde_json::from_str::<Value>(text).ok());
+            if let Some(parsed) = parsed {
+                item["text"] = parsed;
+            }
+        }
+    }
+    response
+}
+
 fn fixture_file() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH)
 }
@@ -473,7 +488,7 @@ fn control_and_send_match_b5d5993_precedence_rows() {
         let before = everett_files(&fixture.home());
         let actual = call(&binary, &fixture, row);
         let expected_response = expected.get("changed_response").unwrap_or(&expected["response"]);
-        if &actual != expected_response {
+        if normalize_text_json(actual.clone()) != normalize_text_json(expected_response.clone()) {
             mismatches.push(format!("{}\nexpected {}\nactual {}", row.name, expected_response, actual));
         }
         let after = everett_files(&fixture.home());
