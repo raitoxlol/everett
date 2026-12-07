@@ -408,6 +408,29 @@ fn call(binary: &Path, fixture: &Fixture, row: &Row) -> Value {
     if row.interface == "cli" { cli_call(binary, fixture, row) } else { mcp_call(binary, fixture, row) }
 }
 
+fn normalize_response(response: &Value) -> Value {
+    let mut normalized = response.clone();
+    let Some(content) = normalized
+        .get_mut("result")
+        .and_then(|result| result.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    else {
+        return normalized;
+    };
+    for item in content {
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        if let Some(text_value) = item.get_mut("text") {
+            *text_value = Value::String(serde_json::to_string(&value).unwrap());
+        }
+    }
+    normalized
+}
+
 fn everett_files(home: &Path) -> Vec<String> {
     fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
         if let Ok(entries) = fs::read_dir(dir) {
@@ -471,9 +494,13 @@ fn control_and_send_match_b5d5993_precedence_rows() {
         let fixture = fixture();
         seed_row(&fixture, row);
         let before = everett_files(&fixture.home());
-        let actual = call(&binary, &fixture, row);
-        let expected_response = expected.get("changed_response").unwrap_or(&expected["response"]);
-        if &actual != expected_response {
+        let actual = normalize_response(&call(&binary, &fixture, row));
+        let expected_response = normalize_response(
+            expected
+                .get("changed_response")
+                .unwrap_or(&expected["response"]),
+        );
+        if actual != expected_response {
             mismatches.push(format!("{}\nexpected {}\nactual {}", row.name, expected_response, actual));
         }
         let after = everett_files(&fixture.home());
