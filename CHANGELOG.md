@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The native Hermes plugin now checks handoff approval after tool argument rewrites on hosts that support `pre_tool_authorize`. Older Hermes hosts still apply the approval policy through the earlier `pre_tool_call` hook ([#349](https://github.com/raitoxlol/everett/pull/349)).
 - Resume eligible idle local Codex sessions outside Git repositories, matching headless start (#346).
 
 ### Security

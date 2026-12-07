@@ -697,5 +697,130 @@ describe('Expiry cleanup indexing', () => {
     });
     for (const [table, plan] of Object.entries(plans)) expect(plan, table).toMatch(/SEARCH .* USING/);
   });
+
+  it('keeps warm OAuth introspection at <=5 SQLite reads and 1 SQLite write', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const { access_token } = await (await exchange(await consent(browser))).json() as { access_token: string };
+    expect((await introspect(access_token)).active).toBe(true);
+
+    await runInDurableObject(auth, (_instance, state) => {
+      const sql = state.storage.sql;
+      const orig = sql.exec.bind(sql);
+      const totals = { reads: 0, writes: 0 };
+      (state as unknown as { __meter?: typeof totals; __origExec?: typeof orig }).__meter = totals;
+      (state as unknown as { __origExec?: typeof orig }).__origExec = orig;
+      sql.exec = ((query: string, ...bindings: unknown[]) => {
+        const cursor = orig(query, ...bindings);
+        const toArray = cursor.toArray.bind(cursor);
+        let counted = false;
+        const count = () => {
+          if (counted) return;
+          counted = true;
+          totals.reads += cursor.rowsRead;
+          totals.writes += cursor.rowsWritten;
+        };
+        cursor.toArray = () => {
+          const rows = toArray();
+          count();
+          return rows;
+        };
+        if (/^(INSERT|UPDATE|DELETE)\b/i.test(query.trim())) count();
+        return cursor;
+      }) as typeof sql.exec;
+    });
+
+    const body = await introspect(access_token);
+    expect(body.active).toBe(true);
+    expect(body.everett_account).toBe(`github:${hostedConfig(bindings as unknown as HostedAuthEnv).ownerId}`);
+
+    const totals = await runInDurableObject(auth, (_instance, state) => {
+      const s = state as unknown as { __meter?: { reads: number; writes: number }; __origExec?: typeof state.storage.sql.exec };
+      if (s.__origExec) state.storage.sql.exec = s.__origExec;
+      return s.__meter!;
+    });
+    expect(totals.writes, `warm introspect writes=${totals.writes} reads=${totals.reads}`).toBe(1);
+    expect(totals.reads, `warm introspect reads=${totals.reads} writes=${totals.writes}`).toBe(5);
+  });
+
+  it('still enforces the exact per-minute rate limit after same-window updates', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const { access_token } = await (await exchange(await consent(browser))).json() as { access_token: string };
+    const window = Math.floor(Date.now() / 60000);
+    await runInDurableObject(auth, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO auth_rates VALUES('oauth-introspect',?,1199) ON CONFLICT(scope) DO UPDATE SET window=excluded.window,count=excluded.count", window);
+    });
+    expect((await introspect(access_token)).active).toBe(true);
+    const limited = await fetchWorker('/oauth/introspect', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${(bindings as unknown as HostedAuthEnv).EVERETT_OAUTH_INTROSPECTION_SECRET}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ token: access_token }).toString(),
+    });
+    expect(limited.status).toBe(429);
+    expect((await limited.json() as { error: string }).error).toBe('rate_limit');
+  });
+
+  it('caps rotated refresh token retention to 24h while preserving replay revocation', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const initial = await (await exchange(await consent(browser))).json() as { access_token: string; refresh_token: string };
+    const before = Date.now();
+    const refreshed = await fetchWorker('/oauth/token', form({
+      grant_type: 'refresh_token',
+      refresh_token: initial.refresh_token,
+      client_id: client,
+      resource,
+    }));
+    expect(refreshed.status).toBe(200);
+    const next = await refreshed.json() as { access_token: string; refresh_token: string };
+    const usedRow = await runInDurableObject(auth, (_instance, state) =>
+      state.storage.sql.exec<{ expires_at: number }>("SELECT expires_at FROM oauth_tokens WHERE kind='refresh' AND used=1").one());
+    expect(usedRow.expires_at).toBeLessThanOrEqual(before + 86400000 + 10000);
+    expect(usedRow.expires_at).toBeGreaterThan(before + 86400000 - 60000);
+    // Replaying the rotated refresh token within 24h still revokes the active family.
+    const replay = await fetchWorker('/oauth/token', form({
+      grant_type: 'refresh_token',
+      refresh_token: initial.refresh_token,
+      client_id: client,
+      resource,
+    }));
+    expect(replay.status).toBe(400);
+    expect((await introspect(next.access_token)).active).toBe(false);
+  });
+
+  it('prunes oauth_tokens for revoked token families on revocation and cleanup', async () => {
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    const browser = new Browser();
+    await browser.login();
+    const initial = await (await exchange(await consent(browser))).json() as { access_token: string; refresh_token: string };
+    expect((await fetchWorker('/oauth/revoke', form({ token: initial.refresh_token, client_id: client }))).status).toBe(200);
+    const afterRevoke = await runInDurableObject(auth, (_instance, state) => ({
+      tokens: state.storage.sql.exec<{ n: number }>('SELECT count(*) n FROM oauth_tokens').one().n,
+      revokedFamilies: state.storage.sql.exec<{ n: number }>('SELECT count(*) n FROM token_families WHERE revoked=1').one().n,
+    }));
+    expect(afterRevoke.revokedFamilies).toBe(1);
+    expect(afterRevoke.tokens).toBe(0);
+
+    // Pre-existing tokens left on a revoked family before this deploy are swept on cleanup using an index.
+    const plan = await runInDurableObject(auth, (_instance, state) => {
+      const fam = state.storage.sql.exec<{ id: string }>('SELECT id FROM token_families WHERE revoked=1 LIMIT 1').one().id;
+      state.storage.sql.exec("INSERT INTO oauth_tokens VALUES('legacy-revoked-tok','refresh',?,?,1)", fam, Date.now() + 86400000 * 20);
+      return state.storage.sql.exec('EXPLAIN QUERY PLAN SELECT t.rowid FROM oauth_tokens t JOIN token_families f ON f.id=t.family_id WHERE f.revoked=1 LIMIT 256')
+        .toArray().map(r => (r as { detail: string }).detail).join(' | ');
+    });
+    expect(plan).not.toMatch(/\bSCAN\b/);
+    // Trigger cleanup via a non-introspection/non-discovery route.
+    await fetchWorker('/enroll');
+    const remaining = await runInDurableObject(auth, (_instance, state) =>
+      state.storage.sql.exec<{ n: number }>('SELECT count(*) n FROM oauth_tokens').one().n);
+    expect(remaining).toBe(0);
+  });
 });
 
