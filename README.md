@@ -794,6 +794,11 @@ Hermes Agent users should install the [native Hermes plugin](plugins/everett-her
 for per-session tool binding and native Hermes commands and hooks. It uses the installed binary
 and the same account check; the manual MCP entry is a more limited alternative.
 
+With the updated native plugin, Hermes checks handoff approval after tool arguments are rewritten
+on hosts that support final-tool authorization. Older hosts still check earlier, using the legacy
+hook. Check that your running Hermes host supports this feature before relying on approval of
+the final arguments. See the [plugin's approval policy](plugins/everett-hermes/README.md#security-model).
+
 Everett is mostly used by agents. `everett mcp` is a native Rust stdio MCP server (JSON-RPC 2.0, protocol versions 2025-06-18, 2025-03-26, and 2024-11-05), so MCP-capable harnesses get Everett as native tools.
 
 After 2.6.1, the stdio server uses shorter initialization instructions and tool descriptions. Tool names, argument schemas (apart from descriptions), and annotations are unchanged. Results carry the same data in `structuredContent` where present. When `content[0].text` contains JSON, it is now compact, including for errors returned as JSON. Parse that JSON rather than relying on its whitespace. Plain-text error messages remain plain text.
