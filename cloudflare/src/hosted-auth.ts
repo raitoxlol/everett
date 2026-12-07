@@ -21,7 +21,7 @@ function meshButtons(state: string): string {
   return choices.map(value => `<button name="decision" value="${value}">${meshDecisions[value].label}</button>`).join('');
 }
 
-const DEVICE_MS = 10 * MINUTE, CODE_MS = 5 * MINUTE, ACCESS_MS = 15 * MINUTE, REFRESH_MS = 30 * DAY, SESSION_MS = 12 * 60 * MINUTE;
+const DEVICE_MS = 10 * MINUTE, CODE_MS = 5 * MINUTE, ACCESS_MS = 15 * MINUTE, REFRESH_MS = 30 * DAY, USED_REFRESH_MS = DAY, SESSION_MS = 12 * 60 * MINUTE;
 const secretPattern = /^[a-f0-9]{64}$/;
 const hash = (v: string) => digest(new TextEncoder().encode(v));
 const random = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
@@ -277,6 +277,8 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
       CREATE TABLE IF NOT EXISTS auth_requests(id TEXT PRIMARY KEY,client_id TEXT NOT NULL,client_name TEXT NOT NULL,redirect_uri TEXT NOT NULL,resource TEXT NOT NULL,challenge TEXT NOT NULL,state TEXT,binding_hash TEXT NOT NULL,phase TEXT NOT NULL,event_id TEXT NOT NULL UNIQUE,agent_id TEXT,expires_at INTEGER NOT NULL,account TEXT);
       CREATE TABLE IF NOT EXISTS auth_codes(code_hash TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE,agent_id TEXT NOT NULL,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,resource TEXT NOT NULL,challenge TEXT NOT NULL,expires_at INTEGER NOT NULL,used INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS token_families(id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,name TEXT NOT NULL,client_id TEXT NOT NULL,resource TEXT NOT NULL,expires_at INTEGER NOT NULL,revoked INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS token_families_agent ON token_families(agent_id);
+      CREATE INDEX IF NOT EXISTS token_families_revoked ON token_families(revoked) WHERE revoked=1;
       CREATE TABLE IF NOT EXISTS oauth_tokens(token_hash TEXT PRIMARY KEY,kind TEXT NOT NULL,family_id TEXT NOT NULL,expires_at INTEGER NOT NULL,used INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS oauth_family ON oauth_tokens(family_id);
       CREATE INDEX IF NOT EXISTS oauth_tokens_expiry ON oauth_tokens(expires_at);
@@ -346,10 +348,16 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     return hash(`everett-requester-v1:${c.githubSecret}:${ip}`);
   }
   #rate(scope: string, limit: number, windowMs = MINUTE) {
-    const window = Math.floor(Date.now() / windowMs), row = this.#row<{ window: number; count: number }>('SELECT * FROM auth_rates WHERE scope=?', scope);
-    const count = row?.window === window ? row.count : 0;
-    if (count >= limit) throw new RelayError('rate_limit', 429);
-    this.ctx.storage.sql.exec('INSERT INTO auth_rates VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET window=excluded.window,count=excluded.count', scope, window, count + 1);
+    if (limit <= 0) throw new RelayError('rate_limit', 429);
+    const window = Math.floor(Date.now() / windowMs);
+    const updated = this.#row<{ count: number }>(
+      'UPDATE auth_rates SET count=count+1 WHERE scope=? AND window=? AND count<? RETURNING count',
+      scope, window, limit,
+    );
+    if (updated) return;
+    const row = this.#row<{ window: number; count: number }>('SELECT window,count FROM auth_rates WHERE scope=?', scope);
+    if (row?.window === window && row.count >= limit) throw new RelayError('rate_limit', 429);
+    this.ctx.storage.sql.exec('INSERT INTO auth_rates VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET window=excluded.window,count=excluded.count', scope, window, 1);
   }
   /// Minute window of the last auth_rates sweep. In-memory only: an evicted
   /// object sweeps once on wake. Stale buckets are harmless because #rate
@@ -361,6 +369,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     const now = Date.now();
     for (const table of ['gh_states', 'owner_sessions', 'device_requests', 'auth_requests', 'auth_codes']) this.ctx.storage.sql.exec(`DELETE FROM ${table} WHERE rowid IN(SELECT rowid FROM ${table} WHERE expires_at<=? LIMIT 128)`, now);
     this.ctx.storage.sql.exec('DELETE FROM oauth_tokens WHERE rowid IN(SELECT rowid FROM oauth_tokens WHERE expires_at<=? LIMIT 256)', now);
+    this.ctx.storage.sql.exec('DELETE FROM oauth_tokens WHERE rowid IN(SELECT t.rowid FROM oauth_tokens t JOIN token_families f ON f.id=t.family_id WHERE f.revoked=1 LIMIT 256)');
     this.ctx.storage.sql.exec('DELETE FROM mesh_grants WHERE rowid IN (SELECT rowid FROM mesh_grants WHERE expires_at<=? LIMIT 128)', now - MESH_HISTORY_MS);
     const window = Math.floor(now / MINUTE);
     if (window !== this.#ratesSwept) {
@@ -666,11 +675,14 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     return redirect(`${host}/enroll?code=${p.user_code}`);
   }
 
-  async #live(c: HostedConfig, agentId: string) {
+  async #liveAccount(c: HostedConfig, agentId: string): Promise<Subject | null> {
     const row = this.#row<Agent>('SELECT * FROM hosted_agents WHERE agent_id=?', agentId);
-    if (!row || row.revoked || !row.account || !this.#accountAllowed(c, row.account)) return false;
+    if (!row || row.revoked || !row.account || !this.#accountAllowed(c, row.account)) return null;
     const identity = this.#identityFor(row.account, c);
-    return await this.#relayFor(identity).credentialActive(identity, agentId);
+    return await this.#relayFor(identity).credentialActive(identity, agentId) ? row.account : null;
+  }
+  async #live(c: HostedConfig, agentId: string) {
+    return (await this.#liveAccount(c, agentId)) !== null;
   }
   async #enrollPage(request: Request, url: URL, c: HostedConfig) {
     const p = fields(url.searchParams, ['code', 'request', 'mesh']);
@@ -795,6 +807,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
       this.ctx.storage.sql.exec('UPDATE hosted_agents SET revoked=1 WHERE agent_id=?', p.agent_id);
       this.ctx.storage.sql.exec('UPDATE native_tokens SET revoked=1 WHERE agent_id=?', p.agent_id);
       this.ctx.storage.sql.exec('UPDATE token_families SET revoked=1 WHERE agent_id=?', p.agent_id);
+      this.ctx.storage.sql.exec('DELETE FROM oauth_tokens WHERE family_id IN(SELECT id FROM token_families WHERE agent_id=?)', p.agent_id);
     });
     return redirect(`${host}/enroll`);
   }
@@ -857,17 +870,23 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
   }
 
   #family(id: string) { return this.#row<Family>('SELECT * FROM token_families WHERE id=?', id); }
-  #revokeFamily(id: string) { this.ctx.storage.sql.exec('UPDATE token_families SET revoked=1 WHERE id=?', id); }
-  async #familyLive(c: HostedConfig, family: Family | undefined) {
-    return !!family && !family.revoked && family.expires_at > Date.now() && c.clients.includes(family.client_id) && c.resources.includes(family.resource) && await this.#live(c, family.agent_id);
+  #revokeFamily(id: string) {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec('UPDATE token_families SET revoked=1 WHERE id=?', id);
+      this.ctx.storage.sql.exec('DELETE FROM oauth_tokens WHERE family_id=?', id);
+    });
+  }
+  async #familyLiveAccount(c: HostedConfig, family: Family | undefined): Promise<Subject | null> {
+    if (!family || family.revoked || family.expires_at <= Date.now() || !c.clients.includes(family.client_id) || !c.resources.includes(family.resource)) return null;
+    return this.#liveAccount(c, family.agent_id);
   }
   /// Public-mode per-account token bounds: the family→agent→account join is
   /// the same canonical ownership column the rest of the broker uses. Bounds
   /// both the issuance rate and retained rows so one account cannot starve or
   /// fill the shared oauth_tokens table.
-  #tokenQuota(c: HostedConfig, agentId: string) {
+  #tokenQuota(c: HostedConfig, agentId: string, verifiedAccount?: Subject) {
     if (c.enrollment !== 'public') return;
-    const account = this.#row<{ account: string }>('SELECT account FROM hosted_agents WHERE agent_id=?', agentId)?.account;
+    const account = verifiedAccount ?? this.#row<{ account: string }>('SELECT account FROM hosted_agents WHERE agent_id=?', agentId)?.account;
     if (!account) throw new RelayError('invalid_grant', 400);
     this.#rate(`oauth-token:${account}`, 40);
     const retained = this.#row<{ n: number }>('SELECT count(*) n FROM oauth_tokens t JOIN token_families f ON t.family_id=f.id JOIN hosted_agents a ON a.agent_id=f.agent_id WHERE a.account=?', account)!.n;
@@ -915,12 +934,14 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
       const family = token && this.#family(token.family_id);
       if (!token || token.kind !== 'refresh' || !family || family.client_id !== p.client_id) throw new RelayError('invalid_grant', 400);
       if (token.used) { this.#revokeFamily(family.id); throw new RelayError('invalid_grant', 400); }
-      if (token.expires_at <= Date.now() || !await this.#familyLive(c, family)) { this.#revokeFamily(family.id); throw new RelayError('invalid_grant', 400); }
+      const account = token.expires_at > Date.now() ? await this.#familyLiveAccount(c, family) : null;
+      if (!account) { this.#revokeFamily(family.id); throw new RelayError('invalid_grant', 400); }
       if (p.resource !== undefined && p.resource !== family.resource) throw new RelayError('invalid_target', 400);
       if (p.scope !== undefined && p.scope !== 'everett') throw new RelayError('invalid_scope', 400);
-      this.#tokenQuota(c, family.agent_id);
+      this.#tokenQuota(c, family.agent_id, account);
+      const replayUntil = Math.min(token.expires_at, Date.now() + USED_REFRESH_MS);
       const result = this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec('UPDATE oauth_tokens SET used=1 WHERE token_hash=?', token.token_hash);
+        this.ctx.storage.sql.exec('UPDATE oauth_tokens SET used=1,expires_at=? WHERE token_hash=?', replayUntil, token.token_hash);
         return this.#issueTokens(family);
       });
       return json(result);
@@ -935,9 +956,10 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     if (!p.token || p.token.length > 1024) throw new RelayError('invalid_request', 400);
     if (!/^eva_[a-f0-9]{64}$/.test(p.token)) return json({ active: false });
     const token = this.#row<OAuthToken>('SELECT * FROM oauth_tokens WHERE token_hash=?', hash(p.token)), family = token && this.#family(token.family_id);
-    if (!token || token.kind !== 'access' || token.expires_at <= Date.now() || !await this.#familyLive(c, family)) return json({ active: false });
+    const account = token && token.kind === 'access' && token.expires_at > Date.now() ? await this.#familyLiveAccount(c, family) : null;
+    if (!account) return json({ active: false });
     return json({ active: true, iss: c.issuer, aud: family!.resource, exp: Math.floor(token.expires_at / 1000), scope: 'everett', sub: family!.agent_id,
-      everett_agent: family!.agent_id, everett_agent_name: family!.name, everett_account: this.#row<Agent>('SELECT * FROM hosted_agents WHERE agent_id=?', family!.agent_id)?.account, client_id: family!.client_id, token_type: 'Bearer' });
+      everett_agent: family!.agent_id, everett_agent_name: family!.name, everett_account: account, client_id: family!.client_id, token_type: 'Bearer' });
   }
   async #revokeToken(request: Request, c: HostedConfig) {
     this.#rate('oauth-revoke', 120);
