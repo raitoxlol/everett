@@ -54,6 +54,26 @@ being alive does not prove it can receive a prompt. Legacy queue delivery requir
 an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
 previous behavior only when explicitly selected.
 
+## Headless Codex
+
+Everett can ping or resume an eligible idle local Codex session in its recorded
+working directory even if that directory is outside a Git repository. Starting a
+new headless Codex session also works outside Git. This does not add a native
+wake path for an already attached Codex session or change how T3-owned sessions
+are delivered.
+
+Resume returns captured stdout. For a new headless Codex session, Everett creates
+and verifies a private per-run directory and reply file under
+`~/.everett/codex-replies/` (or `$EVERETT_HOME/.everett/codex-replies/`) before
+launch. Everett requests Unix modes `0700` and `0600` for the directory and file,
+respectively. On Windows, protected ACLs grant access to the current user and
+SYSTEM. If Everett cannot verify the path or prepare private storage, it refuses
+to launch. It prefers readable, nonempty file output over stdout and attempts to
+remove the per-run directory and file when the run ends.
+
+These protections apply to Everett's temporary capture, not to Codex's own
+session history. Returned output is not proof of task completion.
+
 ## Attached OMP sessions
 
 On OMP 18.12.2, the running Everett extension watches its session's inbox and
