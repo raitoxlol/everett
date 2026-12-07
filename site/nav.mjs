@@ -11,7 +11,7 @@
 
 export const site = {
   name: 'Everett',
-  tagline: 'Coordinate multi-agent coding work with routing, MCP messaging, and shared memory across coding-agent sessions.',
+  tagline: 'Let your agents talk to each other. Route tasks, send messages and replies, and share memory across sessions.',
   repo: 'https://github.com/raitoxlol/everett',
   branch: 'main',
 };
@@ -22,8 +22,8 @@ export const groups = [
     title: 'Get started',
     pages: [
       { slug: 'introduction', title: 'Introduction', authored: true,
-        summary: 'What Everett is, which harnesses it supports, and how the pieces fit together.',
-        readWhen: 'You are new to Everett or need the one-page mental model.' },
+        summary: 'What Everett does, which agents it works with, and how the pieces fit together.',
+        readWhen: 'You are new to Everett or want the quick overview.' },
       { slug: 'quickstart', title: 'Quickstart', file: 'README.md', sections: ['Quickstart'], exclude: ['Setup options'],
         summary: 'Install the binary, register hooks and MCP, sign in for tools, and verify in your client.',
         readWhen: 'You are installing or upgrading Everett on a Mac or Linux machine.' },

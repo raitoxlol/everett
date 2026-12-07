@@ -3,7 +3,7 @@ name = "everett"
 version = "2.6.1"
 edition = "2021"
 rust-version = "1.89"
-description = "One layer above all your coding-agent sessions"
+description = "Let your agents talk to each other across sessions and machines"
 license = "MIT"
 
 [[bin]]

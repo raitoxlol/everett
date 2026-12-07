@@ -30,7 +30,7 @@ linux_intel="$(sha x86_64-unknown-linux-musl)"
 
 cat <<RUBY
 class Everett < Formula
-  desc "Layer above every coding-agent session on your machine"
+  desc "Let your agents talk to each other across sessions and machines"
   homepage "https://github.com/raitoxlol/everett"
   version "$version"
   license "MIT"

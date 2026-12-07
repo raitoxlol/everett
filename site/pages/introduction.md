@@ -1,8 +1,8 @@
-Everett is a neutral MCP coordination layer over the coding-agent sessions you already run.
-It reads the session stores your harnesses write, summarizes each session with a short card,
-routes a new request to the session it continues, delivers agent-to-agent messages between
-sessions, and gives every session the same shared memory. You drive it from the `everett`
-CLI; agents drive it through `everett mcp`.
+Everett lets your AI agents talk to each other.
+It reads the sessions your agents already run (read-only), keeps a short summary card for each one,
+sends each new request to the right session, delivers messages and replies between agents,
+and gives every session the same shared memory. You use it from the `everett` CLI;
+your agents use it through `everett mcp`.
 
 It is one native binary for macOS, Linux, and Windows x64. Local CLI sessions, routing, inboxes, hooks,
 MCP registration, and SSH peers need no account. Everett MCP tool calls require
@@ -12,8 +12,8 @@ MCP registration, and SSH peers need no account. Everett MCP tool calls require
 
 | Kind | Agents |
 | --- | --- |
-| Local harnesses | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code |
-| Overlay | T3 Code threads, recognized through the harness session each thread drives |
+| Local agents | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code |
+| Overlay | T3 Code threads, recognized through the underlying agent session each thread drives |
 | Cloud agents | OpenAI dots, Grok Bot and the Muse VM agent, through registered external inboxes |
 | Unverified | Hark |
 
@@ -22,20 +22,20 @@ A supported integration does not mean every agent can be woken. See
 
 ## What it does
 
-- **Discover.** `everett ls` lists recent sessions from every harness, one line each, by reading
-  their existing stores read-only. Nothing needs to be launched through Everett first.
-- **Summarize.** Each session gets a [card](/session-cards/) of 50 words or fewer: what it is
-  about, its state, and the next step. Agents write their own; hooks write a fallback.
-- **Route.** `everett route "<text>"` picks the session a request continues and answers
-  `SESSION`, `NEW`, or `ASK` with a confidence. See [Routing](/routing/).
-- **Deliver.** `everett send` routes and pings: idle sessions run headless, verified Claude
+- **See every session.** `everett ls` lists recent sessions across every supported agent, one line each,
+  by reading their existing files read-only. You do not need to launch sessions through Everett first.
+- **Keep short summaries.** Each session gets a [card](/session-cards/) of 50 words or fewer: what it is
+  working on, where it stands, and what is next. Agents write their own; hooks write a fallback.
+- **Route to the right session.** `everett route "<text>"` finds the session a request belongs to and answers
+  `SESSION`, `NEW`, or `ASK` with a confidence score. See [Routing](/routing/).
+- **Send messages and get replies.** `everett send` routes and delivers: idle sessions run headless, verified Claude
   background sessions get a native inbox nudge, and replies land in the sender's inbox. See
   [Sending and live delivery](/live-delivery/).
-- **Report.** Sessions record `done`, `blocked`, `needs-input`, or `info` [events](/events/);
+- **Track status.** Sessions record `done`, `blocked`, `needs-input`, or `info` [events](/events/);
   blocked sessions notify you.
-- **Remember.** `everett learn` feeds a [shared core](/shared-core/) that every new session
+- **Share memory.** `everett learn` adds facts to a [shared core](/shared-core/) that every new session
   receives at start and can search mid-session; `everett recall` searches every learned fact.
-- **Reach other devices.** Inbox-only [SSH peers](/cross-device/) or the end-to-end encrypted
+- **Connect other devices.** Inbox-only [SSH peers](/cross-device/) or the end-to-end encrypted
   [Cloudflare relay](/cloudflare-relay/) connect sessions on other computers.
 
 ## How the pieces fit
