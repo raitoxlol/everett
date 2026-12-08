@@ -28,7 +28,7 @@ export const groups = [
         summary: 'What Everett does, which agents it works with, and how the pieces fit together.',
         readWhen: 'You are new to Everett or want the quick overview.' },
       { slug: 'quickstart', title: 'Quickstart', file: 'README.md', sections: ['Quickstart'], exclude: ['Setup options'],
-        summary: 'Install the binary, register hooks and MCP, sign in for tools, and verify in your client.',
+        summary: 'Install the binary, register hooks and MCP, and verify local tools in your client.',
         readWhen: 'You are installing or upgrading Everett on a Mac or Linux machine.' },
       { slug: 'onboarding', title: 'Onboarding wizard', file: 'README.md', sections: ['Setup options'],
         summary: 'The interactive setup flow, its keys, non-interactive flags, and optional Jev routing.',

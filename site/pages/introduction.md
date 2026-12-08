@@ -86,7 +86,7 @@ Default routing is local and makes no model call. Jev is an optional router that
 
 ### Do I need an account?
 
-Local CLI sessions, routing, inboxes, hooks, MCP registration, and SSH peers need no account. Calling Everett MCP tools requires `everett login` in the same profile, and each tool call verifies the account online.
+Local CLI sessions, routing, inboxes, hooks, MCP registration, local MCP tools, and SSH peers need no account. Only Cloudflare relay and cross-device actions need `everett login` in the same profile. Releases up to 2.6.1 require it for every MCP tool call.
 
 ### How do I install Everett?
 
