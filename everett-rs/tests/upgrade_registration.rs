@@ -219,6 +219,49 @@ fn a_user_hook_does_not_hide_an_old_everett_hook_from_migration() {
     assert!(text.contains(&format!("{} hook claude_stop", launcher.display())), "{text}");
 }
 
+
+#[test]
+fn prompt_hooks_without_commands_do_not_crash_install_or_doctor() {
+    let f = claude_user();
+    let launcher = link(&f, "brew/bin", &cellar(&f, "1.0.0"));
+    f.write(
+        ".claude/settings.json",
+        &json!({"hooks":{"Stop":[{"hooks":[{"type":"prompt","prompt":"x"}]}]}}).to_string(),
+    );
+    let path = [f.home().join("brew/bin")];
+
+    let install = run(&f, &launcher, &path, &["install-hooks", "--claude", "--apply"]);
+    assert!(install.status.success(), "{}", String::from_utf8_lossy(&install.stderr));
+    let doctor = run(&f, &launcher, &path, &["doctor"]);
+    assert!(doctor.status.success(), "{}", String::from_utf8_lossy(&doctor.stdout));
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(f.home().join(".claude/settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["prompt"], "x");
+}
+
+
+#[test]
+fn a_user_hook_does_not_hide_a_legacy_python_hook_from_migration() {
+    let f = fixture();
+    let launcher = link(&f, "brew/bin", &cellar(&f, "1.0.0"));
+    let user = f.write("tools/everett-extras/log_claude_stop.sh", "#!/bin/sh\nexit 0\n");
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.write(
+        ".claude/settings.json",
+        &json!({"hooks":{"Stop":[
+            {"hooks":[{"type":"command","command":"python3 /old/everett/hooks/claude_stop.py"}]},
+            {"hooks":[{"type":"command","command":user.display().to_string()}]}
+        ]}}).to_string(),
+    );
+
+    let out = run(&f, &launcher, &[f.home().join("brew/bin")], &["install-hooks", "--claude", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let text = std::fs::read_to_string(f.home().join(".claude/settings.json")).unwrap();
+    assert!(text.contains(&user.display().to_string()), "{text}");
+    assert!(!text.contains("claude_stop.py"), "{text}");
+    assert!(text.contains(&format!("{} hook claude_stop", launcher.display())), "{text}");
+}
+
 #[test]
 fn launcher_is_found_when_the_versioned_directory_comes_first_on_path() {
     let f = fixture();

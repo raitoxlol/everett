@@ -202,14 +202,12 @@ fn command_tokens(command: &str) -> Option<Vec<String>> {
 /// `script`, else None. A registration that still mentions Everett + the script
 /// but whose Everett binary is gone or non-executable is stale: it fails silently.
 fn own_hook_form_tokens(tokens: &[String], script: &str, own_exe: &str) -> bool {
-    let everett_named = Path::new(&tokens[0])
+    let [program, mode, name] = tokens else { return false };
+    let everett_named = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "everett" || name == "everett.exe");
-    tokens.len() == 3
-        && (everett_named || tokens[0] == own_exe || same_file(&tokens[0], own_exe))
-        && tokens[1] == "hook"
-        && tokens[2] == script
+    (everett_named || program == own_exe || same_file(program, own_exe)) && mode == "hook" && name == script
 }
 
 fn own_hook_form(command: &str, script: &str, own_exe: &str) -> bool {
@@ -275,7 +273,7 @@ fn script_state(entries: &Value, script: &str) -> &'static str {
             let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else { continue };
             for hook in hooks {
                 let command = hook.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                let own = own_hook_form(command, script, &own_exe);
+                let own = own_hook_form(command, script, &own_exe) || is_legacy_hook(command);
                 match hook_state_identity(command, script, &own_exe, launcher_on_path) {
                     Some(true) if own => return "ok",
                     Some(false) if own => own_stale = true,
