@@ -143,6 +143,49 @@ function bindSession(sessionId, cwd = process.cwd()) {
   spawnSync(EVERETT_BIN, ["hook", "pi_bind", sessionId], { cwd, timeout: 3000, stdio: "ignore" });
 }
 
+// Live ping: an `everett hook pi_wake_watch SID` child holds this session's wake arm and prints
+// one JSON line {"ids": [...], "text": "<fixed nudge>"} when trusted inbox messages arrive.
+// The nudge names message IDs only; sendMessage with triggerTurn starts a turn when idle and
+// follows the current turn when busy. Interactive sessions only: a headless `pi -p` run exits.
+let wakeWatcher;
+
+export function disarmWakeWatcher() {
+  const child = wakeWatcher;
+  wakeWatcher = undefined;
+  if (!child) return;
+  try { child.stdin?.end(); } catch { /* already closed */ }
+  try { child.kill(); } catch { /* already exited */ }
+}
+
+export function armWakeWatcher(pi, ctx, sessionId, cwd = process.cwd(), spawnChild = spawn) {
+  disarmWakeWatcher();
+  if (!sessionId || ctx?.hasUI === false || typeof pi?.sendMessage !== "function") return undefined;
+  let child;
+  try {
+    child = spawnChild(EVERETT_BIN, ["hook", "pi_wake_watch", sessionId], { cwd, stdio: ["pipe", "pipe", "ignore"] });
+  } catch (error) {
+    report("could not arm wake watcher", error);
+    return undefined;
+  }
+  wakeWatcher = child;
+  child.on?.("error", () => { if (wakeWatcher === child) wakeWatcher = undefined; });
+  child.on?.("exit", () => { if (wakeWatcher === child) wakeWatcher = undefined; });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    let batch;
+    try { batch = JSON.parse(line); } catch { return; }
+    if (typeof batch?.text !== "string" || !batch.text) return;
+    try {
+      Promise.resolve(pi.sendMessage(
+        { customType: "everett", content: batch.text, display: true },
+        { triggerTurn: true, deliverAs: "followUp" },
+      )).catch(() => {});
+    } catch {
+      // A failed nudge stays unread for explicit inbox pickup.
+    }
+  });
+  return child;
+}
+
 function report(message, error) {
   console.error(`[Everett Pi] ${message}: ${error instanceof Error ? error.message : String(error)}`);
 }
@@ -154,6 +197,7 @@ function registerNativeMcpServer(pi) {
       if (!sessionId) return;
       const cwd = cwdFromContext(ctx);
       bindSession(sessionId, cwd);
+      armWakeWatcher(pi, ctx, sessionId, cwd);
       try {
         pi.unregisterMcpServer?.("everett");
       } catch {
@@ -173,6 +217,7 @@ function registerNativeMcpServer(pi) {
   pi.on("session_start", bind);
   pi.on("session_switch", bind);
   pi.on("session_branch", bind);
+  pi.on("session_shutdown", disarmWakeWatcher);
 }
 
 async function registerToolBridge(pi) {
@@ -288,6 +333,7 @@ async function registerToolBridge(pi) {
         await previousConnection;
         if (currentGeneration !== generation) return undefined;
         bindSession(sessionId, cwd);
+        armWakeWatcher(pi, ctx, sessionId, cwd);
         const sessionClient = await connectMcpServer({
           ...process.env,
           EVERETT_SESSION_ID: sessionId,
@@ -311,6 +357,7 @@ async function registerToolBridge(pi) {
     }
   };
   const shutdown = async () => {
+    disarmWakeWatcher();
     generation += 1;
     boundSession = undefined;
     const previousClient = activeClient;

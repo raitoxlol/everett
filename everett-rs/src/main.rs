@@ -1453,6 +1453,9 @@ fn main() {
             let _ = std::io::stdin().read_to_string(&mut raw);
             std::panic::catch_unwind(|| everett::rewake::watch(&raw)).unwrap_or(0)
         }
+        Cmd::Hook { stem, args } if stem == "pi_wake_watch" => {
+            args.first().map(|sid| everett::rewake::watch_stream(sid)).unwrap_or(0)
+        }
         Cmd::Hook { stem, args } => everett::hooks_common::hook_main(&stem, &args),
     };
     std::process::exit(code);

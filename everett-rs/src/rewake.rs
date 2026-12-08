@@ -37,24 +37,32 @@ const MAX_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600 - 600);
 /// Most message IDs listed in one nudge.
 const BATCH: usize = 5;
 
-fn dir() -> PathBuf {
-    inbox::inbox_dir().join("claude-wake")
+/// Harnesses with a watcher: Claude Code (asyncRewake hook) and Pi (extension-held stream).
+const HARNESSES: &[&str] = &["claude", "pi"];
+
+fn dir_for(harness: &str) -> PathBuf {
+    inbox::inbox_dir().join(format!("{harness}-wake"))
 }
 
-fn lock_path(session_id: &str) -> PathBuf {
-    dir().join(format!("{session_id}.lock"))
+fn lock_path(harness: &str, session_id: &str) -> PathBuf {
+    dir_for(harness).join(format!("{session_id}.lock"))
 }
 
-fn nudged_path(session_id: &str) -> PathBuf {
-    dir().join(format!("{session_id}.nudged"))
+fn nudged_path(harness: &str, session_id: &str) -> PathBuf {
+    dir_for(harness).join(format!("{session_id}.nudged"))
 }
 
-/// True while a live watcher holds this session's arm lock.
+/// True while a live Claude watcher holds this session's arm lock.
 pub fn armed(session_id: &str) -> bool {
-    if !inbox::valid_id(session_id) {
+    armed_for(session_id, "claude")
+}
+
+/// True while a live watcher for `harness` holds this session's arm lock.
+pub fn armed_for(session_id: &str, harness: &str) -> bool {
+    if !inbox::valid_id(session_id) || !HARNESSES.contains(&harness) {
         return false;
     }
-    let Ok(file) = crate::storage::open_regular_read(&lock_path(session_id)) else {
+    let Ok(file) = crate::storage::open_regular_read(&lock_path(harness, session_id)) else {
         return false;
     };
     match FileExt::try_lock_shared(&file) {
@@ -66,16 +74,20 @@ pub fn armed(session_id: &str) -> bool {
     }
 }
 
-/// True when a ping for `message_id`, already written, reaches a watcher: one still holds
-/// the arm, or one nudged this message and exited. A watcher records the nudge before it
-/// drops the arm, so checking the arm first leaves no gap.
-pub fn ping_landed(session_id: &str, message_id: &str) -> bool {
-    armed(session_id) || nudged_ids(session_id).contains(message_id)
+/// True when a ping for `message_id`, already written, reaches a `harness` watcher: one
+/// still holds the arm, or one nudged this message and exited. A watcher records the nudge
+/// before it drops the arm, so checking the arm first leaves no gap.
+pub fn ping_landed(session_id: &str, harness: &str, message_id: &str) -> bool {
+    armed_for(session_id, harness) || nudged_ids_for(harness, session_id).contains(message_id)
 }
 
-/// IDs already nudged for this session. Nudging never marks a message read.
+/// IDs already nudged for this Claude session. Nudging never marks a message read.
 pub fn nudged_ids(session_id: &str) -> HashSet<String> {
-    fs::read_to_string(nudged_path(session_id))
+    nudged_ids_for("claude", session_id)
+}
+
+fn nudged_ids_for(harness: &str, session_id: &str) -> HashSet<String> {
+    fs::read_to_string(nudged_path(harness, session_id))
         .map(|text| text.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default()
 }
@@ -220,10 +232,42 @@ pub fn watch(raw: &str) -> i32 {
 }
 
 pub(crate) fn watch_session(sid: &str, lifetime: Duration, owners: Vec<i32>) -> i32 {
-    if crate::storage::private_dir(&dir()).is_err() {
+    watch_session_for("claude", sid, lifetime, owners, None)
+}
+
+/// Run a Pi watcher for `sid` (`everett hook pi_wake_watch SID`). The Pi extension holds it as
+/// a child: each batch of trusted message IDs is written to stdout as one JSON line
+/// `{"ids": [...], "text": "<fixed nudge>"}` and the watcher keeps going. It ends when stdin
+/// closes (the extension or Pi exited) or its parent dies.
+pub fn watch_stream(sid: &str) -> i32 {
+    if !inbox::valid_id(sid) {
         return 0;
     }
-    let Ok(lock) = open_private(&lock_path(sid), false) else { return 0 };
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = closed.clone();
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let mut stdout = std::io::stdout();
+    let mut emit = |sid: &str, ids: &[String]| {
+        let line = serde_json::json!({"ids": ids, "text": nudge_text_for(sid, "pi", ids)});
+        writeln!(stdout, "{line}").and_then(|_| stdout.flush()).is_ok()
+    };
+    watch_session_for("pi", sid, MAX_LIFETIME, owners(), Some((&closed, &mut emit)))
+}
+
+type Stream<'a> = (&'a std::sync::atomic::AtomicBool, &'a mut dyn FnMut(&str, &[String]) -> bool);
+
+/// Hold the arm lock for `harness`/`sid` and poll the inbox. Without `stream`, the first batch
+/// is printed to stderr and the watcher exits 2 (Claude asyncRewake); with it, each batch goes
+/// to the stream and the watcher continues until the stream closes.
+fn watch_session_for(harness: &str, sid: &str, lifetime: Duration, owners: Vec<i32>, mut stream: Option<Stream<'_>>) -> i32 {
+    if crate::storage::private_dir(&dir_for(harness)).is_err() {
+        return 0;
+    }
+    let Ok(lock) = open_private(&lock_path(harness, sid), false) else { return 0 };
     if FileExt::try_lock_exclusive(&lock).is_err() {
         return 0; // another watcher already holds the arm for this session
     }
@@ -232,17 +276,29 @@ pub(crate) fn watch_session(sid: &str, lifetime: Duration, owners: Vec<i32>) -> 
         if !owners.is_empty() && !owners_alive(&owners) {
             return 0;
         }
-        let nudged = nudged_ids(sid);
-        let ids: Vec<String> = trusted_pending_ids(sid, "claude", &nudged).into_iter().take(BATCH).collect();
+        if stream.as_ref().is_some_and(|(closed, _)| closed.load(std::sync::atomic::Ordering::SeqCst)) {
+            return 0;
+        }
+        let nudged = nudged_ids_for(harness, sid);
+        let ids: Vec<String> = trusted_pending_ids(sid, harness, &nudged).into_iter().take(BATCH).collect();
         if !ids.is_empty() {
             // Reserve before waking so a re-armed watcher never nudges the same message again.
-            let Ok(mut journal) = open_private(&nudged_path(sid), true) else { return 0 };
+            let Ok(mut journal) = open_private(&nudged_path(harness, sid), true) else { return 0 };
             if journal.write_all(format!("{}\n", ids.join("\n")).as_bytes()).is_err() {
                 return 0;
             }
-            eprintln!("{}", nudge_text(sid, &ids));
-            drop(lock);
-            return REWAKE_EXIT;
+            match stream.as_mut() {
+                Some((_, emit)) => {
+                    if !emit(sid, &ids) {
+                        return 0;
+                    }
+                }
+                None => {
+                    eprintln!("{}", nudge_text(sid, &ids));
+                    drop(lock);
+                    return REWAKE_EXIT;
+                }
+            }
         }
         std::thread::sleep(POLL);
     }
@@ -311,17 +367,53 @@ mod tests {
         std::env::set_var("EVERETT_HOME", home.path());
         let sid = "c0ffee00-0000-4000-8000-000000000002";
         // The watcher disarmed before the row was written: not pinged.
-        assert!(!ping_landed(sid, "m1"));
-        fs::create_dir_all(dir()).unwrap();
-        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(sid)).unwrap();
+        assert!(!ping_landed(sid, "claude", "m1"));
+        fs::create_dir_all(dir_for("claude")).unwrap();
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path("claude", sid)).unwrap();
         FileExt::lock_exclusive(&lock).unwrap();
-        assert!(ping_landed(sid, "m1"));
+        assert!(ping_landed(sid, "claude", "m1"));
         drop(lock);
-        assert!(!ping_landed(sid, "m1"));
+        assert!(!ping_landed(sid, "claude", "m1"));
         // The watcher nudged this row and exited before the sender rechecked: pinged.
-        fs::write(nudged_path(sid), "m1\n").unwrap();
-        assert!(ping_landed(sid, "m1"));
-        assert!(!ping_landed(sid, "m2"));
+        fs::write(nudged_path("claude", sid), "m1\n").unwrap();
+        assert!(ping_landed(sid, "claude", "m1"));
+        assert!(!ping_landed(sid, "claude", "m2"));
+    }
+
+    #[test]
+    fn pi_stream_watcher_emits_each_batch_once_and_keeps_its_arm_until_closed() {
+        if !crate::test_support::isolated("rewake::tests::pi_stream_watcher_emits_each_batch_once_and_keeps_its_arm_until_closed") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let sid = "pi-stream-1";
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+        let flag = closed.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut emit = |_: &str, ids: &[String]| tx.send(ids.to_vec()).is_ok();
+            watch_session_for("pi", sid, Duration::from_secs(30), Vec::new(), Some((&flag, &mut emit)))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !armed_for(sid, "pi") {
+            assert!(Instant::now() < deadline, "pi watcher never armed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!armed(sid), "a Pi arm is not a Claude arm");
+        // An explicit inbox send (no ping mark) is never emitted.
+        inbox::post_to(inbox::Recipient::new(sid, "pi"), "inbox only", inbox::HUMAN, "message", "", 1, "", "", None).unwrap();
+        for text in ["one", "two"] {
+            let id = inbox::post_to(inbox::Recipient::new(sid, "pi"), text, inbox::HUMAN, "message", "", 1, "", "", Some(Map::from_iter([(PING_WAKE.to_owned(), json!(true))])))
+                .unwrap()["id"].as_str().unwrap().to_owned();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), vec![id]);
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(800)).is_err(), "a message was emitted twice");
+        assert!(armed_for(sid, "pi"), "the stream keeps its arm between batches");
+        closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(watcher.join().unwrap(), 0);
+        assert!(!armed_for(sid, "pi"));
     }
 
     #[test]

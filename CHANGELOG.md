@@ -11,6 +11,8 @@
 
 - `everett doctor` has a `ping:` section. It shows each harness's live ping path, with armed-session counts, or says plainly that sends to it are queued in the inbox, not pinged. `scripts/ping-latency.py` measures send-to-reply latency per target with `everett proof wake`.
 
+- Live ping for interactive Pi sessions. The Everett Pi extension holds a wake watcher from session start and starts a turn with `pi.sendMessage(..., {triggerTurn: true})`. Sends report `transport: "pi-wake"` and `pinged: true`. Rerun `everett install-hooks --pi --apply` to update the extension.
+
 ### Changed
 
 - Local stdio MCP tools and prompts work signed out and offline. `everett login` is only needed for Cloudflare relay and cross-device operations. Those verify the account online and otherwise fail with an `account_required` or `account_unverified` error that names the action, without sending anything. `everett_whoami` reports `signed_out`, `verified` or `unverified`. Servers bound to the gateway still require a verified account.

@@ -98,7 +98,7 @@ fn resolve_transport(target: &Session, caller: &str, deadline: Instant) -> Resul
     };
     match transport {
         send::PingTransport::T3 => Ok(Transport::T3(crate::t3_wake::validate_target(target)?)),
-        send::PingTransport::ClaudeRewake | send::PingTransport::HermesWake => Ok(Transport::Watcher(transport.name())),
+        send::PingTransport::ClaudeRewake | send::PingTransport::HermesWake | send::PingTransport::PiWake => Ok(Transport::Watcher(transport.name())),
         send::PingTransport::CodexQueue => Ok(Transport::CodexQueue),
         send::PingTransport::OmpExtension => Ok(Transport::Omp),
         send::PingTransport::Attached => Ok(Transport::ClaudeBg(claude_wake::prepare_until(target, deadline)?)),

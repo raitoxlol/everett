@@ -620,6 +620,8 @@ pub enum PingTransport {
     ClaudeRewake,
     /// `codex queue` for a Codex thread open in a live TUI.
     CodexQueue,
+    /// The Everett Pi extension's wake watcher, which starts a turn with `pi.sendMessage`.
+    PiWake,
     Attached,
     Headless,
 }
@@ -641,6 +643,8 @@ fn ping_transport_until(session: &Session, ps_out: Option<&str>, deadline: Optio
         PingTransport::HermesWake
     } else if session.harness == "claude" && crate::rewake::armed(&session.id) {
         PingTransport::ClaudeRewake
+    } else if session.harness == "pi" && crate::rewake::armed_for(&session.id, "pi") {
+        PingTransport::PiWake
     } else if session.harness == "hermes"
         && (session.hermes_installation.is_none()
             || (!session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str())))
@@ -671,6 +675,7 @@ impl PingTransport {
             Self::HermesWake => "hermes-wake",
             Self::ClaudeRewake => "claude-rewake",
             Self::CodexQueue => "codex-queue",
+            Self::PiWake => "pi-wake",
             Self::Attached => "claude-bg",
             Self::Headless => "resume",
         }
@@ -725,7 +730,7 @@ impl Delivery {
                 || external::device_target(&session.id).is_none(),
             Self::Ping { transport, .. } => matches!(
                 transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
-                    | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue
+                    | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue | PingTransport::PiWake
             ),
             Self::Resume => false,
         };
@@ -796,7 +801,7 @@ pub(crate) fn delivery_for_until(
         }
         return Ok(Delivery::Ping { transport, binding: None });
     }
-    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue) && !remote_derived {
+    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue | PingTransport::PiWake) && !remote_derived {
         return Ok(Delivery::Ping { transport, binding: None });
     }
     if remote_derived || transport != PingTransport::Headless {
@@ -936,7 +941,7 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
         return Err(EverettError::new(2, "External callers are inbox-only."));
     }
-    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension | PingTransport::ClaudeRewake | PingTransport::CodexQueue) {
+    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension | PingTransport::ClaudeRewake | PingTransport::CodexQueue | PingTransport::PiWake) {
         local_inbox_target(session)?;
     }
     if transport == PingTransport::Headless {
@@ -1067,7 +1072,7 @@ pub(crate) fn ping_execute(
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }
-    if transport == PingTransport::ClaudeRewake {
+    if matches!(transport, PingTransport::ClaudeRewake | PingTransport::PiWake) {
         if caller_harness.is_some_and(external::is_external) {
             return Err(EverettError::new(2, "External callers are inbox-only.").into());
         }
@@ -1078,17 +1083,22 @@ pub(crate) fn ping_execute(
         // The arm was checked before the write; the watcher may have exited since. Only a
         // watcher still holding the arm after the row exists is a ping.
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
-        if !crate::rewake::ping_landed(&session.id, mid) {
+        let (harness, who) = if transport == PingTransport::PiWake {
+            ("pi", "Everett Pi extension's wake watcher")
+        } else {
+            ("claude", "Claude Code wake watcher")
+        };
+        if !crate::rewake::ping_landed(&session.id, harness, mid) {
             mark_ping_fallback(&mut out, session);
-            out.insert("note".into(), json!("Not pinged: the session's Claude Code wake watcher disarmed before the request was queued. It stays in the inbox; a watcher re-armed after the session's next turn wakes it, otherwise hooks surface it at the next prompt or tool call."));
+            out.insert("note".into(), json!(format!("Not pinged: the session's {who} disarmed before the request was queued. It stays in the inbox; a watcher armed later wakes it, otherwise the session sees it at its next prompt or tool call.")));
             let evidence = inbox_evidence(&out);
             return Ok(PingOutcome { receipt: out, evidence });
         }
         out.insert("mode".into(), json!("ping"));
-        out.insert("transport".into(), json!("claude-rewake"));
+        out.insert("transport".into(), json!(transport.name()));
         out.insert("pinged".into(), json!(true));
         out.insert("wake".into(), json!({"state":"watcher_armed"}));
-        out.insert("note".into(), json!("Queued for the session's armed Claude Code wake watcher. Wake, consumption, and reply are not confirmed."));
+        out.insert("note".into(), json!(format!("Queued for the session's armed {who}, which starts a turn within a second of the inbox write, even while idle. The inbox copy is the fallback; consumption and reply are not confirmed.")));
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }

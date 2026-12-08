@@ -200,7 +200,15 @@ fn ping_report(seen: &[String], sessions: &[crate::session::Session]) -> Vec<(Op
             "extension not installed: open sessions queued in the inbox, not pinged; run `everett install-hooks --omp --apply`"
         })));
     }
-    for harness in ["pi", "grok", "devin"] {
+    if has("pi") {
+        let count = armed("pi", &|id| crate::rewake::armed_for(id, "pi"));
+        out.push(if count > 0 {
+            (Some(true), format!("  {:<7} Everett extension wake watcher (pi-wake), armed in {count} session(s); idle closed sessions resume headlessly", "pi"))
+        } else {
+            (None, format!("  {:<7} no armed wake watcher: {fallback}; `everett install-hooks --pi --apply` installs the extension that arms it", "pi"))
+        });
+    }
+    for harness in ["grok", "devin"] {
         if has(harness) {
             out.push((None, format!("  {harness:<7} no live ping surface: {fallback}; idle closed sessions resume headlessly")));
         }
