@@ -1,3 +1,4 @@
+import { remoteMcp } from './remote-mcp';
 import { ZodError, z } from 'zod';
 import { bindingVerifier, type PrincipalVerifier } from './auth';
 import { boundedText } from './http-body';
@@ -13,6 +14,8 @@ export interface Env {
   AUTHENTICATOR?: Fetcher;
   AUTH_STATE?: DurableObjectNamespace<HostedAuth>;
   EVERETT_ISSUER?: string;
+  EVERETT_MCP_DEVICE_KEY?: string;
+  EVERETT_OAUTH_RESOURCES?: string;
   EVERETT_PUBLIC_HOSTS?: string;
 }
 
@@ -37,6 +40,7 @@ function relayFailure(result: Extract<RelayResult, { ok: false }>, env: Env): Re
 
 async function relayRequest(request: Request, env: Env, verifier: PrincipalVerifier = hostedVerifier(env)): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === '/mcp' || url.pathname === '/.well-known/oauth-protected-resource' || url.pathname === '/.well-known/oauth-protected-resource/mcp') return remoteMcp(request, env);
   if (request.method === 'GET' && url.pathname === '/health') return Response.json({ backend: 'cloudflare', status: env.AUTHENTICATOR || env.EVERETT_ISSUER ? 'configuration-present' : 'authentication-unconfigured' });
   if (hostedAuthPaths(url.pathname)) {
     if (!env.EVERETT_ISSUER || !env.AUTH_STATE) return Response.json({ error: 'authentication_unconfigured' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
@@ -83,6 +87,7 @@ async function relayRequest(request: Request, env: Env, verifier: PrincipalVerif
     });
   }
 }
+
 // The deadline bounds client-visible failures, including a stalled authenticator
 // or Durable Object RPC. It does not cancel a mutation already accepted by a DO.
 export async function handleRequest(request: Request, env: Env, verifier: PrincipalVerifier = hostedVerifier(env)): Promise<Response> {

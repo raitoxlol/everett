@@ -5,6 +5,7 @@ import { RelayError } from './protocol';
 export interface HostedAuthEnv {
   OWNERS: DurableObjectNamespace<OwnerRelay>;
   EVERETT_ISSUER?: string;
+  EVERETT_MCP_DEVICE_KEY?: string;
   EVERETT_PUBLIC_HOSTS?: string;
   AUTH_GITHUB_ID?: string;
   AUTH_GITHUB_SECRET?: string;
@@ -65,7 +66,9 @@ export function requirePublicHost(url: URL, c: HostedConfig): string {
   if (!c.publicHosts.includes(url.origin)) throw new RelayError('origin_denied', 403);
   return url.origin;
 }
+export const allowsMcpRegistration = (c: HostedConfig) => c.resources.includes(`${c.issuer}/mcp`);
+
 export function requireOAuth(c: HostedConfig) {
-  if (!c.redirects.length || !c.resources.length || !c.clients.length || c.introspectionSecret.length < 32 || c.introspectionSecret.length > 1024) throw new RelayError('oauth_unconfigured', 503);
+  if (!c.redirects.length || !c.resources.length || (!c.clients.length && !allowsMcpRegistration(c)) || c.introspectionSecret.length < 32 || c.introspectionSecret.length > 1024) throw new RelayError('oauth_unconfigured', 503);
 }
 export const hostedAuthPaths = (path: string) => isMeshPath(path) || path === '/enroll' || path.startsWith('/enroll/') || path.startsWith('/auth/') || path.startsWith('/v2/auth/') || path.startsWith('/oauth/') || path === '/.well-known/oauth-authorization-server';

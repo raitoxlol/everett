@@ -769,6 +769,13 @@ and punctuation: `web-mesh` matches `web mesh`, not `mesh web`.
 
 The Jev key is read from, in order: `TYPESAFE_API_KEY`, then `typesafe_api_key` in `~/.everett/config.toml`. Host integrations pass it to the child they spawn (the Hermes plugin declares it as a secret). Force a router with `--router local|jev`, or set `router = "local"` in the config.
 
+## Hosted remote MCP
+
+Connect a remote MCP client to `https://<everett-host>/mcp` and approve the
+connection with your Everett account. The hosted Worker offers account-scoped
+identity, directory, cards, inbox reads, and queued handoffs over Streamable HTTP.
+See the [remote MCP setup and deployment guide](docs/remote-mcp.md).
+
 ## Session cards
 
 A card is a note of 50 words or fewer, kept at `~/.everett/cards/<session-id>.md`, that says what a session is about, its state, and the next step. Routing and `ls` prefer a card over the raw transcript text while it is less than 24 hours old by file modification time. At 24 hours, it is stale and the extracted transcript text takes precedence; session activity does not refresh the card's age. Staleness affects which summary Everett uses, not whether the card file is kept.

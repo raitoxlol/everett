@@ -1,8 +1,9 @@
+import { provisionMcpInbox } from './remote-mcp';
 import { DurableObject } from 'cloudflare:workers';
 import { z, ZodError } from 'zod';
 import { sha256 } from '@noble/hashes/sha256';
 import { DEVICE_LABEL_LIMIT, digest, identifier, namespace, RelayError, type Identity, type Principal } from './protocol';
-import { deviceName, hostedConfig, isHttpLoopback, isMeshPath, requireOAuth, requirePublicHost, type HostedConfig, type HostedAuthEnv } from './hosted-config';
+import { allowsMcpRegistration, deviceName, hostedConfig, isHttpLoopback, isMeshPath, requireOAuth, requirePublicHost, type HostedConfig, type HostedAuthEnv } from './hosted-config';
 import { boundedText } from './http-body';
 
 const MINUTE = 60000, DAY = 86400000;
@@ -252,6 +253,15 @@ const csrfField = (csrf: string) => `<input type="hidden" name="csrf" value="${e
 
 type Session = { session_hash: string; csrf_hash: string; github_id: string; login: string; expires_at: number };
 type DeviceRequest = { poll_hash: string; user_code: string; name: string; state: string; agent_id: string | null; event_id: string; expires_at: number; last_poll: number; account: string | null; requester_hash: string | null };
+// Registration is limited to operator-approved exact callbacks. A public client
+// with one callback needs neither a registration secret nor a database row.
+const registeredMcpClient = (redirect: string) => `everett_mcp_${hash(redirect)}`;
+const registeredRedirect = (c: HostedConfig, client: string) =>
+  allowsMcpRegistration(c) && client.startsWith('everett_mcp_')
+    ? c.redirects.find(redirect => registeredMcpClient(redirect) === client)
+    : undefined;
+const allowedClient = (c: HostedConfig, client: string) => c.clients.includes(client) || Boolean(registeredRedirect(c, client));
+
 type AuthRequest = { id: string; client_id: string; client_name: string; redirect_uri: string; resource: string; challenge: string; state: string | null; binding_hash: string; phase: string; event_id: string; agent_id: string | null; expires_at: number; account: string | null };
 type Family = { id: string; agent_id: string; name: string; client_id: string; resource: string; expires_at: number; revoked: number };
 type OAuthToken = { token_hash: string; kind: string; family_id: string; expires_at: number; used: number };
@@ -406,7 +416,11 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
 
   async fetch(request: Request): Promise<Response> {
     const failure = (error: unknown) => {
-      if (error instanceof RelayError) return json({ error: error.code }, error.status);
+      if (error instanceof RelayError) {
+        const response = json({ error: error.code }, error.status);
+        if (error.status === 429) response.headers.set('Retry-After', '60');
+        return response;
+      }
       if (error instanceof ZodError || error instanceof SyntaxError || error instanceof TypeError) return json({ error: 'invalid_request' }, 400);
       return json({ error: 'temporarily_unavailable' }, 503);
     };
@@ -426,11 +440,36 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
           const discovery = request.method === 'GET' && url.pathname === '/.well-known/oauth-authorization-server';
           const introspection = request.method === 'POST' && url.pathname === '/oauth/introspect';
           if (!discovery && !introspection) this.#cleanup();
+          if (!introspection && (url.pathname.startsWith('/oauth/') || url.pathname.startsWith('/auth/') || url.pathname.startsWith('/v2/auth/'))) {
+            const limit = url.pathname === '/v2/auth/poll' ? 600 : 180;
+            const group = url.pathname === '/v2/auth/poll' ? 'device-poll' : 'auth';
+            this.#rate(`http-${group}:${this.#requester(request, c)}`, limit);
+          }
           return await this.#route(request, url, c, host);
         } catch (error) { return failure(error); }
       });
     } catch (error) { return failure(error); }
   }
+  async authenticateMcp(token: string, resource: string): Promise<
+    { kind: 'authorized'; principal: Principal } | { kind: 'denied' } | { kind: 'limited' }
+  > {
+    const c = hostedConfig(this.env);
+    requireOAuth(c);
+    if (resource !== `${c.issuer}/mcp` || !c.resources.includes(resource) || !/^eva_[a-f0-9]{64}$/.test(token)) return { kind: 'denied' };
+    const row = this.#row<OAuthToken>('SELECT * FROM oauth_tokens WHERE token_hash=?', hash(token));
+    const family = row && this.#family(row.family_id);
+    if (!row || row.kind !== 'access' || row.used || row.expires_at <= Date.now() || family?.resource !== resource) return { kind: 'denied' };
+    const account = await this.#familyLiveAccount(c, family);
+    if (!account || row.expires_at <= Date.now() || this.#family(family.id)?.revoked !== 0) return { kind: 'denied' };
+    try {
+      this.#rate(`mcp-account:${account}`, 120);
+    } catch (error) {
+      if (error instanceof RelayError && error.status === 429) return { kind: 'limited' };
+      throw error;
+    }
+    return { kind: 'authorized', principal: { ...this.#identityFor(account, c), agentId: family.agent_id, role: 'member', expiresAt: row.expires_at } };
+  }
+
   async authenticateRelayToken(token: string): Promise<Principal | null> {
     try {
       const c = hostedConfig(this.env);
@@ -489,7 +528,8 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
           scopes_supported: ['everett'], response_types_supported: ['code'], response_modes_supported: ['query'],
           grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'],
           token_endpoint_auth_methods_supported: ['none'], revocation_endpoint_auth_methods_supported: ['none'],
-          authorization_response_iss_parameter_supported: true, client_id_metadata_document_supported: true });
+          authorization_response_iss_parameter_supported: true, client_id_metadata_document_supported: true,
+          ...(host === c.issuer && allowsMcpRegistration(c) ? { registration_endpoint: `${host}/oauth/register` } : {}) });
       }
       if (path === '/oauth/authorize') { requireOAuth(c); return this.#authorize(request, url, c, host); }
     }
@@ -503,6 +543,20 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
         const p = await form(request, ['csrf']), session = this.#mutation(request, c, p);
         this.ctx.storage.sql.exec('DELETE FROM owner_sessions WHERE session_hash=?', session.row.session_hash);
         const response = redirect(`${host}/enroll`); setCookie(response, c, 'session', '', 0); return response;
+      }
+      if (path === '/oauth/register' && host === c.issuer && allowsMcpRegistration(c)) {
+        requireOAuth(c);
+        this.#rate(`oauth-register:${this.#requester(request, c)}`, 15);
+        const registration = z.object({
+          redirect_uris: z.tuple([z.string().max(2048)]),
+          token_endpoint_auth_method: z.literal('none').default('none'),
+          grant_types: z.array(z.enum(['authorization_code', 'refresh_token'])).max(2).default(['authorization_code', 'refresh_token']),
+          response_types: z.tuple([z.literal('code')]).default(['code']),
+        }).safeParse(await request.json());
+        if (!registration.success || !registration.data.grant_types.includes('authorization_code')) return json({ error: 'invalid_client_metadata' }, 400);
+        const [redirect] = registration.data.redirect_uris;
+        if (!c.redirects.includes(redirect)) return json({ error: 'invalid_redirect_uri' }, 400);
+        return json({ ...registration.data, grant_types: ['authorization_code', 'refresh_token'], client_id: registeredMcpClient(redirect) }, 201);
       }
       if (path === '/oauth/consent') { requireOAuth(c); return this.#consent(request, c); }
       if (path === '/oauth/token') { requireOAuth(c); return this.#token(request, c); }
@@ -816,13 +870,18 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     this.#rate('oauth-authorize', 30);
     if (c.enrollment === 'public') this.#rate(`requester:${this.#requester(request, c)}:oauth-authorize`, 5);
     const p = fields(url.searchParams, ['client_id', 'redirect_uri', 'response_type', 'scope', 'state', 'resource', 'code_challenge', 'code_challenge_method', 'ui_locales']);
-    if (p.response_type !== 'code' || p.scope !== 'everett' || p.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge ?? '')) throw new RelayError('invalid_request', 400);
-    if (!c.clients.includes(p.client_id)) throw new RelayError('invalid_client', 400);
+    if (p.response_type !== 'code' || (p.scope ?? 'everett') !== 'everett' || p.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge ?? '')) throw new RelayError('invalid_request', 400);
+    const registered = registeredRedirect(c, p.client_id ?? '');
+    if (!registered && !c.clients.includes(p.client_id)) throw new RelayError('invalid_client', 400);
+    if (registered && (registered !== p.redirect_uri || p.resource !== `${c.issuer}/mcp`)) throw new RelayError('invalid_target', 400);
     if (!c.resources.includes(p.resource)) throw new RelayError('invalid_target', 400);
     if (!c.redirects.includes(p.redirect_uri)) throw new RelayError('invalid_redirect_uri', 400);
     if (p.state !== undefined && (p.state.length > 1024 || /[\x00-\x1f\x7f]/.test(p.state))) throw new RelayError('invalid_request', 400);
     if (this.#count('auth_requests') >= 100) throw new RelayError('pending_limit', 429);
-    const doc = await this.#externalJSON(p.client_id, { headers: { Accept: 'application/json' } });
+    const doc = registered
+      ? { client_id: p.client_id, redirect_uris: [registered], token_endpoint_auth_method: 'none', client_name: new URL(registered).host,
+          token_endpoint_auth_methods_supported: undefined, grant_types: undefined, response_types: undefined }
+      : await this.#externalJSON(p.client_id, { headers: { Accept: 'application/json' } });
     if (doc.client_id !== p.client_id || !Array.isArray(doc.redirect_uris) || !doc.redirect_uris.every(v => typeof v === 'string') || !doc.redirect_uris.includes(p.redirect_uri) || doc.redirect_uris.length > 32) throw new RelayError('invalid_client', 400);
     const authMethods = doc.token_endpoint_auth_methods_supported;
     if (authMethods === undefined ? (doc.token_endpoint_auth_method !== undefined && doc.token_endpoint_auth_method !== 'none') : (!Array.isArray(authMethods) || !authMethods.every(v => typeof v === 'string') || !authMethods.includes('none'))) throw new RelayError('invalid_client', 400);
@@ -843,7 +902,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     const row = this.#row<AuthRequest>('SELECT * FROM auth_requests WHERE id=?', id);
     const binding = cookies(request)[cookieName(c, 'oauth')] ?? '';
     if (!row || row.expires_at <= Date.now() || !['pending', 'approving'].includes(row.phase) || !secretPattern.test(binding) || !equal(hash(binding), row.binding_hash)) throw new RelayError('request_expired_or_browser_mismatch', 403);
-    if (!c.clients.includes(row.client_id) || !c.resources.includes(row.resource) || !c.redirects.includes(row.redirect_uri)) throw new RelayError('authorization_no_longer_allowed', 403);
+    if (!allowedClient(c, row.client_id) || !c.resources.includes(row.resource) || !c.redirects.includes(row.redirect_uri)) throw new RelayError('authorization_no_longer_allowed', 403);
     const callback = new URL(row.redirect_uri);
     if (row.state !== null) callback.searchParams.set('state', row.state); callback.searchParams.set('iss', c.issuer);
     if (p.decision === 'deny') {
@@ -862,6 +921,9 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
       throw new RelayError('request_expired_or_browser_mismatch', 403);
     }
     const agentId = await this.#enroll(account, row.event_id, name, 'oauth'), code = random();
+    if (row.resource === `${c.issuer}/mcp`) {
+      await provisionMcpInbox(this.env, { ...account.identity, agentId, role: 'member', expiresAt: row.expires_at });
+    }
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec('INSERT INTO auth_codes VALUES(?,?,?,?,?,?,?,?,?)', hash(code), id, agentId, row.client_id, row.redirect_uri, row.resource, row.challenge, Date.now() + CODE_MS, 0);
       this.ctx.storage.sql.exec("UPDATE auth_requests SET phase='approved',agent_id=? WHERE id=? AND account=?", agentId, id, account.subject);
@@ -877,7 +939,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
     });
   }
   async #familyLiveAccount(c: HostedConfig, family: Family | undefined): Promise<Subject | null> {
-    if (!family || family.revoked || family.expires_at <= Date.now() || !c.clients.includes(family.client_id) || !c.resources.includes(family.resource)) return null;
+    if (!family || family.revoked || family.expires_at <= Date.now() || !allowedClient(c, family.client_id) || !c.resources.includes(family.resource)) return null;
     return this.#liveAccount(c, family.agent_id);
   }
   /// Public-mode per-account token bounds: the family→agent→account join is
@@ -902,7 +964,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
   async #token(request: Request, c: HostedConfig) {
     this.#rate('oauth-token', 120);
     const p = await form(request, ['grant_type', 'client_id', 'code', 'redirect_uri', 'code_verifier', 'resource', 'refresh_token', 'scope', 'client_secret', 'client_assertion', 'client_assertion_type']);
-    if (request.headers.has('Authorization') || p.client_secret !== undefined || p.client_assertion !== undefined || p.client_assertion_type !== undefined || !c.clients.includes(p.client_id)) throw new RelayError('invalid_client', 401);
+    if (request.headers.has('Authorization') || p.client_secret !== undefined || p.client_assertion !== undefined || p.client_assertion_type !== undefined || !allowedClient(c, p.client_id ?? '')) throw new RelayError('invalid_client', 401);
     if (p.grant_type === 'authorization_code') {
       if (!secretPattern.test(p.code ?? '')) throw new RelayError('invalid_grant', 400);
       const code = this.#row<AuthCode>('SELECT * FROM auth_codes WHERE code_hash=?', hash(p.code));
@@ -964,7 +1026,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
   async #revokeToken(request: Request, c: HostedConfig) {
     this.#rate('oauth-revoke', 120);
     const p = await form(request, ['token', 'token_type_hint', 'client_id', 'client_secret', 'client_assertion']);
-    if (request.headers.has('Authorization') || p.client_secret !== undefined || p.client_assertion !== undefined || !c.clients.includes(p.client_id)) throw new RelayError('invalid_client', 401);
+    if (request.headers.has('Authorization') || p.client_secret !== undefined || p.client_assertion !== undefined || !allowedClient(c, p.client_id ?? '')) throw new RelayError('invalid_client', 401);
     if (!p.token || p.token.length > 1024) throw new RelayError('invalid_request', 400);
     const token = this.#row<OAuthToken>('SELECT * FROM oauth_tokens WHERE token_hash=?', hash(p.token));
     const family = token && this.#family(token.family_id);
