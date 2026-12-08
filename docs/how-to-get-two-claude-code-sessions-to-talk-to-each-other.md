@@ -18,10 +18,9 @@ This page covers the local case first. For sessions on different devices, remote
 
 ## Install and verify Everett in both sessions
 
-Local session discovery and hooks need no account, but MCP tool calls do. Run the one-time setup in a terminal:
+Local discovery, hooks and MCP tools need no account. On Everett 2.6.1 or older, run `everett login` first: those releases require it for MCP tool calls. Run the one-time setup in a terminal:
 
 ```bash
-everett login
 everett install-hooks --claude --apply
 everett install-mcp --claude --apply
 everett doctor
@@ -38,7 +37,7 @@ everett_ls()
 
 Each session should report a different Claude session ID. Claude supplies `CLAUDE_CODE_SESSION_ID` to the MCP server process; a model-supplied `session_id` cannot create or replace that binding. If identity is unbound, fix the registration and restart the client instead of guessing an ID. `everett doctor` checks installed launchers, stores, hooks, and MCP registrations, but it does not prove that Claude accepted a prompt.
 
-A successful `tools/list` is not enough. MCP registration can exist while signed out, so verify with an actual `everett_ls` call after `everett login` and a client restart.
+A successful `tools/list` is not enough. Verify with an actual `everett_ls` call after a client restart.
 
 ## Give each agent a current card
 
@@ -193,7 +192,7 @@ Everett refuses a self-send when the caller identity is known. The optional hop 
 | Symptom | Next check |
 | --- | --- |
 | Everett tools are missing in Claude | Run `everett doctor`; inspect `everett install-mcp --claude` and `everett install-hooks --claude`, repair with `--apply` when appropriate, then restart Claude. |
-| MCP tools exist but fail authentication | Run `everett login` in the same Everett profile, restart the client, and verify with `everett_ls`. |
+| MCP tools exist but fail authentication | Local tools need no sign-in; only relay actions do. On 2.6.1 or older, run `everett login` in the same Everett profile, restart the client, and verify with `everett_ls`. |
 | `everett_whoami` is unbound | Fix the host binding. Claude identity comes from `CLAUDE_CODE_SESSION_ID`; do not invent or pass another session ID. |
 | Routing returns `ASK` | Nothing was sent. Choose one returned candidate intentionally and send again with its exact full ID. |
 | Default ping says no immediate transport and nothing was queued | The target is not eligible for immediate Claude delivery. Choose explicit `mode="inbox"` only if hook or polling pickup is acceptable. |

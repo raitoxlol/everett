@@ -23,13 +23,15 @@ fn terminal(home: &std::path::Path, args: &[&str]) -> expectrl::Session {
 }
 
 #[test]
-fn plain_onboarding_welcome_distinguishes_local_setup_from_mcp_use() {
+fn plain_onboarding_welcome_says_sign_in_is_only_for_cloudflare() {
     let fx = fixture();
     let out = fx.run_stdin(&["onboard"], "q\n", &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Local setup needs no Everett account."), "{text}");
-    assert!(text.contains("Sign in to use Everett MCP tools."), "{text}");
+    assert!(text.contains("Local MCP tools work signed out"), "{text}");
+    assert!(text.contains("sign in only for Cloudflare relay"), "{text}");
+    assert!(!text.contains("Sign in to use"), "{text}");
 }
 
 #[test]

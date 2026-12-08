@@ -182,12 +182,12 @@ def missing_binary_message(configured: str = "") -> str:
         return (
             f"Everett executable was not found. The configured binary setting ({raw}) does not point to "
             "an executable file; fix or clear the configured binary setting to use PATH or the default "
-            f"install locations. Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin), then run `everett login`."
+            f"install locations. Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin). `everett login` is optional: only Cloudflare relay features need it."
         )
     checked = ", ".join(checked_binary_locations(configured))
     return (
         f"Everett executable was not found. Checked: {checked}. "
-        f"Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin), then run `everett login`."
+        f"Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin). `everett login` is optional: only Cloudflare relay features need it."
     )
 
 
@@ -256,7 +256,7 @@ def binary_version_error(binary: str) -> str | None:
         f"Everett at {binary} is version {version}, older than the minimum {MIN_EVERETT} "
         f"this plugin needs. Upgrade it with: {INSTALL_COMMAND} "
         "(or `cargo install --git https://github.com/raitoxlol/everett everett`), "
-        "then run `everett login`."
+        "then restart Hermes. `everett login` is only needed for Cloudflare relay features."
     )
 
 
@@ -944,7 +944,7 @@ class McpPool:
             )
             detail = f"{last_error}{hint}".strip()
             return json.dumps({
-                "error": f"Everett unavailable: install Everett, run `everett login`, then restart Hermes before retrying. Details: {detail}",
+                "error": f"Everett unavailable: install or repair Everett, then restart Hermes before retrying (`everett login` is only for Cloudflare relay features). Details: {detail}",
                 "isError": True,
             })
         finally:

@@ -70,7 +70,7 @@ def hook(home, prompt, event="UserPromptSubmit", harness="claude", session="eval
 
 
 def account(home):
-    """Local MCP tool calls need a signed-in profile; stand in for the issuer."""
+    """Stand in for the account issuer when a check uses signed-in credentials."""
     import http.server
     import threading
 

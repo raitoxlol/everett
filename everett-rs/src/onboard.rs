@@ -32,7 +32,7 @@ pub fn event_label(event: &str) -> &str {
 
 pub const WELCOME_LINES: &[&str] = &[
     "Everett lists recent Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code sessions on this machine.",
-    "Local setup needs no Everett account. Sign in to use Everett MCP tools.",
+    "Local setup needs no Everett account. Local MCP tools work signed out; sign in only for Cloudflare relay.",
     "It lets those sessions hand work to each other instead of you copy-pasting between them.",
     "It shares merged memory through supported hooks, or agents can read it with everett_core.",
 ];
@@ -41,7 +41,7 @@ pub const HERMES_PLUGIN_GUIDE: &[&str] = &[
     "With everett on PATH, install the Hermes plugin and bundled skill:",
     "hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable",
     "hermes plugins enable everett-hermes",
-    "Restart Hermes and ask it to call everett_ls. If signed out, run everett login.",
+    "Restart Hermes and ask it to call everett_ls. Local tools need no sign-in.",
     "An existing manual Everett registration can expose duplicate tools.",
 ];
 
@@ -416,7 +416,7 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
             "It does not prove a client loaded Everett tools.".to_string(),
             "Restart each selected MCP client; ask it to list available Everett tools.".to_string(),
             "Call `everett_ls`; a returned session list, even empty, verifies the tool.".to_string(),
-            "If it says an account is required, run `everett login` in this profile and retry.".to_string(),
+            "Local tools need no sign-in; `everett login` only adds Cloudflare relay.".to_string(),
             "Saved settings alone are not proof.".to_string(),
         ]);
     } else if mcp_selected {

@@ -1288,6 +1288,34 @@ pub fn reply(message_id: &str, text: &str, caller: Option<&str>) -> Result<Map<S
     reply_as(message_id, text, caller, None)
 }
 
+/// The message `message_id` answers: only the caller's own inbox for a session caller.
+fn reply_original(message_id: &str, caller_id: &str, sender: Recipient<'_>) -> Option<Map<String, Value>> {
+    if caller_id.is_empty() {
+        inbox::find(message_id).filter(|item| item.get("to").and_then(Value::as_str)
+            .is_some_and(|id| Recipient::new(id, "").matches(item)))
+    } else {
+        inbox::find_for(sender, message_id)
+    }
+}
+
+/// Whether a reply to `message_id` leaves through the Cloudflare relay. False
+/// when there is no such message; `reply_as` reports that.
+pub(crate) fn reply_uses_relay(
+    message_id: &str,
+    caller: Option<&str>,
+    caller_harness: Option<&str>,
+) -> Result<bool> {
+    let who = sender_info_as(caller, caller_harness);
+    let sender = Recipient::sender(&who);
+    let installation = sender.installation(true)?;
+    let original = reply_original(
+        message_id.trim(),
+        caller.map(str::trim).unwrap_or(""),
+        sender.pinned(installation.as_ref()),
+    );
+    Ok(original.is_some_and(|message| message.contains_key("relay_device")))
+}
+
 pub fn reply_as(
     message_id: &str,
     text: &str,
@@ -1300,13 +1328,7 @@ pub fn reply_as(
     let sender = Recipient::sender(&who);
     let installation = sender.installation(true)?;
     let sender = sender.pinned(installation.as_ref());
-    let original = if caller_id.is_empty() {
-        inbox::find(message_id).filter(|item| item.get("to").and_then(Value::as_str)
-            .is_some_and(|id| Recipient::new(id, "").matches(item)))
-    } else {
-        inbox::find_for(sender, message_id)
-    };
-    let Some(original) = original else {
+    let Some(original) = reply_original(message_id, caller_id, sender) else {
         return Err(EverettError::new(
             2,
             if caller_id.is_empty() {

@@ -9,8 +9,8 @@ your agents use it through `everett mcp`. It has no team supervisor: it does not
 into tasks or prevent edit conflicts between agents.
 
 It is one native binary for macOS, Linux, and Windows x64. Local CLI sessions, routing, inboxes, hooks,
-MCP registration, and SSH peers need no account. Everett MCP tool calls require
-`everett login` in the same profile and verify the account online on every call.
+MCP tools, and SSH peers need no account. Only the optional Cloudflare relay needs
+`everett login`. Releases up to 2.6.1 require it for every MCP tool call.
 
 ## Works with
 
@@ -86,7 +86,7 @@ Default routing is local and makes no model call. Jev is an optional router that
 
 ### Do I need an account?
 
-Local CLI sessions, routing, inboxes, hooks, MCP registration, and SSH peers need no account. Calling Everett MCP tools requires `everett login` in the same profile, and each tool call verifies the account online.
+Local CLI sessions, routing, inboxes, hooks, MCP registration, local MCP tools, and SSH peers need no account. Only Cloudflare relay and cross-device actions need `everett login` in the same profile. Releases up to 2.6.1 require it for every MCP tool call.
 
 ### How do I install Everett?
 

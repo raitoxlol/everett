@@ -435,7 +435,7 @@ fn screen_welcome(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palette) -
                     "Local setup needs no Everett account.",
                     Style::default(),
                 );
-                put(f, top + 4, 36, "Sign in to use Everett MCP tools.", p.violet);
+                put(f, top + 4, 36, "Local MCP tools work signed out.", p.violet);
                 primary_action(
                     f,
                     p,
@@ -445,7 +445,7 @@ fn screen_welcome(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palette) -
                 put(f, area.height - 4, 4, "Choose. Review. Connect.", p.dim);
             } else {
                 put(f, y, 2, "Local setup needs no Everett account.", p.cyan);
-                put(f, y + 2, 2, "Sign in to use Everett MCP tools.", p.violet);
+                put(f, y + 2, 2, "Local MCP tools work signed out.", p.violet);
                 put(f, y + 5, 2, "Review every change first.", p.dim);
                 if area.width >= 60 {
                     draw_balloon(f, p, Rect::new(area.width - 18, y, 16, 6), motion.elapsed());
@@ -476,9 +476,9 @@ fn screen_account(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palette) -
     let mut attempt = false;
     let mut verified = false;
     let mut status = if configured {
-        "Configure local agents without an account; sign in to use Everett MCP tools. Browser sign-in only opens after you confirm.".to_string()
+        "Local agents and MCP tools work without an account.\nSign in only to add Cloudflare relay across devices.\nBrowser sign-in only opens after you confirm.".to_string()
     } else {
-        "Sign-in is not available in this build; local setup is available, but Everett MCP tools need sign-in.".to_string()
+        "Sign-in is not available in this build.\nLocal setup and MCP tools work without it;\nonly Cloudflare relay needs sign-in.".to_string()
     };
     loop {
         t.draw(|f| {
@@ -609,7 +609,7 @@ fn explanation_lines(topic: ExplanationTopic, p: &Palette) -> Vec<Line<'static>>
                 Style::default(),
             ),
             ("Hooks and MCP setup vary by agent.", Style::default()),
-            ("Account-free local setup; MCP tools require sign-in.", p.dim),
+            ("No account for local tools; relay needs sign-in.", p.dim),
         ],
         ExplanationTopic::Cloud => vec![
             ("Cloud assistants", p.cyan),
@@ -2157,7 +2157,7 @@ fn screen_summary(
                         "Run: everett doctor to check configuration and the MCP launcher; it does not prove a client loaded tools.".to_string()
                     }
                 } else if let Some(agent) = &tools {
-                    format!("If signed out: everett login.\nRestart {}.\nAsk it to call `everett_ls`.", agent.name())
+                    format!("Restart {}.\nAsk it to call `everett_ls`.\nLocal tools need no sign-in.", agent.name())
                 } else if let Some(choice) = remote.first() {
                     format!("Press d for {} setup steps.", choice.name())
                 } else if cfg.detected.iter().any(|(h, _)| h == "hermes") {

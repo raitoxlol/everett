@@ -13,7 +13,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 - **Ping by default**: `everett_send` pings the recipient when `mode` is omitted. Choose `mode: inbox` explicitly to queue a local message without invoking Everett’s owner webhook. Use `reply_to` to answer an inbox message.
 - **Hermes sessions are pingable**: a session whose live-wake watcher is armed takes pings over Everett's `hermes-wake` transport. The message is queued and the watcher starts a turn within about a second. A Hermes ping with no armed watcher queues in the inbox as the fallback (`fallback: inbox`) instead of failing, and the message surfaces on the session's next turn. `--to <profile>` (MCP `to`) resolves to that profile's most recently active armed session, or while its host is starting, to the session the plugin most recently remembered.
 - **Pingable across restarts**: the watcher remembers each wakeable session's route key in `<profile>/plugin-data/everett-hermes/wake-targets.json` (owner-only, up to 16 sessions seen in the last 14 days). It starts when the plugin loads. As soon as the host has a gateway injector, it restores those sessions and re-arms them, with no turn needed. Pings sent while the gateway is still booting are queued and woken once it can start turns. Closing or idle eviction keeps a session pingable; delete and `/new` forget its key. A per-session owner lock in the same directory keeps one watcher per session across Hermes processes.
-- **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` works from local state. Inbox notices require the Everett executable. `/everett sent` reads local receipts for the session’s captured generation and works while signed out. The `everett_sent` MCP tool requires a verified Everett account.
+- **Native `/everett` slash command**: `/everett status`, `/everett ls [hours]`, `/everett inbox`, `/everett card`, `/everett sent`, `/everett core`, and `/everett help` across CLI, TUI, Desktop, and gateway chats. With a valid bound session ID, `/everett card` works from local state. Inbox notices require the Everett executable. `/everett sent` reads local receipts for the session’s captured generation and works while signed out. The `everett_sent` MCP tool is local and works signed out.
 - **Live inbox wake (on by default)**: a lightweight background watcher nudges active sessions via `ctx.inject_message` with validated local message IDs only (remote/relay traffic stays passive). It arms the session with `everett hook hermes_bind SID wake` so Everett knows it can ping it, and re-arms every 10 minutes. A refused nudge is retried on the next polls, then with a backoff capped at 30 seconds. Gateway and Desktop sessions also need `allow_gateway_injection: true` on the plugin entry. Live wake requires a session route key, which Hermes exposes to an in-process plugin only. It is therefore unavailable under `plugins.isolation: host` (see [Live wake under host isolation](#live-wake-under-host-isolation)); the plugin logs one line at load, and `/everett status`, `/everett inbox`, and the `everett_inbox`/`everett_status` tool descriptions say so. Set `live_wake: false` to turn it off.
 - **Host isolation**: native tools, session binding, prompt context, and passive inbox hooks are unaffected; unread IDs still surface on ordinary turns. Keep host isolation enabled; `/everett inbox` lists unread message IDs from local session state, then use `everett_inbox` in an ordinary turn to read their contents. Live wake is the one feature that does not work there.
 
@@ -38,12 +38,13 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
   With an older binary the plugin still loads, but each tool call returns an upgrade message
   naming the found path, its version, and the 2.5.0 minimum. Without any binary it registers its
-  declared tools and each call lists every location checked plus the one install command and
-  `everett login`. The plugin uses the local runtime's directory, not the hosted gateway's
+  declared tools and each call lists every location checked plus the one install command.
+  The plugin uses the local runtime's directory, not the hosted gateway's
   address book.
   Everett 2.4.1 labels exact IDs; runtimes that advertise `name` can filter those IDs
   by name. Either way, pass `ids`.
-- Run `everett login` once in the same local Everett profile to enable Everett MCP tools.
+- No account is needed for local tools. Run `everett login` in the same local Everett profile only for
+  Cloudflare relay and cross-device features. Everett 2.6.1 and older require it for every tool call.
 - Hermes Agent `>=0.20` with native plugin support (tested on 0.23.3).
 
 ### Known issues
@@ -54,8 +55,8 @@ It connects Hermes to your local Everett runtime with per-session caller identit
   or `install.sh` install is found without editing the service environment. If Everett is
   unavailable when a tool runs, follow the tool error: it lists every checked location;
   set `plugins.entries.everett-hermes.settings.binary` to the absolute path, or reinstall with
-  `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh`, then run
-  `everett login` and restart Hermes.
+  `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh`, then
+  restart Hermes.
 - **Everett older than 2.5.0.** The plugin loads, but tool calls return a message naming the
   found path, its version, and the minimum instead of failing obscurely. Upgrade with
   `curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh` or
@@ -173,7 +174,7 @@ the session's next turn through `pre_llm_call`, `transform_tool_result`, and `pr
 
 - **No fabricated identity**: native tool calls require a valid Hermes session ID and never fall back to process-based heuristics. Foreign harness env vars (`CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, etc.) are stripped from child processes.
 - **Allowlisted child environment**: the `everett` child gets only `PATH`, `HOME`, the locale/terminal/temp names, `XDG_*`, `SSH_AUTH_SOCK`, `HERMES_HOME`/`HERMES_PROFILE`, and `EVERETT_*`. Provider keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) are never forwarded. The only secret added back is `TYPESAFE_API_KEY`, declared in `plugin.yaml` and read through `agent.secret_scope.get_secret`.
-- **Account gate preserved**: Everett's own `everett login` check stays enforced on every MCP call.
+- **Account boundary**: local tools need no account. Everett verifies `everett login` online before any Cloudflare relay operation.
 - **Untrusted inbox isolation**: inbox hooks and live wake traverse owned, non-group/world-writable ancestor directories and read only user-owned, private (`0600`) regular files via `O_NOFOLLOW` with per-record bounds, validate session and message IDs against strict ASCII patterns, exclude relay and named-peer records from live wake, and emit only constant-template notices containing IDs—never raw sender text.
 - **Approval policy**: Hermes requires approval for every operation that can start or nudge a turn: any `everett_send` or `everett_broadcast` whose `mode` is not exactly `inbox` (a missing mode means ping, and unrecognized modes count too), replies included, plus `everett_retry`. Queue-only calls (`mode: "inbox"`, `everett_agent_send`) need no approval. A profile owner can set `allow_ping_without_prompt: true` under `plugins.entries.everett-hermes.settings` to grant standing permission for ordinary `everett_send` pings. Everett still applies its transport rules, and Hermes keeps its approval checks for broadcasts, spawns, resumes, automatic delivery, run-starting controls, and T3 wake retries. Headless Hermes runs started by Everett cannot start further runs. On Hermes hosts that expose final-tool authorization, the plugin registers `pre_tool_authorize` so the policy sees the final tool arguments after rewrites. Older hosts use the legacy `pre_tool_call` hook instead.
 - **No recursion**: when Everett spawns Hermes with `EVERETT_SEND` set, prompt injection, inbox hooks, auto-cards, and live wake stay silent.

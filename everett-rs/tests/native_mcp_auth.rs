@@ -41,12 +41,15 @@ fn running_stdio_server_rechecks_saved_credential() {
         "everett"
     );
     let args = json!({"name":"everett_whoami"});
+    let relay = json!({"name":"everett_agent_relay","arguments":{"action":"identity"}});
+    // The account state follows the credential; the session binding never moves.
+    let account = |result: &Value| {
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result["structuredContent"]["session_id"], "cached-session");
+        result["structuredContent"]["identity"]["account"].clone()
+    };
     let first = request(2, "tools/call", args.clone());
-    assert_eq!(first["structuredContent"]["session_id"], "cached-session");
-    assert_eq!(
-        first["structuredContent"]["identity"]["account"]["status"],
-        "verified"
-    );
+    assert_eq!(account(&first)["status"], "verified");
 
     let unavailable = common::jev_stub(503, "{}");
     let config = fixture.write(
@@ -56,29 +59,32 @@ fn running_stdio_server_rechecks_saved_credential() {
             unavailable.trim_end_matches("/v1/systemone")
         ),
     );
-    let denied = request(3, "tools/call", args.clone());
-    assert_eq!(denied["isError"], true);
-    assert!(denied.to_string().contains("Cannot verify"));
+    let unverified = account(&request(3, "tools/call", args.clone()));
+    assert_eq!(unverified["status"], "unverified", "{unverified}");
+    assert!(unverified.to_string().contains("Cannot verify"));
+    let denied = request(4, "tools/call", relay.clone());
+    assert_eq!(denied["structuredContent"]["code"], "account_unverified", "{denied}");
     assert_eq!(std::fs::read(&credential_path).unwrap(), saved);
     std::fs::remove_file(config).unwrap();
 
     let mut expired: Value = serde_json::from_slice(&saved).unwrap();
     expired["expires_at"] = json!(1);
     std::fs::write(&credential_path, expired.to_string()).unwrap();
-    let denied = request(4, "tools/call", args.clone());
-    assert_eq!(denied["isError"], true);
-    assert!(denied.to_string().contains("expired"));
+    let stale = account(&request(5, "tools/call", args.clone()));
+    assert_eq!(stale["status"], "unverified", "{stale}");
+    assert!(stale.to_string().contains("expired"));
 
     std::fs::write(&credential_path, saved).unwrap();
-    assert_eq!(request(5, "tools/call", args.clone())["isError"], false);
+    assert_eq!(account(&request(6, "tools/call", args.clone()))["status"], "verified");
     let logout = fixture.run(&["logout", "--json"]);
     assert!(
         logout.status.success(),
         "{}",
         String::from_utf8_lossy(&logout.stderr)
     );
-    let denied = request(6, "tools/call", args);
-    assert_eq!(denied["isError"], true);
+    assert_eq!(account(&request(7, "tools/call", args))["status"], "signed_out");
+    let denied = request(8, "tools/call", relay);
+    assert_eq!(denied["structuredContent"]["code"], "account_required", "{denied}");
     assert!(denied.to_string().contains("everett login"));
     drop(input);
     assert!(child.wait().unwrap().success());

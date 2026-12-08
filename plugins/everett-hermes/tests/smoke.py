@@ -25,7 +25,6 @@ TOOL_SEARCH = "tool_search"
 TOOL_DESCRIBE = "tool_describe"
 TOOL_CALL = "tool_call"
 FIXTURE_TOKEN = "evt_" + "a" * 64
-ACCOUNT_ERROR = "Local Everett MCP requires an account."
 
 
 class SmokeFailure(RuntimeError):
@@ -592,14 +591,17 @@ def _contains_tool_error(value) -> bool:
     return False
 
 
-def _require_signed_out_account_error(text: str) -> str:
+def _require_signed_out_whoami(text: str) -> dict:
     values = _response_values(text, "signed-out whoami")
-    messages = [message for value in values for message in _error_messages(value)]
-    if not any(ACCOUNT_ERROR in message for message in messages):
-        raise SmokeFailure("signed-out whoami did not return Everett's account-required error")
-    if any(ACCOUNT_ERROR not in message for message in messages):
-        raise SmokeFailure("signed-out whoami returned an unexpected tool error")
-    return next(message for message in messages if ACCOUNT_ERROR in message)
+    if any(_contains_tool_error(value) for value in values):
+        raise SmokeFailure("signed-out whoami returned a tool error")
+    for value in values:
+        for response in _objects(value):
+            identity = response.get("identity")
+            account = identity.get("account") if isinstance(identity, dict) else None
+            if isinstance(account, dict) and account.get("status") == "signed_out":
+                return identity
+    raise SmokeFailure("signed-out whoami did not report a signed-out account")
 
 
 def _require_verified_whoami(text: str) -> tuple[dict, dict]:
@@ -777,10 +779,10 @@ def _assert_tool_flow(state: ModelState, marker: str, expected: set[str]) -> lis
 
 def _assert_signed_out_result(state: ModelState) -> None:
     requests = _assert_tool_flow(state, SIGNED_OUT, {WHOAMI})
-    signed_out_error = _tool_results(requests).get(WHOAMI, "")
-    if not signed_out_error:
+    signed_out = _tool_results(requests).get(WHOAMI, "")
+    if not signed_out:
         raise SmokeFailure("signed-out whoami result was missing")
-    _require_signed_out_account_error(signed_out_error)
+    _require_signed_out_whoami(signed_out)
 
 
 PROMPT_GUIDE_LINE = 'call everett_send(text=<a self-contained task>). Ping is the default.'
@@ -893,7 +895,7 @@ def main() -> int:
                 raise SmokeFailure("Hermes plugin manager still listed everett-hermes after removal")
             print(f"Hermes plugin manager: {source} installed, enabled, and removed")
             print("Hermes client: native Everett tools executed end-to-end")
-            print(f"Signed-out whoami: {ACCOUNT_ERROR} Run `everett login` in this Everett profile, then retry.")
+            print("Signed-out whoami: local tool succeeded; account reported signed_out")
             print("Loopback fixture: whoami account verified; everett_ls returned sessions")
             print(f"Hermes sessions listed: {session_count}")
             print(f"Hermes fallback card: {auto_card.name} written on session end")

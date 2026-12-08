@@ -35,7 +35,7 @@ Everett's unit of work is the real harness session. It can:
 
 Everett is not a team runtime. It does not provide an autonomous lead that decomposes a project, supervises teammates, or prevents file conflicts. It also does not make every agent wakeable: some sessions can be resumed headless, some open sessions have native or extension wake paths, and others rely on hooks or explicit MCP polling. Remote delivery is inbox-only. Receipts are evidence about queueing, pickup, and replies, not proof that the requested task succeeded. See [Delivery policy](message-delivery.md) and [Agent support and wake](agent-support.md).
 
-Local CLI discovery, routing, inboxes, hooks, MCP registration, and SSH peers need no account. Native MCP tool calls require `everett login` and online account verification. Optional Jev routing and the optional Cloudflare relay use network services; the relay encrypts message bodies but still exposes account, device, timing, and routing metadata described in the [relay threat model](relay-threat-model.md).
+Local CLI discovery, routing, inboxes, hooks, MCP tools, and SSH peers need no account (releases up to 2.6.1 require `everett login` for MCP tool calls). Optional Jev routing and the optional Cloudflare relay use network services; the relay encrypts message bodies but still exposes account, device, timing, and routing metadata described in the [relay threat model](relay-threat-model.md).
 
 ### Claude Code agent teams and cross-session messaging
 
@@ -91,7 +91,7 @@ Several unrelated repositories use the name `codex-orchestrator`. This compariso
 | Shared task coordination | Simple per-project board | Team task list where Task tools are available | Parent orchestration; consolidated result | Channels are not a coding task board | Strong contract and task board in `plan.md` |
 | Cross-device operation | SSH peers and encrypted Cloudflare relay; inbox-only remote delivery | Supported for Claude through Remote Control/cloud constraints | Not documented as a general user-controlled message fabric | Hosted service; registered agents can be remote | Not documented |
 | Wake behavior | Varies by harness; unsupported paths fail or require inbox pickup | Native Claude delivery can start a turn in an idle receiving session | Parent/client manages active subagent threads | Requires a client, runner, or polling loop to act | Workers are launched for tasks |
-| Trust and deployment | Local CLI without an account; MCP calls require online account verification; optional SSH or hosted relay | Vendor-native Claude infrastructure; local same-machine messaging uses local IPC | Vendor-native Codex/ChatGPT surfaces | Hosted messaging service with account access controls | Local scripts and markdown contracts; no license file included |
+| Trust and deployment | Local CLI and MCP without an account; optional SSH; hosted relay needs a verified account | Vendor-native Claude infrastructure; local same-machine messaging uses local IPC | Vendor-native Codex/ChatGPT surfaces | Hosted messaging service with account access controls | Local scripts and markdown contracts; no license file included |
 
 ## When a native feature is enough
 

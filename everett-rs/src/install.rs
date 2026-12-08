@@ -112,7 +112,7 @@ pub fn pi_extension_path() -> PathBuf {
 }
 
 pub fn pi_extension_source() -> String {
-    include_str!("pi_session_start.ts").replace("__EVERETT_BIN__", &exe())
+    include_str!("pi_session_start.ts").replace("\"__EVERETT_BIN__\"", &serde_json::to_string(&exe()).unwrap())
 }
 
 /// Whether a harness looks installed: its home directory exists or its binary is on PATH.

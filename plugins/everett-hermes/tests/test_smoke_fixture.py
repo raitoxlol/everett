@@ -13,11 +13,16 @@ import smoke
 
 
 class SmokeFixtureTests(unittest.TestCase):
-    def test_signed_out_requires_the_account_gate_error(self):
-        message = smoke.ACCOUNT_ERROR + " Run Everett login in this profile, then retry."
-        self.assertIn(smoke.ACCOUNT_ERROR, smoke._require_signed_out_account_error(json.dumps({"error": message})))
-        with self.assertRaises(smoke.SmokeFailure):
-            smoke._require_signed_out_account_error(json.dumps({"error": "other failure"}))
+    def test_signed_out_whoami_succeeds_and_reports_signed_out(self):
+        response = {"identity": {"account": {"status": "signed_out"}}}
+        self.assertEqual(smoke._require_signed_out_whoami(json.dumps(response)), response["identity"])
+        for invalid in (
+            {"error": "Local Everett MCP requires an account."},
+            {"identity": {"account": {"status": "verified"}}},
+            {**response, "isError": True},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(smoke.SmokeFailure):
+                smoke._require_signed_out_whoami(json.dumps(invalid))
 
     def test_whoami_requires_verified_account_without_fabricating_client_identity(self):
         response = {

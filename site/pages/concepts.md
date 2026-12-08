@@ -110,9 +110,9 @@ A **peer** is another computer. Two transports exist, both inbox-only:
 Cross-account sends use private addressed inboxes and explicit grants scoped to one sender
 account/device and one recipient inbox; see the [cross-account relay guide](/agent-relay/#cross-account-addressed-inboxes).
 
-**Native MCP tools** require `everett login` in the client's Everett profile and online
-verification on each call, even for local work. Registration and discovery alone do
-not authorize tool calls.
+**Native MCP tools** work locally without an account. Cloudflare relay operations require
+`everett login` in the client's Everett profile and are verified online each time. Releases
+up to 2.6.1 require sign-in for every tool call.
 
 Remote sends require `--mode inbox`. Remote provenance never permits a local wake or resume
 (except an owner's opt-in receiver policy).
