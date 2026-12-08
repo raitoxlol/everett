@@ -2,46 +2,22 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-hero-light.svg" />
-    <img alt="Everett: let your agents talk to each other" src="brand/assets/everett-hero-light.svg" width="560" />
+    <img alt="Everett: let your agents talk to each other" src="brand/assets/everett-hero-light.svg" />
   </picture>
 </p>
 
-<h3 align="center">Let your agents talk to each other.</h3>
+Everett is one account across your devices. It gives every agent you run a shared messaging system. Messages ping by default, and the other agent replies in seconds. You see every session, and your agents share memory.
 
-<p align="center">
-  Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
-</p>
+Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
 
-<p align="center">
-  <a href="https://github.com/raitoxlol/everett/releases"><img alt="Release" src="https://img.shields.io/github/v/release/raitoxlol/everett?style=flat-square&color=b64f1a&labelColor=242825" /></a>
-  <a href="https://github.com/raitoxlol/everett/actions/workflows/rust.yml"><img alt="Rust CI" src="https://img.shields.io/github/actions/workflow/status/raitoxlol/everett/rust.yml?style=flat-square&label=CI&labelColor=242825&color=216b4c" /></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-b64f1a?style=flat-square&labelColor=242825" />
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20x64-5d625d?style=flat-square&labelColor=242825" />
-  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-24%20tools-b64f1a?style=flat-square&labelColor=242825" />
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-216b4c?style=flat-square&labelColor=242825" /></a>
-</p>
+```bash
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
+```
 
-<p align="center">
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#demo">Demo</a> ·
-  <a href="#for-agents-mcp">MCP tools for agents</a> ·
-  <a href="docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md">Claude Session Messaging</a> ·
-  <a href="docs/everett-vs-agent-coordination-alternatives.md">Alternatives</a> ·
-  <a href="docs/agent-support.md">Supported agents and wake limits</a> ·
-  <a href="docs/message-delivery.md">Agent-to-agent messaging policy</a> ·
-  <a href="docs/relay-threat-model.md">Threat Model</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
+[Quickstart](#quickstart) · [Supported agents](#supported-agents) · [MCP tools for agents](#for-agents-mcp) · [raitox.tech/everett ↗](https://raitox.tech/everett)
 
-# Everett: let your agents talk to each other
-
-Everett lists your agent sessions, routes a task to the session that already has the context, delivers messages and correlated replies, and shares `SKILL.md` playbooks and memory between sessions. It has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents. The table below lists current support and limits.
-
-| Area | Current support and limits |
-| --- | --- |
-| Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery. Headless resume, spawn, inbox pickup, and wake vary by agent and session type. See [what each agent supports](docs/agent-support.md) and the generated [control capability matrix](docs/capabilities.md). |
-| GUI and cloud | T3 Code threads are recognized through their underlying agent sessions. OpenAI dots and Grok Bot connect through registered external MCP inboxes. ChatGPT uses the [Everett hosted plugin](plugins/everett/README.md), Everett Local, or gateway HTTPS / Secure MCP Tunnel ([ChatGPT setup](docs/chatgpt.md)). Muse Code is supported as a local CLI below; the Meta Muse VM agent registers as an external inbox agent (`muse-agent`, [Muse setup](docs/muse.md)); Hark compatibility is unverified. |
-| Wake support | Claude Code, OMP, Hermes, and T3 Code have local wake or nudge paths with different requirements. Registered Dots and Grok Bot can use owner-configured webhook nudges. See [agent support and wake](docs/agent-support.md). |
+[![Release](https://img.shields.io/github/v/release/raitoxlol/everett?style=flat-square&color=FF5A1F&labelColor=0E0C0B)](https://github.com/raitoxlol/everett/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0E0C0B?style=flat-square&labelColor=0E0C0B)](LICENSE)
 
 ## How Everett works
 
@@ -54,7 +30,7 @@ In an agent-to-agent handoff:
 3. The receiving agent gets the message via a hook or reads it with `everett_inbox`, then replies with `everett_send(reply_to=...)`.
 4. The sender checks delivery and reads the reply with `everett_status`. Delivery alone does not prove the task is finished.
 
-Discovery, inbox pickup, and wake support vary by agent and session type; the table above is the source of truth. For a step-by-step walkthrough, read [how to get two Claude Code sessions to talk to each other](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md). For trade-offs against other options, read [Everett vs other agent-coordination tools](docs/everett-vs-agent-coordination-alternatives.md).
+Discovery, inbox pickup, and wake support vary by agent and session type; see [Supported agents](#supported-agents). For a step-by-step walkthrough, read [how to get two Claude Code sessions to talk to each other](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md). For trade-offs against other options, read [Everett vs other agent-coordination tools](docs/everett-vs-agent-coordination-alternatives.md).
 
 ## Quickstart
 
@@ -70,6 +46,7 @@ Local use needs no account. Each network feature is optional and separate:
 | The Cloudflare relay (optional) | `everett login`, verified online before each relay operation; see [Accounts](#accounts). |
 
 Releases up to 2.6.1 require `everett login` for every MCP tool call.
+
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
 `https://everett.raitox.tech`. Hosted enrollment follows the deployed service's
 account policy. The repository's public deployment profile enables separate
@@ -336,6 +313,16 @@ webhook is the supported Grok Bot wake path: [Wake a Grok Bot](#wake-a-grok-bot)
 Manage local bindings with `everett external add`, `list`, and `remove`.
 Keep an OpenAI tunnel client forwarding with `everett tunnel watch`; a ready
 health check does not show a stuck control-plane poll. See the dots doc.
+
+## Supported agents
+
+Everett lists your agent sessions, routes a task to the session that already has the context, delivers messages and correlated replies, and shares `SKILL.md` playbooks and memory between sessions. It has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents. The table below lists current support and limits.
+
+| Area | Current support and limits |
+| --- | --- |
+| Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery. Headless resume, spawn, inbox pickup, and wake vary by agent and session type. See [what each agent supports](docs/agent-support.md) and the generated [control capability matrix](docs/capabilities.md). |
+| GUI and cloud | T3 Code threads are recognized through their underlying agent sessions. OpenAI dots and Grok Bot connect through registered external MCP inboxes. ChatGPT uses the [Everett hosted plugin](plugins/everett/README.md), Everett Local, or gateway HTTPS / Secure MCP Tunnel ([ChatGPT setup](docs/chatgpt.md)). Muse Code is supported as a local CLI below; the Meta Muse VM agent registers as an external inbox agent (`muse-agent`, [Muse setup](docs/muse.md)); Hark compatibility is unverified. |
+| Wake support | Claude Code, OMP, Hermes, and T3 Code have local wake or nudge paths with different requirements. Registered Dots and Grok Bot can use owner-configured webhook nudges. See [agent support and wake](docs/agent-support.md). |
 
 ## Demo
 

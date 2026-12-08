@@ -1,22 +1,26 @@
 {
   "brand": "Everett",
   "cliName": "everett",
-  "status": "locked-draft",
-  "baselineCommit": "d8ed972",
-  "version": "2.4.0",
+  "status": "locked",
+  "baselineCommit": "51ba652",
   "tagline": "Let your agents talk to each other.",
-  "editorialLine": "Many sessions. One mind.",
   "mark": {
     "id": "M6",
     "name": "Many-Worlds Horizon Balloon",
     "viewBox": "0 0 128 128",
     "geometry": {
       "circleRadius": 43,
-      "circleCenter": [64, 60],
+      "circleCenter": [
+        64,
+        60
+      ],
       "domeCutY": 54,
       "horizonWidth": 108,
       "horizonHeight": 7,
-      "horizonY": [62, 69],
+      "horizonY": [
+        62,
+        69
+      ],
       "middleBarHeight": 7,
       "gapHeight": 8,
       "bridgeWidth": 8.5,
@@ -39,22 +43,97 @@
       "heroLight": "brand/assets/everett-hero-light.svg",
       "heroDark": "brand/assets/everett-hero-dark.svg",
       "ogCard": "brand/assets/everett-og-card.png",
-      "familySheet": "brand/assets/brand-family-sheet.png"
+      "familySheet": "brand/assets/brand-family-sheet.png",
+      "socialCardTemplate": "brand/templates/social-card.html",
+      "releaseCardTemplate": "brand/templates/release-card.html",
+      "releaseCard": "brand/assets/everett-release-2.6.1.png"
     }
   },
   "typography": {
-    "displayAndSans": {
+    "display": {
       "family": "Sora",
+      "weight": 600,
+      "tracking": "-0.035em (wordmark)",
       "license": "SIL OFL 1.1",
       "file": "brand/assets/fonts/Sora-var.woff2",
       "licenseFile": "brand/assets/fonts/Sora-OFL.txt",
-      "wordmarkWeight": 700,
-      "wordmarkTracking": "-0.035em",
-      "svgWordmarkOutlined": true
+      "svgTextOutlined": true
+    },
+    "text": {
+      "family": "Geist",
+      "weights": [
+        400,
+        500
+      ],
+      "license": "SIL OFL 1.1",
+      "file": "site/assets/fonts/Geist-var.woff2",
+      "licenseFile": "site/assets/fonts/OFL.txt"
     },
     "mono": {
       "family": "Geist Mono",
-      "file": "site/assets/fonts/GeistMono-400.woff2"
+      "weight": 400,
+      "license": "SIL OFL 1.1",
+      "file": "site/assets/fonts/GeistMono-400.woff2",
+      "licenseFile": "site/assets/fonts/OFL.txt"
+    },
+    "scale": {
+      "display-xl": {
+        "size": 88,
+        "lineHeight": 0.98,
+        "family": "Sora",
+        "weight": 600,
+        "tracking": "-0.045em"
+      },
+      "display": {
+        "size": 64,
+        "lineHeight": 1.02,
+        "family": "Sora",
+        "weight": 600,
+        "tracking": "-0.04em"
+      },
+      "h1": {
+        "size": 40,
+        "lineHeight": 1.08,
+        "family": "Sora",
+        "weight": 600,
+        "tracking": "-0.03em"
+      },
+      "h2": {
+        "size": 28,
+        "lineHeight": 1.15,
+        "family": "Sora",
+        "weight": 600,
+        "tracking": "-0.02em"
+      },
+      "lead": {
+        "size": 20,
+        "lineHeight": 1.5,
+        "family": "Geist",
+        "weight": 400,
+        "tracking": "-0.01em"
+      },
+      "body": {
+        "size": 16,
+        "lineHeight": 1.6,
+        "family": "Geist",
+        "weight": 400,
+        "tracking": "0"
+      },
+      "small": {
+        "size": 14,
+        "lineHeight": 1.5,
+        "family": "Geist",
+        "weight": 400,
+        "tracking": "0"
+      },
+      "kicker": {
+        "size": 12,
+        "lineHeight": 1.4,
+        "family": "Geist Mono",
+        "weight": 400,
+        "tracking": "0.08em",
+        "transform": "uppercase"
+      }
     },
     "localDashboardFallback": {
       "sans": "ui-sans-serif, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif",
@@ -62,32 +141,39 @@
     }
   },
   "colors": {
-    "mono": { "black": "#000000", "white": "#FFFFFF" },
-    "lightDesk": {
-      "paper": "#F3EEE5",
-      "paperRaised": "#FFFAF1",
-      "paperMuted": "#E9E1D5",
-      "ink": "#141517",
-      "inkSoft": "#5D625D",
-      "carbon": "#242825",
-      "oxide": "#B64F1A",
-      "oxideDeep": "#8E3811",
-      "line": "#CBC1B3",
-      "green": "#216B4C",
-      "red": "#A1382F",
-      "focus": "#145E75"
-    },
-    "darkWeb": {
+    "brand": {
       "ink": "#0E0C0B",
+      "paper": "#F3EEE5",
       "bone": "#EDE6DC",
-      "sun": "#FF5A1F",
+      "signal": "#FF5A1F"
+    },
+    "support": {
+      "ink-2": "#5E5751",
+      "bone-2": "#A39A8F",
+      "rule-paper": "#D9D0C3",
+      "rule-ink": "#2A2522",
+      "oxide": "#A84716",
+      "ok": "#216B4C",
+      "alert": "#A1382F"
+    },
+    "retired": {
       "momo": "#F596AA",
-      "orangeBright": "#D97236"
+      "orangeBright": "#D97236",
+      "oxideOld": "#B64F1A",
+      "inkOld": [
+        "#1D211F",
+        "#141517"
+      ]
     }
   },
   "rules": [
-    "Reuse the canonical M6 SVGs under brand/assets/; do not draw or generate alternate marks.",
-    "Use Sora (brand/assets/fonts/Sora-var.woff2) with Geist Mono for all Everett web, lockup, banner, and marketing materials.",
-    "Keep zero strokes and zero gradients in all mark SVGs."
-  ]
+    "BRAND.md is the source of truth; this file mirrors it.",
+    "Reuse the canonical M6 SVGs under brand/assets/; never redraw the mark. Only fill color, size, and placement change.",
+    "Sora 600 for display, Geist for text, Geist Mono for commands and kickers. All self-hosted.",
+    "Signal is the only accent: one Signal element per view, ink text on Signal fills.",
+    "Oxide #A84716 is Signal as text or link on paper only.",
+    "No gradients, glows, glass, drop shadows, or version numbers baked into images."
+  ],
+  "sourceOfTruth": "BRAND.md",
+  "positioning": "Everett is one account across your devices. It gives every agent you run a shared messaging system. Messages ping by default, and the other agent replies in seconds. You see every session, and your agents share memory."
 }
