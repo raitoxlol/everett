@@ -373,6 +373,9 @@ pub fn run(hours: f64) -> i32 {
         }
     }
 
+    // A working router says nothing about delivery, so keep the two apart.
+    line(&mut warnings, None, "messages: a route that did not send is not sent; done requires a reply");
+
     let folder = crate::trunk::vault_folder();
     line(
         &mut warnings,
