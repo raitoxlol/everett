@@ -139,6 +139,34 @@ fn a_versioned_hook_path_moves_to_a_same_target_launcher() {
     assert!(rows[4].1.contains(&launcher.display().to_string()), "pi extension");
 }
 
+
+#[test]
+fn wrapper_and_user_hooks_that_mention_everett_are_not_removed() {
+    let f = fixture();
+    let launcher = link(&f, "brew/bin", &cellar(&f, "1.0.0"));
+    let user = f.write("tools/everett-extras/log_then_claude_stop.sh", "#!/bin/sh\nexit 0\n");
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let session = format!("timeout 2 {} hook claude_session_start", launcher.display());
+    let prompt = format!("/usr/bin/env EVERETT_NOTIFY=none {} hook claude_inbox", launcher.display());
+    f.write(
+        ".claude/settings.json",
+        &json!({"hooks":{
+            "Stop":[{"hooks":[{"type":"command","command":user.display().to_string()}]}],
+            "SessionStart":[{"hooks":[{"type":"command","command":session}]}],
+            "UserPromptSubmit":[{"hooks":[{"type":"command","command":prompt}]}]
+        }}).to_string(),
+    );
+
+    let out = run(&f, &launcher, &[f.home().join("brew/bin")], &["install-hooks", "--claude", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(f.home().join(".claude/settings.json")).unwrap()).unwrap();
+    let text = settings.to_string();
+    assert!(text.contains(&user.display().to_string()), "{text}");
+    assert!(text.contains("timeout 2"), "{text}");
+    assert!(text.contains("EVERETT_NOTIFY=none"), "{text}");
+}
+
 #[test]
 fn launcher_is_found_when_the_versioned_directory_comes_first_on_path() {
     let f = fixture();

@@ -216,10 +216,17 @@ fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact
         return None;
     }
     let tokens = command_tokens(command);
-    let own = tokens.as_ref().is_some_and(|t| {
-        t.len() == 3 && (t[0] == own_exe || same_file(&t[0], own_exe)) && t[1] == "hook" && t[2] == script
+    let own_form = tokens.as_ref().is_some_and(|t| {
+        let everett_named = Path::new(&t[0])
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "everett" || name == "everett.exe");
+        t.len() == 3
+            && (everett_named || t[0] == own_exe || same_file(&t[0], own_exe))
+            && t[1] == "hook"
+            && t[2] == script
     });
-    if !own && !command.contains("everett") {
+    if !own_form && !command.contains("everett") {
         return None;
     }
     if is_legacy_hook(command) {
@@ -230,6 +237,11 @@ fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact
             if !crate::proc::executable_ok(&first) {
                 return Some(false);
             }
+            if !own_form {
+                // Wrapper commands and user hooks merely mentioning Everett are
+                // not Everett's own registration; keep the historical health check.
+                return Some(true);
+            }
             let resolved = if first.contains('/') || (cfg!(windows) && first.contains('\\')) {
                 Some(first)
             } else {
@@ -238,7 +250,7 @@ fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact
             Some(resolved.is_some_and(|path| {
                 // Without a PATH launcher there is no more durable spelling to
                 // prefer, so keep the old executable health check. Once one exists,
-                // every Everett registration should move to that spelling.
+                // Everett's own registration should move to that spelling.
                 path == own_exe || !require_exact_spelling
             }))
         }
