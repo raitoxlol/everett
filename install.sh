@@ -87,6 +87,8 @@ if [ ! "$found" -ef "$bin/everett" ]; then
   fi
 fi
 echo "Next, connect your agents and check the setup:"
-echo "  everett onboard --yes --no-backfill   # backs up configs, then connects detected agents"
-echo "  everett doctor                        # checks the setup"
+echo "Backs up configs, then connects detected agents:"
+echo "  everett onboard --yes --no-backfill"
+echo "Checks the setup:"
+echo "  everett doctor"
 echo "To review each change first, run \`everett onboard\` instead of the --yes command."

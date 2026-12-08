@@ -20,7 +20,7 @@ FAKE_EVERETT = 'if [ "$1" = --version ]; then echo "everett 9.0.0"; else echo "r
 
 def printed_commands(output):
     """The copyable commands are the two-space indented lines of installer output."""
-    return [line.split('#')[0].strip() for line in output.splitlines() if line.startswith('  ')]
+    return [line.strip() for line in output.splitlines() if line.startswith('  ')]
 
 
 class InstallTests(unittest.TestCase):
@@ -228,6 +228,8 @@ class WindowsInstallerOutputTests(unittest.TestCase):
 
     def pwsh(self, arguments, *first):
         env = {'HOME': str(self.root), 'PATH': ':'.join([*map(str, first), '/usr/bin', '/bin']), 'POWERSHELL_TELEMETRY_OPTOUT': '1', 'POWERSHELL_UPDATECHECK': 'Off'}
+        if 'TMPDIR' in os.environ:
+            env['TMPDIR'] = os.environ['TMPDIR']
         return subprocess.run([PWSH, '-NoProfile', '-NonInteractive', *arguments], env=env, capture_output=True, text=True, timeout=90)
 
     def install(self, *extra, path=()):

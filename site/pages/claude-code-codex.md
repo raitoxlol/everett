@@ -40,8 +40,8 @@ brew install everett
 Check the install:
 
 ```sh
-everett --version   # prints the installed version
-everett doctor      # verifies launchers and prints exact next commands
+everett --version
+everett doctor
 ```
 
 ## 2. Sign in for MCP tools

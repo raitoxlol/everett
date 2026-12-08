@@ -1,7 +1,7 @@
 // Guards install-to-first-use docs against known dead ends. Reads sources, not site/dist.
 //   node --test install-docs.test.mjs
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -29,7 +29,15 @@ test("install commands do not pin a numbered release", async () => {
       if (name.endsWith(".md")) files.push(`${dir}/${name}`);
     }
   }
-  for (const name of await readdir(path.join(ROOT, "plugins"))) files.push(`plugins/${name}/README.md`);
+  for (const name of await readdir(path.join(ROOT, "plugins"))) {
+    const file = `plugins/${name}/README.md`;
+    try {
+      await access(path.join(ROOT, file));
+      files.push(file);
+    } catch {
+      // A plugin without a README is outside this docs check.
+    }
+  }
 
   const pin = /raitoxlol\/everett\/v\d|releases\/download\/v\d|EVERETT_VERSION=v\d|-Version v\d|--tag v\d/;
   const found = [];

@@ -96,6 +96,8 @@ try {
     Write-Output "Installed $destination"
 
     $literal = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($installation)
+    $found = Get-Command everett.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $added = $false
     if ($AddToPath) {
         $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         try {
@@ -107,23 +109,25 @@ try {
         if ($added) {
             # Deleting an absent variable changes nothing, but tells Windows to reload the environment.
             [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', $null, 'User')
-            Write-Output "Added $installation to your user PATH. New terminals pick it up."
-            Write-Output 'To undo that later, run these lines in PowerShell:'
-            Write-Output "  `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)"
-            Write-Output "  `$rest = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { `$_ -ne '$literal' }"
-            Write-Output "  `$key.SetValue('Path', (`$rest -join ';'), `$key.GetValueKind('Path'))"
-            Write-Output "  [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', `$null, 'User')"
+            if ($found -and $found.Source -ne $destination) {
+                Write-Output "Added $installation to your user PATH, but $($found.Source) still comes first. New terminals will run that copy until this install is ahead of it."
+            } else {
+                Write-Output "Added $installation to your user PATH. New terminals pick it up."
+            }
         } else {
             Write-Output "$installation is already on your user PATH. PATH was not changed."
         }
     }
 
     # Unless a plain `everett` already runs this copy, first put its folder ahead on PATH.
-    $found = Get-Command everett.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     Write-Output ''
     if (!$found -or $found.Source -ne $destination) {
         if ($found) {
-            Write-Output "$($found.Source) comes first on your PATH. Put this install ahead of it in this PowerShell window:"
+            if ($AddToPath) {
+                Write-Output "$($found.Source) comes first on your PATH. New terminals will still run it until this install is ahead. For this PowerShell window:"
+            } else {
+                Write-Output "$($found.Source) comes first on your PATH. Put this install ahead of it in this PowerShell window:"
+            }
         } else {
             Write-Output "$installation is not on your PATH in this window. Run this in PowerShell:"
         }
@@ -133,9 +137,19 @@ try {
         }
     }
     Write-Output 'Next, connect your agents and check the setup:'
-    Write-Output '  everett onboard --yes --no-backfill   # backs up configs, then connects detected agents'
-    Write-Output '  everett doctor                        # checks the setup'
+    Write-Output 'Backs up configs, then connects detected agents:'
+    Write-Output '  everett onboard --yes --no-backfill'
+    Write-Output 'Checks the setup:'
+    Write-Output '  everett doctor'
     Write-Output 'To review each change first, run `everett onboard` instead of the --yes command.'
+    if ($added) {
+        Write-Output ''
+        Write-Output 'To undo the PATH change later, run these lines in PowerShell:'
+        Write-Output "  `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)"
+        Write-Output "  `$rest = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { `$_ -ne '$literal' }"
+        Write-Output "  `$key.SetValue('Path', (`$rest -join ';'), `$key.GetValueKind('Path'))"
+        Write-Output "  [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', `$null, 'User')"
+    }
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {
         [System.IO.File]::Delete($stage)
