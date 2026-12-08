@@ -201,6 +201,21 @@ fn command_tokens(command: &str) -> Option<Vec<String>> {
 /// Some(true)=ok / Some(false)=stale for an Everett hook command registered for
 /// `script`, else None. A registration that still mentions Everett + the script
 /// but whose Everett binary is gone or non-executable is stale: it fails silently.
+fn own_hook_form_tokens(tokens: &[String], script: &str, own_exe: &str) -> bool {
+    let everett_named = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "everett" || name == "everett.exe");
+    tokens.len() == 3
+        && (everett_named || tokens[0] == own_exe || same_file(&tokens[0], own_exe))
+        && tokens[1] == "hook"
+        && tokens[2] == script
+}
+
+fn own_hook_form(command: &str, script: &str, own_exe: &str) -> bool {
+    command_tokens(command).is_some_and(|tokens| own_hook_form_tokens(&tokens, script, own_exe))
+}
+
 fn hook_state(command: &str, script: &str) -> Option<bool> {
     let (own_exe, launcher_on_path) = exe_identity();
     hook_state_identity(command, script, &own_exe, launcher_on_path)
@@ -216,16 +231,7 @@ fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact
         return None;
     }
     let tokens = command_tokens(command);
-    let own_form = tokens.as_ref().is_some_and(|t| {
-        let everett_named = Path::new(&t[0])
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "everett" || name == "everett.exe");
-        t.len() == 3
-            && (everett_named || t[0] == own_exe || same_file(&t[0], own_exe))
-            && t[1] == "hook"
-            && t[2] == script
-    });
+    let own_form = tokens.as_ref().is_some_and(|t| own_hook_form_tokens(t, script, own_exe));
     if !own_form && !command.contains("everett") {
         return None;
     }
@@ -260,21 +266,35 @@ fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact
 
 /// 'ok' | 'stale' | 'missing' for Everett's registration of `script` in one event's entries.
 fn script_state(entries: &Value, script: &str) -> &'static str {
-    let mut stale = false;
+    let (own_exe, launcher_on_path) = exe_identity();
+    let mut own_stale = false;
+    let mut mention_ok = false;
+    let mut mention_stale = false;
     if let Some(entries) = entries.as_array() {
         for entry in entries {
             let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else { continue };
             for hook in hooks {
                 let command = hook.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                match hook_state(command, script) {
-                    Some(true) => return "ok",
-                    Some(false) => stale = true,
+                let own = own_hook_form(command, script, &own_exe);
+                match hook_state_identity(command, script, &own_exe, launcher_on_path) {
+                    Some(true) if own => return "ok",
+                    Some(false) if own => own_stale = true,
+                    Some(true) => mention_ok = true,
+                    Some(false) => mention_stale = true,
                     None => {}
                 }
             }
         }
     }
-    if stale { "stale" } else { "missing" }
+    if own_stale {
+        "stale"
+    } else if mention_ok {
+        "ok"
+    } else if mention_stale {
+        "stale"
+    } else {
+        "missing"
+    }
 }
 
 fn omp_extension_state() -> &'static str {
@@ -335,6 +355,7 @@ pub fn merge(
     let hooks = hooks.as_object_mut().unwrap();
     let mut added = Vec::new();
     let mut migrated = Vec::new();
+    let (own_exe, _) = exe_identity();
     for (event, script, timeout) in hooks_for(harness) {
         if let Some(events) = events {
             if !events.iter().any(|e| e.as_str() == *event) {
@@ -358,7 +379,8 @@ pub fn merge(
                 if let Some(list) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
                     list.retain(|h| {
                         let command = h.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                        let stale = hook_state(command, script) == Some(false);
+                        let stale = hook_state(command, script) == Some(false)
+                            && (is_legacy_hook(command) || own_hook_form(command, script, &own_exe));
                         legacy_removed |= stale && is_legacy_hook(command);
                         !stale
                     });

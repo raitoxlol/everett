@@ -167,6 +167,58 @@ fn wrapper_and_user_hooks_that_mention_everett_are_not_removed() {
     assert!(text.contains("EVERETT_NOTIFY=none"), "{text}");
 }
 
+
+#[test]
+fn spelling_migration_removes_only_everetts_own_old_hook() {
+    let f = fixture();
+    let old = cellar(&f, "1.0.0");
+    let launcher = link(&f, "brew/bin", &old);
+    let tilde = "~/tools/everett-extras/log_claude_stop.sh";
+    let assignment = format!("EVERETT_NOTIFY=none {} hook claude_stop", launcher.display());
+    f.write(
+        ".claude/settings.json",
+        &json!({"hooks":{"Stop":[
+            {"hooks":[{"type":"command","command":format!("{} hook claude_stop", old.display())}]},
+            {"hooks":[{"type":"command","command":tilde}]},
+            {"hooks":[{"type":"command","command":assignment}]}
+        ]}}).to_string(),
+    );
+
+    let out = run(&f, &launcher, &[f.home().join("brew/bin")], &["install-hooks", "--claude", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let text = std::fs::read_to_string(f.home().join(".claude/settings.json")).unwrap();
+    assert!(text.contains(tilde), "{text}");
+    assert!(text.contains("EVERETT_NOTIFY=none"), "{text}");
+    assert!(!text.contains(&format!("{} hook claude_stop", old.display())), "{text}");
+    assert!(text.contains(&format!("{} hook claude_stop", launcher.display())), "{text}");
+}
+
+
+#[test]
+fn a_user_hook_does_not_hide_an_old_everett_hook_from_migration() {
+    let f = fixture();
+    let old = cellar(&f, "1.0.0");
+    let launcher = link(&f, "brew/bin", &old);
+    let user = f.write("tools/everett-extras/log_claude_stop.sh", "#!/bin/sh\nexit 0\n");
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.write(
+        ".claude/settings.json",
+        &json!({"hooks":{"Stop":[
+            {"hooks":[{"type":"command","command":format!("{} hook claude_stop", old.display())}]},
+            {"hooks":[{"type":"command","command":user.display().to_string()}]}
+        ]}}).to_string(),
+    );
+
+    let out = run(&f, &launcher, &[f.home().join("brew/bin")], &["install-hooks", "--claude", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let text = std::fs::read_to_string(f.home().join(".claude/settings.json")).unwrap();
+    assert!(text.contains(&user.display().to_string()), "{text}");
+    assert!(!text.contains(&format!("{} hook claude_stop", old.display())), "{text}");
+    assert!(text.contains(&format!("{} hook claude_stop", launcher.display())), "{text}");
+}
+
 #[test]
 fn launcher_is_found_when_the_versioned_directory_comes_first_on_path() {
     let f = fixture();
