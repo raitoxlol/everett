@@ -333,7 +333,7 @@ function renderMarkdown(md) {
       sections.at(-1).text.push(token.raw);
     }
   }
-  return { html, toc: [...headings.values()], sections };
+  return { html, toc: [...headings.values()], sections, tokens };
 }
 
 const inlineMarkdown = new Marked({ gfm: true });
@@ -430,22 +430,26 @@ const softwareLd = () => ({
 });
 
 // An authored page's "## Common questions" section, one "### question" per entry, becomes FAQPage data.
-function faqEntries(p) {
-  if (!p.authored) return [];
-  const lines = p.body.lines.map((l) => l.t);
-  const start = lines.findIndex((l) => /^## Common questions\s*$/.test(l));
+function faqEntries(tokens) {
+  const start = tokens.findIndex((token) =>
+    token.type === 'heading' && token.depth === 2 && token.text === 'Common questions'
+  );
   if (start < 0) return [];
   const entries = [];
-  for (let i = start + 1; i < lines.length && !/^## /.test(lines[i]); i++) {
-    const q = lines[i].match(/^### (.+)$/);
-    if (q) entries.push({ q: plain(q[1]), a: [] });
-    else if (entries.length && lines[i].trim()) entries[entries.length - 1].a.push(lines[i].trim());
+  for (const token of tokens.slice(start + 1)) {
+    if (token.type === 'heading' && token.depth <= 2) break;
+    if (token.type === 'heading' && token.depth === 3) {
+      entries.push({ q: plain(token.text), a: [] });
+    } else if (token.type === 'paragraph' && entries.length) {
+      entries.at(-1).a.push(token.text);
+    }
   }
-  return entries.filter((e) => e.a.length).map((e) => ({ q: e.q, a: plain(e.a.join(' ')) }));
+  return entries.filter((e) => e.a.length).map((e) => ({ q: e.q, a: plain(e.a.join(' ')).replace(/\s+/g, ' ') }));
 }
 
-function pageLd(p) {
-  const faq = faqEntries(p);
+function pageLd(p, tokens) {
+  if (!p.authored) return null;
+  const faq = faqEntries(tokens);
   if (!faq.length) return null;
   return {
     '@context': 'https://schema.org',
@@ -463,7 +467,7 @@ function pageLd(p) {
 function docPage(p) {
   const root = '../';
   const htmlMd = rewriteLinks(p.body.lines.map((l) => l.t).join('\n'), p.body.file, p, htmlFmt(root));
-  const { html, toc: pageToc, sections } = renderMarkdown(htmlMd);
+  const { html, toc: pageToc, sections, tokens } = renderMarkdown(htmlMd);
   const prev = pages[p.index - 1];
   const next = pages[p.index + 1];
   const sourceLabel = p.file ? `${p.file}${p.sections ? ` · ${p.sections.join(', ')}` : ''}` : `site/pages/${p.slug}.md`;
@@ -501,7 +505,7 @@ ${html}
   </main>${tocHtml}
 </div>
 <div class="scrim" data-close-nav hidden></div>`;
-  return { html: layout({ root, title: `${p.title} · Everett docs`, description: p.summary, current: p.slug, body, mdHref: `${root}${p.slug}.md`, canonical: SITE_URL ? absUrl(p.slug) : null, ld: pageLd(p) }), sections };
+  return { html: layout({ root, title: `${p.title} · Everett docs`, description: p.summary, current: p.slug, body, mdHref: `${root}${p.slug}.md`, canonical: SITE_URL ? absUrl(p.slug) : null, ld: pageLd(p, tokens) }), sections };
 }
 
 function renderInline(md) {
