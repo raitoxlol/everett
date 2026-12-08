@@ -1,8 +1,9 @@
 This walkthrough connects two local coding agents — Claude Code and Codex — so they can see
 each other's sessions and hand work back and forth through Everett. It covers install, agent
 registration, session identification, sending a request, delivery, and reading the correlated
-reply. Commands were exercised on Everett 2.4.0 (Linux, revision `53f0d53`); where a step was
-not re-run for this page, the limit is stated.
+reply. The install, setup, listing, routing, and inbox commands were last re-run on Everett
+2.6.1 (Linux, a throwaway home with sample sessions). Sign-in, agent tool calls, and live
+delivery were not re-run then.
 
 ## The problem
 
@@ -15,18 +16,21 @@ continues, and delivers messages plus replies between them.
 ## Prerequisites
 
 - macOS or Linux with [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) installed.
-- Everett 2.4.0 or newer (`everett --version` to check).
-- An Everett account for MCP tool calls: in 2.4.0, `everett mcp` verifies the account online on
+- The latest Everett release (step 1 installs it).
+- An Everett account for MCP tool calls: `everett mcp` verifies the account online on
   every call. Local CLI commands (`ls`, `route`, `send`, `inbox`) work without sign-in.
 
 ## 1. Install Everett
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.4.0/install.sh | EVERETT_VERSION=v2.4.0 sh
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"   # add to your shell profile too
 ```
 
-With Homebrew instead:
+This installs the latest release. To install a specific one, see
+[other install methods](/quickstart/#other-install-methods).
+
+With Homebrew instead (the tap can trail the latest release):
 
 ```sh
 brew tap raitoxlol/tap
@@ -36,7 +40,7 @@ brew install everett
 Check the install:
 
 ```sh
-everett --version   # expect everett 2.4.0
+everett --version   # prints the installed version
 everett doctor      # verifies launchers and prints exact next commands
 ```
 

@@ -5,9 +5,11 @@
 ### Added
 
 - `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
+- `install.ps1 -AddToPath` appends the install folder to your user PATH, once, and prints how to undo it. The installer does not change PATH without the flag.
 
 ### Changed
 
+- `install.sh` and `install.ps1` end by printing the next commands to run, with a PATH line when a plain `everett` would not run the new copy.
 - HostedAuth uses fewer SQLite reads and writes. Newly rotated refresh-token records are eligible for cleanup after 24 hours or at their original expiry, whichever is earlier. Revocation now deletes affected OAuth token rows; bounded sweeps also prune rows from previously revoked families. The fixed 30-day refresh-family lifetime is unchanged (#352).
 - The stdio MCP server sends shorter startup instructions and tool descriptions, and uses compact JSON for text results. Tool names, schema constraints, annotations, and structured result data are unchanged. The Hermes fallback catalog uses the same shorter descriptions (#352).
 
@@ -18,6 +20,7 @@
 - Hermes plugin approval gate (Hermes catalog review, NousResearch/hermes-agent#161469): every `everett_send` and `everett_broadcast` whose mode is not exactly `inbox` now needs approval, including replies, unrecognized modes and a missing mode (ping). `everett_retry` always needs approval, with or without a message ID. The owner setting `allow_ping_without_prompt` still covers only ordinary `everett_send` pings. The gate is Hermes-side only: the binary and other harnesses are unchanged.
 - The native Hermes plugin now checks handoff approval after tool argument rewrites on hosts that support `pre_tool_authorize`. Older Hermes hosts still apply the approval policy through the earlier `pre_tool_call` hook ([#349](https://github.com/raitoxlol/everett/pull/349)).
 - Resume eligible idle local Codex sessions outside Git repositories, matching headless start (#346).
+- Correct install and setup docs: the Claude Code and Codex walkthrough no longer pins 2.4.0, onboarding already installs Devin's hooks, and the dashboard demo needs no Rust toolchain.
 
 ### Security
 

@@ -91,7 +91,9 @@ Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/raitox
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\everett-install.ps1
 ```
 
-Add that folder to your PATH or pass the full path when registering Everett with your harness.
+The installer ends by printing the commands to run next, including one that puts `everett` on the
+PATH of the current window. It does not change your saved PATH unless you add `-AddToPath` to the
+second command above, which appends that folder to your user PATH and prints how to undo it.
 Then run `everett onboard --yes --no-backfill` and `everett doctor`. Rerun the installer to update.
 To install by hand, download the Windows zip and its SHA-256 checksum from [the latest release](https://github.com/raitoxlol/everett/releases/latest).
 
@@ -116,9 +118,8 @@ Those commands can include agents that onboarding has not detected; they are not
 exact preview of its selected changes.
 
 Onboarding detects installed CLIs even before their first session. It backs up and registers
-hooks and MCP for detected Claude Code, Codex, OMP, and Grok installations. It also installs
-the Pi extension and registers Devin MCP when those clients are detected. Run
-`everett install-hooks --devin --apply` to bind Devin MCP calls to their sessions.
+hooks and MCP for detected Claude Code, Codex, OMP, Grok, Devin, and Muse Code installations,
+and installs the Pi extension. Devin's hooks bind its MCP calls to their sessions.
 When Hermes is detected, the wizard prints instructions to install and enable the native
 [Hermes plugin](plugins/everett-hermes/README.md); it does not install the plugin itself.
 `everett install-mcp --hermes` prints native-plugin install/enable instructions plus a separate
@@ -332,8 +333,9 @@ health check does not show a stuck control-plane poll. See the dots doc.
 
 ### Local dashboard (Rust binary)
 
+The dashboard is part of the `everett` binary, so the [quickstart](#quickstart) install is all it needs.
+
 ```bash
-cargo install --locked --path everett-rs
 everett dashboard
 everett --hours 168 dashboard --port 7347 --no-open
 ```
@@ -1051,7 +1053,7 @@ see [troubleshoot message delivery](docs/messaging-troubleshooting.md).
 
 | Symptom | Next step |
 | --- | --- |
-| `everett: command not found` | Add the install directory (default `~/.local/bin`; `~/.cargo/bin` for cargo) to `PATH`, open a new terminal, then `everett --version`. |
+| `everett: command not found` | Add the install directory (default `~/.local/bin`; `~/.cargo/bin` for cargo; on Windows rerun the installer with `-AddToPath`) to `PATH`, open a new terminal, then `everett --version`. |
 | `No module named everett` / hooks call `python3` | A registration still points at the retired Python package. Run `everett install-hooks --apply` and `everett install-mcp --apply`. |
 | MCP client shows zero tools | Run `everett doctor`. Check that it reports a successful stdio tool listing. For a stale/disabled launcher, run `everett install-mcp --claude --repair --apply` (replace `--claude` with `--codex`, `--omp`, `--grok` or `--devin`), then restart/enable the server in the client. Fix malformed config before repair. |
 | OMP or Devin has an old `everett mcp` registration | Run `everett install-mcp --omp --devin --repair --apply` to back up and restore the harness-specific arguments. Restart the affected MCP clients, then run `everett doctor`. |
