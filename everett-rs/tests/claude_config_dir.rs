@@ -7,6 +7,7 @@ mod common;
 
 use common::{fixture, fixture_command, jsonl, mcp_calls, tool_json, Fixture};
 use serde_json::{json, Value};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -128,6 +129,24 @@ fn default_install_saves_nothing_and_forwards_nothing() {
     assert!(entry.get("env").is_none(), "{entry}");
     assert!(!saved_config(&f).contains("claude_config_dir"));
     assert!(!relocated(&f).join("settings.json").exists());
+}
+
+#[test]
+fn a_non_utf8_profile_is_refused_before_install_writes() {
+    for args in [
+        &["install-hooks", "--claude", "--apply"][..],
+        &["install-mcp", "--claude", "--apply"][..],
+    ] {
+        let f = fixture();
+        let mut bytes = f.home().as_os_str().as_encoded_bytes().to_vec();
+        bytes.extend_from_slice(b"/claude-\xff");
+        let dir = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let out = run(&f, Some(&dir), args);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not valid UTF-8"), "{out:?}");
+        assert!(!dir.exists(), "{args:?} wrote before refusing the profile");
+        assert_default_profile_untouched(&f);
+    }
 }
 
 #[test]

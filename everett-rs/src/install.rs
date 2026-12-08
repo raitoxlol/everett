@@ -456,6 +456,14 @@ fn open_codex_settings(name: &'static str) -> std::result::Result<SettingsFile, 
     SettingsFile::open(&codex::data_home(), name).map_err(|error| format!("CODEX_HOME: {error}"))
 }
 
+/// Validate profile constraints before any hook or MCP file is written.
+fn validate_profile(harness: &str) -> std::result::Result<(), String> {
+    if harness == "claude" {
+        claude::ensure_env_dir_representable()?;
+    }
+    Ok(())
+}
+
 /// A Claude install under CLAUDE_CONFIG_DIR also saves which profile it chose.
 fn remember_profile(harness: &str, report: String) -> std::result::Result<String, String> {
     if harness != "claude" {
@@ -471,6 +479,7 @@ pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<St
     if events.map(|e| e.is_empty()).unwrap_or(false) {
         return Ok(format!("{}: skipped (no hooks selected)", harness));
     }
+    validate_profile(harness)?;
     write_hooks(harness, events).and_then(|report| remember_profile(harness, report))
 }
 
@@ -1020,6 +1029,7 @@ pub fn mcp_snippet(harness: &str) -> String {
 }
 
 pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, String> {
+    validate_profile(harness)?;
     register_mcp(harness, repair).and_then(|report| remember_profile(harness, report))
 }
 

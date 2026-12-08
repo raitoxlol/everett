@@ -47,6 +47,18 @@ pub(crate) fn config_dir() -> PathBuf {
     relocated().map_or_else(|| home().join(".claude"), |(dir, _)| dir)
 }
 
+/// Refuse an install whose selected profile cannot be saved in UTF-8 TOML.
+pub(crate) fn ensure_env_dir_representable() -> Result<(), String> {
+    if let Some(dir) = env_dir() {
+        if dir.to_str().is_none() {
+            return Err(format!(
+                "{DIR_ENV} {dir:?} is not valid UTF-8; Everett cannot save it in claude_config_dir"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `.claude.json` (user MCP servers) sits beside the default directory but
 /// inside a relocated one.
 pub(crate) fn state_file() -> PathBuf {
