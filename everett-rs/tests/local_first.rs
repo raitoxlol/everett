@@ -359,3 +359,38 @@ fn gateway_bound_servers_keep_requiring_a_verified_account() {
         assert!(prompts.get("error").is_some(), "{binding}: {prompts}");
     }
 }
+
+fn cli(home: &std::path::Path, args: &[&str]) -> String {
+    let output = common::fixture_command(home).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn top_level_help_lists_control_and_access() {
+    let home = tempfile::tempdir().unwrap();
+    let help = cli(home.path(), &["--help"]);
+    for name in ["control", "access"] {
+        assert!(
+            help.lines().any(|line| line.starts_with(&format!("  {name} "))),
+            "{name} missing from help:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_listing_says_what_to_do_next() {
+    let home = tempfile::tempdir().unwrap();
+    let listing = cli(home.path(), &["ls"]);
+    assert!(listing.starts_with("no sessions\n"), "{listing}");
+    assert!(listing.contains("`everett doctor`"), "{listing}");
+    assert!(listing.contains("`everett ls --hours 168`"), "{listing}");
+    assert!(listing.lines().count() <= 2, "{listing}");
+    // The suggested command must parse, and machine output stays unchanged.
+    cli(home.path(), &["ls", "--hours", "168"]);
+    assert_eq!(cli(home.path(), &["ls", "--json"]).trim(), "[]");
+}

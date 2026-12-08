@@ -17,7 +17,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         "Work across sessions",
         &["send", "route", "inbox", "reply", "sent", "status", "retry", "proof", "event", "events", "subscribe"],
     ),
-    ("Cross-org shared threads", &["thread"]),
+    ("Cross-org shared threads", &["thread", "access"]),
     ("Shared memory", &["learn", "recall", "core", "trunk", "cards", "skills"]),
     (
         "Setup and account",
@@ -25,7 +25,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Advanced: devices and external agents",
-        &["relay", "peer", "devices", "gateway", "gateway-permissions", "external", "tunnel"],
+        &["relay", "peer", "devices", "gateway", "gateway-permissions", "external", "tunnel", "control"],
     ),
 ];
 
