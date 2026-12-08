@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 
+# Only "inbox" delivers to a mailbox without starting or nudging a run. Every other mode, a missing
+# mode (which means ping) and any value this plugin does not recognize needs approval.
+INBOX_MODE = "inbox"
 RUN_DELIVERY_MODES = frozenset({"ping", "auto", "resume"})
 TEXT_PREVIEW_CHARS = 200
 DEFAULT_WAKE_TEXT = "Check your Everett inbox with everett_inbox and act on pending messages."
@@ -29,10 +32,20 @@ def _delivery_mode(args: Mapping[str, Any]) -> str:
     return str(args.get("mode") or "ping").strip().lower() or "ping"
 
 
+def _starts_runs(args: Mapping[str, Any]) -> bool:
+    return args.get("spawn") is True or _delivery_mode(args) != INBOX_MODE
+
+
+def _rule_suffix(mode: str, spawn: bool) -> str:
+    if spawn:
+        return "spawn"
+    return mode if mode in RUN_DELIVERY_MODES else "other"
+
+
 def _send_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
     mode = _delivery_mode(args)
     spawn = args.get("spawn") is True
-    if not spawn and (mode not in RUN_DELIVERY_MODES or _first(args, "reply_to")):
+    if not _starts_runs(args):
         return None
     harness = _first(args, "harness") or "auto"
     target = _first(args, "to") or "auto-routed"
@@ -40,9 +53,9 @@ def _send_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
     verb = "will start a new run" if spawn else "may start or resume a run"
     return {
         "action": "approve",
-        "rule_key": f"everett_send:{'spawn' if spawn else mode}",
+        "rule_key": f"everett_send:{_rule_suffix(mode, spawn)}",
         "message": (
-            f"everett_send (mode={mode}) {verb} (harness {harness}) for target {target} "
+            f"everett_send (mode={_clip(mode, 32)}) {verb} (harness {harness}) for target {target} "
             f"in {directory} with: {_clip(args.get('text'))!r}"
         ),
     }
@@ -51,7 +64,7 @@ def _send_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
 def _broadcast_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | None:
     mode = _delivery_mode(args)
     spawn = args.get("spawn") is True
-    if not spawn and mode not in RUN_DELIVERY_MODES:
+    if not _starts_runs(args):
         return None
     raw_targets = args.get("targets")
     targets = [t.strip() for t in raw_targets if isinstance(t, str) and t.strip()] if isinstance(raw_targets, list) else []
@@ -59,9 +72,9 @@ def _broadcast_directive(args: Mapping[str, Any], cwd: str) -> dict[str, str] | 
     label = "target" if len(targets) == 1 else "targets"
     return {
         "action": "approve",
-        "rule_key": f"everett_broadcast:{'spawn' if spawn else mode}",
+        "rule_key": f"everett_broadcast:{_rule_suffix(mode, spawn)}",
         "message": (
-            f"everett_broadcast (mode={mode}) may start or resume agent runs for {len(targets)} {label} "
+            f"everett_broadcast (mode={_clip(mode, 32)}) may start or resume agent runs for {len(targets)} {label} "
             f"({shown or 'none given'}) from {cwd or 'the current session directory'} "
             f"with: {_clip(args.get('text'))!r}"
         ),
@@ -111,11 +124,13 @@ def approval_directive(tool_name: str, args: Any, cwd: str = "") -> dict[str, st
         return _send_directive(args, cwd)
     if tool_name == "everett_broadcast":
         return _broadcast_directive(args, cwd)
-    if tool_name == "everett_retry" and (message_id := _first(args, "message_id")):
+    if tool_name == "everett_retry":
+        message_id = _first(args, "message_id")
+        what = f"Everett message {message_id!r}" if message_id else "an Everett message"
         return {
             "action": "approve",
             "rule_key": "everett_retry",
-            "message": f"Retrying Everett message {message_id!r} may start another T3 turn.",
+            "message": f"Retrying {what} re-nudges its target and may start another agent turn.",
         }
     if tool_name == "everett_control":
         return _control_directive(args, cwd)
