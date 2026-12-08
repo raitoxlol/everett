@@ -144,6 +144,13 @@ brew install raitoxlol/tap/everett
 From source, with a Rust toolchain: `cargo install --locked --git https://github.com/raitoxlol/everett everett`
 builds `main`. From a checkout, use `cargo install --locked --path everett-rs`.
 
+Hooks, MCP entries, extensions and the nightly schedule record the `everett` on your `PATH` when
+it resolves to the binary doing the install, such as a Homebrew link, so they survive upgrades.
+Otherwise they record that binary's exact path and the install says so. If a registration points
+at a removed version, `everett doctor` reports it; run `everett install-hooks --apply`,
+`everett install-mcp --repair --apply`, and `everett trunk schedule --apply` if you use the
+nightly schedule.
+
 To reproduce a specific release, replace both `vX.Y.Z` placeholders with the same published tag:
 
 ```sh
@@ -240,6 +247,27 @@ Set `CODEX_HOME` to select which Codex directory Everett reads and where it regi
 The MCP registration records the resolved Codex directory so it keeps using that profile if a directory symlink is retargeted.
 Run `everett install-mcp --codex --repair --apply` to update an existing registration.
 If `config.toml` itself is a symlink, run `everett install-mcp --codex` to print the settings and apply them to the target file manually.
+
+#### Relocated Claude Code config (`CLAUDE_CONFIG_DIR`)
+
+Everett follows exactly one Claude config directory:
+
+1. `CLAUDE_CONFIG_DIR`, when set and not empty;
+2. otherwise `claude_config_dir` in `~/.everett/config.toml`;
+3. otherwise `~/.claude`.
+
+Sessions, hooks, skills, MCP registration, doctor and the `claude` processes Everett starts all
+use that directory. In a relocated directory, MCP servers are registered in
+`<dir>/.claude.json`; the default stays `~/.claude.json`.
+
+Other agents, schedules and services start Everett without the variable. Run
+`everett onboard`, `everett install-hooks --claude --apply` or
+`everett install-mcp --claude --apply` with the variable set and Everett saves the directory as
+`claude_config_dir`. `everett doctor` shows the selected directory and warns when it is not saved.
+
+Profiles are never merged. With several Claude profiles, Everett processes without the variable
+see only the saved one, including processes started by a session in `~/.claude`. To return to
+`~/.claude`, remove the `claude_config_dir` line.
 
 On Windows, automatic updates to existing Codex settings and regular Grok MCP configs require
 local Transactional NTFS (TxF) support. For a network share (including an SMB-backed `CODEX_HOME`)
@@ -900,6 +928,7 @@ Everything is optional. `~/.everett/config.toml`:
 vault = "~/Notes"             # enables `everett trunk`
 vault_dir = "Everett"         # folder inside the vault (default "Everett")
 default_harness = "claude"    # NEW suggestions: claude | codex | omp | pi | hermes | grok
+# claude_config_dir = "~/.config/claude"  # relocated Claude Code config; CLAUDE_CONFIG_DIR wins
 router = "local"              # local | jev
 typesafe_api_key = "…"        # Jev key ([jev] api_key also works)
 merge_llm = "claude"          # trunk merge engine: claude | codex | none

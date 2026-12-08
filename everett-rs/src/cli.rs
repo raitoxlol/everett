@@ -1721,6 +1721,8 @@ pub fn cmd_install_hooks(args: &Args) -> i32 {
     }
     if !args.apply {
         println!("# run again with --apply to merge these (a backup is written first)");
+    } else if let Some(note) = crate::install::launcher::note() {
+        println!("{note}");
     }
     0
 }
@@ -1746,6 +1748,8 @@ pub fn cmd_install_mcp(args: &Args) -> i32 {
     }
     if !args.apply {
         println!("# run again with --apply to register it (a backup is written first)");
+    } else if let Some(note) = crate::install::launcher::note() {
+        println!("{note}");
     }
     0
 }

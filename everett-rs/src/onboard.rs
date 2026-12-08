@@ -428,6 +428,10 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
         "  everett ls".to_string(),
         "  (from inside an agent) use everett to ask my <name> session what it is doing".to_string(),
     ]);
+    // Last, so it never pushes the next steps off the wizard's results screen.
+    if mcp_selected || !result.hook_lines.is_empty() {
+        lines.extend(crate::install::launcher::note());
+    }
     lines
 }
 

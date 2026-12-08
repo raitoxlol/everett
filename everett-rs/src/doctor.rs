@@ -131,6 +131,47 @@ fn account_check() -> (Option<bool>, String) {
     }
 }
 
+/// Names a relocated Claude config directory and why Everett selected it.
+fn claude_profile_check() -> Option<(Option<bool>, String)> {
+    use crate::adapters::claude::{relocated, saved_dir, DirSource};
+    let (dir, source) = relocated()?;
+    let config = crate::config::config_path();
+    let missing = if dir.is_dir() { "" } else { "; the directory does not exist" };
+    let default = crate::session::home().join(".claude");
+    let default_alias = if dir == default {
+        format!(
+            "; this is the default directory, but treating it as relocated puts MCP state in {} while Claude started without CLAUDE_CONFIG_DIR reads {}",
+            dir.join(".claude.json").display(),
+            crate::session::home().join(".claude.json").display(),
+        )
+    } else {
+        String::new()
+    };
+    let healthy = missing.is_empty() && default_alias.is_empty();
+    Some(match source {
+        DirSource::Environment if saved_dir().as_ref() != Some(&dir) => (
+            Some(false),
+            format!(
+                "claude config: {} (from CLAUDE_CONFIG_DIR, not saved{missing}); Everett started without the variable reads {}. Run `everett install-mcp --claude --apply` to save it{default_alias}",
+                dir.display(),
+                saved_dir().unwrap_or_else(|| crate::session::home().join(".claude")).display(),
+            ),
+        ),
+        DirSource::Environment => (
+            Some(healthy),
+            format!("claude config: {} (from CLAUDE_CONFIG_DIR{missing}){default_alias}", dir.display()),
+        ),
+        DirSource::EverettConfig => (
+            Some(healthy),
+            format!(
+                "claude config: {} (from claude_config_dir in {}{missing}); remove that line to use ~/.claude{default_alias}",
+                dir.display(),
+                config.display(),
+            ),
+        ),
+    })
+}
+
 pub fn run(hours: f64) -> i32 {
     if !hours.is_finite() || hours < 0.0 {
         eprintln!("everett doctor: --hours must be finite and nonnegative.");
@@ -155,6 +196,10 @@ pub fn run(hours: f64) -> i32 {
             problems += 1;
             line(&mut warnings, Some(false), &e);
         }
+    }
+
+    if let Some((ok, detail)) = claude_profile_check() {
+        line(&mut warnings, ok, &detail);
     }
 
     let seen = detected_harnesses();

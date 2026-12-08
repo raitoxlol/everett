@@ -2,6 +2,7 @@
 //! `--apply` backs up each file it changes (<file>.everett-bak-<timestamp>), merges
 //! idempotently, never duplicates an Everett entry and never removes anyone else's hooks.
 
+pub(crate) mod launcher;
 pub(crate) mod presence;
 mod settings;
 
@@ -15,7 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-use crate::adapters::codex;
+use crate::adapters::{claude, codex};
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
 use crate::session::home;
@@ -76,10 +77,19 @@ pub(crate) fn hook_events(harness: &str) -> impl Iterator<Item = &'static str> {
     hooks_for(harness).iter().map(|(event, _, _)| *event)
 }
 
+fn exe_identity() -> (String, bool) {
+    launcher::current()
+        .map(|(path, on_path)| (path.to_string_lossy().to_string(), on_path))
+        .unwrap_or_else(|| ("everett".to_string(), false))
+}
+
 fn exe() -> String {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "everett".to_string())
+    exe_identity().0
+}
+
+/// Whether two spellings name the same existing file.
+fn same_file(a: &str, b: &str) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn hook_command(script: &str) -> String {
@@ -88,7 +98,7 @@ fn hook_command(script: &str) -> String {
 
 pub fn settings_path(harness: &str) -> PathBuf {
     home().join(match harness {
-        "claude" => ".claude/settings.json",
+        "claude" => return claude::config_dir().join("settings.json"),
         "codex" => return codex::data_home().join("hooks.json"),
         "devin" => return mcp_path("devin").with_file_name("config.json"),
         "muse" => return home().join(".config").join("muse").join("settings.json"),
@@ -107,6 +117,7 @@ pub fn pi_extension_source() -> String {
 /// Whether a harness looks installed: its home directory exists or its binary is on PATH.
 pub fn harness_present(harness: &str) -> bool {
     let dir = match harness {
+        "claude" => claude::config_dir(),
         "codex" => codex::data_home(),
         "devin" => mcp_path("devin").parent().map(PathBuf::from).unwrap_or_default(),
         "muse" => home().join(".config").join("muse"),
@@ -190,50 +201,98 @@ fn command_tokens(command: &str) -> Option<Vec<String>> {
 /// Some(true)=ok / Some(false)=stale for an Everett hook command registered for
 /// `script`, else None. A registration that still mentions Everett + the script
 /// but whose Everett binary is gone or non-executable is stale: it fails silently.
-fn hook_state(command: &str, script: &str) -> Option<bool> {
-    hook_state_for(command, script, &exe())
+fn own_hook_form_tokens(tokens: &[String], script: &str, own_exe: &str) -> bool {
+    let [program, mode, name] = tokens else { return false };
+    let everett_named = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "everett" || name == "everett.exe");
+    (everett_named || program == own_exe || same_file(program, own_exe)) && mode == "hook" && name == script
 }
 
-/// `own_exe` is this binary's path. Our own `<own_exe> hook <script>` command is
-/// Everett's even when the path does not contain "everett" (a renamed binary or
-/// a build directory), so installing twice never stacks duplicate hooks.
-fn hook_state_for(command: &str, script: &str, own_exe: &str) -> Option<bool> {
+fn own_hook_form(command: &str, script: &str, own_exe: &str) -> bool {
+    command_tokens(command).is_some_and(|tokens| own_hook_form_tokens(&tokens, script, own_exe))
+}
+
+fn hook_state(command: &str, script: &str) -> Option<bool> {
+    let (own_exe, launcher_on_path) = exe_identity();
+    hook_state_identity(command, script, &own_exe, launcher_on_path)
+}
+
+/// `own_exe` is this binary's recorded path. Our own `<own_exe> hook <script>`
+/// command is Everett's even when the path does not contain "everett" (a
+/// renamed binary or a build directory), so installing twice never stacks
+/// duplicate hooks. When a PATH launcher exists, only that stable spelling is
+/// healthy; a versioned spelling of the same file must migrate before upgrade.
+fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact_spelling: bool) -> Option<bool> {
     if !command.contains(script) {
         return None;
     }
     let tokens = command_tokens(command);
-    let own = tokens.as_ref().is_some_and(|t| {
-        t.len() == 3 && t[0] == own_exe && t[1] == "hook" && t[2] == script
-    });
-    if !own && !command.contains("everett") {
+    let own_form = tokens.as_ref().is_some_and(|t| own_hook_form_tokens(t, script, own_exe));
+    if !own_form && !command.contains("everett") {
         return None;
     }
     if is_legacy_hook(command) {
         return Some(false); // launches the retired Python package
     }
     match tokens.and_then(|t| t.first().cloned()) {
-        Some(first) => Some(crate::proc::executable_ok(&first)),
+        Some(first) => {
+            if !crate::proc::executable_ok(&first) {
+                return Some(false);
+            }
+            if !own_form {
+                // Wrapper commands and user hooks merely mentioning Everett are
+                // not Everett's own registration; keep the historical health check.
+                return Some(true);
+            }
+            let resolved = if first.contains('/') || (cfg!(windows) && first.contains('\\')) {
+                Some(first)
+            } else {
+                crate::proc::which(&first, &std::env::var("PATH").unwrap_or_default())
+            };
+            Some(resolved.is_some_and(|path| {
+                // Without a PATH launcher there is no more durable spelling to
+                // prefer, so keep the old executable health check. Once one exists,
+                // Everett's own registration should move to that spelling.
+                path == own_exe || !require_exact_spelling
+            }))
+        }
         None => Some(false),
     }
 }
 
 /// 'ok' | 'stale' | 'missing' for Everett's registration of `script` in one event's entries.
 fn script_state(entries: &Value, script: &str) -> &'static str {
-    let mut stale = false;
+    let (own_exe, launcher_on_path) = exe_identity();
+    let mut own_stale = false;
+    let mut mention_ok = false;
+    let mut mention_stale = false;
     if let Some(entries) = entries.as_array() {
         for entry in entries {
             let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else { continue };
             for hook in hooks {
                 let command = hook.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                match hook_state(command, script) {
-                    Some(true) => return "ok",
-                    Some(false) => stale = true,
+                let own = own_hook_form(command, script, &own_exe) || is_legacy_hook(command);
+                match hook_state_identity(command, script, &own_exe, launcher_on_path) {
+                    Some(true) if own => return "ok",
+                    Some(false) if own => own_stale = true,
+                    Some(true) => mention_ok = true,
+                    Some(false) => mention_stale = true,
                     None => {}
                 }
             }
         }
     }
-    if stale { "stale" } else { "missing" }
+    if own_stale {
+        "stale"
+    } else if mention_ok {
+        "ok"
+    } else if mention_stale {
+        "stale"
+    } else {
+        "missing"
+    }
 }
 
 fn omp_extension_state() -> &'static str {
@@ -294,6 +353,7 @@ pub fn merge(
     let hooks = hooks.as_object_mut().unwrap();
     let mut added = Vec::new();
     let mut migrated = Vec::new();
+    let (own_exe, _) = exe_identity();
     for (event, script, timeout) in hooks_for(harness) {
         if let Some(events) = events {
             if !events.iter().any(|e| e.as_str() == *event) {
@@ -317,7 +377,8 @@ pub fn merge(
                 if let Some(list) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
                     list.retain(|h| {
                         let command = h.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                        let stale = hook_state(command, script) == Some(false);
+                        let stale = hook_state(command, script) == Some(false)
+                            && (is_legacy_hook(command) || own_hook_form(command, script, &own_exe));
                         legacy_removed |= stale && is_legacy_hook(command);
                         !stale
                     });
@@ -421,6 +482,9 @@ pub fn snippet(harness: &str) -> String {
         );
     }
     let note = match harness {
+        "claude" if claude::relocated().is_some() => {
+            format!("# merge into {} (keep your existing hooks)", settings_path("claude").display())
+        }
         "claude" => "# merge into ~/.claude/settings.json (keep your existing hooks)".to_string(),
         "codex" => format!(
             "# merge into {}\n# Codex needs `hooks = true` in {} and asks you to trust new hooks on first run",
@@ -445,10 +509,38 @@ fn open_codex_settings(name: &'static str) -> std::result::Result<SettingsFile, 
     SettingsFile::open(&codex::data_home(), name).map_err(|error| format!("CODEX_HOME: {error}"))
 }
 
+/// Validate profile constraints before any hook or MCP file is written.
+fn validate_profile(harness: &str) -> std::result::Result<(), String> {
+    if harness == "claude" {
+        claude::ensure_env_dir_representable()?;
+        claude::ensure_profile_saveable()?;
+    }
+    Ok(())
+}
+
+/// A Claude install under CLAUDE_CONFIG_DIR also saves which profile it chose.
+fn remember_profile(harness: &str, report: String) -> std::result::Result<String, String> {
+    if harness != "claude" {
+        return Ok(report);
+    }
+    let saved = claude::remember_env_dir().map_err(|error| {
+        format!("{error}; install files were already written before the profile could be saved: {report}")
+    })?;
+    Ok(match saved {
+        Some(saved) => format!("{report}; {saved}"),
+        None => report,
+    })
+}
+
 pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<String, String> {
     if events.map(|e| e.is_empty()).unwrap_or(false) {
         return Ok(format!("{}: skipped (no hooks selected)", harness));
     }
+    validate_profile(harness)?;
+    write_hooks(harness, events).and_then(|report| remember_profile(harness, report))
+}
+
+fn write_hooks(harness: &str, events: Option<&[String]>) -> std::result::Result<String, String> {
     if harness == "omp" || harness == "pi" {
         let (path, source) = if harness == "pi" {
             (pi_extension_path(), pi_extension_source())
@@ -543,8 +635,21 @@ pub fn mcp_args(harness: &str) -> Vec<String> {
     args
 }
 
+/// Environment this harness's Everett MCP entry sets. A relocated Claude entry
+/// lives in that profile, so it names the profile explicitly.
+fn mcp_env(harness: &str) -> HashMap<String, String> {
+    let mut env = mcp_launch().2;
+    if harness == "claude" {
+        if let Some(dir) = claude::relocated().and_then(|(dir, _)| dir.into_os_string().into_string().ok()) {
+            env.insert(claude::DIR_ENV.into(), dir);
+        }
+    }
+    env
+}
+
 fn mcp_json_entry(harness: &str) -> Map<String, Value> {
-    let (command, _, env) = mcp_launch();
+    let (command, _, _) = mcp_launch();
+    let env = mcp_env(harness);
     let args = mcp_args(harness);
     let mut entry = Map::new();
     if harness == "muse" {
@@ -566,7 +671,7 @@ fn mcp_json_entry(harness: &str) -> Map<String, Value> {
 pub fn mcp_path(harness: &str) -> PathBuf {
     match harness {
         "pi" => pi_extension_path(),
-        "claude" => home().join(".claude.json"),
+        "claude" => claude::state_file(),
         "codex" => codex::data_home().join("config.toml"),
         "grok" => home().join(".grok").join("config.toml"),
         "devin" => {
@@ -709,6 +814,15 @@ fn mcp_entry_status(
         Some(_) => return ("invalid".into(), "registration env must be an object".to_string()),
         None => None,
     };
+    if harness == "claude" {
+        // The entry's own variable overrides what Claude passes to the server.
+        let configured = env.and_then(|env| env.get(claude::DIR_ENV)).and_then(Value::as_str);
+        if let (Some(configured), Some((selected, _))) = (configured, claude::relocated()) {
+            if Path::new(configured) != selected {
+                return ("stale".into(), "registration forwards a different CLAUDE_CONFIG_DIR".into());
+            }
+        }
+    }
     if let Some(selected_home) = codex_home {
         let configured_home = env
             .and_then(|env| env.get("CODEX_HOME"))
@@ -757,7 +871,7 @@ fn repaired_entry(
     if cfg!(windows) && codex_home.is_some() {
         env.retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
     }
-    for (k, v) in mcp_launch_for(codex_home).2 {
+    for (k, v) in mcp_launch_for(codex_home).2.into_iter().chain(mcp_env(harness)) {
         env.insert(k, json!(v));
     }
     if !env.is_empty() {
@@ -859,6 +973,15 @@ fn resolve_codex_profile_for_preview(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Prefix that selects a Claude profile for one printed command.
+pub(crate) fn profile_assignment(dir: &str) -> String {
+    if cfg!(windows) {
+        format!("$env:{}='{}'; ", claude::DIR_ENV, dir.replace('\'', "''"))
+    } else {
+        format!("{}={} ", claude::DIR_ENV, shlex_quote(dir))
+    }
+}
+
 pub fn mcp_snippet(harness: &str) -> String {
     let (command, args, env) = mcp_launch();
     match harness {
@@ -881,7 +1004,8 @@ pub fn mcp_snippet(harness: &str) -> String {
             )
         }
         "claude" => {
-            let env_flags = env
+            // `-e` takes several values, so another option must separate it from the name.
+            let env_flags = mcp_env(harness)
                 .iter()
                 .map(|(k, v)| format!(" -e {}={}", k, shlex_quote(v)))
                 .collect::<String>();
@@ -889,11 +1013,21 @@ pub fn mcp_snippet(harness: &str) -> String {
             let mut servers = Map::new();
             servers.insert("everett".into(), Value::Object(mcp_json_entry(harness)));
             entry.insert("mcpServers".into(), Value::Object(servers));
+            // `claude mcp add` writes to whatever profile its own environment selects.
+            let (profile, state_file) = match claude::relocated() {
+                Some((dir, _)) => (
+                    profile_assignment(&dir.to_string_lossy()),
+                    mcp_path(harness).display().to_string(),
+                ),
+                None => (String::new(), "~/.claude.json".to_string()),
+            };
             format!(
-                "# user scope, all projects:\nclaude mcp add --scope user{} everett -- {} {}\n# (or add under \"mcpServers\" in ~/.claude.json)\n{}\n",
+                "# user scope, all projects:\n{}claude mcp add{} --scope user everett -- {} {}\n# (or add under \"mcpServers\" in {})\n{}\n",
+                profile,
                 env_flags,
                 shlex_quote(&command),
                 args.join(" "),
+                state_file,
                 serde_json::to_string_pretty(&entry).unwrap()
             )
         }
@@ -952,6 +1086,11 @@ pub fn mcp_snippet(harness: &str) -> String {
 }
 
 pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, String> {
+    validate_profile(harness)?;
+    register_mcp(harness, repair).and_then(|report| remember_profile(harness, report))
+}
+
+fn register_mcp(harness: &str, repair: bool) -> std::result::Result<String, String> {
     if harness == "pi" {
         return apply("pi", None).map(|m| format!("{} (the extension exposes Everett tools through Pi)", m));
     }
@@ -1573,10 +1712,10 @@ mod hook_identity_tests {
         assert!(!own.contains("everett"), "fixture path must not contain everett: {own}");
         let command = format!("{} hook grok_stop", shlex_quote(&own));
         // Our own command counts as installed, so a second install adds no duplicate.
-        assert_eq!(hook_state_for(&command, "grok_stop", &own), Some(true));
+        assert_eq!(hook_state_identity(&command, "grok_stop", &own, false), Some(true));
         // Another tool's hook with the same script name is not ours.
-        assert_eq!(hook_state_for("/usr/local/bin/other hook grok_stop", "grok_stop", &own), None);
+        assert_eq!(hook_state_identity("/usr/local/bin/other hook grok_stop", "grok_stop", &own, false), None);
         // The old substring rule still marks a missing Everett binary as stale.
-        assert_eq!(hook_state_for("/gone/everett hook grok_stop", "grok_stop", &own), Some(false));
+        assert_eq!(hook_state_identity("/gone/everett hook grok_stop", "grok_stop", &own, false), Some(false));
     }
 }

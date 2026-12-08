@@ -148,6 +148,23 @@ fn systemd_install_reapply_status_and_remove_are_user_scoped_and_idempotent() {
 }
 
 #[test]
+fn systemd_status_rejects_a_removed_scheduled_executable() {
+    let home = isolated();
+    Scheduler::Systemd.install("04:00", "none").unwrap();
+    assert_eq!(Scheduler::Systemd.status().0, Some(true));
+    let service = unit_dir(&home).join(SERVICE);
+    let text = std::fs::read_to_string(&service).unwrap();
+    let start = text.find("ExecStart=:\"").unwrap() + "ExecStart=:\"".len();
+    let end = text[start..].find('"').unwrap() + start;
+    let stale = home.path().join("removed-everett");
+    let replaced = format!("{}{}{}", &text[..start], stale.display(), &text[end..]);
+    std::fs::write(&service, replaced).unwrap();
+    let (ok, detail) = Scheduler::Systemd.status();
+    assert_eq!(ok, Some(false), "{detail}");
+    assert!(detail.contains("run `everett trunk schedule --apply`"), "{detail}");
+}
+
+#[test]
 fn systemd_manager_failures_never_claim_activation_or_successful_removal() {
     let home = isolated();
     let failure = home.path().join("fail-daemon-reload");

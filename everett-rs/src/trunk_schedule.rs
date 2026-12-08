@@ -154,9 +154,9 @@ pub fn log_path() -> PathBuf {
 
 /// The `everett` binary invocation for this install.
 fn everett_command() -> Vec<String> {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "everett".to_string());
+    let exe = crate::install::launcher::current()
+        .map(|(path, _)| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "everett".to_string());
     vec![exe]
 }
 

@@ -1,10 +1,102 @@
-use std::path::Path;
+//! Claude Code sessions, and which Claude config directory Everett follows.
+//!
+//! Exactly one directory is selected, so a session never has two inbox owners:
+//! `CLAUDE_CONFIG_DIR`, else `claude_config_dir` in Everett's config, else
+//! `~/.claude`. An install run under the variable saves it, because other
+//! harnesses, schedules and services start Everett without it. Reading never
+//! writes the setting, and no other directory is scanned.
+
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use crate::cards::card_path;
 use crate::paths;
 use crate::session::{clean, file_mtime, home, is_injected, read_edges, recent_files, request_ends, Session};
+
+pub(crate) const DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+const DIR_KEY: &str = "claude_config_dir";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirSource {
+    Environment,
+    EverettConfig,
+}
+
+/// The variable, made absolute against this process's directory.
+fn env_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os(DIR_ENV).filter(|dir| !dir.is_empty())?);
+    Some(std::path::absolute(&dir).unwrap_or(dir))
+}
+
+/// The saved setting; `~/` and relative values are anchored at the home directory.
+pub(crate) fn saved_dir() -> Option<PathBuf> {
+    let saved = crate::config::get(DIR_KEY, None, "");
+    (!saved.is_empty()).then(|| home().join(paths::expanduser(&saved)))
+}
+
+/// The selected directory when something moved it off the default. Claude Code
+/// treats a set variable as relocated even if it names `~/.claude`.
+pub(crate) fn relocated() -> Option<(PathBuf, DirSource)> {
+    env_dir()
+        .map(|dir| (dir, DirSource::Environment))
+        .or_else(|| saved_dir().map(|dir| (dir, DirSource::EverettConfig)))
+}
+
+pub(crate) fn config_dir() -> PathBuf {
+    relocated().map_or_else(|| home().join(".claude"), |(dir, _)| dir)
+}
+
+/// Refuse an install whose selected profile cannot be saved in UTF-8 TOML.
+pub(crate) fn ensure_env_dir_representable() -> Result<(), String> {
+    if let Some(dir) = env_dir() {
+        if dir.to_str().is_none() {
+            return Err(format!(
+                "{DIR_ENV} {dir:?} is not valid UTF-8; Everett cannot save it in claude_config_dir"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse before harness writes when the Everett config cannot even be read
+/// for the update that remembers this profile. This catches invalid UTF-8 and
+/// unreadable config files instead of leaving a partial install behind.
+pub(crate) fn ensure_profile_saveable() -> Result<(), String> {
+    let Some(dir) = env_dir() else { return Ok(()) };
+    if saved_dir().as_ref() == Some(&dir) {
+        return Ok(());
+    }
+    crate::config::ensure_saveable()
+        .map(|_| ())
+        .map_err(|error| format!(
+            "cannot save {DIR_KEY} in Everett's config at {}: {error}",
+            crate::config::config_path().display()
+        ))
+}
+
+/// `.claude.json` (user MCP servers) sits beside the default directory but
+/// inside a relocated one.
+pub(crate) fn state_file() -> PathBuf {
+    relocated().map_or_else(home, |(dir, _)| dir).join(".claude.json")
+}
+
+/// Save the variable an install ran under. Returns a report line on change.
+pub(crate) fn remember_env_dir() -> Result<Option<String>, String> {
+    let Some(dir) = env_dir() else { return Ok(None) };
+    if saved_dir().as_ref() == Some(&dir) {
+        return Ok(None);
+    }
+    let text = dir.to_str().ok_or_else(|| format!("{DIR_ENV} {dir:?} is not valid UTF-8"))?;
+    let previous = saved_dir();
+    let path = crate::config::set_value(DIR_KEY, text)
+        .map_err(|error| format!("cannot save {DIR_KEY} in Everett's config: {error}"))?;
+    let change = match previous {
+        Some(previous) => format!("{} -> {}", previous.display(), dir.display()),
+        None => dir.display().to_string(),
+    };
+    Ok(Some(format!("saved {DIR_KEY} ({change}) in {}", path.display())))
+}
 
 fn content_text(d: &Map<String, Value>, types: &[&str]) -> Option<String> {
     let content = d.get("message").and_then(|m| m.get("content"))?;
@@ -75,7 +167,7 @@ pub fn parse(path: &Path) -> Option<Session> {
 }
 
 pub fn scan(since_hours: f64) -> Vec<Session> {
-    let root = home().join(".claude").join("projects");
+    let root = config_dir().join("projects");
     let mut out = Vec::new();
     for p in recent_files(paths::glob(&root, "*/*.jsonl"), since_hours) {
         if let Some(s) = parse(&p) {
@@ -86,7 +178,7 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
 }
 
 pub(crate) fn inbox_owner_count(id: &str) -> usize {
-    let root = home().join(".claude").join("projects");
+    let root = config_dir().join("projects");
     let ids = paths::glob(&root, "*/*.jsonl").into_iter().map(|path| {
         let (head, tail) = read_edges(&path);
         session_id(&path, head.iter().chain(&tail))
