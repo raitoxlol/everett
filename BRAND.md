@@ -42,7 +42,7 @@ The mark is **M6, Many-Worlds Horizon Balloon**. It is locked. Use the files in 
 
 - **Clear space:** one horizon-bar length divided by 4 on every side (about 0.25 x the mark width). Nothing enters it.
 - **Minimum size:** mark 16px (favicon tile), 20px inline. Lockup 96px wide.
-- **Lockup:** mark left, `Everett` in Sora 600, tracking -0.035em. Mark height = 1.25 x the wordmark cap height. Gap = 0.3 x mark width. Use `everett-lockup-*.svg`.
+- **Lockup:** mark left, `Everett` in Sora 700, tracking -0.035em. Mark height = 1.25 x the wordmark cap height. Gap = 0.3 x mark width. Use `everett-lockup-*.svg`.
 - **Lowercase `everett`** only in CLI contexts and code.
 - One mark per view. Never place the mark inside a decorative box or tile, except the app icon.
 
@@ -80,7 +80,7 @@ Three families, all self-hosted, all SIL OFL 1.1.
 
 | Role | Family | Weights | Use |
 | --- | --- | --- | --- |
-| Display | **Sora** (`brand/assets/fonts/Sora-var.woff2`) | 600 | Wordmark, headlines 28px and up. |
+| Display | **Sora** (`brand/assets/fonts/Sora-var.woff2`) | 700 | Wordmark, headlines 28px and up. |
 | Text | **Geist** (`site/assets/fonts/Geist-var.woff2`) | 400, 500 | Body, UI, sublines. |
 | Mono | **Geist Mono** (`site/assets/fonts/GeistMono-400.woff2`) | 400 | Commands, paths, numbers, kickers. |
 
@@ -88,10 +88,10 @@ Scale (px, fixed steps):
 
 | Step | Size / line height | Family | Tracking |
 | --- | --- | --- | --- |
-| `display-xl` | 88 / 0.98 | Sora 600 | -0.045em |
-| `display` | 64 / 1.02 | Sora 600 | -0.04em |
-| `h1` | 40 / 1.08 | Sora 600 | -0.03em |
-| `h2` | 28 / 1.15 | Sora 600 | -0.02em |
+| `display-xl` | 88 / 0.98 | Sora 700 | -0.045em |
+| `display` | 64 / 1.02 | Sora 700 | -0.04em |
+| `h1` | 40 / 1.08 | Sora 700 | -0.03em |
+| `h2` | 28 / 1.15 | Sora 700 | -0.02em |
 | `lead` | 20 / 1.5 | Geist 400 | -0.01em |
 | `body` | 16 / 1.6 | Geist 400 | 0 |
 | `small` | 14 / 1.5 | Geist 400 | 0 |
@@ -118,13 +118,13 @@ All images are flat ink or paper. Sources live in `brand/templates/` and render 
 - Canvas ink. 72px margins.
 - Top left: lockup, 30px mark, all bone.
 - Top right: kicker in Geist Mono, bone-2 (`RELEASE 2.6.1`, `GUIDE`, `NEW`).
-- Headline: Sora 600, 64px, bone, max 2 lines, left aligned on the baseline grid.
+- Headline: Sora 700, 64px, bone, max 2 lines, left aligned on the baseline grid.
 - Optional subline: Geist 24px, bone-2, one line.
 - Right: the two-tone mark at 300px. It is the one Signal element.
 - Bottom rule (`rule-ink`), then `github.com/raitoxlol/everett` left and one Signal dot with a short status right.
 
 ### Release card (1200 x 630)
-- Same frame. The version number is the image: Sora 600, 220px, bone, tracking -0.05em.
+- Same frame. The version number is the image: Sora 700, 220px, bone, tracking -0.05em.
 - Under it: up to 3 changes, Geist 24px, one line each.
 - Kicker `EVERETT RELEASE`, date in mono.
 

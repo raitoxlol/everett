@@ -52,7 +52,7 @@
   "typography": {
     "display": {
       "family": "Sora",
-      "weight": 600,
+      "weight": 700,
       "tracking": "-0.035em (wordmark)",
       "license": "SIL OFL 1.1",
       "file": "brand/assets/fonts/Sora-var.woff2",
@@ -81,28 +81,28 @@
         "size": 88,
         "lineHeight": 0.98,
         "family": "Sora",
-        "weight": 600,
+        "weight": 700,
         "tracking": "-0.045em"
       },
       "display": {
         "size": 64,
         "lineHeight": 1.02,
         "family": "Sora",
-        "weight": 600,
+        "weight": 700,
         "tracking": "-0.04em"
       },
       "h1": {
         "size": 40,
         "lineHeight": 1.08,
         "family": "Sora",
-        "weight": 600,
+        "weight": 700,
         "tracking": "-0.03em"
       },
       "h2": {
         "size": 28,
         "lineHeight": 1.15,
         "family": "Sora",
-        "weight": 600,
+        "weight": 700,
         "tracking": "-0.02em"
       },
       "lead": {
@@ -169,7 +169,7 @@
   "rules": [
     "BRAND.md is the source of truth; this file mirrors it.",
     "Reuse the canonical M6 SVGs under brand/assets/; never redraw the mark. Only fill color, size, and placement change.",
-    "Sora 600 for display, Geist for text, Geist Mono for commands and kickers. All self-hosted.",
+    "Sora 700 for display, Geist for text, Geist Mono for commands and kickers. All self-hosted.",
     "Signal is the only accent: one Signal element per view, ink text on Signal fills.",
     "Oxide #A84716 is Signal as text or link on paper only.",
     "No gradients, glows, glass, drop shadows, or version numbers baked into images."

@@ -5,7 +5,7 @@
 ## Canonical lock (do not regenerate)
 
 - **Mark:** `M6` Many-Worlds Horizon Balloon ([`assets/everett-mark.svg`](assets/everett-mark.svg)). Reuse the path data as is. Only fill color, size, and placement change.
-- **Type:** **Sora** 600 for display and the wordmark, **Geist** 400/500 for text, **Geist Mono** 400 for commands, paths, and kickers. All self-hosted, all SIL OFL 1.1.
+- **Type:** **Sora** 700 for display and the wordmark, **Geist** 400/500 for text, **Geist Mono** 400 for commands, paths, and kickers. All self-hosted, all SIL OFL 1.1.
 - **Color:** ink `#0E0C0B`, paper `#F3EEE5`, bone `#EDE6DC`, signal `#FF5A1F`. Support tokens and rules are in `BRAND.md` section 4.
 
 ## 1. Brand basics
@@ -45,7 +45,7 @@ Retired: momo `#F596AA`, orange-bright `#D97236`, oxide `#B64F1A` (fails AA on p
 
 | Role | Family | File |
 | --- | --- | --- |
-| Display | Sora 600 | [`assets/fonts/Sora-var.woff2`](assets/fonts/Sora-var.woff2) ([OFL](assets/fonts/Sora-OFL.txt)) |
+| Display | Sora 700 | [`assets/fonts/Sora-var.woff2`](assets/fonts/Sora-var.woff2) ([OFL](assets/fonts/Sora-OFL.txt)) |
 | Text | Geist 400, 500 | `site/assets/fonts/Geist-var.woff2` (`site/assets/fonts/OFL.txt`) |
 | Mono | Geist Mono 400 | `site/assets/fonts/GeistMono-400.woff2` |
 
