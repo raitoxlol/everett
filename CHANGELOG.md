@@ -15,6 +15,7 @@
 
 - Honor `CLAUDE_CONFIG_DIR` for Claude session discovery, hooks, MCP registration, skills, doctor, resume commands and spawned `claude` processes. Installing under the variable saves it as `claude_config_dir` so Everett processes started without it use the same single profile.
 - Register the `everett` launcher on `PATH` when it resolves to the running binary, so hooks, MCP entries, extensions and the nightly merge schedule survive package-manager upgrades instead of pointing into a removed version directory.
+- Hermes plugin approval gate (Hermes catalog review, NousResearch/hermes-agent#161469): every `everett_send` and `everett_broadcast` whose mode is not exactly `inbox` now needs approval, including replies, unrecognized modes and a missing mode (ping). `everett_retry` always needs approval, with or without a message ID. The owner setting `allow_ping_without_prompt` still covers only ordinary `everett_send` pings. The gate is Hermes-side only: the binary and other harnesses are unchanged.
 - The native Hermes plugin now checks handoff approval after tool argument rewrites on hosts that support `pre_tool_authorize`. Older Hermes hosts still apply the approval policy through the earlier `pre_tool_call` hook ([#349](https://github.com/raitoxlol/everett/pull/349)).
 - Resume eligible idle local Codex sessions outside Git repositories, matching headless start (#346).
 

@@ -130,10 +130,74 @@ class ApprovalHookTests(unittest.TestCase):
         hook = _hook(ctx)
         for args in (
             {"text": "hi", "to": "hermes-2", "mode": "inbox"},
-            {"text": "hi", "reply_to": "m123"},
+            {"text": "hi", "to": "hermes-2", "mode": " INBOX "},
+            {"text": "hi", "reply_to": "m123", "mode": "inbox"},
         ):
             with self.subTest(args=args):
                 self.assertIsNone(hook(tool_name="everett_send", args=args))
+
+    def test_every_non_inbox_send_needs_approval_and_missing_mode_is_ping(self):
+        hook = _hook(self._registered())
+        cases = (
+            ({}, "everett_send:ping"),
+            ({"mode": None}, "everett_send:ping"),
+            ({"mode": ""}, "everett_send:ping"),
+            ({"mode": "ping"}, "everett_send:ping"),
+            ({"mode": "PING"}, "everett_send:ping"),
+            ({"mode": "auto"}, "everett_send:auto"),
+            ({"mode": "resume"}, "everett_send:resume"),
+            ({"mode": "wake"}, "everett_send:other"),
+            ({"mode": "inboxx"}, "everett_send:other"),
+            ({"mode": 5}, "everett_send:other"),
+            ({"mode": "inbox", "spawn": True}, "everett_send:spawn"),
+            ({"reply_to": "m123"}, "everett_send:ping"),
+            ({"reply_to": "m123", "mode": "auto"}, "everett_send:auto"),
+        )
+        for extra, rule_key in cases:
+            with self.subTest(extra=extra):
+                verdict = hook(tool_name="everett_send", args={"text": "go", "to": "hermes-2", **extra})
+                self.assertEqual(verdict["action"], "approve")
+                self.assertEqual(verdict["rule_key"], rule_key)
+                self.assertIn("hermes-2", verdict["message"])
+
+    def test_long_odd_mode_cannot_bloat_the_prompt_or_rule_key(self):
+        verdict = _hook(self._registered())(
+            tool_name="everett_send", args={"text": "go", "mode": "x" * 500},
+        )
+        self.assertEqual(verdict["rule_key"], "everett_send:other")
+        self.assertLess(len(verdict["message"]), 400)
+
+    def test_broadcast_default_and_odd_modes_need_approval_and_list_targets(self):
+        hook = _hook(self._registered())
+        targets = [f"hermes-{i}" for i in range(8)]
+        for extra, rule_key in (({}, "ping"), ({"mode": "auto"}, "auto"), ({"mode": "weird"}, "other")):
+            with self.subTest(extra=extra):
+                verdict = hook(tool_name="everett_broadcast", args={"text": "sync", "targets": targets, **extra})
+                self.assertEqual(verdict["action"], "approve")
+                self.assertEqual(verdict["rule_key"], f"everett_broadcast:{rule_key}")
+                self.assertIn("8 targets", verdict["message"])
+                self.assertIn("hermes-0", verdict["message"])
+                self.assertIn("and 3 more", verdict["message"])
+        self.assertIsNone(hook(
+            tool_name="everett_broadcast", args={"text": "x", "targets": targets, "mode": "inbox"},
+        ))
+        spawn = hook(tool_name="everett_broadcast", args={"text": "x", "targets": targets, "mode": "inbox", "spawn": True})
+        self.assertEqual(spawn["rule_key"], "everett_broadcast:spawn")
+
+    def test_retry_always_needs_approval(self):
+        hook = _hook(self._registered())
+        for args in ({"message_id": "m123"}, {}, {"message_id": "  "}):
+            with self.subTest(args=args):
+                verdict = hook(tool_name="everett_retry", args=args)
+                self.assertEqual(verdict["action"], "approve")
+                self.assertEqual(verdict["rule_key"], "everett_retry")
+        self.assertIn("m123", hook(tool_name="everett_retry", args={"message_id": "m123"})["message"])
+
+    def test_queue_only_relay_send_and_events_need_no_approval(self):
+        hook = _hook(self._registered())
+        for name in ("everett_agent_send", "everett_event", "everett_subscribe", "everett_route"):
+            with self.subTest(name=name):
+                self.assertIsNone(hook(tool_name=name, args={"text": "x", "agent": "a"}))
 
     def test_control_run_starting_actions_require_approval(self):
         ctx = self._registered()
@@ -227,6 +291,8 @@ class ApprovalHookTests(unittest.TestCase):
                     ))
             gated = (
                 ("everett_send", {"text": "hi", "mode": "auto"}),
+                ("everett_send", {"text": "hi", "mode": "wake"}),
+                ("everett_retry", {}),
                 ("everett_send", {"text": "hi", "mode": "resume"}),
                 ("everett_send", {"text": "hi", "spawn": True}),
                 ("everett_broadcast", {"text": "hi", "targets": ["hermes-9"]}),
