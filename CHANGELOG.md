@@ -10,6 +10,9 @@
 ### Changed
 
 - `install.sh` and `install.ps1` end by printing the next commands to run, with a PATH line when a plain `everett` would not run the new copy.
+- Local stdio MCP tools and prompts work signed out and offline. `everett login` is only needed for Cloudflare relay and cross-device operations. Those verify the account online and otherwise fail with an `account_required` or `account_unverified` error that names the action, without sending anything. `everett_whoami` reports `signed_out`, `verified` or `unverified`. Servers bound to the gateway still require a verified account.
+- `everett doctor` runs a real MCP tool call, checks Pi's extension and Devin's hooks, and lists missing or stale hooks under Next.
+- First-run screens say sign-in is optional, `everett --help` lists `control` and `access`, and an empty `everett ls` suggests a next step.
 - HostedAuth uses fewer SQLite reads and writes. Newly rotated refresh-token records are eligible for cleanup after 24 hours or at their original expiry, whichever is earlier. Revocation now deletes affected OAuth token rows; bounded sweeps also prune rows from previously revoked families. The fixed 30-day refresh-family lifetime is unchanged (#352).
 - The stdio MCP server sends shorter startup instructions and tool descriptions, and uses compact JSON for text results. Tool names, schema constraints, annotations, and structured result data are unchanged. The Hermes fallback catalog uses the same shorter descriptions (#352).
 

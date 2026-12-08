@@ -2,8 +2,9 @@
 
 A local stdio plugin for the ChatGPT desktop app (Codex mode) and Codex.
 Uses the existing Everett account without a ChatGPT hosted OAuth connector.
-Run `everett login` in the same Everett profile before calling tools. Native MCP
-verifies the account online on every tool call, including `everett_whoami`.
+Local tools need no account. Run `everett login` in the same Everett profile only for
+Cloudflare relay and cross-device features; Everett verifies the account online before
+each relay operation. Everett 2.6.1 and older require sign-in for every tool call.
 Requires Python 3.9+ and Everett 2.2.1+. Remote delivery still uses the configured
 Everett relay. Plugin version 0.3.2 makes the ChatGPT desktop layout the default
 and adds `check.py`, a read-only install diagnostic.
@@ -87,8 +88,8 @@ EVERETT_VERIFY_BINARY=/absolute/path/to/everett python3 -m unittest discover -s 
 python3 tests/smoke.py --manifest "$HOME/.local/share/everett-direct-plugin/plugins/everett-direct/.mcp.json"
 ```
 
-Run `everett login` in the local plugin's Everett profile before running the
-manual smoke check. It initializes the installed MCP command, lists tools and
+With Everett 2.6.1 or older, run `everett login` in the local plugin's Everett profile
+before running the manual smoke check. It initializes the installed MCP command, lists tools and
 calls identity and local listing without sending messages or reading inbox bodies.
 The automated runtime test installs the portable package in a disposable home
 and verifies its tools with a synthetic session and a loopback account fixture.

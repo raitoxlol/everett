@@ -4,7 +4,7 @@ Everett tools that act as "you" (`everett_card`, `everett_inbox`, `everett_event
 `everett_subscribe`, replies and delivery through `everett_send`) need to know which session is
 calling. Everett binds the caller from the host, never from tool arguments. Check the result with
 `everett_whoami`: `session_id`, `harness`, `source`, and a `note` with the fix when unbound.
-Run `everett login` once per local Everett profile before calling native MCP tools.
+Local MCP tools need no sign-in; Cloudflare relay actions need `everett login`.
 See [native MCP sign-in](auth.md#native-mcp-sign-in).
 
 | Harness | How it binds | Setup |
@@ -70,10 +70,11 @@ See [HTTP conversation identity](gateway.md#http-conversation-identity).
 Native MCP reports `native_host_bound` for existing harness environment/process
 bindings, `launcher_binding` for generic EVERETT_SESSION_ID, `request_metadata` for
 Codex request metadata, and `unbound` when no session is resolved. This describes
-binding provenance. Native tool calls verify the saved account with the configured
-relay. The verified account and device describe the login, and session ownership
-stays `unmapped`. The deprecated tool `session_id` field cannot replace the host
-identity. Nested tool-argument metadata is rejected.
+binding provenance. Local tool calls do not contact the account service. `everett_whoami`,
+Cloudflare relay actions and gateway-bound servers verify a saved account with the configured
+relay. The verified account and device describe the login, and session ownership stays
+`unmapped`. The deprecated tool `session_id` field cannot replace the host identity. Nested
+tool-argument metadata is rejected.
 
 These fields grant no authority and persist no receipts. The gateway reuses current
 OAuth validation, handle resolution and backend identity checks. Its existing

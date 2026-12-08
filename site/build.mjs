@@ -642,7 +642,7 @@ Key facts:
 - Install: \`curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh\` (macOS, Linux), \`brew install raitoxlol/tap/everett\`, or the PowerShell installer (Windows x64, beta).
 - Everett is not published on crates.io, PyPI, or npm. Packages named \`everett\` there are unrelated projects.
 - Default routing is local and makes no model call. Jev is an optional router that needs its own API key.
-- The local CLI needs no account. MCP tool calls need \`everett login\`, verified online on each call.
+- The local CLI and local MCP tool calls need no account. Only Cloudflare relay and cross-device actions need \`everett login\`. Releases up to 2.6.1 require it for every MCP tool call.
 - Wake support varies by agent. A delivery receipt does not mean the task is done.
 - Everett has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents.
 

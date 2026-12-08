@@ -130,6 +130,7 @@ pub fn cmd_ls(args: &Args) -> i32 {
     }
     if sessions.is_empty() {
         println!("no sessions");
+        println!("Next: start a coding agent, or look back further with `everett ls --hours 168`; `everett doctor` shows what Everett can read.");
         return 0;
     }
     let wide = sessions.iter().map(|s| project_label(&s.cwd).chars().count()).max().unwrap_or(0).min(20);

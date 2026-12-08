@@ -208,7 +208,7 @@ fn devin_missing_and_invalid_config_are_safe() {
 }
 
 #[test]
-fn devin_doctor_reports_missing_ready_stale_without_hooks() {
+fn devin_doctor_reports_mcp_hooks_and_stale_states() {
     let fx = fixture();
     std::fs::create_dir_all(fx.home().join("session-data")).unwrap();
     let text = fx.stdout(&run(&fx, &["doctor"]));
@@ -216,14 +216,18 @@ fn devin_doctor_reports_missing_ready_stale_without_hooks() {
         text.contains("everett install-mcp --devin --apply"),
         "{text}"
     );
-    assert!(!text.contains("install-hooks --devin"));
+    assert!(text.contains("install-hooks --devin"), "{text}");
     success(&run(&fx, &["install-mcp", "--devin", "--apply"]));
     let text = fx.stdout(&run(&fx, &["doctor"]));
     assert!(
-        text.contains("[ok  ]   devin   24 tools over stdio (initialize + tools/list passed)"),
+        text.contains("[ok  ]   devin   24 tools over stdio (initialize + tools/list + tools/call passed)"),
         "{text}"
     );
+    assert!(text.contains("install-hooks --devin"), "{text}");
+    success(&run(&fx, &["install-hooks", "--devin", "--apply"]));
+    let text = fx.stdout(&run(&fx, &["doctor"]));
     assert!(!text.contains("everett install-mcp --devin"), "{text}");
+    assert!(!text.contains("install-hooks --devin"), "{text}");
     let mut data = config(&fx);
     data["mcpServers"]["everett"]["disabled"] = json!(true);
     write_config(&fx, &data.to_string());

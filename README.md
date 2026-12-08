@@ -60,8 +60,16 @@ Discovery, inbox pickup, and wake support vary by agent and session type; the ta
 
 Everett is one native binary for macOS, Linux, and Windows x64. Have at least one harness CLI on your PATH.
 Everett is not published on crates.io, PyPI, or npm. The packages named `everett` on those registries are unrelated projects.
-Local CLI sessions, routing, inboxes, hooks, MCP registration, and SSH peers need no account.
-Calling Everett MCP tools requires `everett login` in the same Everett profile.
+Local use needs no account. Each network feature is optional and separate:
+
+| What you want | What it needs |
+| --- | --- |
+| Sessions, cards, routing, inboxes, messages, shared memory and MCP tools on this machine | Nothing: signed out and offline. Resuming or starting an agent still uses that agent's own provider. |
+| Smarter routing (optional) | A Jev key. Routing context is sent to Jev. |
+| Another computer over SSH (optional) | Your own SSH access; see [cross-device peers](#cross-device-peers-ssh-or-cloudflare). |
+| The Cloudflare relay (optional) | `everett login`, verified online before each relay operation; see [Accounts](#accounts). |
+
+Releases up to 2.6.1 require `everett login` for every MCP tool call.
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
 `https://everett.raitox.tech`. Hosted enrollment follows the deployed service's
 account policy. The repository's public deployment profile enables separate
@@ -97,8 +105,8 @@ second command above, which appends that folder to your user PATH and prints how
 Then run `everett onboard --yes --no-backfill` and `everett doctor`. Rerun the installer to update.
 To install by hand, download the Windows zip and its SHA-256 checksum from [the latest release](https://github.com/raitoxlol/everett/releases/latest).
 
-Run `everett login` for MCP access, then register Everett in Claude Code with
-`claude mcp add everett -- everett.exe mcp`. Use inbox mode when sending to
+Register Everett in Claude Code with
+`claude mcp add everett -- everett.exe mcp` (releases up to 2.6.1 also need `everett login`). Use inbox mode when sending to
 a local session. Windows CI verifies listing, routing, and the inbox round trip
 with a Claude Code fixture and uses the native Claude Code client to check
 that the installed MCP server connects. Windows terminal wake uses ConPTY
@@ -130,8 +138,8 @@ the MCP server's environment binds that one session instead; it does not provide
 plugin's per-session gateway binding. Prefer the plugin for native Hermes features, and do not
 configure both because they expose duplicate tools.
 Restart configured clients and run `everett ls`. Doctor checks registered launchers and lists next steps.
-Run `everett login`, restart each MCP client, and ask it to call `everett_ls`. A returned list,
-even empty, verifies the tool.
+Restart each MCP client and ask it to call `everett_ls`. A returned list, even empty,
+verifies the tool; no sign-in is needed.
 See [MCP caller identity](docs/mcp-identity.md) and the
 [per-platform identity support matrix](docs/identity.md).
 No router key or model call is needed for this setup. Codex may ask you to enable/trust its hooks.
@@ -216,7 +224,8 @@ wizard was applied, not that an agent has loaded its tools. Cancellation or an a
 first-run setup pending. Later bare runs show help. Run `everett onboard` to repeat setup. Explicit
 commands and noninteractive bare runs do not prompt.
 
-The welcome says "Local setup needs no Everett account. Sign in to use Everett MCP tools."
+The welcome says "Local setup needs no Everett account. Local MCP tools work signed out; sign in
+only for Cloudflare relay."
 Its primary action is "Choose setup path"; the next screen is "Choose how to connect".
 Press `l` to continue locally. When the wizard offers sign-in, Enter starts device approval.
 The wizard then guides you through agent selection, per-agent setup, review and apply, and a
@@ -434,10 +443,10 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett skills [QUERY] [--match TASK] [--get NAME] [--source S] [--shortlist] [--json]` | The skill hub over every harness's `SKILL.md` playbooks. `--match` prints the one skill that fits a task (exit 1 when none does); `--get` prints a named skill from the best source that has it; `--shortlist` shows what sessions in this project are told up front; a bare query lists. |
 | `everett onboard [--yes] [--span-days N] [--no-backfill] [--no-mcp]` | Human setup TUI (welcome, account approval, agents, guides, review/apply and instruction prompt; optional settings under Advanced); `--yes` runs it non-interactively for scripts. |
 | `everett install-hooks [--claude] [--codex] [--omp] [--grok] [--pi] [--devin] [--muse] [--apply]` | Prints the hook registrations. `--apply` backs up the file, then merges idempotently. |
-| `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). Tool calls require `everett login`. |
+| `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). Local tools work signed out; Cloudflare relay actions require `everett login`. |
 | `everett install-mcp [--claude] [--codex] [--omp] [--grok] [--devin] [--pi] [--hermes] [--muse] [--repair] [--apply]` | Prints or registers MCP. Pi uses its extension; `--hermes` prints native-plugin install/enable guidance plus a manual stdio fallback, but does not edit Hermes config or support `--apply`. Use one setup path. `--repair --apply` refreshes stale registrations. |
 | `everett uninstall [--apply]` | Lists (default) or, with `--apply`, backs up and removes the hooks, MCP servers and extensions Everett writes. Keeps your entries, `~/.everett` and the binary. See [Uninstall](#uninstall). |
-| `everett doctor` | Installed CLIs, stores, hooks, live stdio/MCP registration checks, cards, router, and account diagnostics; when Hermes is present, also checks the active profile's native plugin and duplicate manual MCP entry. SSH revocation remains explicit. |
+| `everett doctor` | Installed CLIs, stores, hooks (including Pi's extension and Devin's), a real stdio MCP tool call per registration, cards, router, and account diagnostics; when Hermes is present, also checks the active profile's native plugin and duplicate manual MCP entry. SSH revocation remains explicit. |
 | `everett learn "<fact>" [--project P] [--scope global\|project] [--key K]` | Queues a fact for shared core and saves it to `memory.db` (see [Shared core](#shared-core-one-mind-many-sessions)). Add `--ttl-seconds N` (1 to 31536000) to keep it only in local memory search until expiry. `--key` names a fact that changes, such as `user.editor`, so a new value replaces the old one in memory search. Secrets are rejected. |
 | `everett recall "<query>" [--project P] [--scope global\|project] [--limit N] [--json] [--explain]` | Searches every learned fact in `memory.db` with word, stem, and typo-tolerant matching. Defaults to the current or named project plus global, five results (`--limit` 1 to 50). `--explain` shows each score. |
 | `everett trunk merge [--llm claude\|codex\|none] [--dry-run]` | Distills the inbox into the shared core. |
@@ -867,10 +876,10 @@ Linux requires systemd and a reachable user manager. If activation fails, Everet
 <a id="for-agents-mcp"></a>
 ## Everett MCP tools for coding agents
 
-Run `everett login` in the client's Everett profile before calling tools. Registration and
-`tools/list` can succeed while signed out; verify by calling `everett_ls` after restarting
-the client. Even `everett_whoami` and `everett_agent_relay(action="diagnose")` require
-account verification. For offline diagnostics, use terminal `everett relay diagnose`.
+Local tools need no account: they work signed out and offline. Only Cloudflare relay and
+cross-device actions need `everett login` in the client's Everett profile; see
+[Accounts](#accounts). Registration and `tools/list` do not prove a client loaded the tools,
+so verify by calling `everett_ls` after restarting the client.
 
 Everett is listed on [Glama](https://glama.ai/mcp/servers/raitoxlol/everett), where you can browse its tools and quality score.
 
@@ -1001,16 +1010,21 @@ Environment overrides: `EVERETT_VAULT`, `EVERETT_VAULT_DIR`, `EVERETT_HARNESS`, 
 
 ## Accounts
 
-Local MCP tool calls require one `everett login` per Everett profile. Each harness
-session keeps its own binding and inbox. Everett verifies the account on each tool
-call, so running MCP processes pick up sign-in, sign-out and revocation on their
-next call. Local terminal commands such as `everett ls` work offline. Hosted gateway
-clients use their configured gateway authentication.
+The local stdio MCP server needs no account. Listing, search, cards, routing, send, inbox,
+status, retry, replies, events, subscriptions, shared memory, skills and SSH peers work signed
+out and offline. Each harness session keeps its own binding and inbox.
 
-Every native `tools/call` verifies the saved Cloudflare credential online before dispatch;
-there are no tool exemptions. Initialization, `ping`, and `tools/list` do not verify it.
-`EVERETT_GATEWAY_*` settings do not exempt ordinary `tools/call`: the gateway uses a
-separate scoped-worker request path with its own owner/grant authorization.
+`everett login` (once per Everett profile) is for Cloudflare features: relay devices and
+pairing, addressed inboxes, grants, relay sends, replies to relayed messages and relay status.
+Everett verifies the saved credential online before each of these, so sign-out and revocation
+take effect on the next call. Signed out, they fail with `account_required`; when the check
+fails (offline, expired or revoked) they fail with `account_unverified`. Nothing is sent, and
+the request is never turned into a local delivery. `everett_whoami` reports the account as
+`signed_out`, `verified` or `unverified`.
+
+A server started with `EVERETT_GATEWAY_*` settings still requires a verified account for every
+request. Hosted gateway clients use their configured gateway authentication. Releases up to
+2.6.1 require `everett login` for every MCP tool call.
 
 The optional [private mesh console](web-mesh/README.md) is separate from the local
 dashboard. It is read-only, disabled by default, and needs an owner-approved, expiring
@@ -1055,7 +1069,7 @@ see [troubleshoot message delivery](docs/messaging-troubleshooting.md).
 | --- | --- |
 | `everett: command not found` | Add the install directory (default `~/.local/bin`; `~/.cargo/bin` for cargo; on Windows rerun the installer with `-AddToPath`) to `PATH`, open a new terminal, then `everett --version`. |
 | `No module named everett` / hooks call `python3` | A registration still points at the retired Python package. Run `everett install-hooks --apply` and `everett install-mcp --apply`. |
-| MCP client shows zero tools | Run `everett doctor`. Check that it reports a successful stdio tool listing. For a stale/disabled launcher, run `everett install-mcp --claude --repair --apply` (replace `--claude` with `--codex`, `--omp`, `--grok` or `--devin`), then restart/enable the server in the client. Fix malformed config before repair. |
+| MCP client shows zero tools | Run `everett doctor`. Check that it reports `tools/call passed` for the server. For a stale/disabled launcher, run `everett install-mcp --claude --repair --apply` (replace `--claude` with `--codex`, `--omp`, `--grok` or `--devin`), then restart/enable the server in the client. Fix malformed config before repair. |
 | OMP or Devin has an old `everett mcp` registration | Run `everett install-mcp --omp --devin --repair --apply` to back up and restore the harness-specific arguments. Restart the affected MCP clients, then run `everett doctor`. |
 | Hermes points to a missing Everett binary | Put `everett` on the PATH visible to Hermes or set `plugins.entries.everett-hermes.settings.binary` in the active profile's `config.yaml` (the default profile uses `~/.hermes/config.yaml`), then restart Hermes. `everett install-mcp --hermes` prints native-plugin install/enable guidance and a separate manual fallback snippet; it does not edit Hermes configuration. |
 | Session not found / no live reply | Start a harness session or run `everett --hours 168 ls` for older ones; send to its exact id or title. In MCP, pass `hours: 168` to listing and sending. Hooks need to be enabled; the native Hermes plugin surfaces message-ID notices at hook events, so call `everett_inbox` to read contents. Opt-in local `live_wake` also sends ID-only nudges, while manual/portable MCP setups poll `everett_inbox`. A queued message is not a read receipt. |

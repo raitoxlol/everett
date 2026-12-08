@@ -17,8 +17,9 @@ continues, and delivers messages plus replies between them.
 
 - macOS or Linux with [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) installed.
 - The latest Everett release (step 1 installs it).
-- An Everett account for MCP tool calls: `everett mcp` verifies the account online on
-  every call. Local CLI commands (`ls`, `route`, `send`, `inbox`) work without sign-in.
+- An Everett account for MCP tool calls on Everett 2.6.1 or older. Step 1 currently installs
+  2.6.1, so this walkthrough includes sign-in. Releases after 2.6.1 need no account for local
+  MCP tool calls; Cloudflare relay actions need `everett login` in every release.
 
 ## 1. Install Everett
 
@@ -44,7 +45,7 @@ everett --version
 everett doctor
 ```
 
-## 2. Sign in for MCP tools
+## 2. Sign in (required on 2.6.1 or older)
 
 ```sh
 everett login
@@ -52,8 +53,9 @@ everett whoami
 ```
 
 `everett login` opens a device-approval page; compare the code shown there with your terminal
-before approving. `everett whoami` should print your account and device. Skip this only if you
-plan to use the CLI alone — agent tool calls will ask for sign-in.
+before approving. `everett whoami` should print your account and device. Releases up to 2.6.1
+verify the account online on every MCP tool call. On releases after 2.6.1, skip this step for
+local MCP tools; sign in only for Cloudflare relay actions or when using 2.6.1 or older.
 
 ## 3. Connect both agents
 
@@ -156,8 +158,9 @@ support is listed in [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor`, then restart the client. MCP tool
-  calls also need `everett login` to have succeeded in the same profile.
+- **Tools missing in the agent** — run `everett doctor`, then restart the client. On releases
+  after 2.6.1, local MCP tools work signed out; only Cloudflare relay actions need
+  `everett login` in the same profile. On 2.6.1 or older, every MCP tool call needs sign-in.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
 - **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either

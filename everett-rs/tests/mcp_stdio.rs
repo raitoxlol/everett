@@ -355,7 +355,7 @@ fn round_trip_over_pipes() {
 }
 
 #[test]
-fn onboard_printed_tool_is_advertised_and_requires_authentication() {
+fn onboard_printed_tool_is_advertised_and_works_signed_out() {
     let fx = home_with_claude_session();
     let mut command = Command::new(env!("CARGO_BIN_EXE_everett"));
     command
@@ -386,20 +386,15 @@ fn onboard_printed_tool_is_advertised_and_requires_authentication() {
         .unwrap()
         .iter()
         .any(|tool| tool["name"].as_str() == Some(&tool_name)));
-    let denied = server.call(&tool_name, json!({}));
-    assert_eq!(denied["isError"], true);
-    assert!(denied["content"][0]["text"].as_str().unwrap().contains("Local Everett MCP requires an account"));
-    server.close();
-
-    let mut signed_in = Server::start(&fx, &[]);
-    let allowed = signed_in.call(&tool_name, json!({}));
-    assert_eq!(allowed["isError"], false);
+    let allowed = server.call(&tool_name, json!({}));
+    assert_eq!(allowed["isError"], false, "{allowed}");
     assert!(allowed["structuredContent"]["sessions"]
         .as_array()
         .unwrap()
         .iter()
         .any(|session| session["id"] == "c-1"));
-    signed_in.close();
+    assert!(!fx.home().join(".everett/cloudflare-auth.json").exists());
+    server.close();
 }
 
 #[test]

@@ -87,9 +87,9 @@ inside a T3-created provider session.
 ### Have the agent verify its binding first
 
 Ask the agent already running in the receiving T3 thread to drive these checks.
-Use the same Everett profile for the terminal and the MCP server. Native MCP
-calls require an existing sign-in in that profile; local CLI commands do not.
-If sign-in is missing, stop and obtain authorization before running `everett login`.
+Use the same Everett profile for the terminal and the MCP server. Local MCP tools
+and CLI commands need no sign-in. Releases up to 2.6.1 require it for MCP calls; if
+it is missing there, stop and obtain authorization before running `everett login`.
 
 1. The agent runs `everett ls --json` and identifies its exact underlying provider
    session ID. A T3 application thread ID is a destination alias, not a caller ID.
@@ -115,7 +115,7 @@ If sign-in is missing, stop and obtain authorization before running `everett log
    or passing a `session_id` tool argument does not configure a running MCP server.
    Never put one thread's static ID in a shared registration used by other threads.
 4. Restart or rebind that thread's MCP process and call `everett_whoami()` again.
-   Stop if the tool is absent, sign-in fails, the ID is empty or mismatched, or the
+   Stop if the tool is absent, the ID is empty or mismatched, or the
    host cannot provide a dedicated launch. Do not send or consume an inbox to
    work around a missing binding.
 
