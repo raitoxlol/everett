@@ -33,3 +33,26 @@ test("other agent cards keep their labels", () => {
     assert.equal(card[1], label);
   }
 });
+
+const ldBlocks = (html) =>
+  [...html.matchAll(/<script type="application\/ld\+json">(.*?)<\/script>/gs)].map((m) => JSON.parse(m[1]));
+const visible = (html) => html.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<[^>]+>/g, "")
+  .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+  .replace(/\s+/g, " ");
+
+test("homepage SoftwareApplication JSON-LD matches the visible summary", () => {
+  const [ld] = ldBlocks(homepage);
+  assert.equal(ld["@type"], "SoftwareApplication");
+  assert.ok(visible(homepage).includes(ld.description), "schema description is not visible on the homepage");
+});
+
+test("introduction FAQPage JSON-LD matches the visible questions and answers", async () => {
+  const intro = await readFile(path.join(SITE_DIR, "dist", "introduction", "index.html"), "utf8");
+  const faq = ldBlocks(intro)[0]["@graph"].find((n) => n["@type"] === "FAQPage");
+  assert.ok(faq && faq.mainEntity.length >= 5, "FAQPage missing");
+  const text = visible(intro);
+  for (const q of faq.mainEntity) {
+    assert.ok(text.includes(q.name), `question not visible: ${q.name}`);
+    assert.ok(text.includes(q.acceptedAnswer.text), `answer not visible: ${q.name}`);
+  }
+});

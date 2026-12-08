@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use Everett in your work, please cite it with these metadata."
+title: "Everett"
+type: software
+abstract: >-
+  Everett is an open-source CLI and MCP server, written in Rust under the MIT
+  license, that lets AI coding-agent sessions see each other, hand off work,
+  and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI,
+  Devin CLI, and Muse Code, and its default routing runs locally with no model
+  call.
+authors:
+  - alias: raitoxlol
+    website: "https://github.com/raitoxlol"
+repository-code: "https://github.com/raitoxlol/everett"
+url: "https://www.raitox.tech/everett"
+license: MIT
+keywords:
+  - mcp
+  - model-context-protocol
+  - ai-agents
+  - coding-agents
+  - claude-code
+  - codex
+  - agent-to-agent
+  - cli
+  - rust
