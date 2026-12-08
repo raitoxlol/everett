@@ -397,6 +397,9 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
     } else {
         lines.extend(result.mcp_lines.iter().map(|l| format!("  {}", l)));
     }
+    if mcp_selected || !result.hook_lines.is_empty() {
+        lines.extend(crate::install::launcher::note());
+    }
     if cfg.detected.iter().any(|(h, _)| h == "hermes") {
         lines.extend(HERMES_PLUGIN_GUIDE.iter().map(|line| line.to_string()));
     }

@@ -111,7 +111,8 @@ pub(super) fn install(at: &str, llm: &str) -> Result<Map<String, Value>> {
     crate::storage::private_dir(&log_dir)?;
     crate::storage::open_private_append(&log_dir.join("merge.log"))
         .map_err(|err| error(format!("could not secure the task log: {err}")))?;
-    let executable = std::env::current_exe().map_err(|err| error(err.to_string()))?;
+    let (executable, _) = crate::install::launcher::current()
+        .ok_or_else(|| error("could not resolve the Everett executable"))?;
     let dirs = std::env::var_os("PATH").unwrap_or_default();
     let path =
         std::env::join_paths(std::env::split_paths(&dirs).filter(|dir| dir.is_absolute()))

@@ -2,6 +2,7 @@
 //! `--apply` backs up each file it changes (<file>.everett-bak-<timestamp>), merges
 //! idempotently, never duplicates an Everett entry and never removes anyone else's hooks.
 
+pub(crate) mod launcher;
 pub(crate) mod presence;
 mod settings;
 
@@ -77,9 +78,14 @@ pub(crate) fn hook_events(harness: &str) -> impl Iterator<Item = &'static str> {
 }
 
 fn exe() -> String {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "everett".to_string())
+    launcher::current()
+        .map(|(path, _)| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "everett".to_string())
+}
+
+/// Whether two spellings name the same existing file.
+fn same_file(a: &str, b: &str) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn hook_command(script: &str) -> String {
@@ -196,14 +202,15 @@ fn hook_state(command: &str, script: &str) -> Option<bool> {
 
 /// `own_exe` is this binary's path. Our own `<own_exe> hook <script>` command is
 /// Everett's even when the path does not contain "everett" (a renamed binary or
-/// a build directory), so installing twice never stacks duplicate hooks.
+/// a build directory), so installing twice never stacks duplicate hooks. A
+/// launcher and the file it links to are the same binary.
 fn hook_state_for(command: &str, script: &str, own_exe: &str) -> Option<bool> {
     if !command.contains(script) {
         return None;
     }
     let tokens = command_tokens(command);
     let own = tokens.as_ref().is_some_and(|t| {
-        t.len() == 3 && t[0] == own_exe && t[1] == "hook" && t[2] == script
+        t.len() == 3 && (t[0] == own_exe || same_file(&t[0], own_exe)) && t[1] == "hook" && t[2] == script
     });
     if !own && !command.contains("everett") {
         return None;
