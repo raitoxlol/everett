@@ -77,8 +77,14 @@ pub(crate) fn settings_hook_harnesses() -> impl Iterator<Item = &'static str> {
     HOOKS.iter().map(|(harness, _)| *harness)
 }
 
+/// Each hook event once, in registration order (several scripts can share an event).
 pub(crate) fn hook_events(harness: &str) -> impl Iterator<Item = &'static str> {
-    hooks_for(harness).iter().map(|(event, _, _)| *event)
+    let mut seen = Vec::new();
+    hooks_for(harness).iter().map(|(event, _, _)| *event).filter(move |event| {
+        let new = !seen.contains(event);
+        seen.push(*event);
+        new
+    })
 }
 
 fn exe_identity() -> (String, bool) {
