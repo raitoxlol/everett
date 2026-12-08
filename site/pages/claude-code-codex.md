@@ -24,10 +24,10 @@ continues, and delivers messages plus replies between them.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"   # add to your shell profile too
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-This installs the latest release. To install a specific one, see
+Add the same `PATH` line to your shell profile to keep it. This installs the latest release. To install a specific one, see
 [other install methods](/quickstart/#other-install-methods).
 
 With Homebrew instead (the tap can trail the latest release):
@@ -136,9 +136,9 @@ recipient replies with `reply_to`, and the correlated reply lands in the inbox o
 the sending session or terminal:
 
 ```sh
-everett inbox --peek            # what is waiting, without marking it read
-everett status <message-id>     # pickup state for one send
-everett sent                    # requests you sent recently
+everett inbox --peek
+everett status <message-id>
+everett sent
 ```
 
 Inside an agent, `everett_inbox` and `everett_status` do the same. Receipts are evidence, not

@@ -109,11 +109,7 @@ try {
         if ($added) {
             # Deleting an absent variable changes nothing, but tells Windows to reload the environment.
             [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', $null, 'User')
-            if ($found -and $found.Source -ne $destination) {
-                Write-Output "Added $installation to your user PATH, but $($found.Source) still comes first. New terminals will run that copy until this install is ahead of it."
-            } else {
-                Write-Output "Added $installation to your user PATH. New terminals pick it up."
-            }
+            Write-Output "Added $installation to the end of your user PATH; it does not move ahead of other everett.exe copies."
         } else {
             Write-Output "$installation is already on your user PATH. PATH was not changed."
         }
@@ -124,7 +120,7 @@ try {
     if (!$found -or $found.Source -ne $destination) {
         if ($found) {
             if ($AddToPath) {
-                Write-Output "$($found.Source) comes first on your PATH. New terminals will still run it until this install is ahead. For this PowerShell window:"
+                Write-Output "$($found.Source) comes first in this window and may also win in new terminals. For this PowerShell window:"
             } else {
                 Write-Output "$($found.Source) comes first on your PATH. Put this install ahead of it in this PowerShell window:"
             }
@@ -133,7 +129,11 @@ try {
         }
         Write-Output "  `$env:PATH = '$literal$([System.IO.Path]::PathSeparator)' + `$env:PATH"
         if (!$AddToPath) {
-            Write-Output 'To keep it for new terminals, rerun the installer with -AddToPath.'
+            if ($found) {
+                Write-Output 'For new terminals, remove or reorder that copy; -AddToPath only appends and cannot put this install ahead.'
+            } else {
+                Write-Output 'To keep it for new terminals, rerun the installer with -AddToPath.'
+            }
         }
     }
     Write-Output 'Next, connect your agents and check the setup:'

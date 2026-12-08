@@ -44,8 +44,10 @@ try {
     if (!($again -match 'already on your user PATH')) { throw "Expected a no-change notice: $again" }
 
     # Run the printed rollback exactly as written.
-    $start = [array]::IndexOf($added, 'To undo that later, run these lines in PowerShell:')
+    $start = [array]::IndexOf($added, 'To undo the PATH change later, run these lines in PowerShell:')
     if ($start -lt 0) { throw "No rollback instructions: $added" }
+    $setup = [array]::IndexOf($added, '  everett doctor')
+    if ($setup -lt 0 -or $start -lt $setup) { throw "Rollback instructions are not after setup: $added" }
     $undo = @()
     for ($i = $start + 1; $i -lt $added.Count -and $added[$i].StartsWith('  '); $i++) { $undo += $added[$i] }
     & ([scriptblock]::Create($undo -join "`n"))
