@@ -30,7 +30,8 @@ coding-agent sessions from a CLI or MCP client.
 
 Run `./everett --version` to verify the binary starts. Put the executable on
 your PATH, then run `everett onboard --yes --no-backfill` to apply local setup
-and `everett doctor` to check it. Call `everett login` before using MCP tools.
+and `everett doctor` to check it. Local MCP tools need no account; `everett login`
+is only for the Cloudflare relay.
 
 See the [Quickstart](https://github.com/raitoxlol/everett#quickstart) and
 [agent support guide](https://github.com/raitoxlol/everett/blob/main/docs/agent-support.md).

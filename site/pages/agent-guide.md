@@ -4,10 +4,11 @@ instructions for one. It condenses the rules from the [MCP tools reference](/mcp
 
 ## Before you act
 
-Native stdio MCP tool calls require the owner to run `everett login` in the same
-Everett profile. Tool discovery alone is not verification: call `everett_ls` and
-accept an empty returned list as success. If an account is required, ask the owner
-to sign in and retry. Even `everett_whoami` requires account verification.
+Local stdio MCP tools need no account. Tool discovery alone is not verification: call
+`everett_ls` and accept an empty returned list as success. Only Cloudflare relay actions need
+the owner to run `everett login`. They fail with `account_required` or `account_unverified` and
+send nothing, so tell the owner instead of switching to another delivery path. On Everett 2.6.1
+or older, every tool call needs sign-in.
 
 1. **Check that the tools exist.** You should see tools named `everett_ls`, `everett_send`,
    `everett_inbox`, `everett_learn`, `everett_core`, and others. If none are listed, ask the owner to

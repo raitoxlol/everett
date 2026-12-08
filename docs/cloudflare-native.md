@@ -7,8 +7,8 @@ Account identity stays `https://everett.raitox.tech`. Existing custom issuer
 configuration is preserved and still used as the connect URL when `base_url` is unset.
 The public service accepts GitHub accounts into separate relay namespaces. For local
 registration without an account, use [local setup](auth.md#register-local-agents-without-an-account).
-Local CLI commands and SSH peers stay account-free; Everett MCP tool calls require
-`everett login` and online account verification on every call.
+Local CLI commands, local MCP tools and SSH peers stay account-free. Cloudflare relay
+operations require `everett login` and online account verification.
 
 The [2.1.0 release notes](https://github.com/raitoxlol/everett/releases/tag/v2.1.0)
 record physical public Mac/NUC delivery, real idle Claude wake/reply, second-account
@@ -18,7 +18,7 @@ Hostile browser request replay remains covered by synthetic-provider runtime tes
 ## Approve and connect each computer
 
 On each new computer, choose sign-in during first-run `everett` setup or run
-`everett login` explicitly. Local-only setup does not authorize MCP tools.
+`everett login` explicitly. Local-only setup does not authorize relay operations.
 For a custom deployment, set `EVERETT_AUTH_PROVIDER=cloudflare`
 and `EVERETT_AUTH_ISSUER` to that deployment's identity origin, optionally with
 `EVERETT_AUTH_BASE_URL` / `[auth] base_url` when the relay hostname differs, or the

@@ -26,8 +26,8 @@ REGISTRY_DESCRIPTION = (
 )
 LONG_DESCRIPTION = (
     "Everett lists local coding-agent sessions, routes requests to them, carries agent-to-agent "
-    "messages and replies, and shares skills and memory. Run `everett login` before calling its "
-    "MCP tools."
+    "messages and replies, and shares skills and memory. Local MCP tools need no account; "
+    "`everett login` is only for the Cloudflare relay."
 )
 # Canonical product page; https://raitox.tech/everett answers with a 308 redirect to it.
 WEBSITE = "https://www.raitox.tech/everett"
