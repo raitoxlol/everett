@@ -75,13 +75,16 @@ being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
 Code to identify the session as attended. Claude Code runs the watcher in the
 background. It holds an exclusive lock on `inbox/claude-wake/<session>.lock` while
 it watches, so it is armed when the session starts, before any message arrives.
-It polls the session's inbox every 300 ms. When a local message arrives that is
+It polls the session's inbox every 300 ms. When a local ping arrives that is
 addressed to the session and is neither external nor relay-derived, the watcher
 records the ID in `claude-wake/<session>.nudged` and exits 2 with a fixed nudge.
 The nudge names only validated message IDs and tells Claude to read them with
 `everett_inbox` and answer with `everett_send(reply_to=...)`. Claude Code then wakes
 the model, even if the session is idle. `Stop` re-arms the watcher after the turn.
-Each message is nudged at most once, and the nudge consumes nothing.
+Each message is nudged at most once, and the nudge consumes nothing. Only pings
+wake: an explicit `--mode inbox` send never starts a turn. A ping counts as
+pinged only if, after the row is written, the watcher still holds the arm or has
+already nudged that message; otherwise the receipt reports the inbox fallback.
 
 A sender sees the held lock and pings with `transport: "claude-rewake"`,
 `pinged: true`, and `wake: {"state": "watcher_armed"}`. Without an armed watcher, an

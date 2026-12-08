@@ -1075,6 +1075,8 @@ pub(crate) fn tool_send(
                 t3_binding: None,
                 local_only: exact_ids || mode == "ping",
                 dispatch_local_webhook: !(queue_only_inbox && mode == "inbox"),
+                // Explicit inbox sends never wake; a ping that fell back may be woken later.
+                ping_wake: mode == "ping",
             },
         )
         .map_err(ToolFailure::Tool)?;

@@ -973,7 +973,7 @@ pub(crate) fn ping_execute(
         };
         let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
             wait: 0.0, poll: 1.0, key: None, t3_binding: Some(binding), local_only: false,
-            dispatch_local_webhook: true,
+            dispatch_local_webhook: true, ping_wake: false,
         })?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_string();
         let mid = mid.as_str();
@@ -1011,7 +1011,7 @@ pub(crate) fn ping_execute(
     let delivery = delivery_for(session, "ping", None, caller_recipient)?;
     if transport == PingTransport::InboxOnly || matches!(delivery, Delivery::Inbox) {
         let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-            wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: true, dispatch_local_webhook: true,
+            wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: true, dispatch_local_webhook: true, ping_wake: true,
         })?;
         mark_ping_fallback(&mut out, session);
         let evidence = inbox_evidence(&out);
@@ -1047,7 +1047,19 @@ pub(crate) fn ping_execute(
         if caller_harness.is_some_and(external::is_external) {
             return Err(EverettError::new(2, "External callers are inbox-only.").into());
         }
-        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+        let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
+            wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: false, dispatch_local_webhook: true,
+            ping_wake: true,
+        })?;
+        // The arm was checked before the write; the watcher may have exited since. Only a
+        // watcher still holding the arm after the row exists is a ping.
+        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
+        if !crate::rewake::ping_landed(&session.id, mid) {
+            mark_ping_fallback(&mut out, session);
+            out.insert("note".into(), json!("Not pinged: the session's Claude Code wake watcher disarmed before the request was queued. It stays in the inbox; a watcher re-armed after the session's next turn wakes it, otherwise hooks surface it at the next prompt or tool call."));
+            let evidence = inbox_evidence(&out);
+            return Ok(PingOutcome { receipt: out, evidence });
+        }
         out.insert("mode".into(), json!("ping"));
         out.insert("transport".into(), json!("claude-rewake"));
         out.insert("pinged".into(), json!(true));
@@ -1068,7 +1080,10 @@ pub(crate) fn ping_execute(
                     &fallback
                 }
                 Err(_) => {
-                    let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+                    let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
+                        wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: false,
+                        dispatch_local_webhook: true, ping_wake: true,
+                    })?;
                     mark_ping_fallback(&mut out, session);
                     let evidence = inbox_evidence(&out);
                     return Ok(PingOutcome { receipt: out, evidence });
@@ -1157,7 +1172,7 @@ pub fn send_inbox_as(
     key: Option<&str>,
 ) -> Result<Map<String, Value>> {
     send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-        wait, poll, key, t3_binding: None, local_only: false, dispatch_local_webhook: true,
+        wait, poll, key, t3_binding: None, local_only: false, dispatch_local_webhook: true, ping_wake: false,
     })
 }
 
@@ -1175,7 +1190,7 @@ pub(crate) fn queue_conversation_inbox(
         .ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
     let recipient = inbox::Recipient::new(to.id, &harness).pinned(installation.as_ref());
     recipient.verify_current(false)?;
-    let message = post_inbox_message(recipient, text, &who, None)?;
+    let message = post_inbox_message(recipient, text, &who, None, false)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
         ("to".into(), json!(to.id)),
@@ -1194,6 +1209,9 @@ pub(crate) struct InboxOptions<'a> {
     pub poll: f64,
     pub key: Option<&'a str>,
     pub t3_binding: Option<&'a inbox::t3_dispatch::Binding>,
+    /// Mark the row `ping_wake: true` so an armed wake watcher may start a turn for it.
+    /// Only pings set this; explicit inbox sends never wake a watcher.
+    pub ping_wake: bool,
 }
 
 fn selected_inbox_recipient(session: &Session) -> Result<Recipient<'_>> {
@@ -1222,7 +1240,7 @@ pub(crate) fn send_inbox_with_options(
     caller_harness: Option<&str>,
     options: InboxOptions<'_>,
 ) -> Result<Map<String, Value>> {
-    let InboxOptions { wait, poll, key, t3_binding, local_only, dispatch_local_webhook } = options;
+    let InboxOptions { wait, poll, key, t3_binding, local_only, dispatch_local_webhook, ping_wake } = options;
     if !wait.is_finite() || wait < 0.0 {
         return Err(EverettError::new(2, "--wait must be a finite number of seconds, 0 or more."));
     }
@@ -1259,7 +1277,7 @@ pub(crate) fn send_inbox_with_options(
     }
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
-    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding)?;
+    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding, ping_wake)?;
     let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
             Ok(value) => value,
@@ -1317,6 +1335,7 @@ fn post_inbox_message(
     text: &str,
     who: &Map<String, Value>,
     t3_ping: Option<&inbox::t3_dispatch::Binding>,
+    ping_wake: bool,
 ) -> Result<Map<String, Value>> {
     let sender = Recipient::sender(who);
     let installation = sender.installation(true)?;
@@ -1336,6 +1355,9 @@ fn post_inbox_message(
     }
     if let Some(ping) = t3_ping {
         ping.store(metadata.get_or_insert_with(Map::new));
+    }
+    if ping_wake {
+        metadata.get_or_insert_with(Map::new).insert(crate::rewake::PING_WAKE.into(), json!(true));
     }
     inbox::post_to(
         to,

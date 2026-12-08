@@ -23,6 +23,10 @@ use serde_json::Value;
 
 use crate::inbox;
 
+/// Inbox row field set only by pings. Watchers wake for marked rows only, so an explicit
+/// inbox send (`--mode inbox`) never starts a turn.
+pub const PING_WAKE: &str = "ping_wake";
+
 /// Exit code that makes Claude Code wake the model with the hook's stderr.
 pub const REWAKE_EXIT: i32 = 2;
 /// Registered hook timeout. Claude Code honors long async-hook timeouts; the watcher also stops
@@ -62,6 +66,13 @@ pub fn armed(session_id: &str) -> bool {
     }
 }
 
+/// True when a ping for `message_id`, already written, reaches a watcher: one still holds
+/// the arm, or one nudged this message and exited. A watcher records the nudge before it
+/// drops the arm, so checking the arm first leaves no gap.
+pub fn ping_landed(session_id: &str, message_id: &str) -> bool {
+    armed(session_id) || nudged_ids(session_id).contains(message_id)
+}
+
 /// IDs already nudged for this session. Nudging never marks a message read.
 pub fn nudged_ids(session_id: &str) -> HashSet<String> {
     fs::read_to_string(nudged_path(session_id))
@@ -78,7 +89,8 @@ pub fn trusted_pending_ids(session_id: &str, harness: &str, skip: &HashSet<Strin
     pending
         .into_iter()
         .filter(|m| {
-            !inbox::external(m)
+            m.get(PING_WAKE).and_then(Value::as_bool) == Some(true)
+                && !inbox::external(m)
                 && !m.contains_key("relay_message_id")
                 && !m.contains_key("relay_lineage")
                 && m.get("from").and_then(Value::as_str).is_none_or(|id| {
@@ -235,6 +247,7 @@ pub(crate) fn watch_session(sid: &str, lifetime: Duration, owners: Vec<i32>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Map};
 
     #[test]
     fn message_ids_are_validated_before_entering_the_nudge() {
@@ -267,7 +280,13 @@ mod tests {
         // A second watcher (Stop re-arm while the first still runs) leaves at once.
         assert_eq!(watch_session(sid, Duration::from_secs(20), Vec::new()), 0);
         assert!(armed(sid));
-        let message = inbox::post_to(inbox::Recipient::new(sid, "claude"), "hello", inbox::HUMAN, "message", "", 1, "", "", None).unwrap();
+        // An explicit inbox send (no ping mark) never wakes the session.
+        inbox::post_to(inbox::Recipient::new(sid, "claude"), "inbox only", inbox::HUMAN, "message", "", 1, "", "", None).unwrap();
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(!watcher.is_finished(), "an unmarked inbox row must not wake the watcher");
+        assert!(nudged_ids(sid).is_empty());
+        let mark = Map::from_iter([(PING_WAKE.to_owned(), json!(true))]);
+        let message = inbox::post_to(inbox::Recipient::new(sid, "claude"), "hello", inbox::HUMAN, "message", "", 1, "", "", Some(mark)).unwrap();
         let id = message["id"].as_str().unwrap().to_owned();
         assert_eq!(watcher.join().unwrap(), REWAKE_EXIT);
         assert!(!armed(sid), "the arm must drop when the watcher exits");
@@ -275,6 +294,29 @@ mod tests {
         // The message stays unread for the inbox; a re-armed watcher does not nudge it again.
         assert!(inbox::read(sid).iter().any(|m| m["id"] == id.as_str()));
         assert_eq!(watch_session(sid, Duration::from_millis(700), Vec::new()), 0);
+    }
+
+    #[test]
+    fn a_ping_lands_only_on_a_held_arm_or_a_recorded_nudge() {
+        if !crate::test_support::isolated("rewake::tests::a_ping_lands_only_on_a_held_arm_or_a_recorded_nudge") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOME", home.path());
+        let sid = "c0ffee00-0000-4000-8000-000000000002";
+        // The watcher disarmed before the row was written: not pinged.
+        assert!(!ping_landed(sid, "m1"));
+        fs::create_dir_all(dir()).unwrap();
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(sid)).unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        assert!(ping_landed(sid, "m1"));
+        drop(lock);
+        assert!(!ping_landed(sid, "m1"));
+        // The watcher nudged this row and exited before the sender rechecked: pinged.
+        fs::write(nudged_path(sid), "m1\n").unwrap();
+        assert!(ping_landed(sid, "m1"));
+        assert!(!ping_landed(sid, "m2"));
     }
 
     #[test]
