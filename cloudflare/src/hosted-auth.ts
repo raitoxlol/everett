@@ -3,7 +3,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { z, ZodError } from 'zod';
 import { sha256 } from '@noble/hashes/sha256';
 import { DEVICE_LABEL_LIMIT, digest, identifier, namespace, RelayError, type Identity, type Principal } from './protocol';
-import { deviceName, hostedConfig, isHttpLoopback, isMeshPath, requireOAuth, requirePublicHost, type HostedConfig, type HostedAuthEnv } from './hosted-config';
+import { allowsMcpRegistration, deviceName, hostedConfig, isHttpLoopback, isMeshPath, requireOAuth, requirePublicHost, type HostedConfig, type HostedAuthEnv } from './hosted-config';
 import { boundedText } from './http-body';
 
 const MINUTE = 60000, DAY = 86400000;
@@ -257,7 +257,7 @@ type DeviceRequest = { poll_hash: string; user_code: string; name: string; state
 // with one callback needs neither a registration secret nor a database row.
 const registeredMcpClient = (redirect: string) => `everett_mcp_${hash(redirect)}`;
 const registeredRedirect = (c: HostedConfig, client: string) =>
-  c.resources.includes(`${c.issuer}/mcp`) && client.startsWith('everett_mcp_')
+  allowsMcpRegistration(c) && client.startsWith('everett_mcp_')
     ? c.redirects.find(redirect => registeredMcpClient(redirect) === client)
     : undefined;
 const allowedClient = (c: HostedConfig, client: string) => c.clients.includes(client) || Boolean(registeredRedirect(c, client));
@@ -529,7 +529,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
           grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'],
           token_endpoint_auth_methods_supported: ['none'], revocation_endpoint_auth_methods_supported: ['none'],
           authorization_response_iss_parameter_supported: true, client_id_metadata_document_supported: true,
-          ...(host === c.issuer && c.resources.includes(`${c.issuer}/mcp`) ? { registration_endpoint: `${host}/oauth/register` } : {}) });
+          ...(host === c.issuer && allowsMcpRegistration(c) ? { registration_endpoint: `${host}/oauth/register` } : {}) });
       }
       if (path === '/oauth/authorize') { requireOAuth(c); return this.#authorize(request, url, c, host); }
     }
@@ -544,7 +544,7 @@ export class HostedAuth extends DurableObject<HostedAuthEnv> {
         this.ctx.storage.sql.exec('DELETE FROM owner_sessions WHERE session_hash=?', session.row.session_hash);
         const response = redirect(`${host}/enroll`); setCookie(response, c, 'session', '', 0); return response;
       }
-      if (path === '/oauth/register' && host === c.issuer && c.resources.includes(`${c.issuer}/mcp`)) {
+      if (path === '/oauth/register' && host === c.issuer && allowsMcpRegistration(c)) {
         requireOAuth(c);
         this.#rate(`oauth-register:${this.#requester(request, c)}`, 15);
         const registration = z.object({

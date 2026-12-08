@@ -5,6 +5,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { namespace, deviceBytes, hexString, type Identity } from '../src/protocol';
 import { ed25519, x25519 } from '@noble/curves/ed25519';
 import type { Env } from '../src/index';
+import { hostedConfig, requireOAuth } from '../src/hosted-config';
 
 const issuer = 'https://everett.test';
 const relayHost = 'https://relay.everett.test';
@@ -532,6 +533,14 @@ describe('Hosted remote MCP', () => {
     ]);
     expect((await mcpPost(token, 'tools/list', params, 1, { 'MCP-Protocol-Version': version })).status).toBe(400);
     expect((await mcpPost(token, 'ping', {}, 1, { Origin: 'https://foreign.example' })).status).toBe(403);
+  });
+
+  it('enables OAuth with approved callbacks and a hosted resource without metadata clients', () => {
+    const config = hostedConfig({ ...bindings, OWNERS: env.OWNERS, EVERETT_OAUTH_CLIENT_IDS: '' });
+    expect(config.clients).toEqual([]);
+    expect(() => requireOAuth(config)).not.toThrow();
+    expect(() => requireOAuth({ ...config, resources: [oauthResource] })).toThrow('oauth_unconfigured');
+    expect(() => requireOAuth({ ...config, redirects: [] })).toThrow('oauth_unconfigured');
   });
 
   it('registers clients for approved callbacks and accepts their PKCE grants', async () => {
