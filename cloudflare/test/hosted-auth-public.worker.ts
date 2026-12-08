@@ -88,8 +88,8 @@ const oauthClient = 'https://chatgpt.com/oauth/client.json';
 const oauthRedirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const oauthResource = 'https://gateway.example/mcp';
 const challenge = (verifier: string) => btoa(String.fromCharCode(...sha256(new TextEncoder().encode(verifier)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-async function authorize(browser: Browser, verifier = 'v'.repeat(64)) {
-  const params = new URLSearchParams({ client_id: oauthClient, redirect_uri: oauthRedirect, resource: oauthResource, response_type: 'code', scope: 'everett', code_challenge_method: 'S256', code_challenge: challenge(verifier), state: 'synthetic-client-state' });
+async function authorize(browser: Browser, verifier = 'v'.repeat(64), resource = oauthResource, clientId = oauthClient) {
+  const params = new URLSearchParams({ client_id: clientId, redirect_uri: oauthRedirect, resource, response_type: 'code', scope: 'everett', code_challenge_method: 'S256', code_challenge: challenge(verifier), state: 'synthetic-client-state' });
   const response = await browser.request('/oauth/authorize?' + params);
   expect([302, 303]).includes(response.status);
   return new URL(response.headers.get('Location')!, issuer);
@@ -476,4 +476,125 @@ it('per-account token quota uses indexes instead of scanning every oauth_tokens 
   expect(result.n).toBe(200);
   expect(result.plan).not.toMatch(/\bSCAN\b/);
   expect(result.reads, `plan=${result.plan} reads=${result.reads}`).toBeLessThanOrEqual(210);
+});
+
+async function mcpGrant(browser: Browser, resource = issuer + '/mcp', clientId = oauthClient) {
+  const consent = await authorize(browser, 'v'.repeat(64), resource, clientId);
+  const page = consent.pathname + consent.search;
+  const approval = await browser.request('/oauth/consent', form({
+    csrf: await browser.csrf(page), request_id: consent.searchParams.get('request')!, decision: 'approve',
+  }));
+  expect(approval.status).toBe(303);
+  const code = new URL(approval.headers.get('Location')!).searchParams.get('code')!;
+  const token = await fetchWorker('/oauth/token', form({
+    grant_type: 'authorization_code', code, code_verifier: 'v'.repeat(64),
+    client_id: clientId, redirect_uri: oauthRedirect, resource,
+  }));
+  expect(token.status).toBe(200);
+  return (await token.json() as { access_token: string }).access_token;
+}
+
+async function mcpPost(token: string | undefined, method: string, params = {}, id: number | null = 1, headers?: HeadersInit) {
+  const init = new Headers(headers);
+  init.set('Content-Type', 'application/json');
+  init.set('Accept', 'application/json, text/event-stream');
+  if (token) init.set('Authorization', 'Bearer ' + token);
+  return fetchWorker('/mcp', { method: 'POST', headers: init,
+    body: JSON.stringify({ jsonrpc: '2.0', method, params, ...(id === null ? {} : { id }) }) });
+}
+
+const mcpTool = async (token: string, name: string, args = {}) =>
+  await (await mcpPost(token, 'tools/call', { name, arguments: args })).json() as {
+    result: { isError?: boolean; structuredContent: { result: unknown }; content: { text: string }[] };
+  };
+
+describe('Hosted remote MCP', () => {
+  it('discovers OAuth and completes legacy and current Streamable HTTP exchanges', async () => {
+    const missing = await mcpPost(undefined, 'initialize');
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get('WWW-Authenticate')).toContain('/.well-known/oauth-protected-resource/mcp');
+    const metadata = await fetchWorker('/.well-known/oauth-protected-resource/mcp');
+    expect(await metadata.json()).toMatchObject({ resource: issuer + '/mcp', authorization_servers: [issuer] });
+    expect((await fetchWorker('/.well-known/oauth-authorization-server')).status).toBe(200);
+    const token = await mcpGrant(await loginAs(ALICE));
+    const init = await mcpPost(token, 'initialize', { protocolVersion: '2025-11-25' });
+    expect(await init.json()).toMatchObject({ result: { protocolVersion: '2025-11-25', capabilities: { tools: {} } } });
+    expect((await mcpPost(token, 'notifications/initialized', {}, null)).status).toBe(202);
+    const version = '2026-07-28';
+    const params = { _meta: { 'io.modelcontextprotocol/protocolVersion': version } };
+    const discovered = await mcpPost(token, 'server/discover', params, 1, { 'MCP-Protocol-Version': version, 'Mcp-Method': 'server/discover' });
+    expect(await discovered.json()).toMatchObject({ result: { supportedVersions: [version, '2025-11-25', '2025-06-18', '2025-03-26'], capabilities: { tools: {} } } });
+    const listed = await mcpPost(token, 'tools/list', params, 1, { 'MCP-Protocol-Version': version, 'Mcp-Method': 'tools/list' });
+    expect(listed.status).toBe(200);
+    const { result } = await listed.json() as { result: { tools: { name: string; annotations: { readOnlyHint: boolean } }[] } };
+    expect(result.tools.map(t => [t.name, t.annotations.readOnlyHint])).toEqual([
+      ['whoami', true], ['directory', true], ['card', true], ['identity', true], ['inbox', true], ['send', false],
+    ]);
+    expect((await mcpPost(token, 'tools/list', params, 1, { 'MCP-Protocol-Version': version })).status).toBe(400);
+    expect((await mcpPost(token, 'ping', {}, 1, { Origin: 'https://foreign.example' })).status).toBe(403);
+  });
+
+  it('registers clients for approved callbacks and accepts their PKCE grants', async () => {
+    const discovery = await fetchWorker('/.well-known/oauth-authorization-server');
+    expect(await discovery.json()).toMatchObject({ registration_endpoint: issuer + '/oauth/register' });
+    expect((await fetchWorker('/oauth/register', json({ redirect_uris: ['https://foreign.example/callback'] }))).status).toBe(400);
+    const response = await fetchWorker('/oauth/register', json({ redirect_uris: [oauthRedirect], token_endpoint_auth_method: 'none' }));
+    expect(response.status).toBe(201);
+    const registered = await response.json() as { client_id: string };
+    const token = await mcpGrant(await loginAs(ALICE), issuer + '/mcp', registered.client_id);
+    expect((await mcpPost(token, 'ping')).status).toBe(200);
+  });
+
+  it('rejects invalid, wrong-audience, revoked and expired access tokens', async () => {
+    expect((await mcpPost('eva_' + 'f'.repeat(64), 'ping')).status).toBe(401);
+    const browser = await loginAs(ALICE);
+    const tunnelToken = await mcpGrant(browser, oauthResource);
+    expect((await mcpPost(tunnelToken, 'ping')).status).toBe(401);
+    const revoked = await mcpGrant(browser);
+    expect((await fetchWorker('/oauth/revoke', form({ token: revoked, client_id: oauthClient }))).status).toBe(200);
+    expect((await mcpPost(revoked, 'ping')).status).toBe(401);
+    const expired = await mcpGrant(browser);
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    await runInDurableObject(auth, (_instance, state) => {
+      state.storage.sql.exec("UPDATE oauth_tokens SET expires_at=0 WHERE kind='access'");
+    });
+    expect((await mcpPost(expired, 'ping')).status).toBe(401);
+  });
+
+  it('runs every tool and keeps cards, destination resolution and inboxes account-bound', async () => {
+    const browser = await loginAs(ALICE);
+    const alice = await mcpGrant(browser), recipient = await mcpGrant(browser);
+    const bob = await mcpGrant(await loginAs(BOB));
+    const identity = (await mcpTool(recipient, 'identity')).result.structuredContent.result as { address: string; owner: string; deviceId: string };
+    expect((await mcpTool(alice, 'whoami')).result.structuredContent.result).toMatchObject({ owner: identity.owner });
+    expect((await mcpTool(bob, 'whoami')).result.structuredContent.result).not.toMatchObject({ owner: identity.owner });
+    const directory = (await mcpTool(alice, 'directory')).result.structuredContent.result;
+    expect(JSON.stringify(directory)).toContain(identity.address);
+    expect(JSON.stringify((await mcpTool(bob, 'directory')).result)).not.toContain(identity.address);
+    expect((await mcpTool(alice, 'card', { target: identity.address })).result.structuredContent.result).toMatchObject({ target: identity.address });
+    expect((await mcpTool(bob, 'card', { target: identity.address })).result.isError).toBe(true);
+    expect((await mcpTool(bob, 'send', { to: identity.address, text: 'foreign message' })).result.isError).toBe(true);
+    expect((await mcpTool(alice, 'send', { to: identity.address, text: 'private handoff' })).result.structuredContent.result).toMatchObject({ state: 'queued' });
+    expect(JSON.stringify((await mcpTool(recipient, 'inbox')).result)).toContain('private handoff');
+    expect(JSON.stringify((await mcpTool(bob, 'inbox')).result)).not.toContain('private handoff');
+    expect(JSON.stringify((await mcpTool(alice, 'inbox')).result)).not.toContain('private handoff');
+  });
+
+  it('returns Retry-After for per-account and per-IP throttles', async () => {
+    const alice = await mcpGrant(await loginAs(ALICE)), bob = await mcpGrant(await loginAs(BOB));
+    const auth = env.AUTH_STATE!.get(env.AUTH_STATE!.idFromName(issuer));
+    await runInDurableObject(auth, (_instance, state) => {
+      const window = Math.floor(Date.now() / 60000);
+      state.storage.sql.exec('INSERT INTO auth_rates VALUES(?,?,?)', 'mcp-account:github:70001', window, 120);
+      const key = hexString(sha256(new TextEncoder().encode('everett-requester-v1:synthetic-test-value-only:203.0.113.1')));
+      state.storage.sql.exec('INSERT INTO auth_rates VALUES(?,?,?)', 'http-auth:' + key, window, 180);
+    });
+    const limited = await mcpPost(alice, 'ping');
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('Retry-After')).toBe('60');
+    expect((await mcpPost(bob, 'ping')).status).toBe(200);
+    const fromIp = await fetchWorker('/oauth/token', { ...form({}), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.1' } });
+    expect(fromIp.status).toBe(429);
+    expect(fromIp.headers.get('Retry-After')).toBe('60');
+  });
 });

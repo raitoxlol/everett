@@ -1152,6 +1152,17 @@ export class OwnerRelay extends DurableObject<OwnerRelayEnv> {
     return { state: this.#state(a, now), queuedAt: e.queuedAt ?? null, claimedAt: e.claimedAt ?? null, repliedAt: e.repliedAt ?? null };
   }
 
+  async remoteMcpCard(input: Principal, agent: string, harness: string, session: string) {
+    const p = principalSchema.parse(input);
+    this.#authorize(p);
+    const card = this.#row<{ card: string }>(`SELECT s.card FROM session_cards s
+      JOIN credentials c ON c.agent_id=s.agent_id
+      JOIN members m ON m.subject=c.subject
+      WHERE s.agent_id=? AND s.harness=? AND s.session=? AND c.subject=?
+        AND c.status='active' AND m.status='active'`, agent, harness, session, p.subject);
+    return card ? { target: `id:${agent}/${harness}/${session}`, card: card.card } : null;
+  }
+
   async relay(principalInput: Principal, op: Operation, args: unknown) {
     try {
       const p = principalSchema.parse(principalInput);

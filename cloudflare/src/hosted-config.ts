@@ -5,6 +5,7 @@ import { RelayError } from './protocol';
 export interface HostedAuthEnv {
   OWNERS: DurableObjectNamespace<OwnerRelay>;
   EVERETT_ISSUER?: string;
+  EVERETT_MCP_DEVICE_KEY?: string;
   EVERETT_PUBLIC_HOSTS?: string;
   AUTH_GITHUB_ID?: string;
   AUTH_GITHUB_SECRET?: string;
