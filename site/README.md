@@ -49,3 +49,11 @@ links in the docs.
 | `/search.json` | Section-level search index used by the site search |
 
 Every HTML page also advertises its Markdown twin with `<link rel="alternate" type="text/markdown">`.
+
+## Structured data
+
+The docs home carries `SoftwareApplication` JSON-LD whose description is `site.summary` in
+`nav.mjs`, the same text shown in the hero. An authored page with a `## Common questions`
+section also gets `FAQPage` JSON-LD built from its `### question` headings and the paragraphs
+under them, so the schema and the visible text cannot drift. `homepage.test.mjs` checks both.
+Canonical URLs, `og:url`, `sitemap.xml`, and `robots.txt` are emitted only when `SITE_URL` is set.

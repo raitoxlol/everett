@@ -9,7 +9,7 @@
 <h3 align="center">Let your agents talk to each other.</h3>
 
 <p align="center">
-  See all your AI agent sessions in one place, send tasks to the right session, let agents message and reply to each other, and share <code>SKILL.md</code> playbooks and memory across Claude Code, Codex, ChatGPT, and other supported agents.
+  Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
 </p>
 
 <p align="center">
@@ -34,6 +34,8 @@
 </p>
 
 # Everett: let your agents talk to each other
+
+Everett lists your agent sessions, routes a task to the session that already has the context, delivers messages and correlated replies, and shares `SKILL.md` playbooks and memory between sessions. It has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents. The table below lists current support and limits.
 
 | Area | Current support and limits |
 | --- | --- |

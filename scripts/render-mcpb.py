@@ -29,6 +29,8 @@ LONG_DESCRIPTION = (
     "messages and replies, and shares skills and memory. Run `everett login` before calling its "
     "MCP tools."
 )
+# Canonical product page; https://raitox.tech/everett answers with a 308 redirect to it.
+WEBSITE = "https://www.raitox.tech/everett"
 SCHEMA = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
 
 # target -> (archive suffix, executable name, MCPB platform)
@@ -75,8 +77,8 @@ def manifest(version, executable, platform):
         "long_description": LONG_DESCRIPTION,
         "author": {"name": "raitoxlol", "url": "https://github.com/raitoxlol"},
         "repository": {"type": "git", "url": REPOSITORY},
-        "homepage": "https://raitox.tech/everett",
-        "documentation": f"{REPOSITORY}#everett-mcp-tools-for-coding-agents",
+        "homepage": WEBSITE,
+        "documentation": f"{REPOSITORY}#for-agents-mcp",
         "support": f"{REPOSITORY}/issues",
         "license": "MIT",
         "server": {
@@ -134,7 +136,7 @@ def render(version, dist):
         "title": "Everett",
         "description": REGISTRY_DESCRIPTION,
         "repository": {"url": REPOSITORY, "source": "github"},
-        "websiteUrl": "https://raitox.tech/everett",
+        "websiteUrl": WEBSITE,
         "version": version,
         "packages": packages,
     }

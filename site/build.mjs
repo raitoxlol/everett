@@ -333,7 +333,7 @@ function renderMarkdown(md) {
       sections.at(-1).text.push(token.raw);
     }
   }
-  return { html, toc: [...headings.values()], sections };
+  return { html, toc: [...headings.values()], sections, tokens };
 }
 
 const inlineMarkdown = new Marked({ gfm: true });
@@ -364,7 +364,7 @@ function footHtml(root) {
         </footer>`;
 }
 
-function layout({ root, title, description, current, body, mdHref, bodyClass = '', side = true, canonical = null }) {
+function layout({ root, title, description, current, body, mdHref, bodyClass = '', side = true, canonical = null, ld = null }) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -386,7 +386,7 @@ ${mdHref ? `<link rel="alternate" type="text/markdown" href="${esc(mdHref)}" tit
 <link rel="icon" href="${root}assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="${root}assets/fonts/Sora-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${root}assets/style.css">
-</head>
+${ld ? `<script type="application/ld+json">${JSON.stringify(ld).replace(/</g, '\\u003c')}</script>\n` : ''}</head>
 <body class="${bodyClass}" data-root="${root}">
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
@@ -413,10 +413,61 @@ ${body}
 `;
 }
 
+// Structured data. Every string here is also visible on the page it describes.
+const softwareLd = () => ({
+  '@type': 'SoftwareApplication',
+  ...(SITE_URL ? { '@id': `${SITE_URL}/#software` } : {}),
+  name: site.name,
+  description: site.summary,
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'macOS, Linux, Windows x64',
+  softwareVersion: version,
+  license: 'https://opensource.org/licenses/MIT',
+  isAccessibleForFree: true,
+  downloadUrl: `${site.repo}/releases/latest`,
+  sameAs: site.repo,
+  ...(SITE_URL ? { url: `${SITE_URL}/` } : {}),
+});
+
+// An authored page's "## Common questions" section, one "### question" per entry, becomes FAQPage data.
+function faqEntries(tokens) {
+  const start = tokens.findIndex((token) =>
+    token.type === 'heading' && token.depth === 2 && token.text === 'Common questions'
+  );
+  if (start < 0) return [];
+  const entries = [];
+  for (const token of tokens.slice(start + 1)) {
+    if (token.type === 'heading' && token.depth <= 2) break;
+    if (token.type === 'heading' && token.depth === 3) {
+      entries.push({ q: plain(token.text), a: [] });
+    } else if (token.type === 'paragraph' && entries.length) {
+      entries.at(-1).a.push(token.text);
+    }
+  }
+  return entries.filter((e) => e.a.length).map((e) => ({ q: e.q, a: plain(e.a.join(' ')).replace(/\s+/g, ' ') }));
+}
+
+function pageLd(p, tokens) {
+  if (!p.authored) return null;
+  const faq = faqEntries(tokens);
+  if (!faq.length) return null;
+  return {
+    '@context': 'https://schema.org',
+    '@graph': [
+      softwareLd(),
+      {
+        '@type': 'FAQPage',
+        ...(SITE_URL ? { '@id': `${absUrl(p.slug)}#faq`, url: absUrl(p.slug) } : {}),
+        mainEntity: faq.map((e) => ({ '@type': 'Question', name: e.q, acceptedAnswer: { '@type': 'Answer', text: e.a } })),
+      },
+    ],
+  };
+}
+
 function docPage(p) {
   const root = '../';
   const htmlMd = rewriteLinks(p.body.lines.map((l) => l.t).join('\n'), p.body.file, p, htmlFmt(root));
-  const { html, toc: pageToc, sections } = renderMarkdown(htmlMd);
+  const { html, toc: pageToc, sections, tokens } = renderMarkdown(htmlMd);
   const prev = pages[p.index - 1];
   const next = pages[p.index + 1];
   const sourceLabel = p.file ? `${p.file}${p.sections ? ` · ${p.sections.join(', ')}` : ''}` : `site/pages/${p.slug}.md`;
@@ -454,7 +505,7 @@ ${html}
   </main>${tocHtml}
 </div>
 <div class="scrim" data-close-nav hidden></div>`;
-  return { html: layout({ root, title: `${p.title} · Everett docs`, description: p.summary, current: p.slug, body, mdHref: `${root}${p.slug}.md`, canonical: SITE_URL ? absUrl(p.slug) : null }), sections };
+  return { html: layout({ root, title: `${p.title} · Everett docs`, description: p.summary, current: p.slug, body, mdHref: `${root}${p.slug}.md`, canonical: SITE_URL ? absUrl(p.slug) : null, ld: pageLd(p, tokens) }), sections };
 }
 
 function renderInline(md) {
@@ -474,6 +525,7 @@ function homePage() {
     <p class="tag">documentation · v${esc(version)}</p>
     <h1>Everett docs</h1>
     <p class="say">Let your agents talk to each other.</p>
+    <p>${esc(site.summary)}</p>
     <p>Everything you need to install Everett, use it in your terminal, and connect your agents over MCP: routing, messaging, status updates, shared memory, devices, and integrations. Built from the <a class="u" href="${site.repo}" rel="noopener">repository</a>'s own docs.</p>
     <div class="setup-actions"><a class="setup-primary" href="${root}quickstart/">Start with the quickstart <span aria-hidden="true">→</span></a><a class="u" href="${site.repo}" rel="noopener">View on GitHub ↗</a></div>
     <p class="setup-note">Agents: read <a class="u" href="${root}llms.txt">/llms.txt</a>. Every page has a Markdown twin at <code>/&lt;page&gt;.md</code>; <a class="u" href="${root}llms-full.txt">/llms-full.txt</a> is the whole site in one file.</p>
@@ -532,7 +584,7 @@ function homePage() {
     ${footHtml(root)}
   </section>
 </main>`;
-  return layout({ root, title: 'Everett docs · let your agents talk to each other', description: site.tagline, current: 'index', body, bodyClass: 'is-home', mdHref: `${root}index.md`, side: false, canonical: SITE_URL ? `${SITE_URL}/` : null });
+  return layout({ root, title: 'Everett docs · let your agents talk to each other', description: site.tagline, current: 'index', body, bodyClass: 'is-home', mdHref: `${root}index.md`, side: false, canonical: SITE_URL ? `${SITE_URL}/` : null, ld: { '@context': 'https://schema.org', ...softwareLd() } });
 }
 
 
@@ -581,7 +633,18 @@ const llms = `# Everett
 
 > ${site.tagline}
 
-Everett is one native binary for macOS, Linux, and Windows x64 that lets your AI agents talk to each other. It reads the sessions your agents (Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, Muse Code; T3 Code as an overlay) already record, keeps a short summary card for each, routes tasks to the right session, delivers messages and replies, tracks status events, and maintains shared memory. Agents use it through the \`everett mcp\` stdio server.
+${site.summary}
+
+Everett is one native binary for macOS, Linux, and Windows x64. It reads the sessions your agents (Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, Muse Code; T3 Code as an overlay) already record, keeps a short summary card for each, routes tasks to the right session, delivers messages and replies, tracks status events, and maintains shared memory. Agents use it through the \`everett mcp\` stdio server.
+
+Key facts:
+- License: MIT. Language: Rust. Source: ${site.repo}. Current version: ${version}.
+- Install: \`curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh\` (macOS, Linux), \`brew install raitoxlol/tap/everett\`, or the PowerShell installer (Windows x64, beta).
+- Everett is not published on crates.io, PyPI, or npm. Packages named \`everett\` there are unrelated projects.
+- Default routing is local and makes no model call. Jev is an optional router that needs its own API key.
+- The local CLI needs no account. MCP tool calls need \`everett login\`, verified online on each call.
+- Wake support varies by agent. A delivery receipt does not mean the task is done.
+- Everett has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents.
 
 How to read these docs as an agent:
 - Each entry below links to a Markdown version of the page. Every HTML page at /<slug>/ has a Markdown twin at /<slug>.md.

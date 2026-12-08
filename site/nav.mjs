@@ -12,6 +12,9 @@
 export const site = {
   name: 'Everett',
   tagline: 'Let your agents talk to each other. Route tasks, send messages and replies, and share memory across sessions.',
+  // The two-sentence answer to "What is Everett?". Shown on the docs home, in llms.txt, and in
+  // the SoftwareApplication JSON-LD, so the visible text and the schema say the same thing.
+  summary: 'Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.',
   repo: 'https://github.com/raitoxlol/everett',
   branch: 'main',
 };

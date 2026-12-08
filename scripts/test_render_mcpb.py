@@ -64,6 +64,18 @@ class RenderMcpbTest(unittest.TestCase):
             self.assertEqual(package["fileSha256"], digest)
             self.assertEqual(package["registryType"], "mcpb")
 
+    def test_links_point_at_canonical_pages(self):
+        RENDER.render("2.7.0", self.dist)
+        server = json.loads((self.dist / "server.json").read_text())
+        self.assertEqual(server["websiteUrl"], "https://www.raitox.tech/everett")
+        self.assertEqual(server["repository"], {"url": "https://github.com/raitoxlol/everett", "source": "github"})
+        with zipfile.ZipFile(self.dist / "everett-x86_64-apple-darwin.mcpb") as zipped:
+            manifest = json.loads(zipped.read("manifest.json"))
+        self.assertEqual(manifest["homepage"], server["websiteUrl"])
+        anchor = manifest["documentation"].split("#", 1)[1]
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f'<a id="{anchor}"></a>', readme)
+
     def test_bundle_launches_the_packaged_binary_with_mcp(self):
         RENDER.render("2.7.0", self.dist)
         with zipfile.ZipFile(self.dist / "everett-x86_64-pc-windows-msvc.mcpb") as zipped:
