@@ -347,6 +347,7 @@ fn explicit_inbox_send_is_never_marked_for_a_wake_watcher() {
     let marked = |text: &str| rows.iter().find(|r| r["text"] == text).map(|r| r["ping_wake"] == true).unwrap();
     assert!(!marked("Just file this"), "an explicit inbox send must never wake: {rows:?}");
     assert!(marked("Ping this"), "a ping must be marked for the armed watcher: {rows:?}");
+}
 
 #[cfg(unix)]
 #[test]
@@ -360,13 +361,20 @@ fn open_codex_tui_is_pinged_through_codex_queue_with_an_ids_only_nudge() {
         }).to_string());
         let exit = if works { 0 } else { 3 };
         let codex = fx.write("bin/codex", &format!(r#"#!/bin/sh
-if [ "$1" = queue ] && [ "$2" = --help ]; then echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'; exit 0; fi
+if [ "$1" = queue ] && [ "$2" = --help ]; then
+    touch "$HOME/queue-probed"
+    echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'
+    exit 0
+fi
 printf '%s\n' "$@" > "$HOME/queue-args"
 echo "Queued message q1 for thread $3."
 exit {exit}
 "#));
         std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+        let inbox = fx.run_stdin(&["send", "inbox only", "--to", "x-1", "--mode", "inbox"], "", &[("PATH", &path)]);
+        assert!(inbox.status.success(), "{inbox:?}");
+        assert!(!fx.home().join("queue-probed").exists(), "inbox delivery must not launch Codex");
         let out = fx.run_stdin(&["send", "secret sender text", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
         assert!(out.status.success(), "{out:?}");
         let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();

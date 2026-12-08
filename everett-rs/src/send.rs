@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -624,6 +625,10 @@ pub enum PingTransport {
 }
 
 pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport {
+    ping_transport_until(session, ps_out, None)
+}
+
+fn ping_transport_until(session: &Session, ps_out: Option<&str>, deadline: Option<Instant>) -> PingTransport {
     if external::is_external(&session.harness) {
         PingTransport::InboxOnly
     } else if crate::capability::session_is_t3_bound(session) {
@@ -647,7 +652,7 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
     } else if attached(session, ps_out) {
         if session.harness == "hermes" {
             PingTransport::InboxOnly
-        } else if session.harness == "codex" && crate::codex_queue::supported() {
+        } else if session.harness == "codex" && crate::codex_queue::supported(deadline) {
             PingTransport::CodexQueue
         } else {
             PingTransport::Attached
@@ -742,6 +747,12 @@ impl Delivery {
 pub(crate) fn delivery_for(
     session: &Session, mode: &str, ps_out: Option<&str>, caller: Recipient<'_>,
 ) -> Result<Delivery> {
+    delivery_for_until(session, mode, ps_out, caller, None)
+}
+
+pub(crate) fn delivery_for_until(
+    session: &Session, mode: &str, ps_out: Option<&str>, caller: Recipient<'_>, deadline: Option<Instant>,
+) -> Result<Delivery> {
     if !MODES.contains(&mode) {
         return Err(EverettError::new(2, format!("--mode must be one of {}.", MODES.join(", "))));
     }
@@ -750,36 +761,40 @@ pub(crate) fn delivery_for(
     if session.harness == "hermes" {
         selected_inbox_recipient(session)?;
     }
-    let transport = ping_transport(session, ps_out);
-    if transport == PingTransport::T3 && matches!(mode, "ping" | "auto")
-        && !remote_derived
-    {
+    if mode == "inbox" {
+        return Ok(Delivery::Inbox);
+    }
+    if mode == "resume" {
+        if external::is_external(&session.harness) {
+            return Err(EverettError::new(
+                2,
+                "Registered external sessions are inbox-only; use --mode inbox. \
+                 No provider CLI resume or wake-up is available.",
+            ));
+        }
+        return Ok(if remote_derived { Delivery::Inbox } else { Delivery::Resume });
+    }
+    if mode == "ping" {
+        require_local_prompt_for(caller)?;
+    }
+    let transport = if remote_derived {
+        PingTransport::InboxOnly
+    } else {
+        ping_transport_until(session, ps_out, deadline)
+    };
+    if transport == PingTransport::T3 {
         require_local_prompt_for(caller)?;
         let binding = crate::t3_wake::validate_binding(session)?;
         return Ok(Delivery::Ping { transport, binding: Some(binding) });
     }
     if mode == "ping" {
-        require_local_prompt_for(caller)?;
         if external::is_external(&session.harness) && external::device_target(&session.id).is_some() {
             return Err(EverettError::new(4, "No immediate remote ping transport. Nothing was queued. Use --mode inbox for remote delivery."));
         }
         if ping_falls_back(session, transport) {
             return Ok(Delivery::Inbox);
         }
-        if transport == PingTransport::T3 {
-            return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
-        }
         return Ok(Delivery::Ping { transport, binding: None });
-    }
-    if external::is_external(&session.harness) && mode == "resume" {
-        return Err(EverettError::new(
-            2,
-            "Registered external sessions are inbox-only; use --mode inbox. \
-             No provider CLI resume or wake-up is available.",
-        ));
-    }
-    if mode != "auto" {
-        return Ok(if remote_derived || mode == "inbox" { Delivery::Inbox } else { Delivery::Resume });
     }
     if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue) && !remote_derived {
         return Ok(Delivery::Ping { transport, binding: None });
@@ -1083,13 +1098,13 @@ pub(crate) fn ping_execute(
         }
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
         let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_owned();
-        match crate::codex_queue::dispatch(session, &mid) {
+        match crate::codex_queue::dispatch(session, &mid, timeout) {
             Ok(receipt) => {
                 out.insert("mode".into(), json!("ping"));
                 out.insert("transport".into(), json!("codex-queue"));
                 out.insert("pinged".into(), json!(true));
                 out.insert("wake".into(), json!({"state":"prompt_queued","transport":"codex-queue","receipt":receipt}));
-                out.insert("note".into(), json!("Queued a fixed inbox nudge with `codex queue`; the open Codex TUI submits it as its next turn (about 2 s when idle, after the current turn when busy). The inbox copy is the fallback; consumption and reply are not confirmed."));
+                out.insert("note".into(), json!("Codex accepted a fixed inbox nudge into its queue. A TUI reading that queue can submit it as its next turn. Consumption and reply are unconfirmed."));
             }
             Err(error) => {
                 // The request is already in the inbox; report the fallback honestly.

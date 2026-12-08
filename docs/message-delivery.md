@@ -99,9 +99,10 @@ Claude Haiku. The measured wake from a raw hook trigger took 1.3 s.
 On Codex 0.174 and newer, a ping to a Codex session open in a TUI runs
 `codex queue --thread <session> --message <nudge>`. The nudge is the same fixed
 text the Claude watcher uses: message IDs and read/reply instructions only, never
-the sender's text. The TUI submits it as the next turn, about 2 s after queueing
-when idle, or after the current turn when busy. The session's Everett
-`UserPromptSubmit` hook then surfaces the message itself. The receipt reports
+the sender's text. A TUI reading the same Codex queue can submit it as the next
+turn, after the current turn when busy. In the local idle test, submission took
+about 2 s after queueing. With Everett hooks installed, `UserPromptSubmit` then
+surfaces the message itself. The receipt confirms queue acceptance and reports
 `transport: "codex-queue"`, `pinged: true`, and
 `wake: {"state": "prompt_queued"}`. If `codex queue` fails, the request stays in
 the inbox and the receipt reports the [inbox fallback](#inbox-fallback) with the
@@ -372,7 +373,8 @@ and MCP ping timeouts keep their existing behavior. Idle headless resumes also
 get a durable inbox canary and a fixed pickup/reply nudge, so stdout alone cannot
 pass. It reports UTC observation timestamps for target resolution, dispatch with
 the wake receipt, pickup via the original's `.done` entry, and a matching reply,
-plus total latency. Transports are `t3`, `omp`, `claude_bg`, `resume`, or `none`.
+plus total latency. Transports are `t3`, `omp`, `claude_bg`, `claude-rewake`,
+`hermes-wake`, `codex-queue`, `resume`, or `none`.
 OMP dispatch retains its `extension_pending` receipt; acceptance does not prove
 that the watcher nudged the agent. Resume dispatch reports the connector PID as
 `resume_started` and observes the inbox while that client runs. The proof stops

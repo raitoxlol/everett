@@ -293,6 +293,29 @@ fn stalled_dispatch_is_bounded_by_timeout() {
 }
 
 #[test]
+fn stalled_codex_queue_is_bounded_by_proof_timeout() {
+    for stall_probe in [false, true] {
+        let f = fixture();
+        common::plant(&f, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+        f.write("target-id", "x-1");
+        f.write(".everett/inbox/live/x-1.json", &json!({
+            "pid": std::process::id(), "harness": "codex", "ts": everett::session::now(),
+        }).to_string());
+        let probe = if stall_probe { "exec sleep 30" } else { "echo '--thread --message'; exit 0" };
+        executable(&f, "bin/codex", &format!(
+            "#!/bin/sh\nif [ \"$2\" = --help ]; then touch \"$HOME/probed\"; {probe}; fi\ntouch \"$HOME/dispatched\"\nexec sleep 30\n"
+        ));
+
+        let (out, report) = proof(&f, "1", &[]);
+        assert!(f.home().join("probed").exists(), "{report}");
+        assert_eq!(f.home().join("dispatched").exists(), !stall_probe, "{report}");
+        assert_eq!(out.status.code(), Some(if stall_probe { 3 } else { 4 }), "{report}");
+        assert!(report["total_latency_ms"].as_f64().unwrap() < 3000.0, "{report}");
+        assert_eq!(f.home().join(".everett/inbox/x-1.jsonl").exists(), !stall_probe, "{report}");
+    }
+}
+
+#[test]
 fn dry_run_reports_transport_and_sends_nothing() {
     let f = t3_fixture(0);
     let (out, report) = proof(&f, "1", &["--dry-run"]);
