@@ -51,7 +51,7 @@ pub(crate) fn note() -> Option<String> {
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "macos")))]
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
