@@ -211,8 +211,14 @@ class InstallTests(unittest.TestCase):
 
 
 class WindowsInstallerStaticTests(unittest.TestCase):
-    def test_path_refresh_never_clears_a_fixed_user_variable(self):
+    def test_path_refresh_uses_a_real_dotnet_null_for_unique_variables(self):
         text = WINDOWS_INSTALLER.read_text()
+        refreshes = re.findall(
+            r"SetEnvironmentVariable\((\$name|`\$refresh)\s*,\s*([^,]+)\s*,\s*'User'\)",
+            text,
+        )
+        expected = '[System.Management.Automation.Language.NullString]::Value'
+        self.assertEqual(refreshes, [('$name', expected), ('`$refresh', expected)])
         clears = re.findall(r"SetEnvironmentVariable\('([A-Za-z0-9_]+)'\s*,\s*\$null\s*,\s*'User'\)", text)
         self.assertEqual(clears, [])
 

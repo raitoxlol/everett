@@ -149,6 +149,9 @@ jobs:
       - name: Check installer next steps and the PATH opt-in
         shell: powershell
         run: ./scripts/verify-windows-installer.ps1 -Archive dist/everett-x86_64-pc-windows-msvc.zip
+      - name: Check the PATH opt-in under PowerShell 7
+        shell: pwsh
+        run: ./scripts/verify-windows-installer.ps1 -Archive dist/everett-x86_64-pc-windows-msvc.zip
       - name: Install from the archive and qualify the installed executable
         shell: pwsh
         run: |

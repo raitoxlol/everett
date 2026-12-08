@@ -33,8 +33,7 @@ function Add-PathEntry($Key, [string] $Folder) {
 
 function Invoke-EnvironmentChangeNotification {
     $name = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
-    [System.Environment]::SetEnvironmentVariable($name, '1', 'User')
-    [System.Environment]::SetEnvironmentVariable($name, $null, 'User')
+    [System.Environment]::SetEnvironmentVariable($name, [System.Management.Automation.Language.NullString]::Value, 'User')
 }
 
 $package = 'everett-x86_64-pc-windows-msvc'
@@ -155,8 +154,7 @@ try {
         Write-Output "  `$rest = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { `$_ -ne '$literal' }"
         Write-Output "  `$key.SetValue('Path', (`$rest -join ';'), `$key.GetValueKind('Path'))"
         Write-Output "  `$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')"
-        Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, '1', 'User')"
-        Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, `$null, 'User')"
+        Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, [System.Management.Automation.Language.NullString]::Value, 'User')"
     }
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {

@@ -25,6 +25,7 @@ try {
     # A %VARIABLE% entry must come through unexpanded.
     $before = $original.TrimEnd(';') + ';%USERPROFILE%\everett-ci-marker'
     $key.SetValue('Path', $before, 'ExpandString')
+    $initialValueNames = @($key.GetValueNames())
 
     $plain = Invoke-Installer
     if ((Get-UserPath) -cne $before) { throw 'The installer changed PATH without -AddToPath' }
@@ -57,6 +58,7 @@ try {
     & ([scriptblock]::Create($undo -join "`n"))
     if ((Get-UserPath) -cne $before) { throw "The printed rollback left: $(Get-UserPath)" }
     if ([string] $key.GetValue('EVERETT_PATH_REFRESH', '', 'DoNotExpandEnvironmentNames') -cne 'keep me') { throw 'The installer changed a pre-existing user variable' }
+    if (Compare-Object $initialValueNames @($key.GetValueNames())) { throw 'The installer left environment variables behind' }
 } finally {
     if ($refreshExisted) { $key.SetValue('EVERETT_PATH_REFRESH', $refreshOriginal, $refreshOriginalKind) } else { $key.DeleteValue('EVERETT_PATH_REFRESH', $false) }
     if ($existed) { $key.SetValue('Path', $original, $originalKind) } else { $key.DeleteValue('Path', $false) }
