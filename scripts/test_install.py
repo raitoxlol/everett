@@ -2,13 +2,25 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 INSTALLER = Path(__file__).resolve().parents[1] / 'install.sh'
+WINDOWS_INSTALLER = INSTALLER.parent / 'install.ps1'
 FORMULA = INSTALLER.parent / 'scripts/render_formula.sh'
+PWSH = os.environ.get('EVERETT_TEST_PWSH') or shutil.which('pwsh')
+NEXT_COMMANDS = ['everett onboard --yes --no-backfill', 'everett doctor']
+# A stand-in binary that reports the arguments of every command after --version.
+FAKE_EVERETT = 'if [ "$1" = --version ]; then echo "everett 9.0.0"; else echo "ran $*"; fi\n'
+
+
+def printed_commands(output):
+    """The copyable commands are the two-space indented lines of installer output."""
+    return [line.split('#')[0].strip() for line in output.splitlines() if line.startswith('  ')]
 
 
 class InstallTests(unittest.TestCase):
@@ -46,10 +58,73 @@ class InstallTests(unittest.TestCase):
         self.checksum = Path(str(self.archive) + '.sha256')
         self.checksum.write_text(hashlib.sha256(self.archive.read_bytes()).hexdigest() + '  ' + self.archive.name + '\n')
 
-    def install(self, version="v9.0.0", release=None):
-        result = subprocess.run(['sh', str(INSTALLER)], env={'HOME': str(self.home), 'PATH': str(self.tools) + ':/usr/bin:/bin', 'EVERETT_VERSION': version, 'EVERETT_INSTALL_DIR': str(self.destination), 'INSTALL_TEST_RELEASE': str(release or self.root)}, capture_output=True, text=True, timeout=15)
+    def base_path(self, *first):
+        return ':'.join([*map(str, first), str(self.tools), '/usr/bin', '/bin'])
+
+    def install(self, version="v9.0.0", release=None, path=None, default_dir=False):
+        env = {'HOME': str(self.home), 'PATH': path or self.base_path(), 'EVERETT_VERSION': version, 'EVERETT_INSTALL_DIR': str(self.destination), 'INSTALL_TEST_RELEASE': str(release or self.root)}
+        if default_dir:
+            del env['EVERETT_INSTALL_DIR']
+        if 'TMPDIR' in os.environ:
+            env['TMPDIR'] = os.environ['TMPDIR']
+        result = subprocess.run(['sh', str(INSTALLER)], env=env, capture_output=True, text=True, timeout=15)
         self.assertFalse(list(self.destination.glob('.everett-install.*')), 'staging files leaked')
         return result
+
+    def paste(self, output, path=None):
+        """Run the printed commands in a fresh shell, as a user who pastes them would."""
+        commands = '\n'.join(printed_commands(output))
+        return subprocess.run(['sh', '-euc', commands], env={'HOME': str(self.home), 'PATH': path or self.base_path()}, capture_output=True, text=True, timeout=15)
+
+    def assert_pasted_commands_run_new_binary(self, output, path=None):
+        self.assertEqual(printed_commands(output)[-2:], NEXT_COMMANDS, output)
+        pasted = self.paste(output, path)
+        self.assertEqual(pasted.returncode, 0, pasted.stderr)
+        self.assertEqual(pasted.stdout, 'ran onboard --yes --no-backfill\nran doctor\n', output)
+
+    def test_next_steps_when_install_dir_is_not_on_path(self):
+        self.release(FAKE_EVERETT)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('not on your PATH', result.stdout)
+        self.assert_pasted_commands_run_new_binary(result.stdout)
+
+    def test_next_steps_when_install_dir_is_already_on_path(self):
+        self.release(FAKE_EVERETT)
+        for entry in [str(self.destination), str(self.destination) + '/']:
+            with self.subTest(entry=entry):
+                path = self.base_path(entry)
+                result = self.install(path=path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(printed_commands(result.stdout), NEXT_COMMANDS, result.stdout)
+                self.assert_pasted_commands_run_new_binary(result.stdout, path)
+
+    def test_next_steps_skip_an_everett_that_shadows_the_install(self):
+        self.release(FAKE_EVERETT)
+        other = self.root / 'other'
+        other.mkdir()
+        self.script(other / 'everett', '#!/bin/sh\necho "old everett"\n')
+        path = self.base_path(other, self.destination)
+        result = self.install(path=path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(other / 'everett'), result.stdout)
+        self.assert_pasted_commands_run_new_binary(result.stdout, path)
+
+    def test_next_steps_quote_an_awkward_install_dir(self):
+        self.destination = self.root / "it's $HOME `here`"
+        self.destination.mkdir()
+        self.release(FAKE_EVERETT)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_pasted_commands_run_new_binary(result.stdout)
+
+    def test_next_steps_for_default_dir_use_home_variable(self):
+        self.release(FAKE_EVERETT)
+        self.destination = self.home / '.local/bin'
+        result = self.install(default_dir=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', printed_commands(result.stdout))
+        self.assert_pasted_commands_run_new_binary(result.stdout)
 
     def rejected(self):
         result = self.install()
@@ -131,6 +206,85 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed.read_bytes(), expected_binary.read_bytes())
         self.assertEqual(subprocess.check_output([self.installed, '--version'], text=True), expected)
+
+
+@unittest.skipUnless(PWSH and os.name == 'posix', 'requires pwsh; the real Windows checks run in rust.yml')
+class WindowsInstallerOutputTests(unittest.TestCase):
+    """install.ps1 under pwsh, with a shell script standing in for everett.exe."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.destination = self.root / "it's installed"
+        self.archive = self.root / 'everett-x86_64-pc-windows-msvc.zip'
+        entry = zipfile.ZipInfo('everett-x86_64-pc-windows-msvc/everett.exe')
+        entry.external_attr = 0o100755 << 16
+        with zipfile.ZipFile(self.archive, 'w') as stream:
+            stream.writestr(entry, '#!/bin/sh\n' + FAKE_EVERETT)
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        Path(str(self.archive) + '.sha256').write_text(f'{digest}  {self.archive.name}\n')
+
+    def pwsh(self, arguments, *first):
+        env = {'HOME': str(self.root), 'PATH': ':'.join([*map(str, first), '/usr/bin', '/bin']), 'POWERSHELL_TELEMETRY_OPTOUT': '1', 'POWERSHELL_UPDATECHECK': 'Off'}
+        return subprocess.run([PWSH, '-NoProfile', '-NonInteractive', *arguments], env=env, capture_output=True, text=True, timeout=90)
+
+    def install(self, *extra, path=()):
+        return self.pwsh(['-File', str(WINDOWS_INSTALLER), '-Archive', str(self.archive), '-InstallDir', str(self.destination), *extra], *path)
+
+    def test_next_steps_when_install_dir_is_not_on_path(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('not on your PATH', result.stdout)
+        self.assertIn('-AddToPath', result.stdout)
+        commands = printed_commands(result.stdout)
+        self.assertEqual(commands[-2:], NEXT_COMMANDS, result.stdout)
+        self.assertEqual(len(commands), 3, result.stdout)
+        found = self.pwsh(['-Command', commands[0] + '; (Get-Command everett.exe -CommandType Application).Source'])
+        self.assertEqual(found.stdout.strip(), str(self.destination / 'everett.exe'), found.stderr)
+
+    def test_next_steps_when_install_dir_is_already_on_path(self):
+        result = self.install(path=[self.destination])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(printed_commands(result.stdout), NEXT_COMMANDS, result.stdout)
+        self.assertNotIn('-AddToPath', result.stdout)
+
+    def test_user_path_append_is_idempotent_and_keeps_variables(self):
+        # The real function from install.ps1, run against an in-memory stand-in for HKCU\Environment.
+        script = r'''
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('INSTALLER', [ref]$null, [ref]$null)
+$function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Add-PathEntry' }, $true)
+Invoke-Expression $function.Extent.Text
+$env:EVERETT_FAKE = 'C:\Users\me'
+foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;%EVERETT_FAKE%\bin\', 'c:\users\ME\BIN')) {
+    $key = [pscustomobject]@{ value = $start; kind = 'String'; writes = 0 }
+    $key | Add-Member ScriptMethod GetValue { param($name, $default, $options) if ($null -eq $this.value) { $default } else { $this.value } }
+    $key | Add-Member ScriptMethod GetValueNames { if ($null -eq $this.value) { @() } else { @('Path') } }
+    $key | Add-Member ScriptMethod GetValueKind { param($name) $this.kind }
+    $key | Add-Member ScriptMethod SetValue { param($name, $value, $kind) $this.value = $value; $this.kind = "$kind"; $this.writes++ }
+    $first = Add-PathEntry $key 'C:\Users\me\bin'
+    $second = Add-PathEntry $key 'C:\Users\me\bin'
+    "$first $second $($key.writes) $($key.kind) $($key.value)"
+}
+'''.replace('INSTALLER', str(WINDOWS_INSTALLER).replace("'", "''"))
+        path = self.root / 'path-entry.ps1'
+        path.write_text(script)
+        result = self.pwsh(['-File', str(path)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            r'True False 1 ExpandString C:\Users\me\bin',
+            r'True False 1 String C:\Users\me\bin',
+            r'True False 1 String C:\a;%EVERETT_FAKE%\x;C:\Users\me\bin',
+            r'False False 0 String C:\a;%EVERETT_FAKE%\bin' + '\\',
+            r'False False 0 String c:\users\ME\BIN',
+        ])
+
+    def test_add_to_path_is_refused_before_installing_off_windows(self):
+        result = self.install('-AddToPath')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('only supported on Windows', result.stderr + result.stdout)
+        self.assertFalse((self.destination / 'everett.exe').exists())
 
 
 class FormulaTests(unittest.TestCase):

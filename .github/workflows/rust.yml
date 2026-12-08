@@ -146,6 +146,9 @@ jobs:
       - name: Install the native Claude Code verification client
         shell: pwsh
         run: npm install --prefix "$env:RUNNER_TEMP/everett-claude" --no-audit --no-fund --ignore-scripts @anthropic-ai/claude-code-win32-x64@2.1.330
+      - name: Check installer next steps and the PATH opt-in
+        shell: powershell
+        run: ./scripts/verify-windows-installer.ps1 -Archive dist/everett-x86_64-pc-windows-msvc.zip
       - name: Install from the archive and qualify the installed executable
         shell: pwsh
         run: |

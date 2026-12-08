@@ -7,13 +7,41 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Local')]
     [string] $Archive,
 
-    [string] $InstallDir = (Join-Path $env:LOCALAPPDATA 'Everett\bin')
+    [string] $InstallDir = (Join-Path $env:LOCALAPPDATA 'Everett\bin'),
+
+    # Opt in to adding InstallDir to your user PATH. PATH is not changed without this.
+    [switch] $AddToPath
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Appends a folder to the Path value of a registry key. Returns $false if it is already there.
+function Add-PathEntry($Key, [string] $Folder) {
+    # Read unexpanded and keep the value type, so %VARIABLE% entries survive.
+    $current = [string] $Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $present = $current -split ';' | Where-Object {
+        [System.Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $Folder.TrimEnd('\')
+    }
+    if ($present) {
+        return $false
+    }
+    $kind = if ($Key.GetValueNames() -contains 'Path') { $Key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    $updated = if ($current) { $current.TrimEnd(';') + ';' + $Folder } else { $Folder }
+    $Key.SetValue('Path', $updated, $kind)
+    return $true
+}
+
 $package = 'everett-x86_64-pc-windows-msvc'
 $archiveName = "$package.zip"
 $installation = [System.IO.Path]::GetFullPath($InstallDir)
+if ($AddToPath) {
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+        throw '-AddToPath is only supported on Windows.'
+    }
+    if ($installation.Contains(';')) {
+        throw "-AddToPath cannot add a folder with ';' in its name: $installation"
+    }
+}
 $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('everett-install-' + [guid]::NewGuid())
 $stage = $null
 
@@ -66,6 +94,48 @@ try {
         [System.IO.File]::Move($stage, $destination)
     }
     Write-Output "Installed $destination"
+
+    $literal = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($installation)
+    if ($AddToPath) {
+        $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        try {
+            $added = Add-PathEntry $environment $installation
+        } finally {
+            $environment.Dispose()
+        }
+        Write-Output ''
+        if ($added) {
+            # Deleting an absent variable changes nothing, but tells Windows to reload the environment.
+            [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', $null, 'User')
+            Write-Output "Added $installation to your user PATH. New terminals pick it up."
+            Write-Output 'To undo that later, run these lines in PowerShell:'
+            Write-Output "  `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)"
+            Write-Output "  `$rest = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { `$_ -ne '$literal' }"
+            Write-Output "  `$key.SetValue('Path', (`$rest -join ';'), `$key.GetValueKind('Path'))"
+            Write-Output "  [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', `$null, 'User')"
+        } else {
+            Write-Output "$installation is already on your user PATH. PATH was not changed."
+        }
+    }
+
+    # Unless a plain `everett` already runs this copy, first put its folder ahead on PATH.
+    $found = Get-Command everett.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    Write-Output ''
+    if (!$found -or $found.Source -ne $destination) {
+        if ($found) {
+            Write-Output "$($found.Source) comes first on your PATH. Put this install ahead of it in this PowerShell window:"
+        } else {
+            Write-Output "$installation is not on your PATH in this window. Run this in PowerShell:"
+        }
+        Write-Output "  `$env:PATH = '$literal$([System.IO.Path]::PathSeparator)' + `$env:PATH"
+        if (!$AddToPath) {
+            Write-Output 'To keep it for new terminals, rerun the installer with -AddToPath.'
+        }
+    }
+    Write-Output 'Next, connect your agents and check the setup:'
+    Write-Output '  everett onboard --yes --no-backfill   # backs up configs, then connects detected agents'
+    Write-Output '  everett doctor                        # checks the setup'
+    Write-Output 'To review each change first, run `everett onboard` instead of the --yes command.'
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {
         [System.IO.File]::Delete($stage)
