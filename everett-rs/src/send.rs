@@ -653,6 +653,15 @@ fn ping_transport_until(session: &Session, ps_out: Option<&str>, deadline: Optio
     } else if crate::capability::wake_transport_kind(&session.harness) == crate::capability::WakeTransportKind::OmpWatcher
         && crate::omp_wake::available(session) {
         PingTransport::OmpExtension
+    } else if session.harness == "codex"
+        && !attached(session, ps_out)
+        && crate::registry::session_process(session, ps_out)
+        && crate::codex_queue::supported(deadline)
+    {
+        // A TUI started as plain `codex` carries no session ID in its argv and, until its hooks
+        // are trusted, writes no live record; a busy-looking session would refuse a headless
+        // resume, so queue the nudge for it instead.
+        PingTransport::CodexQueue
     } else if attached(session, ps_out) {
         if session.harness == "hermes" {
             PingTransport::InboxOnly

@@ -29,6 +29,17 @@ fn running<'a>(s: &Session, mut commands: impl Iterator<Item = &'a str>, at: f64
             || (!s.id.is_empty() && commands.any(|line| line.contains(&s.id))))
 }
 
+/// True when a harness process names this session in its argv (`codex resume <id>`).
+/// Unlike [`session_running`], recent activity alone does not count.
+pub fn session_process(s: &Session, ps_out: Option<&str>) -> bool {
+    if s.id.is_empty() || external::is_external(&s.harness) {
+        return false;
+    }
+    let owned = if ps_out.is_none() { ps_commands() } else { String::new() };
+    let found = harness_commands(ps_out.unwrap_or(&owned)).any(|line| line.contains(&s.id));
+    found
+}
+
 pub fn mark_running(sessions: &mut [Session], ps_out: &str, at: f64) {
     let commands: Vec<_> = harness_commands(ps_out).collect();
     for s in sessions {
