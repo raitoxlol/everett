@@ -128,6 +128,36 @@ fn broken_pi_and_devin_registrations_are_problems_with_a_next_step() {
     );
 }
 
+
+#[test]
+fn an_old_pi_extension_with_a_working_binary_is_stale() {
+    let home = tempfile::tempdir().unwrap();
+    mkdir(home.path(), ".pi/agent/sessions");
+    let binary = env!("CARGO_BIN_EXE_everett");
+    write(
+        home.path(),
+        ".pi/agent/extensions/everett.ts",
+        &format!(
+            "const EVERETT_BIN = existsSync(\"{0}\") ? \"{0}\" : \"everett\";\n// pre-registerTool bridge\n",
+            binary
+        ),
+    );
+
+    let (code, report) = doctor(home.path());
+
+    assert_eq!(code, 1, "{report}");
+    assert!(report.contains("[warn]   pi      stale extension"), "{report}");
+    assert!(
+        next_steps(&report).contains("everett install-hooks --pi --apply"),
+        "{report}"
+    );
+    let mcp = report.split_once("\nmcp:\n").unwrap().1;
+    assert!(
+        !mcp.lines().any(|line| line.starts_with("[ok  ]   pi ")),
+        "{report}"
+    );
+}
+
 #[test]
 fn installed_pi_and_devin_registrations_are_healthy() {
     let home = tempfile::tempdir().unwrap();

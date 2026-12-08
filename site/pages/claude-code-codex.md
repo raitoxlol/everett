@@ -152,8 +152,8 @@ support is listed in [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor`, then restart the client. MCP tool
-  calls also need `everett login` to have succeeded in the same profile.
+- **Tools missing in the agent** — run `everett doctor`, then restart the client. Local MCP
+  tools work signed out; only Cloudflare relay actions need `everett login` in the same profile.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
 - **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either

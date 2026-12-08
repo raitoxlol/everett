@@ -113,20 +113,42 @@ pub(crate) const UNVERIFIED: &str = "account_unverified";
 
 /// Call before a Cloudflare operation. The error is a JSON object with `code`,
 /// `action` and `error`, which MCP returns as structured content.
-pub(crate) fn require(action: CloudflareAction) -> Result<()> {
+fn require_with_hint(action: CloudflareAction, hint: &str) -> Result<()> {
     let name = action.name();
     let (code, message) = match state() {
         AccountState::Verified(_) => return Ok(()),
         AccountState::SignedOut => (
             REQUIRED,
-            format!("{name} needs a signed-in Everett account. Run `everett login` in this Everett profile, then retry. Nothing was sent; local tools work signed out."),
+            format!("{name} needs a signed-in Everett account. Run `everett login` in this Everett profile, then retry.{hint} Nothing was sent; local tools work signed out."),
         ),
         AccountState::Unverified(reason) => (
             UNVERIFIED,
-            format!("{name} needs a verified Everett account. {reason} Check with `everett whoami` or sign in again with `everett login`. Nothing was sent; local tools still work."),
+            format!("{name} needs a verified Everett account. {reason} Check with `everett whoami` or sign in again with `everett login`.{hint} Nothing was sent; local tools still work."),
         ),
     };
     Err(EverettError::new(1, json!({"code":code,"action":name,"error":message}).to_string()))
+}
+
+pub(crate) fn require(action: CloudflareAction) -> Result<()> {
+    require_with_hint(action, "")
+}
+
+/// Require a verified account only when this destination really uses the
+/// Cloudflare relay. A peer-shaped name that is not configured gets a recovery
+/// hint because it may be a typo for an account-free SSH peer.
+pub(crate) fn require_if_relay_destination(target: &str, action: CloudflareAction) -> Result<()> {
+    if !relay_destination(target)? {
+        return Ok(());
+    }
+    let unknown_ssh_peer = !crate::relay::inbox_address(target) && crate::peer::target(target).is_ok();
+    require_with_hint(
+        action,
+        if unknown_ssh_peer {
+            " If you meant an SSH peer, run `everett peer list` to check its exact name."
+        } else {
+            ""
+        },
+    )
 }
 
 /// Whether sending to `target` (an inbox address or `PEER/HARNESS/SESSION`)

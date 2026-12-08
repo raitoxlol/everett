@@ -110,15 +110,33 @@ fn call_failure(reply: Option<&Value>) -> String {
     message.chars().take(160).collect()
 }
 
-/// The binary the installed Pi extension launches: its baked path when that file
-/// exists, else `everett` on PATH. The extension makes the same choice.
-fn pi_extension_binary(source: &str) -> &str {
+fn pi_extension_baked(source: &str) -> Option<&str> {
     source
         .split_once("existsSync(\"")
         .and_then(|(_, rest)| rest.split_once('"'))
         .map(|(baked, _)| baked)
+}
+
+/// The binary the installed Pi extension launches: its baked path when that file
+/// exists, else `everett` on PATH. The extension makes the same choice.
+fn pi_extension_binary(source: &str) -> &str {
+    pi_extension_baked(source)
         .filter(|baked| std::path::Path::new(baked).exists())
         .unwrap_or("everett")
+}
+
+/// Compare extension source while ignoring only the install-time binary path.
+/// That path is expected to move with package-manager upgrades; the bridge code
+/// around it must still match what this Everett install would write.
+fn pi_extension_normalized(source: &str) -> String {
+    match pi_extension_baked(source) {
+        Some(baked) if baked != "everett" => source.replace(baked, "__EVERETT_BIN__"),
+        _ => source.to_string(),
+    }
+}
+
+fn pi_extension_current(source: &str) -> bool {
+    pi_extension_normalized(source) == pi_extension_normalized(&crate::install::pi_extension_source())
 }
 
 fn line(warnings: &mut Vec<String>, ok: Option<bool>, text: &str) {
@@ -294,6 +312,11 @@ pub fn run(hours: f64) -> i32 {
         }
         if harness == "pi" {
             let (ok, state) = match std::fs::read_to_string(crate::install::pi_extension_path()) {
+                Ok(source) if !pi_extension_current(&source) => {
+                    problems += 1;
+                    broken_hooks.push(harness);
+                    (false, "stale extension; run `everett install-hooks --pi --apply`")
+                }
                 Ok(source) if crate::proc::executable_ok(pi_extension_binary(&source)) => {
                     pi_binary = Some(pi_extension_binary(&source).to_string());
                     (true, "installed")

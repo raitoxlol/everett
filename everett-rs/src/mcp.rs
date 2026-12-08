@@ -866,9 +866,7 @@ pub(crate) fn tool_send(
         if mode == "ping" {
             return Err(err2(4, "No immediate remote ping transport. Nothing was queued. Use mode=\"inbox\" only for legacy relay/hooks/polling."));
         }
-        if crate::account::relay_destination(&to)? {
-            crate::account::require(crate::account::CloudflareAction::Send)?;
-        }
+        crate::account::require_if_relay_destination(&to, crate::account::CloudflareAction::Send)?;
         let value = crate::peer::send_as(
             &to,
             &text,
@@ -1063,9 +1061,7 @@ pub(crate) fn tool_send(
             .then(|| crate::adapters::external::device_target(&session.id))
             .flatten();
         if let Some(device) = device.filter(|_| !exact_ids) {
-            if crate::account::relay_destination(&device)? {
-                crate::account::require(crate::account::CloudflareAction::Send)?;
-            }
+            crate::account::require_if_relay_destination(&device, crate::account::CloudflareAction::Send)?;
         }
         let result = send_inbox_with_options(
             &session,

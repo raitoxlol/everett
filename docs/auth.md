@@ -48,8 +48,8 @@ out; sign in only for Cloudflare relay." Choose "Choose setup path", then "Choos
 connect". Press `l` to continue with local registration. When the wizard offers sign-in, Enter
 starts device approval.
 
-The local stdio server does not contact the account service for local tools, prompts or
-resources. `everett_whoami` checks it to report `signed_out`, `verified` or `unverified`.
+The local stdio server does not contact the account service for local tools or prompts.
+`everett_whoami` checks it to report `signed_out`, `verified` or `unverified`.
 Cloudflare actions through MCP (`everett_agent_*`, and relay destinations or replies in
 `everett_send`) verify online first. `everett_agent_relay` actions `diagnose` and `unpair` are
 local. Hosted gateway requests use their separate owner/grant authorization through the scoped

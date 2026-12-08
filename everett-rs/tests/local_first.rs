@@ -325,6 +325,20 @@ fn reply_to_a_relayed_message_is_not_downgraded_to_a_local_success() {
     }
 }
 
+
+#[test]
+fn an_unknown_ssh_peer_name_points_at_peer_list() {
+    let fx = sessions();
+    let mut server = Server::start(&fx, "sender-a", &[]);
+    let result = server.call(
+        "everett_send",
+        json!({"to":"laptop/claude/s","text":"hi","mode":"inbox"}),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["structuredContent"]["code"], "account_required", "{result}");
+    assert!(text(&result).contains("everett peer list"), "{result}");
+}
+
 #[test]
 fn configured_ssh_peers_need_no_account() {
     let fx = sessions();
