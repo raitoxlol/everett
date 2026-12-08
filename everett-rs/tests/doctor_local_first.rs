@@ -169,16 +169,17 @@ fn pi_binary_paths_with_backslashes_are_written_and_read_as_js_strings() {
     let binary = bindir.join("everett");
     std::fs::copy(env!("CARGO_BIN_EXE_everett"), &binary).unwrap();
 
-    let install = Command::new(&binary)
-        .args(["install-hooks", "--pi", "--apply"])
-        .env_clear()
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("EVERETT_HOME", home.path())
-        .env("EVERETT_NOTIFY", "none")
-        .env("PATH", common::HERMETIC_PATH)
-        .output()
-        .unwrap();
+    // The copy is fresh, so a parallel test's fork may still hold a write fd to it.
+    let install = common::output_retrying_etxtbsy(
+        Command::new(&binary)
+            .args(["install-hooks", "--pi", "--apply"])
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("EVERETT_HOME", home.path())
+            .env("EVERETT_NOTIFY", "none")
+            .env("PATH", common::HERMETIC_PATH),
+    );
     assert!(install.status.success(), "{}", String::from_utf8_lossy(&install.stderr));
 
     let source = std::fs::read_to_string(home.path().join(".pi/agent/extensions/everett.ts")).unwrap();
