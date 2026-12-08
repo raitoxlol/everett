@@ -148,10 +148,15 @@ function bindSession(sessionId, cwd = process.cwd()) {
 // The nudge names message IDs only; sendMessage with triggerTurn starts a turn when idle and
 // follows the current turn when busy. Interactive sessions only: a headless `pi -p` run exits.
 let wakeWatcher;
+let wakeLines;
 
 export function disarmWakeWatcher() {
   const child = wakeWatcher;
+  const lines = wakeLines;
   wakeWatcher = undefined;
+  wakeLines = undefined;
+  // Buffered output from a superseded watcher names the old session's messages.
+  try { lines?.close(); } catch { /* already closed */ }
   if (!child) return;
   try { child.stdin?.end(); } catch { /* already closed */ }
   try { child.kill(); } catch { /* already exited */ }
@@ -170,7 +175,10 @@ export function armWakeWatcher(pi, ctx, sessionId, cwd = process.cwd(), spawnChi
   wakeWatcher = child;
   child.on?.("error", () => { if (wakeWatcher === child) wakeWatcher = undefined; });
   child.on?.("exit", () => { if (wakeWatcher === child) wakeWatcher = undefined; });
-  createInterface({ input: child.stdout }).on("line", (line) => {
+  const lines = createInterface({ input: child.stdout });
+  wakeLines = lines;
+  lines.on("line", (line) => {
+    if (wakeLines !== lines) return;
     let batch;
     try { batch = JSON.parse(line); } catch { return; }
     if (typeof batch?.text !== "string" || !batch.text) return;

@@ -364,3 +364,30 @@ test("Pi wake watcher arms at session start and turns each nudge line into a tri
   assert.equal(extension.armWakeWatcher(pi, { hasUI: false }, "pi-session", process.cwd(), fakeSpawn), undefined);
   assert.equal(spawned.length, 2);
 });
+
+test("Pi wake watcher ignores lines a superseded watcher prints after a session switch", async () => {
+  const fx = await fixture([]);
+  const extension = await import(pathToFileURL(fx.extension));
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => { child.killed = true; };
+    return child;
+  };
+  const sent = [];
+  const pi = { sendMessage: (message) => { sent.push(message.content); } };
+  const old = extension.armWakeWatcher(pi, { hasUI: true }, "old-session", process.cwd(), fakeSpawn);
+  const current = extension.armWakeWatcher(pi, { hasUI: true }, "new-session", process.cwd(), fakeSpawn);
+  assert.equal(old.killed, true);
+  old.stdout.write(JSON.stringify({ ids: ["old"], text: "Everett: old-session message (old)." }) + "\n");
+  current.stdout.write(JSON.stringify({ ids: ["new"], text: "Everett: new-session message (new)." }) + "\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(sent, ["Everett: new-session message (new)."]);
+  // A watcher that exits on its own still delivers what it printed.
+  current.emit("exit", 0);
+  current.stdout.write(JSON.stringify({ ids: ["late"], text: "Everett: late (late)." }) + "\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(sent, ["Everett: new-session message (new).", "Everett: late (late)."]);
+  extension.disarmWakeWatcher();
+});
