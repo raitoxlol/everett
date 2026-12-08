@@ -115,7 +115,7 @@ it is missing there, stop and obtain authorization before running `everett login
    or passing a `session_id` tool argument does not configure a running MCP server.
    Never put one thread's static ID in a shared registration used by other threads.
 4. Restart or rebind that thread's MCP process and call `everett_whoami()` again.
-   Stop if the tool is absent, sign-in fails, the ID is empty or mismatched, or the
+   Stop if the tool is absent, the ID is empty or mismatched, or the
    host cannot provide a dedicated launch. Do not send or consume an inbox to
    work around a missing binding.
 

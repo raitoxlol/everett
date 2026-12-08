@@ -27,7 +27,7 @@ verifier. Where a model was needed, a loopback model selected the tool.
 | Codex 0.171.0 | App-server called `everett_whoami` with its thread ID and `everett_ls` returned an empty list. | App-server called `everett_skill` and listed installed Codex skills. |
 | OMP 19.0.1 | Its MCP routes included Everett. Calling `mcp__everett_whoami` through OMP's eval tool returned the live hook binding. | Read a fixture skill through `everett_skill`. |
 | Pi 1.5.2 | Codemode called `mcp__everett__everett_whoami` and returned the extension-bound session ID. The older 0.73.1 SDK also executed the registered tool. | Read a fixture skill through `everett_skill`. |
-| Hermes Agent 0.23.0 | Plugin manager installed the GitHub subdirectory. Chat exercised search, describe and call. Signed-out access returned login guidance. With fixture credentials the session list included a real oneshot database row. The oneshot caller was unbound. | Hermes opened `everett-hermes:everett-hermes` through its skill registry. |
+| Hermes Agent 0.23.0 | Plugin manager installed the GitHub subdirectory. Chat exercised search, describe and call. With fixture credentials the session list included a real oneshot database row. The oneshot caller was unbound. | Hermes opened `everett-hermes:everett-hermes` through its skill registry. |
 | Grok CLI 1.0.89 | MCP doctor completed the handshake and found 18 tools. Headless execution required Grok sign-in. | Grok skill lookup covered by fixture. |
 | Devin CLI 3000.14.30821 | MCP list showed Everett with `--harness devin`. Headless execution required Devin login. Host binding is covered by fixtures. | Devin skill lookup covered by fixture. |
 

@@ -16,8 +16,9 @@ continues, and delivers messages plus replies between them.
 
 - macOS or Linux with [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) installed.
 - Everett 2.4.0 or newer (`everett --version` to check).
-- An Everett account for MCP tool calls: in 2.4.0, `everett mcp` verifies the account online on
-  every call. Local CLI commands (`ls`, `route`, `send`, `inbox`) work without sign-in.
+- An Everett account is not needed for local MCP tool calls in current releases. Releases up
+  to 2.6.1 require sign-in for every MCP tool call; because this walkthrough pins 2.4.0, its
+  commands include sign-in. Cloudflare relay actions need `everett login` in any release.
 
 ## 1. Install Everett
 
@@ -40,7 +41,7 @@ everett --version   # expect everett 2.4.0
 everett doctor      # verifies launchers and prints exact next commands
 ```
 
-## 2. Sign in for MCP tools
+## 2. Sign in (required on 2.6.1 or older)
 
 ```sh
 everett login
@@ -48,8 +49,9 @@ everett whoami
 ```
 
 `everett login` opens a device-approval page; compare the code shown there with your terminal
-before approving. `everett whoami` should print your account and device. Skip this only if you
-plan to use the CLI alone — agent tool calls will ask for sign-in.
+before approving. `everett whoami` should print your account and device. The pinned 2.4.0
+release verifies the account online on every MCP tool call. On newer releases, skip this step
+for local MCP tools; sign in only for Cloudflare relay actions or when using 2.6.1 or older.
 
 ## 3. Connect both agents
 
@@ -152,8 +154,9 @@ support is listed in [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor`, then restart the client. Local MCP
-  tools work signed out; only Cloudflare relay actions need `everett login` in the same profile.
+- **Tools missing in the agent** — run `everett doctor`, then restart the client. In current
+  releases, local MCP tools work signed out; only Cloudflare relay actions need `everett login`
+  in the same profile. On 2.6.1 or older, every MCP tool call needs sign-in.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
 - **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either
