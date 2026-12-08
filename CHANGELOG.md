@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
+
 ### Changed
 
 - HostedAuth uses fewer SQLite reads and writes. Newly rotated refresh-token records are eligible for cleanup after 24 hours or at their original expiry, whichever is earlier. Revocation now deletes affected OAuth token rows; bounded sweeps also prune rows from previously revoked families. The fixed 30-day refresh-family lifetime is unchanged (#352).
