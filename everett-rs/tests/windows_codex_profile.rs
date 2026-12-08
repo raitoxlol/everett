@@ -1086,3 +1086,41 @@ $LASTEXITCODE
         }
     }
 }
+
+#[test]
+fn uninstall_restores_windows_settings_and_is_repeatable() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let profile = home.join("custom profile");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let hooks = profile.join("hooks.json");
+    let config = profile.join("config.toml");
+    let claude = home.join(".claude/settings.json");
+    let user_hook = json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"my-hook"}]}]}});
+    fs::write(&hooks, user_hook.to_string()).unwrap();
+    fs::write(&claude, user_hook.to_string()).unwrap();
+    let user_config = "model = \"x\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+    fs::write(&config, user_config).unwrap();
+
+    let run = |args: &[&str]| {
+        let result = everett(home, &profile).args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        String::from_utf8_lossy(&result.stdout).into_owned()
+    };
+    run(&["install-hooks", "--codex", "--claude", "--apply"]);
+    run(&["install-mcp", "--codex", "--apply"]);
+    let installed = [&hooks, &config, &claude].map(|path| fs::read(path).unwrap());
+
+    run(&["uninstall"]);
+    assert_eq!([&hooks, &config, &claude].map(|path| fs::read(path).unwrap()), installed);
+
+    let report = run(&["uninstall", "--apply"]);
+    for path in [&hooks, &claude] {
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(settings, user_hook, "{report}");
+    }
+    assert_eq!(fs::read_to_string(&config).unwrap(), user_config, "{report}");
+    let again = run(&["uninstall", "--apply"]);
+    assert!(again.contains("Nothing to remove"), "{again}");
+}
