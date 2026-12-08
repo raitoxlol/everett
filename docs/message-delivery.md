@@ -71,7 +71,8 @@ being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
 ## Interactive Claude Code sessions
 
 `everett install-hooks --claude` registers `everett hook claude_wake_watch` on
-`SessionStart` and `Stop` with `asyncRewake: true`. Claude Code runs it in the
+`SessionStart` and `Stop` with `asyncRewake: true`. The watcher requires Claude
+Code to identify the session as attended. Claude Code runs the watcher in the
 background. It holds an exclusive lock on `inbox/claude-wake/<session>.lock` while
 it watches, so it is armed when the session starts, before any message arrives.
 It polls the session's inbox every 300 ms. When a local message arrives that is
@@ -85,10 +86,10 @@ Each message is nudged at most once, and the nudge consumes nothing.
 A sender sees the held lock and pings with `transport: "claude-rewake"`,
 `pinged: true`, and `wake: {"state": "watcher_armed"}`. Without an armed watcher, an
 interactive session gets the [inbox fallback](#inbox-fallback). The watcher exits
-when its Claude process exits, and it does not start in headless `claude -p` or
-Agent SDK sessions. `everett proof wake --to <session>` measures the full path
+when its Claude process exits on Unix. Headless `claude -p` and Agent SDK sessions
+skip the watcher. `everett proof wake --to <session>` measures the full path
 from send to correlated reply. On Dec 9, 2026, it measured 10.8 to 12.8 s with
-Claude Haiku. The wake itself takes under a second; the rest is the model's turn.
+Claude Haiku. The measured wake from a raw hook trigger took 1.3 s.
 
 ## Headless Codex
 

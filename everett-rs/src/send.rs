@@ -1052,7 +1052,7 @@ pub(crate) fn ping_execute(
         out.insert("transport".into(), json!("claude-rewake"));
         out.insert("pinged".into(), json!(true));
         out.insert("wake".into(), json!({"state":"watcher_armed"}));
-        out.insert("note".into(), json!("Queued for the session's armed Claude Code wake watcher, which wakes the model within a second of the inbox write, even while idle. The inbox copy is the fallback; consumption and reply are not confirmed."));
+        out.insert("note".into(), json!("Queued for the session's armed Claude Code wake watcher. Wake, consumption, and reply are not confirmed."));
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }

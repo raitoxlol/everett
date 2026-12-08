@@ -50,7 +50,7 @@ pub fn armed(session_id: &str) -> bool {
     if !inbox::valid_id(session_id) {
         return false;
     }
-    let Ok(file) = fs::OpenOptions::new().read(true).open(lock_path(session_id)) else {
+    let Ok(file) = crate::storage::open_regular_read(&lock_path(session_id)) else {
         return false;
     };
     match FileExt::try_lock_shared(&file) {
@@ -58,7 +58,7 @@ pub fn armed(session_id: &str) -> bool {
             let _ = FileExt::unlock(&file);
             false
         }
-        Err(_) => true,
+        Err(error) => error.raw_os_error() == fs2::lock_contended_error().raw_os_error(),
     }
 }
 
@@ -127,9 +127,13 @@ pub fn nudge_text(session_id: &str, ids: &[String]) -> String {
 fn open_private(path: &std::path::Path, append: bool) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = fs::OpenOptions::new();
-    options.create(true).read(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    options.create(true).read(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     if append { options.append(true); } else { options.write(true).truncate(false); }
-    options.open(path)
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -187,9 +191,11 @@ fn owners_alive(_: &[i32]) -> bool {
 /// Run the watcher for the hook JSON on stdin. Returns the process exit code: 2 after a nudge
 /// (Claude wakes the model), 0 otherwise.
 pub fn watch(raw: &str) -> i32 {
-    // Headless `claude -p` and Agent SDK sessions exit or are driven elsewhere (T3 has its own
-    // ping); keep watchers to interactive sessions.
-    if std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e.starts_with("sdk")) {
+    // Older Claude builds can run an unrecognized asyncRewake registration synchronously.
+    // Require the attended marker emitted by newer interactive Claude sessions.
+    if std::env::var("CLAUDE_CODE_SESSION_ATTENDED").as_deref() != Ok("1")
+        || std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e.starts_with("sdk"))
+    {
         return 0;
     }
     let Some(sid) = session_id_from_hook(raw) else { return 0 };
