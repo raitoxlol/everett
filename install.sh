@@ -67,7 +67,7 @@ if [ "$version" != latest ] && [ "$first_line" != "everett ${version#v}" ]; then
 fi
 mv -f "$staged" "$dir/everett"
 staged=""
-echo "installed $installed_version to $dir/everett"
+echo "installed $first_line to $dir/everett"
 
 # Print commands that work when pasted as they are. Unless a plain `everett`
 # already runs this copy, first put its folder ahead on PATH.

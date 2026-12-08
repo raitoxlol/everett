@@ -177,7 +177,8 @@ class InstallTests(unittest.TestCase):
         for _ in range(2):
             result = self.install()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('installed everett 9.0.0', result.stdout)
+            # A multi-line --version must not split the destination off its line.
+            self.assertIn(f'installed everett 9.0.0 to {self.installed}\n', result.stdout)
             self.assertEqual(subprocess.check_output([str(self.installed), '--version'], text=True), 'everett 9.0.0\nrevision: fixture\n')
 
     def test_upgrade_keeps_running_previous_binary_alive(self):
