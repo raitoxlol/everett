@@ -21,7 +21,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Shared memory", &["learn", "recall", "core", "trunk", "cards", "skills"]),
     (
         "Setup and account",
-        &["install-hooks", "install-mcp", "mcp", "login", "whoami", "identity", "logout"],
+        &["install-hooks", "install-mcp", "uninstall", "mcp", "login", "whoami", "identity", "logout"],
     ),
     (
         "Advanced: devices and external agents",
@@ -436,6 +436,17 @@ enum Cmd {
         /// with --apply: refresh a stale or disabled Everett registration
         #[arg(long)]
         repair: bool,
+    },
+    /// remove Everett from your agents' settings (dry run unless --apply)
+    ///
+    /// The default is a dry run that changes nothing. With --apply, each file is
+    /// backed up and only the hooks, MCP servers and extensions Everett writes are
+    /// removed. Your own entries, ~/.everett and the everett binary are kept.
+    /// Anything that cannot be edited safely is listed for you to do by hand.
+    Uninstall {
+        /// back up, then remove Everett's registrations
+        #[arg(long)]
+        apply: bool,
     },
     /// sign in to your Everett account (Cloudflare device approval)
     Login {
@@ -1397,6 +1408,7 @@ fn main() {
             a.repair = repair;
             cli::cmd_install_mcp(&a)
         }
+        Cmd::Uninstall { apply } => everett::install::uninstall::run(apply),
         Cmd::Login {
             provider, issuer, base_url, cancel, no_wait,
             device,

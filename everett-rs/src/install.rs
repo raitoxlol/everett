@@ -5,6 +5,7 @@
 pub(crate) mod launcher;
 pub(crate) mod presence;
 mod settings;
+pub mod uninstall;
 
 use settings::SettingsFile;
 

@@ -168,6 +168,44 @@ Pinning only `EVERETT_VERSION` still runs the installer from the URL you downloa
 the Python hook commands, `-m everett mcp` launchers (and their `PYTHONPATH`), and the OMP extension with
 the native binary. Then `pipx uninstall everett-sessions`.
 
+### Uninstall
+
+```sh
+everett uninstall           # dry run: lists what would be removed and changes nothing
+everett uninstall --apply   # back up each file, then remove Everett's registrations
+```
+
+Run it before you delete the binary. It removes only what Everett writes:
+
+- hook commands that are exactly `everett hook <name>`, and the retired Python package's hooks,
+  from Claude Code, Codex, Grok, Devin and Muse Code settings;
+- the `everett` MCP server that starts `everett mcp`, from Claude Code, Codex, OMP, Grok, Devin
+  and Muse Code settings;
+- the OMP and Pi `everett.ts` extensions, when they match one a release shipped.
+
+Your other hooks and servers stay, including your own wrappers around Everett such as
+`timeout 2 everett hook claude_stop`. Everett never deletes `~/.everett` or its binary. A file it
+cannot edit safely (a symlink, a parse error such as a comment in JSON, an edited extension, no
+write access) is left unchanged and listed under "By hand", and `--apply` exits 1. That list also
+names what other tools own, with the command for each: the nightly merge schedule, the Hermes
+plugin or YAML entry, the Codex `everett-direct` plugin and SSH peer keys.
+
+It looks at the user-level files setup writes, not project settings:
+
+| Agent | Where |
+| --- | --- |
+| Claude Code | the selected profile, a saved `claude_config_dir`, and `~/.claude` with `~/.claude.json` |
+| Codex | `CODEX_HOME` and `~/.codex` |
+| OMP, Grok, Muse Code | `~/.omp/agent`, `~/.grok`, `~/.config/muse` |
+| Pi | `PI_CODING_AGENT_DIR` and `~/.pi/agent` |
+| Devin | `~/.config/devin`; on Windows `%APPDATA%\devin` |
+
+`~` is your home directory (`%USERPROFILE%` on Windows). Everett does not remember a custom
+`CODEX_HOME` or `PI_CODING_AGENT_DIR`, so set it again when you uninstall. Each changed file keeps
+a `<file>.everett-bak-<timestamp>` copy beside it, and a rewrite may also leave a hidden
+`.everett-<file>.displaced-<id>` copy. Rewriting can reformat JSON, drops a `hooks` or server
+list that only held Everett, and keeps Muse's required `schema_version`.
+
 ### Setup options
 
 Run `everett` in a terminal to start onboarding on first use. Successful setup records that the
@@ -394,6 +432,7 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett install-hooks [--claude] [--codex] [--omp] [--grok] [--pi] [--devin] [--muse] [--apply]` | Prints the hook registrations. `--apply` backs up the file, then merges idempotently. |
 | `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). Tool calls require `everett login`. |
 | `everett install-mcp [--claude] [--codex] [--omp] [--grok] [--devin] [--pi] [--hermes] [--muse] [--repair] [--apply]` | Prints or registers MCP. Pi uses its extension; `--hermes` prints native-plugin install/enable guidance plus a manual stdio fallback, but does not edit Hermes config or support `--apply`. Use one setup path. `--repair --apply` refreshes stale registrations. |
+| `everett uninstall [--apply]` | Lists (default) or, with `--apply`, backs up and removes the hooks, MCP servers and extensions Everett writes. Keeps your entries, `~/.everett` and the binary. See [Uninstall](#uninstall). |
 | `everett doctor` | Installed CLIs, stores, hooks, live stdio/MCP registration checks, cards, router, and account diagnostics; when Hermes is present, also checks the active profile's native plugin and duplicate manual MCP entry. SSH revocation remains explicit. |
 | `everett learn "<fact>" [--project P] [--scope global\|project] [--key K]` | Queues a fact for shared core and saves it to `memory.db` (see [Shared core](#shared-core-one-mind-many-sessions)). Add `--ttl-seconds N` (1 to 31536000) to keep it only in local memory search until expiry. `--key` names a fact that changes, such as `user.editor`, so a new value replaces the old one in memory search. Secrets are rejected. |
 | `everett recall "<query>" [--project P] [--scope global\|project] [--limit N] [--json] [--explain]` | Searches every learned fact in `memory.db` with word, stem, and typo-tolerant matching. Defaults to the current or named project plus global, five results (`--limit` 1 to 50). `--explain` shows each score. |
