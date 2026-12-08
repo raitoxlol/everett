@@ -186,9 +186,10 @@ fn authored_claude_card_omits_ping_when_the_recorded_project_is_gone() {
         "ts": everett::session::now(),
     }).to_string());
     let target = format!("local:claude/{}", card.session);
+    // No native nudge without the project: a send previews the inbox fallback instead.
     let output = fixture.run(&["send", "Your message", "--to", &target, "--dry-run"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("existing trusted project directory"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ping fallback; not pinged"), "{output:?}");
 
     let sessions = everett::registry::scan(72.0, true, None, "");
     let render = || everett::dashboard::render_with_authors(
@@ -255,7 +256,10 @@ esac
             &sessions, std::slice::from_ref(&card), &sessions, Some(&card.agent), "", 72.0, 10.0,
         );
         let output = fixture.run_stdin(&["send", "presence", "--to", &target, "--dry-run"], "", &[("PATH", &path)]);
-        assert_eq!((page.contains("Copy ping command"), output.status.success()), (eligible, eligible), "{kind}: {output:?}");
+        // A foreground session has no native nudge: the dry run previews the inbox fallback.
+        assert!(output.status.success(), "{kind}: {output:?}");
+        assert_eq!(page.contains("Copy ping command"), eligible, "{kind}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).contains("ping fallback"), !eligible, "{kind}: {output:?}");
         assert!(!fixture.home().join(format!(".everett/inbox/{}.jsonl", card.session)).exists());
     }
 }
@@ -379,8 +383,8 @@ fn authored_card_omits_ping_for_attached_standalone_codex() {
         "ts": everett::session::now(),
     }).to_string());
     let output = fixture.run(&["send", "Your message", "--to", "local:codex/x-1", "--dry-run"]);
-    assert_eq!(output.status.code(), Some(4), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("No immediate ping transport"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ping fallback; not pinged"), "{output:?}");
 
     let sessions: Vec<Session> = fixture
         .ls_json()

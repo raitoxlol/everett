@@ -145,7 +145,7 @@ fn cli_text_reports_pending_extension_and_follow_up_id() {
 }
 
 #[test]
-fn attached_omp_without_supported_live_lease_is_refused_without_queuing() {
+fn attached_omp_without_supported_live_lease_pings_into_the_inbox_and_auto_refuses() {
     for mode in ["ping", "auto"] {
         for marker in [None, Some(json!({})), Some({ let mut l = lease(); l["ts"] = json!(now() - 60.0); l })] {
             let f = cli_fixture();
@@ -153,6 +153,14 @@ fn attached_omp_without_supported_live_lease_is_refused_without_queuing() {
                 f.write(&format!(".everett/inbox/omp-wake/{SID}.json"), &marker.to_string());
             }
             let out = f.run(&["send", "request", "--to", SID, "--mode", mode, "--json"]);
+            if mode == "ping" {
+                // Ping queues in the inbox as the fallback and says it was not pinged.
+                assert!(out.status.success(), "{out:?}");
+                let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!((receipt["fallback"].as_str(), receipt["pinged"].as_bool()), (Some("inbox"), Some(false)), "{receipt}");
+                assert!(f.home().join(format!(".everett/inbox/{SID}.jsonl")).exists());
+                continue;
+            }
             assert_eq!(out.status.code(), Some(4), "{}", f.stdout(&out));
             assert!(String::from_utf8_lossy(&out.stderr).contains("Nothing was queued"));
             assert!(!f.home().join(format!(".everett/inbox/{SID}.jsonl")).exists());

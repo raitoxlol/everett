@@ -316,6 +316,7 @@ fn device_binding_roundtrips_and_validates_the_relay_target() {
 #[test]
 fn bound_external_send_uses_the_relay_and_never_writes_a_local_inbox() {
     let fx = fixture();
+    common::claude_inbox_owner(&fx.home(), "fixture-owner");
     let add = run(
         &fx,
         &[
@@ -348,6 +349,23 @@ fn bound_external_send_uses_the_relay_and_never_writes_a_local_inbox() {
         "",
     );
     assert_eq!(results[0]["isError"], true);
+    assert!(!fx.home().join(".everett/inbox/ext-hugo.jsonl").exists());
+
+    for extra in [None, Some("--dry-run")] {
+        let mut args = vec!["send", "Report status", "--to", "ext-hugo", "--json"];
+        args.extend(extra);
+        let ping = run(&fx, &args, None, "fixture-owner", "");
+        assert_eq!(ping.status.code(), Some(4), "{ping:?}");
+        assert!(String::from_utf8_lossy(&ping.stderr).contains("No immediate remote ping transport"), "{ping:?}");
+    }
+    let ping = mcp(
+        &fx,
+        &[("everett_send", json!({"to": "ext-hugo", "text": "Ping"}))],
+        "fixture-owner",
+        "",
+    );
+    assert_eq!(ping[0]["isError"], true, "{ping:?}");
+    assert!(ping[0].to_string().contains("No immediate remote ping transport"), "{ping:?}");
     assert!(!fx.home().join(".everett/inbox/ext-hugo.jsonl").exists());
 }
 
@@ -640,15 +658,23 @@ fn stdio_mcp_queues_polls_and_replies_for_both_external_harnesses() {
         common::claude_inbox_owner(&fx.home(), "fixture-owner");
         let id = format!("ext-{harness}");
         registration(&fx, &id, harness, 0.0);
-        let refused = mcp(
-            &fx,
-            &[("everett_send", json!({"to":id,"text":"Do not silently queue"}))],
+        // A default ping has no live path to an external agent without a webhook: it queues in
+        // the inbox as the fallback and the receipt says it was not pinged.
+        let fallback_fx = fixture();
+        common::claude_inbox_owner(&fallback_fx.home(), "fixture-owner");
+        registration(&fallback_fx, &id, harness, 0.0);
+        let fallback = mcp(
+            &fallback_fx,
+            &[("everett_send", json!({"to":id,"text":"Queue me honestly"}))],
             "fixture-owner",
             "",
         );
-        assert_eq!(refused[0]["isError"], true);
-        assert!(refused[0].to_string().contains("Nothing was queued"));
-        assert!(!fx.home().join(format!(".everett/inbox/{id}.jsonl")).exists());
+        assert_eq!(fallback[0]["isError"], false, "{}", fallback[0]);
+        let receipt = &fallback[0]["structuredContent"];
+        assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+        assert_eq!(receipt["pinged"], false, "{receipt}");
+        assert!(receipt["note"].as_str().unwrap().starts_with("Not pinged"), "{receipt}");
+        assert!(fallback_fx.home().join(format!(".everett/inbox/{id}.jsonl")).exists());
         let results = mcp(
             &fx,
             &[

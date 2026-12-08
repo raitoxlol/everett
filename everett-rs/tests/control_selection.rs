@@ -503,7 +503,7 @@ fn wake_cells_are_scoped_to_control_and_send_entry_points() {
 }
 
 #[test]
-fn muse_ping_failure_is_typed_control_error_on_the_wire() {
+fn running_muse_ping_queues_in_the_inbox_and_says_not_pinged() {
     let fx = fixture();
     write_muse_session(&fx);
     let result = mcp_calls(
@@ -516,18 +516,11 @@ fn muse_ping_failure_is_typed_control_error_on_the_wire() {
         )],
     )
     .remove(0);
-    assert_eq!(result["isError"], true, "{result}");
-    let typed = &result["structuredContent"];
-    assert_eq!(typed["code"], "unsupported_operation", "{result}");
-    assert_eq!(typed["harness"], "muse", "{result}");
-    assert_eq!(typed["op"], "resume", "{result}");
-    assert!(
-        typed["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("muse exec --session-id"),
-        "{result}"
-    );
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = &result["structuredContent"];
+    assert_eq!(receipt["fallback"], "inbox", "{result}");
+    assert_eq!(receipt["pinged"], false, "{result}");
+    assert_eq!(receipt["queued"], true, "{result}");
 }
 
 #[test]
@@ -543,7 +536,8 @@ fn broadcast_reports_sequential_partial_delivery_and_typed_target_failures() {
         &[("PATH", &path), ("EVERETT_SESSION_ID", "caller")],
         &[(
             "everett_broadcast",
-            json!({"targets":["m-1","c-broadcast-partial"],"text":"continue","timeout":1}),
+            // Muse cannot resume headlessly; an explicit resume keeps its typed refusal.
+            json!({"targets":["m-1","c-broadcast-partial"],"text":"continue","timeout":1,"mode":"resume"}),
         )],
     )
     .remove(0);

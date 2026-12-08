@@ -47,12 +47,26 @@ For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
 `transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
-thread. External agents, Hermes chat-platform sessions, attached sessions
-without a supported wake transport, and remote transports fail without queueing.
+thread.
+
+### Inbox fallback
+
+When a local ping has no live path, it queues in the recipient's inbox instead of
+failing. This covers registered external agents, Hermes sessions without an armed
+watcher, Muse sessions, and open sessions whose harness Everett cannot nudge. The
+receipt says so: `fallback: "inbox"`, `requested_mode: "ping"`, `pinged: false`,
+`transport: "inbox"`, and a `note` that starts with `Not pinged` and says when the
+recipient will see it. The CLI prints `QUEUED, NOT PINGED`. A dry run previews the
+fallback without queueing. If an external agent's owner webhook accepts the nudge,
+the receipt reports `transport: "webhook"` and `pinged: true` instead.
+
+Remote transports still fail without queueing, and `auto` keeps its refusal. Use
+`everett proof wake` to check that a target has a real ping path: it refuses a
+target that would only queue.
+
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
-being alive does not prove it can receive a prompt. Legacy queue delivery requires
-an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
-previous behavior only when explicitly selected.
+being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
+`mode: "inbox"` to request queue delivery directly.
 
 ## Headless Codex
 
@@ -85,8 +99,8 @@ identity fails closed. Local CLI and MCP `ping` or `auto` sends then return
 `mode: "ping"`, `transport: "omp-extension"`, and
 `wake: {"state": "extension_pending"}`. This confirms inbox acceptance by the
 watcher transport. It does not confirm a nudge, pickup, or reply; `pinged` remains
-false. Missing, expired, malformed, or mismatched capabilities retain the refusal
-for attached OMP sessions, without queueing a request.
+false. If an attached OMP session lacks a valid, fresh capability, `ping` queues
+in its inbox and `auto` refuses delivery.
 
 The idle watcher calls `pi.sendMessage` with `triggerTurn: true`,
 `deliverAs: "nextTurn"`, and agent attribution. Its fixed text names only the
