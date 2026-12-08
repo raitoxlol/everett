@@ -31,6 +31,12 @@ function Add-PathEntry($Key, [string] $Folder) {
     return $true
 }
 
+function Invoke-EnvironmentChangeNotification {
+    $name = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
+    [System.Environment]::SetEnvironmentVariable($name, '1', 'User')
+    [System.Environment]::SetEnvironmentVariable($name, $null, 'User')
+}
+
 $package = 'everett-x86_64-pc-windows-msvc'
 $archiveName = "$package.zip"
 $installation = [System.IO.Path]::GetFullPath($InstallDir)
@@ -107,8 +113,8 @@ try {
         }
         Write-Output ''
         if ($added) {
-            # Deleting an absent variable changes nothing, but tells Windows to reload the environment.
-            [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', $null, 'User')
+            # Tell Windows to reload the environment without touching a fixed user variable.
+            Invoke-EnvironmentChangeNotification
             Write-Output "Added $installation to the end of your user PATH; it does not move ahead of other everett.exe copies."
         } else {
             Write-Output "$installation is already on your user PATH. PATH was not changed."
@@ -148,7 +154,9 @@ try {
         Write-Output "  `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)"
         Write-Output "  `$rest = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { `$_ -ne '$literal' }"
         Write-Output "  `$key.SetValue('Path', (`$rest -join ';'), `$key.GetValueKind('Path'))"
-        Write-Output "  [System.Environment]::SetEnvironmentVariable('EVERETT_PATH_REFRESH', `$null, 'User')"
+        Write-Output "  `$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')"
+        Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, '1', 'User')"
+        Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, `$null, 'User')"
     }
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {

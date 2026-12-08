@@ -16,6 +16,10 @@ function Get-UserPath { [string] $key.GetValue('Path', '', 'DoNotExpandEnvironme
 $existed = $key.GetValueNames() -contains 'Path'
 $original = Get-UserPath
 $originalKind = if ($existed) { $key.GetValueKind('Path') } else { 'ExpandString' }
+$refreshExisted = $key.GetValueNames() -contains 'EVERETT_PATH_REFRESH'
+$refreshOriginal = [string] $key.GetValue('EVERETT_PATH_REFRESH', '', 'DoNotExpandEnvironmentNames')
+$refreshOriginalKind = if ($refreshExisted) { $key.GetValueKind('EVERETT_PATH_REFRESH') } else { 'String' }
+$key.SetValue('EVERETT_PATH_REFRESH', 'keep me', 'String')
 
 try {
     # A %VARIABLE% entry must come through unexpanded.
@@ -52,7 +56,9 @@ try {
     for ($i = $start + 1; $i -lt $added.Count -and $added[$i].StartsWith('  '); $i++) { $undo += $added[$i] }
     & ([scriptblock]::Create($undo -join "`n"))
     if ((Get-UserPath) -cne $before) { throw "The printed rollback left: $(Get-UserPath)" }
+    if ([string] $key.GetValue('EVERETT_PATH_REFRESH', '', 'DoNotExpandEnvironmentNames') -cne 'keep me') { throw 'The installer changed a pre-existing user variable' }
 } finally {
+    if ($refreshExisted) { $key.SetValue('EVERETT_PATH_REFRESH', $refreshOriginal, $refreshOriginalKind) } else { $key.DeleteValue('EVERETT_PATH_REFRESH', $false) }
     if ($existed) { $key.SetValue('Path', $original, $originalKind) } else { $key.DeleteValue('Path', $false) }
     $key.Dispose()
     if (Test-Path -LiteralPath $install) { Remove-Item -LiteralPath $install -Recurse -Force }

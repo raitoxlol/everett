@@ -1,6 +1,7 @@
 """Exercise the public installer and formula with isolated release files."""
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -207,6 +208,13 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed.read_bytes(), expected_binary.read_bytes())
         self.assertEqual(subprocess.check_output([self.installed, '--version'], text=True), expected)
+
+
+class WindowsInstallerStaticTests(unittest.TestCase):
+    def test_path_refresh_never_clears_a_fixed_user_variable(self):
+        text = WINDOWS_INSTALLER.read_text()
+        clears = re.findall(r"SetEnvironmentVariable\('([A-Za-z0-9_]+)'\s*,\s*\$null\s*,\s*'User'\)", text)
+        self.assertEqual(clears, [])
 
 
 @unittest.skipUnless(PWSH and os.name == 'posix', 'requires pwsh; the real Windows checks run in rust.yml')
