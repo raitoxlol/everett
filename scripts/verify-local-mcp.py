@@ -150,7 +150,7 @@ def scenario(exe, home, issuer, claude=None):
             assert config_path.read_text(encoding="utf-8") == saved
             doctor = run("doctor", allowed_codes=(0, 1))
             assert any(
-                line.startswith("[ok  ]   claude ") and "initialize + tools/list passed" in line
+                line.startswith("[ok  ]   claude ") and "initialize + tools/list + tools/call passed" in line
                 for line in doctor.splitlines()
             ), doctor
 
