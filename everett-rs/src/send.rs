@@ -746,12 +746,10 @@ pub(crate) fn delivery_for(
     }
     if mode == "ping" {
         require_local_prompt_for(caller)?;
-        if hermes_ping_falls_back(session, transport) {
+        if ping_falls_back(session, transport) {
             return Ok(Delivery::Inbox);
         }
-        if matches!(transport, PingTransport::InboxOnly | PingTransport::T3)
-            || (crate::capability::wake_transport_kind(&session.harness) != crate::capability::WakeTransportKind::ClaudeNative
-                && transport == PingTransport::Attached) {
+        if transport == PingTransport::T3 {
             return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
         }
         return Ok(Delivery::Ping { transport, binding: None });
@@ -783,20 +781,60 @@ pub(crate) fn delivery_for(
     Ok(Delivery::Resume)
 }
 
-/// A local Hermes session with no armed wake watcher cannot take an immediate turn, but its
-/// plugin surfaces unread inbox IDs on the next turn. Ping then queues there as the fallback
-/// instead of refusing; the caller reports it with [`PING_INBOX_FALLBACK_NOTE`].
-pub(crate) fn hermes_ping_falls_back(session: &Session, transport: PingTransport) -> bool {
-    session.harness == "hermes" && transport == PingTransport::InboxOnly
+/// True when a ping has no live path to this session and should queue in its local inbox as the
+/// fallback instead of refusing: no wake transport at all (registered external agents, Hermes
+/// sessions without an armed watcher, other harnesses' open sessions), or an attached session
+/// whose harness has no native nudge. A registered external agent on another device keeps the
+/// refusal, because its inbox is remote. The caller reports the fallback with
+/// [`mark_ping_fallback`], so the receipt says the request was queued, not pinged.
+pub(crate) fn ping_falls_back(session: &Session, transport: PingTransport) -> bool {
+    if external::is_external(&session.harness) && external::device_target(&session.id).is_some() {
+        return false;
+    }
+    match transport {
+        PingTransport::InboxOnly => true,
+        PingTransport::Attached => crate::capability::wake_transport_kind(&session.harness)
+            != crate::capability::WakeTransportKind::ClaudeNative,
+        // Muse cannot take a prompt through a headless resume.
+        PingTransport::Headless => session.harness == "muse",
+        _ => false,
+    }
 }
 
 pub const PING_INBOX_FALLBACK_NOTE: &str = "No armed live wake for this Hermes session right now, so the request was queued in its inbox as the fallback. If its Hermes host is starting, the plugin wakes the session as soon as the host can start turns; otherwise the message surfaces on the session's next turn.";
 
-/// Mark an inbox result as the ping fallback.
-pub fn mark_ping_fallback(out: &mut Map<String, Value>) {
+/// Why a ping to `session` queued instead of pinging, and when the recipient will see it.
+pub fn ping_fallback_note(session: &Session) -> String {
+    if session.harness == "hermes" {
+        return PING_INBOX_FALLBACK_NOTE.to_owned();
+    }
+    let pickup = match session.harness.as_str() {
+        "claude" | "codex" | "muse" => "its Everett hooks surface it at the session's next prompt or tool call, or it reads `everett_inbox`",
+        "grok" => "Grok CLI surfaces it at the session's next tool call (PostToolUse), or it reads `everett_inbox`",
+        "omp" => "the OMP extension surfaces it at the next agent start or tool result, or it reads `everett_inbox`",
+        h if external::is_external(h) => "the agent reads it through MCP `everett_inbox` when it next polls; an owner webhook rule, if configured, can start that run",
+        _ => "the session reads it with `everett_inbox`",
+    };
+    format!(
+        "Not pinged: Everett has no live ping path to this {} session right now, so the request was queued in its inbox as the fallback; {pickup}. Delivery is not confirmed until pickup.",
+        session.harness,
+    )
+}
+
+/// Mark an inbox result as the ping fallback: queued, not pinged, with the reason.
+pub fn mark_ping_fallback(out: &mut Map<String, Value>, session: &Session) {
     out.insert("fallback".into(), json!("inbox"));
     out.insert("requested_mode".into(), json!("ping"));
-    out.insert("note".into(), json!(PING_INBOX_FALLBACK_NOTE));
+    // An owner webhook that accepted the nudge is the external agent's real ping path.
+    let webhook_accepted = out.get("webhook").and_then(|w| w.get("state")).and_then(Value::as_str) == Some("accepted");
+    out.insert("transport".into(), json!(if webhook_accepted { "webhook" } else { "inbox" }));
+    out.insert("pinged".into(), json!(webhook_accepted));
+    let note = if webhook_accepted {
+        "Pinged through the owner webhook: it returned HTTP 200, so a routine run was accepted. The request waits in the agent's inbox; consumption and reply are not confirmed.".to_owned()
+    } else {
+        ping_fallback_note(session)
+    };
+    out.insert("note".into(), json!(note));
 }
 
 pub fn ping_as(
@@ -856,11 +894,12 @@ pub(crate) struct PreparedPing {
 pub(crate) fn prepare_ping_target(
     session: &Session, caller: Recipient<'_>,
 ) -> Result<PingTransport> {
-    let delivery = delivery_for(session, "ping", None, caller)?;
-    let Delivery::Ping { transport, .. } = delivery else {
-        return Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling."));
-    };
-    Ok(transport)
+    match delivery_for(session, "ping", None, caller)? {
+        Delivery::Ping { transport, .. } => Ok(transport),
+        // The ping falls back to the inbox; ping_execute queues it and marks the receipt.
+        Delivery::Inbox => Ok(PingTransport::InboxOnly),
+        Delivery::Resume => Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling.")),
+    }
 }
 
 /// Validate ping input and resolve the attachable native target after caller policy has passed.
@@ -876,14 +915,15 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
         resume_command(session, text, None)?;
         require_idle(session, 0.0)?;
     }
-    let attached = if transport == PingTransport::Attached {
-        let unavailable = |error: EverettError| EverettError::new(4,
-            format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message));
-        Some(crate::claude_wake::prepare(session).map_err(unavailable)?)
-    } else {
-        None
-    };
-    Ok(PreparedPing { transport, attached })
+    if transport == PingTransport::Attached {
+        // An open Claude session that is not a verified background agent has no native nudge;
+        // the ping queues in its inbox as the fallback.
+        return Ok(match crate::claude_wake::prepare(session) {
+            Ok(prepared) => PreparedPing { transport, attached: Some(prepared) },
+            Err(_) => PreparedPing { transport: PingTransport::InboxOnly, attached: None },
+        });
+    }
+    Ok(PreparedPing { transport, attached: None })
 }
 
 pub(crate) struct PingOutcome {
@@ -964,9 +1004,11 @@ pub(crate) fn ping_execute(
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }
-    if let Delivery::Inbox = delivery_for(session, "ping", None, caller_recipient)? {
+    let falls_back = transport == PingTransport::InboxOnly
+        || matches!(delivery_for(session, "ping", None, caller_recipient)?, Delivery::Inbox);
+    if falls_back {
         let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
-        mark_ping_fallback(&mut out);
+        mark_ping_fallback(&mut out, session);
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }
@@ -1002,9 +1044,18 @@ pub(crate) fn ping_execute(
         let prepared = if let Some(prepared) = prepared_ping.and_then(|prepared| prepared.attached.as_ref()) {
             prepared
         } else {
-            fallback = crate::claude_wake::prepare(session).map_err(|error| EverettError::new(4,
-                format!("Ping unavailable for {}: {} Nothing was queued. Use --mode inbox for legacy delivery.", session.id, error.message)))?;
-            &fallback
+            match crate::claude_wake::prepare(session) {
+                Ok(prepared) => {
+                    fallback = prepared;
+                    &fallback
+                }
+                Err(_) => {
+                    let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+                    mark_ping_fallback(&mut out, session);
+                    let evidence = inbox_evidence(&out);
+                    return Ok(PingOutcome { receipt: out, evidence });
+                }
+            }
         };
         if authorized {
             crate::claude_wake::recheck_version(prepared).map_err(|error| EverettError::new(4,

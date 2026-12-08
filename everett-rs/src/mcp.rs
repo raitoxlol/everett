@@ -1104,7 +1104,7 @@ pub(crate) fn tool_send(
         }
         out.insert("note".into(), json!(note));
         if mode == "ping" {
-            crate::send::mark_ping_fallback(&mut out);
+            crate::send::mark_ping_fallback(&mut out, &session);
         }
         return Ok(out);
     }

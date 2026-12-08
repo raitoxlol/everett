@@ -86,16 +86,19 @@ esac
 }
 
 #[test]
-fn invalid_attached_claude_preview_is_refused_without_queueing() {
+fn invalid_attached_claude_preview_shows_the_inbox_fallback_without_queueing() {
     let fx = live_target();
     let out = fx.run(&["send", "request", "--to", "policy-target", "--dry-run", "--json"]);
-    assert!(!out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("full Claude session UUID"));
+    assert!(out.status.success(), "{out:?}");
+    let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(preview["fallback"], "inbox", "{preview}");
+    assert_eq!(preview["pinged"], false, "{preview}");
+    assert_eq!(preview["queued"], false, "{preview}");
     assert!(!fx.home().join(".everett/inbox/policy-target.jsonl").exists());
 }
 
 #[test]
-fn automatic_cli_send_refuses_passive_delivery_without_enqueuing() {
+fn automatic_cli_ping_without_a_live_path_queues_and_says_not_pinged() {
     let fx = live_target();
     let out = fx.run(&[
         "send",
@@ -104,19 +107,24 @@ fn automatic_cli_send_refuses_passive_delivery_without_enqueuing() {
         "policy-target",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(4), "{}", String::from_utf8_lossy(&out.stderr));
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("Nothing was queued"), "{error}");
-    assert!(error.contains("--mode inbox"), "{error}");
-    assert!(error.contains("policy-target"), "{error}");
-    assert!(!fx
-        .home()
-        .join(".everett/inbox/policy-target.jsonl")
-        .exists());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+    assert_eq!(receipt["requested_mode"], "ping", "{receipt}");
+    assert_eq!(receipt["pinged"], false, "{receipt}");
+    assert_eq!(receipt["queued"], true, "{receipt}");
+    assert!(receipt["note"].as_str().unwrap().starts_with("Not pinged"), "{receipt}");
+    assert!(fx.home().join(".everett/inbox/policy-target.jsonl").exists());
+    let text = fx.run(&["send", "Second request", "--to", "policy-target"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("QUEUED, NOT PINGED"), "{text:?}");
+    // auto keeps refusing: only ping falls back.
+    let auto = fx.run(&["send", "Third request", "--to", "policy-target", "--mode", "auto"]);
+    assert_eq!(auto.status.code(), Some(4), "{auto:?}");
+    assert!(String::from_utf8_lossy(&auto.stderr).contains("Nothing was queued"));
 }
 
 #[test]
-fn automatic_mcp_send_refuses_passive_delivery_without_enqueuing() {
+fn automatic_mcp_ping_without_a_live_path_queues_and_says_not_pinged() {
     let fx = live_target();
     let results = mcp_calls(
         &fx,
@@ -127,12 +135,12 @@ fn automatic_mcp_send_refuses_passive_delivery_without_enqueuing() {
             json!({"to":"policy-target", "text":"Review this request"}),
         )],
     );
-    assert_eq!(results[0]["isError"], true, "{}", results[0]);
-    assert!(results[0].to_string().contains("Nothing was queued"));
-    assert!(!fx
-        .home()
-        .join(".everett/inbox/policy-target.jsonl")
-        .exists());
+    assert_eq!(results[0]["isError"], false, "{}", results[0]);
+    let receipt = &results[0]["structuredContent"];
+    assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+    assert_eq!(receipt["pinged"], false, "{receipt}");
+    assert_eq!(receipt["queued"], true, "{receipt}");
+    assert!(fx.home().join(".everett/inbox/policy-target.jsonl").exists());
 }
 
 #[test]

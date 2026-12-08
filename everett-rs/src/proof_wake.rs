@@ -83,7 +83,9 @@ impl Transport {
 }
 
 fn resolve_transport(target: &Session, caller: &str, deadline: Instant) -> Result<Transport> {
-    send::delivery_mode_for(target, "ping", None, Some(caller))?;
+    if send::delivery_mode_for(target, "ping", None, Some(caller))? != "ping" {
+        return Err(EverettError::new(4, "No live ping path to this session; a send would only queue in its inbox. Nothing was queued."));
+    }
     if target.source == "t3code" {
         Ok(Transport::T3(crate::t3_wake::validate_target(target)?))
     } else if crate::omp_wake::available(target) {

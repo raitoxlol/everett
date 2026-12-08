@@ -680,6 +680,8 @@ pub fn cmd_send(args: &Args) -> i32 {
             Ok(result) => {
                 let heading = if result.get("pinged").and_then(Value::as_bool) == Some(true) {
                     "PINGED"
+                } else if result.get("fallback").and_then(Value::as_str) == Some("inbox") {
+                    "QUEUED, NOT PINGED"
                 } else {
                     "PENDING"
                 };
@@ -725,6 +727,11 @@ pub fn cmd_send(args: &Args) -> i32 {
         };
         let command = match delivery.preview_command(&session, text) {
             Ok(command) => command,
+            // An open Claude session that is not a verified background agent has no native
+            // nudge; a real send queues in its inbox as the ping fallback, so preview that.
+            Err(_) if matches!(delivery, crate::send::Delivery::Ping { transport: crate::send::PingTransport::Attached, .. }) => {
+                return send_inbox_cmd(args, &r, &session, &label, routed_line);
+            }
             Err(error) => {
                 eprintln!("everett: {}", error.message);
                 return error.code;
@@ -904,13 +911,24 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         payload.insert("wake".into(), json!(false));
         payload.insert("dry_run".into(), json!(true));
         payload.insert("mode".into(), json!("inbox"));
+        let fallback = args.mode == "ping";
+        if fallback {
+            payload.insert("fallback".into(), json!("inbox"));
+            payload.insert("requested_mode".into(), json!("ping"));
+            payload.insert("pinged".into(), json!(false));
+            payload.insert("transport".into(), json!("inbox"));
+        }
         emit(
             args.json,
             &payload,
             vec![
                 routed_line,
                 Some(format!("DRY RUN  {}", label)),
-                Some("  would explicitly queue for hooks or polling; no ping or wake".to_string()),
+                Some(if fallback {
+                    "  no live ping path: would queue in the inbox as the ping fallback; not pinged".to_string()
+                } else {
+                    "  would explicitly queue for hooks or polling; no ping or wake".to_string()
+                }),
             ],
         );
         return 0;
@@ -922,7 +940,7 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
     let result = match crate::send::send_inbox(session, args.text.as_deref().unwrap_or(""), args.wait, None, 1.0, args.idempotency_key.as_deref()) {
         Ok(mut r) => {
             if args.mode == "ping" {
-                crate::send::mark_ping_fallback(&mut r);
+                crate::send::mark_ping_fallback(&mut r, session);
             }
             r
         }
@@ -940,7 +958,13 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
     };
     let mut lines = vec![
         routed_line,
-        Some(format!("{}  {}", if picked_up { "PICKED UP" } else { "QUEUED" }, label)),
+        Some(format!("{}  {}", if picked_up {
+            "PICKED UP"
+        } else if result.get("fallback").and_then(Value::as_str) == Some("inbox") && result.get("pinged") != Some(&json!(true)) {
+            "QUEUED, NOT PINGED"
+        } else {
+            "QUEUED"
+        }, label)),
         Some(format!(
             "  message {}: {wake_clause}; {}",
             result.get("message_id").and_then(|v| v.as_str()).unwrap_or(""),
@@ -979,7 +1003,9 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         lines.push(Some(format!("  To follow the request, {follow}.")));
     }
     if result.get("fallback").and_then(Value::as_str) == Some("inbox") {
-        lines.push(Some(format!("  {}", crate::send::PING_INBOX_FALLBACK_NOTE)));
+        if let Some(note) = result.get("note").and_then(Value::as_str) {
+            lines.push(Some(format!("  {note}")));
+        }
     }
     let mut payload = r.clone();
     for (k, v) in &result {
