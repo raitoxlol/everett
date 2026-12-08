@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use crate::install::presence::{detected_harnesses, store_path, stores, which};
 use crate::adapters::devin as devin_adapter;
 
-/// Spawn the server once and check initialize + tools/list.
+/// Spawn the server once: initialize, tools/list and one read-only tools/call,
+/// because a server can list tools it then refuses to run.
 fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<String, String>)>) -> (bool, String) {
     let (command, args, env) = launch.unwrap_or_else(crate::install::mcp_launch);
     let requests = [
@@ -14,6 +15,9 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
             "clientInfo": {"name": "everett-doctor", "version": "1"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        // Local and read-only: needs no account, session binding or network.
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "everett_core", "arguments": {}}}),
     ];
     let input: String = requests
         .iter()
@@ -84,7 +88,37 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
     if version != env!("CARGO_PKG_VERSION") {
         return (false, "registered server runs an older Everett; refresh it with `everett install-mcp --repair --apply`".to_string());
     }
-    (true, format!("{} tools over stdio (initialize + tools/list passed)", tools.len()))
+    let call = replies.get(&3);
+    let called = call
+        .and_then(|r| r.get("result"))
+        .is_some_and(|r| r.get("isError").and_then(Value::as_bool) != Some(true));
+    if !called {
+        return (false, format!("MCP tool call failed: {}", call_failure(call)));
+    }
+    (true, format!("{} tools over stdio (initialize + tools/list + tools/call passed)", tools.len()))
+}
+
+fn call_failure(reply: Option<&Value>) -> String {
+    let message = reply
+        .and_then(|r| r.pointer("/error/message").or_else(|| r.pointer("/result/content/0/text")))
+        .and_then(Value::as_str)
+        .unwrap_or("no reply");
+    let message = serde_json::from_str::<Value>(message)
+        .ok()
+        .and_then(|data| data.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| message.to_string());
+    message.chars().take(160).collect()
+}
+
+/// The binary the installed Pi extension launches: its baked path when that file
+/// exists, else `everett` on PATH. The extension makes the same choice.
+fn pi_extension_binary(source: &str) -> &str {
+    source
+        .split_once("existsSync(\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(baked, _)| baked)
+        .filter(|baked| std::path::Path::new(baked).exists())
+        .unwrap_or("everett")
 }
 
 fn line(warnings: &mut Vec<String>, ok: Option<bool>, text: &str) {
@@ -115,7 +149,7 @@ fn account_check() -> (Option<bool>, String) {
         "cloudflare" => match crate::cloudflare_auth::load() {
             Ok(Some(stored)) if stored.expired() => (
                 Some(false),
-                "account: Cloudflare credential expired; run `everett login`".into(),
+                "account: Cloudflare credential expired; run `everett login` (only Cloudflare relay features need it)".into(),
             ),
             Ok(Some(stored)) => (
                 None,
@@ -124,7 +158,7 @@ fn account_check() -> (Option<bool>, String) {
                     owner_label(&stored.owner), stored.issuer, stored.device_name
                 ),
             ),
-            Ok(None) => (None, "account: not signed in to Cloudflare (optional)".into()),
+            Ok(None) => (None, "account: not signed in to Cloudflare (optional; local tools work signed out)".into()),
             Err(e) => (Some(false), format!("account: {e}")),
         },
         _ => (Some(false), "account: auth.provider must be cloudflare".into()),
@@ -251,8 +285,30 @@ pub fn run(hours: f64) -> i32 {
     }
 
     println!("hooks:");
-    for harness in ["claude", "codex", "omp", "grok", "muse"] {
+    let mut broken_hooks: Vec<&str> = Vec::new();
+    // Pi's extension is also its MCP registration; probed below when it can start.
+    let mut pi_binary: Option<String> = None;
+    for harness in ["claude", "codex", "omp", "pi", "grok", "devin", "muse"] {
         if !seen.iter().any(|h| h == harness) {
+            continue;
+        }
+        if harness == "pi" {
+            let (ok, state) = match std::fs::read_to_string(crate::install::pi_extension_path()) {
+                Ok(source) if crate::proc::executable_ok(pi_extension_binary(&source)) => {
+                    pi_binary = Some(pi_extension_binary(&source).to_string());
+                    (true, "installed")
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    broken_hooks.push(harness);
+                    (false, "missing extension; run `everett install-hooks --pi --apply`")
+                }
+                _ => {
+                    problems += 1;
+                    broken_hooks.push(harness);
+                    (false, "stale extension (it cannot start everett); run `everett install-hooks --pi --apply`")
+                }
+            };
+            line(&mut warnings, Some(ok), &format!("  {:<7} {}", harness, state));
             continue;
         }
         let events = match crate::install::installed(harness, None) {
@@ -265,6 +321,9 @@ pub fn run(hours: f64) -> i32 {
         };
         let stale: Vec<&String> = events.iter().filter(|(_, s)| s.as_str() == "stale").map(|(k, _)| k).collect();
         let missing: Vec<&String> = events.iter().filter(|(_, s)| s.as_str() == "missing").map(|(k, _)| k).collect();
+        if !stale.is_empty() || !missing.is_empty() {
+            broken_hooks.push(harness);
+        }
         if !stale.is_empty() {
             problems += 1;
             let names: Vec<String> = stale.iter().map(|m| m.to_string()).collect();
@@ -285,6 +344,12 @@ pub fn run(hours: f64) -> i32 {
         } else {
             line(&mut warnings, Some(true), &format!("  {:<7} installed", harness));
         }
+    }
+    if !broken_hooks.is_empty() {
+        next_steps.push(format!(
+            "everett install-hooks {} --apply",
+            broken_hooks.iter().map(|h| format!("--{}", h)).collect::<Vec<_>>().join(" ")
+        ));
     }
 
     println!("mcp:");
@@ -334,6 +399,14 @@ pub fn run(hours: f64) -> i32 {
         } else if !ready {
             problems += 1;
             stale_mcp.push(harness);
+        }
+    }
+    if let Some(binary) = pi_binary {
+        let (ok, detail) = probe_mcp(Some((binary, vec!["mcp".to_string()], Default::default())));
+        line(&mut warnings, Some(ok), &format!("  {:<7} {}", "pi", detail));
+        if !ok {
+            problems += 1;
+            stale_mcp.push("pi");
         }
     }
     if !missing_mcp.is_empty() {
