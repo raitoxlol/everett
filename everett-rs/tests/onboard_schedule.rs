@@ -84,7 +84,7 @@ fn onboard_yes_end_to_end_flags_and_idempotence() {
         "Restart each selected MCP client",
         "Call `everett_ls`",
         "even empty, verifies the tool",
-        "run `everett login` in this profile and retry",
+        "Local tools need no sign-in; `everett login` only adds Cloudflare relay.",
         "Saved settings alone are not proof",
     ] {
         assert!(text.contains(guidance), "missing {guidance:?}: {text}");

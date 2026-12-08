@@ -1099,7 +1099,7 @@ fn login_issuer_flag_still_uses_configured_base_url() {
 
 
 #[test]
-fn one_login_authorizes_multiple_native_inboxes_and_revocation_stops_live_servers() {
+fn one_login_is_visible_across_native_inboxes_and_revocation_only_gates_relay() {
     use std::io::{BufRead, BufReader};
 
     let f = fixture();
@@ -1137,9 +1137,12 @@ fn one_login_authorizes_multiple_native_inboxes_and_revocation_stops_live_server
         f.write(&format!(".everett/inbox/{sid}.jsonl"), &format!("{}\n",
             json!({"id":sid,"to":sid,"to_harness":"codex","from":"human","text":marker,"ts":everett::session::now()})));
     }
-    let unsigned = a("tools/call", inbox(json!({"session_id":"native-alpha"})));
-    assert_eq!(unsigned["isError"], true, "{unsigned}");
-    assert!(unsigned.to_string().contains("everett login"), "{unsigned}");
+    // Local inbox access is account-free and must not contact the issuer.
+    let unsigned = a("tools/call", inbox(json!({"session_id":"native-alpha","peek":true})));
+    assert_eq!(unsigned["isError"], false, "{unsigned}");
+    assert_eq!(unsigned["structuredContent"]["messages"][0]["text"], "alpha only", "{unsigned}");
+    let who = a("tools/call", json!({"name":"everett_whoami"}));
+    assert_eq!(who["structuredContent"]["identity"]["account"]["status"], "signed_out", "{who}");
     assert!(issuer.requests().is_empty());
 
     issuer.approved();
@@ -1165,8 +1168,12 @@ fn one_login_authorizes_multiple_native_inboxes_and_revocation_stops_live_server
 
     *issuer.identity_status.lock().unwrap() = 401;
     for server in [&mut a, &mut b] {
-        let revoked = server("tools/call", inbox(json!({})));
+        // Revocation cannot revoke local state; it only prevents further relay use.
+        let local = server("tools/call", inbox(json!({"peek":true})));
+        assert_eq!(local["isError"], false, "{local}");
+        let revoked = server("tools/call", json!({"name":"everett_agent_relay","arguments":{"action":"identity"}}));
         assert_eq!(revoked["isError"], true, "{revoked}");
+        assert_eq!(revoked["structuredContent"]["code"], "account_unverified", "{revoked}");
         assert!(revoked.to_string().contains("revoked"), "{revoked}");
     }
     drop((a, b));
