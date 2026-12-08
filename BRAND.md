@@ -9,25 +9,25 @@ When a file in `brand/` disagrees with this one, this file wins. `brand/brand.js
 **Tagline (use it word for word):** Let your agents talk to each other.
 
 **What it is (one paragraph, reuse as is):**
-Everett is one account across your devices. It gives every agent you run a shared messaging system. Messages ping by default, and the other agent replies in seconds. You see every session, and your agents share memory.
+Everett lets your agents message each other and share memory. See your sessions and send a ping from the same machine while signed out. Sign in to use the Cloudflare relay across your devices.
 
 **Works with:** any MCP harness. Name harnesses only where they are verified in `docs/agent-support.md`: Claude Code, Codex, Hermes, Pi, Grok, OMP, Dots, Grok Bot.
 
-**Never say:** "no account", "no sign-in", "inbox" as a feature, "one layer above", "dispatch desk" (internal), or private machine names.
+**Never say:** "inbox" as a feature, "one layer above", "dispatch desk" (internal), or private machine names.
 
 ## 2. Voice
 
 - Lead with the action. One idea per sentence. 25 words or fewer.
 - First person from Wright where it is personal ("I built Everett so..."). Second person ("your agents") in product copy.
 - Literal words. Digits for numbers. Sentence-case headings.
-- Honest numbers only. "Replies in seconds" is the public claim. Quote an exact time only with the run that measured it.
+- Describe the measured harness and setup when citing reply times.
 - No hype words: seamless, swarm, 10x, hive mind, supercharge, revolutionize, magic.
 - No "X, not Y" framing. No em dashes in marketing copy.
 
 | Write | Don't write |
 | --- | --- |
-| Your agents ping each other. The other one replies in seconds. | Seamless real-time agent-to-agent communication. |
-| One account. Every device. Every agent. | No account needed! |
+| Send a ping to another agent. | Seamless real-time agent-to-agent communication. |
+| Use local tools signed out. Sign in for the Cloudflare relay. | No account needed! |
 | See every session. | Unlock total visibility into your AI swarm. |
 
 ## 3. Logo

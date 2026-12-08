@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Everett is one account across your devices. It gives every agent you run a shared messaging system. Messages ping by default, and the other agent replies in seconds. You see every session, and your agents share memory.
+Everett lets your agents message each other and share memory. See your sessions and send a ping from the same machine while signed out. Sign in to use the Cloudflare relay across your devices.
 
 Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
 

@@ -175,5 +175,5 @@
     "No gradients, glows, glass, drop shadows, or version numbers baked into images."
   ],
   "sourceOfTruth": "BRAND.md",
-  "positioning": "Everett is one account across your devices. It gives every agent you run a shared messaging system. Messages ping by default, and the other agent replies in seconds. You see every session, and your agents share memory."
+  "positioning": "Everett lets your agents message each other and share memory. See your sessions and send a ping from the same machine while signed out. Sign in to use the Cloudflare relay across your devices."
 }
