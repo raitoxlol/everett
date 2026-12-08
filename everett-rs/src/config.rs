@@ -247,15 +247,13 @@ pub(crate) fn ensure_saveable() -> io::Result<PathBuf> {
     // `set_value` writes a temporary file in this directory before replacing
     // the config. Prove that is possible now rather than after a partial install.
     let target = write_target(&path);
-    let tmp = target.with_file_name(format!(
-        ".{}.{}.preflight",
-        target.file_name().unwrap().to_string_lossy(),
-        std::process::id()
-    ));
-    let written = fs::write(&tmp, b"");
-    let removed = fs::remove_file(&tmp);
-    written?;
-    removed?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!(".{}.", target.file_name().unwrap().to_string_lossy()))
+        .suffix(".preflight")
+        .tempfile_in(parent)?;
+    fs::write(tmp.path(), b"")?;
+    tmp.close()?;
     Ok(path)
 }
 
@@ -356,14 +354,14 @@ pub fn set_value(key: &str, value: &str) -> io::Result<PathBuf> {
     let target = write_target(&path);
     #[cfg(unix)]
     {
-        let tmp = target.with_file_name(format!(
-            ".{}.{}.tmp",
-            target.file_name().unwrap().to_string_lossy(),
-            std::process::id()
-        ));
-        fs::write(&tmp, lines.join("\n") + "\n")?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, &target)?;
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let tmp = tempfile::Builder::new()
+            .prefix(&format!(".{}.", target.file_name().unwrap().to_string_lossy()))
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        fs::write(tmp.path(), lines.join("\n") + "\n")?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
+        tmp.persist(&target).map_err(|error| error.error)?;
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(windows)]
@@ -386,6 +384,40 @@ mod tests {
         let text = fs::read_to_string(config_path()).unwrap();
         assert!(text.contains(r#"vault = "a\"b\\c\nline""#), "{text}");
         assert_eq!(get("vault", None, ""), "a\"b\\c\nline");
+    }
+
+    #[test]
+    fn preflight_does_not_clobber_an_existing_file() {
+        if !crate::test_support::isolated("config::tests::preflight_does_not_clobber_an_existing_file") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", dir.path());
+        let config_dir = dir.path().join(".everett");
+        fs::create_dir_all(&config_dir).unwrap();
+        let occupied = config_dir.join(format!(".config.toml.{}.preflight", std::process::id()));
+        fs::write(&occupied, b"keep me").unwrap();
+
+        ensure_saveable().unwrap();
+
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn set_value_does_not_clobber_an_existing_temp_file() {
+        if !crate::test_support::isolated("config::tests::set_value_does_not_clobber_an_existing_temp_file") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", dir.path());
+        let config_dir = dir.path().join(".everett");
+        fs::create_dir_all(&config_dir).unwrap();
+        let occupied = config_dir.join(format!(".config.toml.{}.tmp", std::process::id()));
+        fs::write(&occupied, b"keep me").unwrap();
+
+        set_value("vault", "local").unwrap();
+
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep me");
     }
 
     #[test]
