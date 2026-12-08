@@ -263,3 +263,25 @@ fn explicit_queue_wait_reports_observed_pickup_and_reply() {
         assert!(fx.stdout(&fx.run(&["inbox"])).contains("empty"));
     });
 }
+
+#[test]
+fn armed_claude_wake_watcher_makes_ping_immediate_and_its_exit_drops_the_arm() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join("policy-target.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "claude-rewake", "{receipt}");
+    assert_eq!(receipt["pinged"], true, "{receipt}");
+    assert_eq!(receipt["wake"]["state"], "watcher_armed", "{receipt}");
+    assert!(receipt.get("fallback").is_none(), "{receipt}");
+    // A released lock is no arm: the ping falls back to the inbox and says so.
+    drop(lock);
+    let out = fx.run(&["send", "Second request", "--to", "policy-target", "--json"]);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((receipt["fallback"].as_str(), receipt["pinged"].as_bool()), (Some("inbox"), Some(false)), "{receipt}");
+}

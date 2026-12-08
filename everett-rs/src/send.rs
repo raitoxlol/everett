@@ -615,6 +615,8 @@ pub enum PingTransport {
     OmpExtension,
     /// The Hermes plugin's live-wake watcher in the host process holding this session.
     HermesWake,
+    /// An armed `asyncRewake` watcher hook in an interactive Claude Code session.
+    ClaudeRewake,
     Attached,
     Headless,
 }
@@ -630,6 +632,8 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
         && inbox::wake_armed(&session.id, "hermes")
     {
         PingTransport::HermesWake
+    } else if session.harness == "claude" && crate::rewake::armed(&session.id) {
+        PingTransport::ClaudeRewake
     } else if session.harness == "hermes"
         && (session.hermes_installation.is_none()
             || (!session.source.is_empty() && !hermes::INTERACTIVE.contains(&session.source.as_str())))
@@ -652,6 +656,7 @@ impl PingTransport {
             Self::T3 => "t3",
             Self::OmpExtension => "omp-extension",
             Self::HermesWake => "hermes-wake",
+            Self::ClaudeRewake => "claude-rewake",
             Self::Attached => "claude-bg",
             Self::Headless => "resume",
         }
@@ -706,7 +711,7 @@ impl Delivery {
                 || external::device_target(&session.id).is_none(),
             Self::Ping { transport, .. } => matches!(
                 transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
-                    | PingTransport::HermesWake
+                    | PingTransport::HermesWake | PingTransport::ClaudeRewake
             ),
             Self::Resume => false,
         };
@@ -767,7 +772,7 @@ pub(crate) fn delivery_for(
     if mode != "auto" {
         return Ok(if remote_derived || mode == "inbox" { Delivery::Inbox } else { Delivery::Resume });
     }
-    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake) && !remote_derived {
+    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake) && !remote_derived {
         return Ok(Delivery::Ping { transport, binding: None });
     }
     if remote_derived || transport != PingTransport::Headless {
@@ -907,7 +912,7 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
         return Err(EverettError::new(2, "External callers are inbox-only."));
     }
-    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension) {
+    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension | PingTransport::ClaudeRewake) {
         local_inbox_target(session)?;
     }
     if transport == PingTransport::Headless {
@@ -1035,6 +1040,19 @@ pub(crate) fn ping_execute(
         out.insert("pinged".into(), json!(true));
         out.insert("wake".into(), json!({"state":"watcher_armed"}));
         out.insert("note".into(), json!("Queued for the Hermes plugin's armed live-wake watcher, which starts a turn within its poll interval (1s by default) and retries until Hermes accepts it. The inbox copy is the fallback; consumption and reply are not confirmed."));
+        let evidence = inbox_evidence(&out);
+        return Ok(PingOutcome { receipt: out, evidence });
+    }
+    if transport == PingTransport::ClaudeRewake {
+        if caller_harness.is_some_and(external::is_external) {
+            return Err(EverettError::new(2, "External callers are inbox-only.").into());
+        }
+        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+        out.insert("mode".into(), json!("ping"));
+        out.insert("transport".into(), json!("claude-rewake"));
+        out.insert("pinged".into(), json!(true));
+        out.insert("wake".into(), json!({"state":"watcher_armed"}));
+        out.insert("note".into(), json!("Queued for the session's armed Claude Code wake watcher, which wakes the model within a second of the inbox write, even while idle. The inbox copy is the fallback; consumption and reply are not confirmed."));
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }

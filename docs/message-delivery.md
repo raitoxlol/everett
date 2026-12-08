@@ -68,6 +68,28 @@ Remote-derived callers cannot resume, spawn, or wake local providers. A process
 being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
 `mode: "inbox"` to request queue delivery directly.
 
+## Interactive Claude Code sessions
+
+`everett install-hooks --claude` registers `everett hook claude_wake_watch` on
+`SessionStart` and `Stop` with `asyncRewake: true`. Claude Code runs it in the
+background. It holds an exclusive lock on `inbox/claude-wake/<session>.lock` while
+it watches, so it is armed when the session starts, before any message arrives.
+It polls the session's inbox every 300 ms. When a local message arrives that is
+addressed to the session and is neither external nor relay-derived, the watcher
+records the ID in `claude-wake/<session>.nudged` and exits 2 with a fixed nudge.
+The nudge names only validated message IDs and tells Claude to read them with
+`everett_inbox` and answer with `everett_send(reply_to=...)`. Claude Code then wakes
+the model, even if the session is idle. `Stop` re-arms the watcher after the turn.
+Each message is nudged at most once, and the nudge consumes nothing.
+
+A sender sees the held lock and pings with `transport: "claude-rewake"`,
+`pinged: true`, and `wake: {"state": "watcher_armed"}`. Without an armed watcher, an
+interactive session gets the [inbox fallback](#inbox-fallback). The watcher exits
+when its Claude process exits, and it does not start in headless `claude -p` or
+Agent SDK sessions. `everett proof wake --to <session>` measures the full path
+from send to correlated reply. On Dec 9, 2026, it measured 10.8 to 12.8 s with
+Claude Haiku. The wake itself takes under a second; the rest is the model's turn.
+
 ## Headless Codex
 
 Everett can ping or resume an eligible idle local Codex session in its recorded

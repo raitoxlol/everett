@@ -5,6 +5,7 @@
 ### Added
 
 - `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
+- Live ping for interactive Claude Code sessions. `everett install-hooks --claude` adds an `asyncRewake` wake watcher on `SessionStart` and `Stop`. It is armed as soon as the session starts. When a local message arrives, it wakes the session within a second, even when the session is idle. Sends report `transport: "claude-rewake"` and `pinged: true`. `everett proof wake` measures the path end to end; with Haiku, a send got its reply in 10.8 to 12.8 s.
 
 ### Changed
 

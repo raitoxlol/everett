@@ -1446,6 +1446,13 @@ fn main() {
                 })
             }
         }
+        // The Claude wake watcher must exit 2 to wake the model; other hooks always exit 0.
+        Cmd::Hook { stem, .. } if stem == "claude_wake_watch" => {
+            use std::io::Read;
+            let mut raw = String::new();
+            let _ = std::io::stdin().read_to_string(&mut raw);
+            std::panic::catch_unwind(|| everett::rewake::watch(&raw)).unwrap_or(0)
+        }
         Cmd::Hook { stem, args } => everett::hooks_common::hook_main(&stem, &args),
     };
     std::process::exit(code);

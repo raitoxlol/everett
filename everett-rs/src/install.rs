@@ -29,7 +29,10 @@ const HOOKS: &[(&str, &[HookSpec])] = &[
         "claude",
         &[
             ("SessionStart", "claude_session_start", 3),
+            // Live ping: an asyncRewake watcher armed at start and re-armed after each turn.
+            ("SessionStart", "claude_wake_watch", crate::rewake::HOOK_TIMEOUT_SECS),
             ("Stop", "claude_stop", 3),
+            ("Stop", "claude_wake_watch", crate::rewake::HOOK_TIMEOUT_SECS),
             ("UserPromptSubmit", "claude_inbox", 3),
             ("PostToolUse", "claude_inbox", 3),
         ],
@@ -95,6 +98,16 @@ fn same_file(a: &str, b: &str) -> bool {
 
 fn hook_command(script: &str) -> String {
     format!("{} hook {}", shlex_quote(&exe()), script)
+}
+
+/// One hook registration. The Claude wake watcher runs in the background and wakes the model
+/// when it exits 2 (`asyncRewake`).
+fn hook_entry(script: &str, timeout: i64) -> Value {
+    let mut entry = json!({"type": "command", "command": hook_command(script), "timeout": timeout});
+    if script == "claude_wake_watch" {
+        entry["asyncRewake"] = json!(true);
+    }
+    entry
 }
 
 pub fn settings_path(harness: &str) -> PathBuf {
@@ -333,7 +346,12 @@ pub fn installed(harness: &str, data: Option<&Map<String, Value>>) -> std::resul
     let mut out = HashMap::new();
     for (event, script, _) in hooks_for(harness) {
         let entries = hooks.get(*event).cloned().unwrap_or(Value::Null);
-        out.insert(event.to_string(), script_state(&entries, script).to_string());
+        let state = script_state(&entries, script);
+        let rank = |s: &str| match s { "missing" => 2, "stale" => 1, _ => 0 };
+        let slot = out.entry(event.to_string()).or_insert_with(|| state.to_string());
+        if rank(state) > rank(slot) {
+            *slot = state.to_string();
+        }
     }
     Ok(out)
 }
@@ -390,10 +408,8 @@ pub fn merge(
                 migrated.push(event.to_string());
             }
         }
-        entries.push(json!({
-            "hooks": [{"type": "command", "command": hook_command(script), "timeout": timeout}]
-        }));
-        if !migrated.iter().any(|e| e == event) {
+        entries.push(json!({"hooks": [hook_entry(script, *timeout)]}));
+        if !migrated.iter().any(|e| e == event) && !added.iter().any(|e| e == event) {
             added.push(event.to_string());
         }
     }
@@ -477,10 +493,8 @@ pub fn snippet(harness: &str) -> String {
     }
     let mut hooks = Map::new();
     for (event, script, timeout) in hooks_for(harness) {
-        hooks.insert(
-            event.to_string(),
-            json!([{"hooks": [{"type": "command", "command": hook_command(script), "timeout": timeout}]}]),
-        );
+        let entries = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
+        entries.as_array_mut().unwrap().push(json!({"hooks": [hook_entry(script, *timeout)]}));
     }
     let note = match harness {
         "claude" if claude::relocated().is_some() => {
