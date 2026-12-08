@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::Path;
+use std::process::Command;
 
 fn doctor(home: &Path) -> (i32, String) {
     let output = common::fixture_command(home).arg("doctor").output().unwrap();
@@ -156,6 +157,39 @@ fn an_old_pi_extension_with_a_working_binary_is_stale() {
         !mcp.lines().any(|line| line.starts_with("[ok  ]   pi ")),
         "{report}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_binary_paths_with_backslashes_are_written_and_read_as_js_strings() {
+    let home = tempfile::tempdir().unwrap();
+    mkdir(home.path(), ".pi/agent/sessions");
+    let bindir = home.path().join("bin\\toolchain");
+    std::fs::create_dir_all(&bindir).unwrap();
+    let binary = bindir.join("everett");
+    std::fs::copy(env!("CARGO_BIN_EXE_everett"), &binary).unwrap();
+
+    let install = Command::new(&binary)
+        .args(["install-hooks", "--pi", "--apply"])
+        .env_clear()
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("EVERETT_HOME", home.path())
+        .env("EVERETT_NOTIFY", "none")
+        .env("PATH", common::HERMETIC_PATH)
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{}", String::from_utf8_lossy(&install.stderr));
+
+    let source = std::fs::read_to_string(home.path().join(".pi/agent/extensions/everett.ts")).unwrap();
+    let binary_text = binary.display().to_string();
+    let encoded = serde_json::to_string(&binary_text).unwrap();
+    assert!(source.contains(&format!("existsSync({encoded})")), "{source}");
+    assert!(!source.contains(&format!("existsSync(\"{binary_text}\")")), "{source}");
+
+    let (code, report) = doctor(home.path());
+    assert_eq!(code, 0, "{report}");
+    assert!(report.contains("[ok  ]   pi      installed"), "{report}");
 }
 
 #[test]

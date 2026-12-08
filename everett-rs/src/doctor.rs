@@ -111,18 +111,38 @@ fn call_failure(reply: Option<&Value>) -> String {
 }
 
 fn pi_extension_baked(source: &str) -> Option<&str> {
-    source
-        .split_once("existsSync(\"")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map(|(baked, _)| baked)
+    let marker = "existsSync(\"";
+    let start = source.find(marker)? + marker.len();
+    let mut escaped = false;
+    for (end, c) in source[start..].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            return Some(&source[start..start + end]);
+        }
+    }
+    None
+}
+
+fn pi_extension_baked_value(source: &str) -> Option<String> {
+    serde_json::from_str::<String>(&format!("\"{}\"", pi_extension_baked(source)?)).ok()
+}
+
+fn pi_extension_encoding_current(source: &str) -> bool {
+    let (Some(raw), Some(cooked)) = (pi_extension_baked(source), pi_extension_baked_value(source)) else {
+        return false;
+    };
+    serde_json::to_string(&cooked).is_ok_and(|encoded| encoded == format!("\"{raw}\""))
 }
 
 /// The binary the installed Pi extension launches: its baked path when that file
 /// exists, else `everett` on PATH. The extension makes the same choice.
-fn pi_extension_binary(source: &str) -> &str {
-    pi_extension_baked(source)
+fn pi_extension_binary(source: &str) -> String {
+    pi_extension_baked_value(source)
         .filter(|baked| std::path::Path::new(baked).exists())
-        .unwrap_or("everett")
+        .unwrap_or_else(|| "everett".to_string())
 }
 
 /// Compare extension source while ignoring only the install-time binary path.
@@ -136,7 +156,8 @@ fn pi_extension_normalized(source: &str) -> String {
 }
 
 fn pi_extension_current(source: &str) -> bool {
-    pi_extension_normalized(source) == pi_extension_normalized(&crate::install::pi_extension_source())
+    pi_extension_encoding_current(source)
+        && pi_extension_normalized(source) == pi_extension_normalized(&crate::install::pi_extension_source())
 }
 
 fn line(warnings: &mut Vec<String>, ok: Option<bool>, text: &str) {
@@ -317,8 +338,8 @@ pub fn run(hours: f64) -> i32 {
                     broken_hooks.push(harness);
                     (false, "stale extension; run `everett install-hooks --pi --apply`")
                 }
-                Ok(source) if crate::proc::executable_ok(pi_extension_binary(&source)) => {
-                    pi_binary = Some(pi_extension_binary(&source).to_string());
+                Ok(source) if crate::proc::executable_ok(&pi_extension_binary(&source)) => {
+                    pi_binary = Some(pi_extension_binary(&source));
                     (true, "installed")
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -604,6 +625,27 @@ mod tests {
         assert!(text.contains("OPENAI_API_KEY=unset"), "{text}");
         assert!(text.contains("EVERETT_PROBE_MARKER=configured"), "{text}");
         assert!(!text.contains("PATH=unset"), "{text}");
+    }
+
+    #[test]
+    fn pi_binary_is_decoded_like_a_js_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("everett\\tbin");
+        std::fs::write(&binary, b"binary").unwrap();
+        let raw = binary.display().to_string();
+        let encoded = serde_json::to_string(&raw).unwrap();
+        let source = format!("const EVERETT_BIN = existsSync({0}) ? {0} : \"everett\";", encoded);
+        assert_eq!(pi_extension_binary(&source), raw);
+    }
+
+    #[test]
+    fn uncooked_pi_binary_escapes_make_the_extension_stale() {
+        let current = crate::install::pi_extension_source();
+        let baked = pi_extension_baked(&current).unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("everett\\Users").display().to_string();
+        let source = current.replace(&baked, &raw);
+        assert!(!pi_extension_current(&source));
     }
 
     #[test]
