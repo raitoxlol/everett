@@ -1,4 +1,3 @@
-src/config.rs 1
 src/core.rs 4
 src/hooks_common.rs 1
 src/install.rs 1
