@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-hero-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-hero-light.svg" />
-    <img alt="Everett: let your agents talk to each other" src="brand/assets/everett-hero-light.svg" />
+    <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-lockup-light.svg" />
+    <img alt="Everett: let your agents talk to each other" src="brand/assets/everett-lockup-light.svg" width="300" />
   </picture>
 </p>
 

@@ -128,17 +128,16 @@ All images are flat ink or paper. Sources live in `brand/templates/` and render 
 - Under it: up to 3 changes, Geist 24px, one line each.
 - Kicker `EVERETT RELEASE`, date in mono.
 
-### README header (1120 x 320, light and dark)
-- Paper or ink tile, 16px radius, no border.
-- Lockup at 72px mark height, left, vertically centred.
-- Right column: tagline in Sora 600 28px, then one kicker line `ANY MCP HARNESS · MACOS · LINUX · WINDOWS`.
-- No version numbers in images. Versions go stale.
+### README header (GitHub README)
+- The clean lockup only (`everett-lockup-light.svg` for GitHub light, `everett-lockup-dark.svg` for GitHub dark), on a transparent background, via `<picture>`. Display width 300px.
+- No tile, background panel, border, frame, tagline, kicker, or version numbers in the image. The README banner is the lockup and nothing else.
+- Retired: `everett-hero-light.svg` / `everett-hero-dark.svg` (1120x320 tiles). Do not use them as README headers.
 
 ## 8. Surfaces
 
 | Surface | Canvas | Notes |
 | --- | --- | --- |
-| README | GitHub light and dark via `<picture>` | Header, tagline, one paragraph, install line, 3 links, 2 badges (release, license) in ink and Signal. |
+| README | GitHub light and dark via `<picture>` | Transparent lockup only, then the positioning paragraph, install line, 3 links, 2 badges (release, license) in ink and Signal. |
 | raitox.tech/everett | Ink | Large two-tone M6 beside a Sora 88px headline. Bone primary button. No glow, no pink, no pixel-tree icon. |
 | Docs site | Ink | Same tokens. |
 | Dashboard | Paper | DESIGN.md rules, mapped to these tokens. |

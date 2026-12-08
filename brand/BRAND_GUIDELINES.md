@@ -64,7 +64,7 @@ The local dashboard (`everett dashboard`) fetches no remote fonts. It uses the p
 | [`everett-mark-sun-light.svg`](assets/everett-mark-sun-light.svg) / [`everett-mark-sun-dark.svg`](assets/everett-mark-sun-dark.svg) | Two-tone marks. Use the dark one on ink. |
 | [`everett-favicon-dark.svg`](assets/everett-favicon-dark.svg) / [`light`](assets/everett-favicon-light.svg) / [`sun`](assets/everett-favicon-sun.svg) | App icon and favicon tiles (`128x128`, `rx=28`). |
 | [`everett-lockup-light.svg`](assets/everett-lockup-light.svg) / [`everett-lockup-dark.svg`](assets/everett-lockup-dark.svg) | Mark + outlined `Everett` wordmark (`325x112`). Light is ink, dark is bone. |
-| [`everett-hero-light.svg`](assets/everett-hero-light.svg) / [`everett-hero-dark.svg`](assets/everett-hero-dark.svg) | README header (`1120x320`), all text outlined. |
+| [`everett-hero-light.svg`](assets/everett-hero-light.svg) / [`everett-hero-dark.svg`](assets/everett-hero-dark.svg) | Retired README header tiles (`1120x320`). The README header now uses the transparent lockups above. |
 | [`everett-og-card.png`](assets/everett-og-card.png) | `1200x630` social card, rendered from [`templates/social-card.html`](templates/social-card.html). |
 | [`everett-release-2.6.1.png`](assets/everett-release-2.6.1.png) | `1200x630` release card, rendered from [`templates/release-card.html`](templates/release-card.html). |
 | [`brand-family-sheet.png`](assets/brand-family-sheet.png) | Earlier family sheet (`brand-family-sheet.html` source). Predates `BRAND.md`. |
