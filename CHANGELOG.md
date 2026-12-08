@@ -7,6 +7,8 @@
 - `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
 - Live ping for interactive Claude Code sessions. `everett install-hooks --claude` adds an `asyncRewake` wake watcher on `SessionStart` and `Stop`. It is armed as soon as the session starts. When a local message arrives, it can wake the session while it is idle. Sends report `transport: "claude-rewake"` and `pinged: true`. `everett proof wake` measures the path end to end; with Haiku, a send got its reply in 10.8 to 12.8 s.
 
+- Live ping for open Codex TUIs. On Codex 0.174 and newer, Everett queues a fixed, ID-only inbox nudge with `codex queue`, and the TUI submits it as its next turn. Sends report `transport: "codex-queue"` and `pinged: true`. If the queue fails, the request is kept in the inbox and the receipt says it was not pinged.
+
 ### Changed
 
 - Local stdio MCP tools and prompts work signed out and offline. `everett login` is only needed for Cloudflare relay and cross-device operations. Those verify the account online and otherwise fail with an `account_required` or `account_unverified` error that names the action, without sending anything. `everett_whoami` reports `signed_out`, `verified` or `unverified`. Servers bound to the gateway still require a verified account.

@@ -373,6 +373,8 @@ fn authored_card_copies_inbox_command_for_hermes_chat() {
 
 #[test]
 fn authored_card_omits_ping_for_attached_standalone_codex() {
+    // Without `codex queue` (Codex older than 0.174) an open Codex TUI has no ping path.
+    std::env::set_var("EVERETT_CODEX_QUEUE", "0");
     let home = common::lib_home();
     let fixture = common::Fixture { dir: home.dir };
     common::plant(&fixture, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");

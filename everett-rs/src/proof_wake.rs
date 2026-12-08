@@ -70,6 +70,7 @@ enum Transport {
     /// A watcher armed inside the recipient (Claude asyncRewake, Hermes live wake) reads the
     /// inbox itself; dispatch is the inbox write.
     Watcher(&'static str),
+    CodexQueue,
     ClaudeBg(claude_wake::PreparedWake),
     Resume,
 }
@@ -80,6 +81,7 @@ impl Transport {
             Self::T3(_) => "t3",
             Self::Omp => "omp",
             Self::Watcher(name) => name,
+            Self::CodexQueue => "codex-queue",
             Self::ClaudeBg(_) => "claude_bg",
             Self::Resume => "resume",
         }
@@ -92,8 +94,8 @@ fn resolve_transport(target: &Session, caller: &str, deadline: Instant) -> Resul
     }
     if target.source == "t3code" {
         Ok(Transport::T3(crate::t3_wake::validate_target(target)?))
-    } else if let transport @ (send::PingTransport::ClaudeRewake | send::PingTransport::HermesWake) = send::ping_transport(target, None) {
-        Ok(Transport::Watcher(transport.name()))
+    } else if let transport @ (send::PingTransport::ClaudeRewake | send::PingTransport::HermesWake | send::PingTransport::CodexQueue) = send::ping_transport(target, None) {
+        Ok(if transport == send::PingTransport::CodexQueue { Transport::CodexQueue } else { Transport::Watcher(transport.name()) })
     } else if crate::omp_wake::available(target) {
         Ok(Transport::Omp)
     } else if send::attached(target, None) {
@@ -167,6 +169,10 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
             }
             Transport::Omp => (json!({"state":"extension_pending", "transport":"omp-extension"}), None),
             Transport::Watcher(name) => (json!({"state":"watcher_armed", "transport":name}), None),
+            Transport::CodexQueue => {
+                let receipt = crate::codex_queue::dispatch(target, mid)?;
+                (json!({"state":"prompt_queued", "transport":"codex-queue", "receipt":receipt}), None)
+            }
             Transport::ClaudeBg(prepared) => match claude_wake::wake_until(&prepared, mid, deadline) {
                 claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } =>
                     (json!({"state":"prompt_sent", "client_pid":client_pid, "target_pid":target_pid}), None),

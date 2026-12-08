@@ -106,7 +106,7 @@ pub fn trusted_pending_ids(session_id: &str, harness: &str, skip: &HashSet<Strin
 }
 
 /// Local IDs are `m` plus ASCII alphanumerics; relay IDs `relay-` plus 64 lowercase hex.
-fn valid_message_id(id: &str) -> bool {
+pub(crate) fn valid_message_id(id: &str) -> bool {
     let local = id.len() <= 128
         && id.strip_prefix('m').is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()));
     let relay = id.strip_prefix("relay-").is_some_and(|rest| {
@@ -117,6 +117,11 @@ fn valid_message_id(id: &str) -> bool {
 
 /// Fixed nudge text. Only validated IDs and the session ID enter it.
 pub fn nudge_text(session_id: &str, ids: &[String]) -> String {
+    nudge_text_for(session_id, "claude", ids)
+}
+
+/// [`nudge_text`] for a session of `harness`.
+pub fn nudge_text_for(session_id: &str, harness: &str, ids: &[String]) -> String {
     let list = ids.join(", ");
     let mut text = format!(
         "Everett: {} new message{} for this session ({list}). Read {} with the everett_inbox tool, \
@@ -127,7 +132,7 @@ pub fn nudge_text(session_id: &str, ids: &[String]) -> String {
         if ids.len() == 1 { "it" } else { "them" },
     );
     if let Ok(command) = crate::nudge::NudgeCommand::resolve() {
-        let prefix = format!("EVERETT_SESSION_ID={session_id} EVERETT_HARNESS_NAME=claude {}", command.prefix());
+        let prefix = format!("EVERETT_SESSION_ID={session_id} EVERETT_HARNESS_NAME={harness} {}", command.prefix());
         text.push_str(&format!(
             " Without the MCP tool: `{prefix} inbox --session {session_id}` and `{prefix} reply <message id> '<your concise result>'`."
         ));

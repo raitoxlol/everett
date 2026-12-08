@@ -617,6 +617,8 @@ pub enum PingTransport {
     HermesWake,
     /// An armed `asyncRewake` watcher hook in an interactive Claude Code session.
     ClaudeRewake,
+    /// `codex queue` for a Codex thread open in a live TUI.
+    CodexQueue,
     Attached,
     Headless,
 }
@@ -643,7 +645,13 @@ pub fn ping_transport(session: &Session, ps_out: Option<&str>) -> PingTransport 
         && crate::omp_wake::available(session) {
         PingTransport::OmpExtension
     } else if attached(session, ps_out) {
-        if session.harness == "hermes" { PingTransport::InboxOnly } else { PingTransport::Attached }
+        if session.harness == "hermes" {
+            PingTransport::InboxOnly
+        } else if session.harness == "codex" && crate::codex_queue::supported() {
+            PingTransport::CodexQueue
+        } else {
+            PingTransport::Attached
+        }
     } else {
         PingTransport::Headless
     }
@@ -657,6 +665,7 @@ impl PingTransport {
             Self::OmpExtension => "omp-extension",
             Self::HermesWake => "hermes-wake",
             Self::ClaudeRewake => "claude-rewake",
+            Self::CodexQueue => "codex-queue",
             Self::Attached => "claude-bg",
             Self::Headless => "resume",
         }
@@ -711,7 +720,7 @@ impl Delivery {
                 || external::device_target(&session.id).is_none(),
             Self::Ping { transport, .. } => matches!(
                 transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension
-                    | PingTransport::HermesWake | PingTransport::ClaudeRewake
+                    | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue
             ),
             Self::Resume => false,
         };
@@ -772,7 +781,7 @@ pub(crate) fn delivery_for(
     if mode != "auto" {
         return Ok(if remote_derived || mode == "inbox" { Delivery::Inbox } else { Delivery::Resume });
     }
-    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake) && !remote_derived {
+    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::CodexQueue) && !remote_derived {
         return Ok(Delivery::Ping { transport, binding: None });
     }
     if remote_derived || transport != PingTransport::Headless {
@@ -912,7 +921,7 @@ pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transpor
     if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
         return Err(EverettError::new(2, "External callers are inbox-only."));
     }
-    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension | PingTransport::ClaudeRewake) {
+    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension | PingTransport::ClaudeRewake | PingTransport::CodexQueue) {
         local_inbox_target(session)?;
     }
     if transport == PingTransport::Headless {
@@ -1065,6 +1074,30 @@ pub(crate) fn ping_execute(
         out.insert("pinged".into(), json!(true));
         out.insert("wake".into(), json!({"state":"watcher_armed"}));
         out.insert("note".into(), json!("Queued for the session's armed Claude Code wake watcher. Wake, consumption, and reply are not confirmed."));
+        let evidence = inbox_evidence(&out);
+        return Ok(PingOutcome { receipt: out, evidence });
+    }
+    if transport == PingTransport::CodexQueue {
+        if caller_harness.is_some_and(external::is_external) {
+            return Err(EverettError::new(2, "External callers are inbox-only.").into());
+        }
+        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_owned();
+        match crate::codex_queue::dispatch(session, &mid) {
+            Ok(receipt) => {
+                out.insert("mode".into(), json!("ping"));
+                out.insert("transport".into(), json!("codex-queue"));
+                out.insert("pinged".into(), json!(true));
+                out.insert("wake".into(), json!({"state":"prompt_queued","transport":"codex-queue","receipt":receipt}));
+                out.insert("note".into(), json!("Queued a fixed inbox nudge with `codex queue`; the open Codex TUI submits it as its next turn (about 2 s when idle, after the current turn when busy). The inbox copy is the fallback; consumption and reply are not confirmed."));
+            }
+            Err(error) => {
+                // The request is already in the inbox; report the fallback honestly.
+                mark_ping_fallback(&mut out, session);
+                let note = format!("Not pinged: {}. The request was queued in the Codex session's inbox as the fallback; its Everett hooks surface it at the next prompt or tool call.", error.message);
+                out.insert("note".into(), json!(note));
+            }
+        }
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }

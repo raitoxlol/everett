@@ -347,4 +347,43 @@ fn explicit_inbox_send_is_never_marked_for_a_wake_watcher() {
     let marked = |text: &str| rows.iter().find(|r| r["text"] == text).map(|r| r["ping_wake"] == true).unwrap();
     assert!(!marked("Just file this"), "an explicit inbox send must never wake: {rows:?}");
     assert!(marked("Ping this"), "a ping must be marked for the armed watcher: {rows:?}");
+
+#[cfg(unix)]
+#[test]
+fn open_codex_tui_is_pinged_through_codex_queue_with_an_ids_only_nudge() {
+    use std::os::unix::fs::PermissionsExt;
+    for works in [true, false] {
+        let fx = fixture();
+        common::plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+        fx.write(".everett/inbox/live/x-1.json", &json!({
+            "pid": std::process::id(), "harness": "codex", "ts": everett::session::now(),
+        }).to_string());
+        let exit = if works { 0 } else { 3 };
+        let codex = fx.write("bin/codex", &format!(r#"#!/bin/sh
+if [ "$1" = queue ] && [ "$2" = --help ]; then echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'; exit 0; fi
+printf '%s\n' "$@" > "$HOME/queue-args"
+echo "Queued message q1 for thread $3."
+exit {exit}
+"#));
+        std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+        let out = fx.run_stdin(&["send", "secret sender text", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{out:?}");
+        let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mid = receipt["message_id"].as_str().unwrap();
+        let args = std::fs::read_to_string(fx.home().join("queue-args")).unwrap();
+        assert!(args.starts_with("queue\n--thread\nx-1\n--message\n"), "{args}");
+        assert!(args.contains(mid) && !args.contains("secret sender text"), "{args}");
+        if works {
+            assert_eq!(receipt["transport"], "codex-queue", "{receipt}");
+            assert_eq!(receipt["pinged"], true, "{receipt}");
+            assert_eq!(receipt["wake"]["state"], "prompt_queued", "{receipt}");
+        } else {
+            // A failed queue keeps the inbox copy and says it was not pinged.
+            assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+            assert_eq!(receipt["pinged"], false, "{receipt}");
+            assert!(receipt["note"].as_str().unwrap().contains("codex queue exited 3"), "{receipt}");
+        }
+        assert!(fx.home().join(".everett/inbox/x-1.jsonl").exists());
+    }
 }
