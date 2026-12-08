@@ -24,7 +24,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const MAX_TOOL_RESULT: usize = 240 * 1024;
 
 const INSTRUCTIONS: &str =
-    "Everett coordinates coding-agent sessions on this machine. Run `everett login` once in this profile to enable tools. \
+    "Everett coordinates coding-agent sessions on this machine. Local tools work signed out and offline; only Cloudflare relay and cross-device actions need `everett login`. \
      Hand off work with everett_send(text=...) and let Everett route it; pass `to` only for a user-named session or reply. \
      Use everett_ls for overview (not picking a target), everett_route to preview routing, and everett_send(reply_to=...) to reply. \
      Shared memory: everett_learn (save facts), everett_core (read/search/edit core), everett_recall (search memory.db). \
@@ -85,7 +85,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_send",
-                "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). Unsupported transports fail without queue fallback. Use mode=inbox for legacy/remote queue delivery, reply_to for replies, spawn=true to allow NEW.",
+                "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). Unsupported transports fail without queue fallback. Use mode=inbox for legacy/remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
                 "inputSchema": {"type": "object", "properties": {
                     "text": s("Self-contained request text."),
                     "to": s("Session ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE (remote requires mode=inbox)."),
@@ -215,7 +215,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_whoami",
-                "description": "Show host-bound caller session ID, harness, and detection source.",
+                "description": "Show host-bound caller session ID, harness, detection source, and account state (signed_out, verified, or unverified).",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             }),
             json!({
@@ -242,7 +242,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_agent_relay",
-                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations.",
+                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett login`, except local diagnose and unpair.",
                 "inputSchema": {"type":"object","properties":{
                     "action":{"type":"string","enum":["diagnose","identity","register","directory","devices","authors","expose","withdraw","names","pair","unpair","credentials","memberships","revoke-membership","revoke-agent","revoke-credential"]},
                     "id":s("Agent ID, provider subject (revoke-membership), or alias (unpair)."),
@@ -252,7 +252,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name":"everett_agent_send",
-                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Prefer everett_send.",
+                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett login`. Prefer everett_send.",
                 "inputSchema":{"type":"object","properties":{
                     "agent":s("Pinned relay alias or agent ID."),"session":s("Exact recipient session ID."),
                     "harness":s("Recipient harness."),"text":{"type":"string","maxLength":65536},
@@ -261,7 +261,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name":"everett_agent_status",
-                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag.",
+                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett login`.",
                 "inputSchema":{"type":"object","properties":{"message_id":s("Outgoing message ID.")},"required":["message_id"],"additionalProperties":false}
             }),
             json!({
@@ -823,6 +823,9 @@ pub(crate) fn tool_send(
                 "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
             ));
         }
+        if crate::send::reply_uses_relay(&reply_to, Some(&caller), caller_harness)? {
+            crate::account::require(crate::account::CloudflareAction::Reply)?;
+        }
         let result = crate::send::reply_as(
             &reply_to,
             &text,
@@ -862,6 +865,9 @@ pub(crate) fn tool_send(
         }
         if mode == "ping" {
             return Err(err2(4, "No immediate remote ping transport. Nothing was queued. Use mode=\"inbox\" only for legacy relay/hooks/polling."));
+        }
+        if crate::account::relay_destination(&to)? {
+            crate::account::require(crate::account::CloudflareAction::Send)?;
         }
         let value = crate::peer::send_as(
             &to,
@@ -1051,6 +1057,16 @@ pub(crate) fn tool_send(
         return Ok(out);
     }
     if matches!(delivery, crate::send::Delivery::Inbox) {
+        // An external agent registered on another device is reached through its
+        // peer transport. Gateway delivery refuses it below.
+        let device = crate::adapters::external::is_external(&session.harness)
+            .then(|| crate::adapters::external::device_target(&session.id))
+            .flatten();
+        if let Some(device) = device.filter(|_| !exact_ids) {
+            if crate::account::relay_destination(&device)? {
+                crate::account::require(crate::account::CloudflareAction::Send)?;
+            }
+        }
         let result = send_inbox_with_options(
             &session,
             &text,
@@ -1840,7 +1856,9 @@ fn tool_broadcast(
                     if let Some(message) = typed.get("message").and_then(Value::as_str) {
                         entry.insert("error".into(), json!(message));
                     }
-                    entry.insert("control_error".into(), Value::Object(typed.clone()));
+                    if is_control_error(&typed) {
+                        entry.insert("control_error".into(), Value::Object(typed.clone()));
+                    }
                     for (k, v) in typed {
                         entry.insert(k, v);
                     }
@@ -1898,6 +1916,15 @@ fn call_handler(
     queue_only_inbox: bool,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     if name.starts_with("everett_agent_") {
+        let cloudflare = match name {
+            "everett_agent_relay" => crate::account::CloudflareAction::from_relay_action(&str_arg(args, "action", true)?),
+            "everett_agent_send" => Some(crate::account::CloudflareAction::Send),
+            "everett_agent_status" => Some(crate::account::CloudflareAction::Status),
+            _ => None,
+        };
+        if let Some(action) = cloudflare {
+            crate::account::require(action)?;
+        }
         let value = match name {
             "everett_agent_relay" => {
                 let action = str_arg(args, "action", true)?;
@@ -2011,18 +2038,48 @@ fn call_handler(
     }
 }
 
-fn verify_native_account() -> crate::error::Result<Value> {
-    use crate::cloudflare_auth as auth;
-    auth::require_provider()?;
-    let credential = auth::load()?.ok_or_else(|| {
-        EverettError::new(1, "Local Everett MCP requires an account. Run `everett login` in this Everett profile, then retry.")
-    })?;
-    let account = auth::whoami(&credential).map_err(|error| {
-        EverettError::new(error.code, format!("Cannot verify the Everett account: {}. Check with `everett whoami` or sign in again with `everett login`.", error.message))
-    })?;
-    // Detect logout or replacement while verification was in flight.
-    credential.validate_relay_binding()?;
-    Ok(account)
+/// A server that carries a gateway connection keeps requiring a verified account
+/// on every request. The local stdio server does not: see `crate::account`.
+fn gateway_account() -> crate::error::Result<Option<Value>> {
+    use crate::account::AccountState;
+    let gateway_bound = ["EVERETT_GATEWAY_WORKER", "EVERETT_GATEWAY_EXACT_IDS", "EVERETT_GATEWAY_OWNER_AGENT"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+    if !gateway_bound {
+        return Ok(None);
+    }
+    match crate::account::state() {
+        AccountState::Verified(account) => Ok(Some(account)),
+        AccountState::SignedOut => Err(EverettError::new(1, "Gateway connections require an Everett account. Run `everett login` in this Everett profile, then retry.")),
+        AccountState::Unverified(reason) => Err(EverettError::new(1, format!("{reason} Check with `everett whoami` or sign in again with `everett login`."))),
+    }
+}
+
+/// Writes the account half of `everett_whoami`. The host/session half stays as
+/// detected: an account state never changes who the caller is.
+fn describe_account(identity: &mut Value, state: crate::account::AccountState) {
+    use crate::account::AccountState;
+    let account = |status: &str| json!({"status":status, "issuer":null, "subject":null, "subject_redacted":false});
+    match state {
+        AccountState::Verified(verified) => {
+            identity["account"] = json!({
+                "status":"verified", "issuer":verified["issuer"],
+                "subject":null, "subject_redacted":true
+            });
+            identity["client"] = json!({
+                "kind":"native_device", "status":"verified",
+                "id":verified["agent_id"], "name":verified["device_name"]
+            });
+        }
+        AccountState::SignedOut => {
+            identity["account"] = account("signed_out");
+            identity["account"]["note"] = json!("Local tools work signed out. Run `everett login` only for Cloudflare relay and cross-device features.");
+        }
+        AccountState::Unverified(reason) => {
+            identity["account"] = account("unverified");
+            identity["account"]["reason"] = json!(reason);
+        }
+    }
 }
 
 fn error_data(message: &str) -> Map<String, Value> {
@@ -2033,9 +2090,7 @@ fn error_data(message: &str) -> Map<String, Value> {
 }
 
 fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::Result<Map<String, Value>, Value> {
-    // Reload and verify per call so an already-running server observes login,
-    // logout, expiration and issuer revocation on the next request.
-    let account = match verify_native_account() {
+    let gateway_account = match gateway_account() {
         Ok(account) => account,
         Err(error) => return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true)),
     };
@@ -2223,14 +2278,10 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
         Ok(mut data) => {
             if name == "everett_whoami" {
                 let identity = data.get_mut("identity").expect("whoami returns identity");
-                identity["account"] = json!({
-                    "status":"verified", "issuer":account["issuer"],
-                    "subject":null, "subject_redacted":true
-                });
-                identity["client"] = json!({
-                    "kind":"native_device", "status":"verified",
-                    "id":account["agent_id"], "name":account["device_name"]
-                });
+                let state = gateway_account
+                    .map(crate::account::AccountState::Verified)
+                    .unwrap_or_else(crate::account::state);
+                describe_account(identity, state);
             }
             (data, false)
         },
@@ -2257,6 +2308,12 @@ fn is_control_error(data: &Map<String, Value>) -> bool {
         && data.get("message").and_then(Value::as_str).is_some()
 }
 
+fn is_account_error(data: &Map<String, Value>) -> bool {
+    data.get("code").and_then(Value::as_str)
+        .is_some_and(|code| code == crate::account::REQUIRED || code == crate::account::UNVERIFIED)
+        && data.get("action").and_then(Value::as_str).is_some()
+}
+
 fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let text = if is_error {
         data.get("error").and_then(|v| v.as_str()).map(str::to_string)
@@ -2267,7 +2324,7 @@ fn tool_result(data: Map<String, Value>, is_error: bool) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("content".into(), json!([{"type": "text", "text": text}]));
     out.insert("isError".into(), json!(is_error));
-    if !is_error || data.contains_key("message_id") || data.contains_key("state") || is_control_error(&data) {
+    if !is_error || data.contains_key("message_id") || data.contains_key("state") || is_control_error(&data) || is_account_error(&data) {
         out.insert("structuredContent".into(), Value::Object(data));
     }
     out
@@ -2406,11 +2463,12 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
             ))
         }
         "ping" => Some(result(&msg_id, json!({}))),
-        "prompts/list" => match verify_native_account() {
+        // Prompts are local skill files.
+        "prompts/list" => match gateway_account() {
             Ok(_) => Some(result(&msg_id, json!({"prompts": prompt_list()}))),
             Err(e) => Some(error(&msg_id, INTERNAL_ERROR, &e.message)),
         },
-        "prompts/get" => match verify_native_account() {
+        "prompts/get" => match gateway_account() {
             Ok(_) => match prompt_get(params) {
                 Ok(v) => Some(result(&msg_id, v)),
                 Err(m) => Some(error(&msg_id, INVALID_PARAMS, &m)),

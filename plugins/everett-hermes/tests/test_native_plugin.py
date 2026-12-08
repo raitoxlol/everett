@@ -1367,7 +1367,7 @@ class NativePluginUnitTests(unittest.TestCase):
 
 
 class RealEverettIntegrationTests(unittest.TestCase):
-    def test_real_everett_binary_binds_per_session_identity_and_enforces_auth(self):
+    def test_real_everett_binary_binds_per_session_identity_and_reports_account_state(self):
         binary = _real_everett_binary()
         if not binary:
             self.skipTest("no built everett binary available")
@@ -1397,8 +1397,9 @@ class RealEverettIntegrationTests(unittest.TestCase):
                 self.addCleanup(ctx.unload)
 
                 signed_out = json.loads(ctx.tools["everett_whoami"]["handler"]({}, session_id="hermes-s1"))
-                self.assertTrue(signed_out.get("isError"))
-                self.assertIn("Local Everett MCP requires an account.", signed_out.get("error", ""))
+                self.assertFalse(signed_out.get("isError"), signed_out)
+                self.assertEqual(signed_out.get("session_id"), "hermes-s1")
+                self.assertEqual(signed_out["identity"]["account"]["status"], "signed_out")
 
                 creds = home / ".everett" / "cloudflare-auth.json"
                 creds.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1635,7 +1636,9 @@ class InstallationNoticeTest(unittest.TestCase):
                 sent = ctx.commands["everett"]["handler"]
                 self.assertIn(requests[0], sent("sent", session_id=sid))
                 mcp_sent = ctx.tools["everett_sent"]["handler"]
-                self.assertTrue(json.loads(mcp_sent({}, session_id=sid)).get("isError"))
+                signed_out_sent = json.loads(mcp_sent({}, session_id=sid))
+                self.assertFalse(signed_out_sent.get("isError"), signed_out_sent)
+                self.assertIn(local_request["message_id"], json.dumps(signed_out_sent))
                 creds = root / ".everett" / "cloudflare-auth.json"
                 with os.fdopen(os.open(creds, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
                     json.dump({
@@ -1658,6 +1661,15 @@ class InstallationNoticeTest(unittest.TestCase):
                 self.assertIn("Could not read sent Everett requests", stale_sent)
                 after = json.loads(inbox({"peek": True}, session_id=sid))
                 self.assertTrue(after.get("isError"), after)
+                # Installation verification does not depend on an account: signing
+                # out must not let the stale session read the replacement's rows.
+                signed_in = creds.read_bytes()
+                creds.unlink()
+                stale_mcp = json.loads(mcp_sent({}, session_id=sid))
+                self.assertTrue(stale_mcp.get("isError"), stale_mcp)
+                self.assertNotIn(requests[1].split(" -> ")[0], json.dumps(stale_mcp))
+                with os.fdopen(os.open(creds, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+                    stream.write(signed_in)
                 self.assertIsNone(ctx.hooks["pre_verify"][0](session_id=sid))
                 ctx.hooks["on_session_finalize"][0](session_id=sid)
                 ctx.hooks["on_session_start"][0](session_id=sid)

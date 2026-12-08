@@ -68,7 +68,7 @@
   },
   {
     "name": "everett_send",
-    "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). Unsupported transports fail without queue fallback. Use mode=inbox for legacy/remote queue delivery, reply_to for replies, spawn=true to allow NEW.",
+    "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). Unsupported transports fail without queue fallback. Use mode=inbox for legacy/remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -505,7 +505,7 @@
   },
   {
     "name": "everett_whoami",
-    "description": "Show host-bound caller session ID, harness, and detection source.",
+    "description": "Show host-bound caller session ID, harness, detection source, and account state (signed_out, verified, or unverified).",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -614,7 +614,7 @@
   },
   {
     "name": "everett_agent_relay",
-    "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations.",
+    "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett login`, except local diagnose and unpair.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -660,7 +660,7 @@
   },
   {
     "name": "everett_agent_send",
-    "description": "Legacy queue-only encrypted Cloudflare relay send (does not wake). Prefer everett_send.",
+    "description": "Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett login`. Prefer everett_send.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -697,7 +697,7 @@
   },
   {
     "name": "everett_agent_status",
-    "description": "Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag.",
+    "description": "Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett login`.",
     "inputSchema": {
       "type": "object",
       "properties": {
