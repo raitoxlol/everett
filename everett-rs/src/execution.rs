@@ -166,6 +166,11 @@ fn filtered_os_env() -> ChildEnv {
     #[cfg(windows)]
     let vars = vars.map(|(name, value)| (name.to_ascii_uppercase(), value));
     let mut env: ChildEnv = vars.filter(|(name, value)| passes_value_to_child(name, value)).collect();
+    // A Claude child must open the profile Everett lists, which may come from
+    // Everett's config, and must resolve it the same from any directory.
+    if let Some((dir, _)) = crate::adapters::claude::relocated() {
+        env.insert(crate::adapters::claude::DIR_ENV.into(), dir.into_os_string());
+    }
     if owner_agent {
         for key in ["EVERETT_SESSION_ID", "EVERETT_HARNESS_NAME", "EVERETT_GATEWAY_WORKER"] {
             env.remove(key);

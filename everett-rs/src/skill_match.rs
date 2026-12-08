@@ -244,9 +244,15 @@ fn native_to(skill: &Skill, harness: &str) -> bool {
         "codex" => &[".codex", ".agents"],
         _ => &[],
     };
+    // A relocated Claude config directory need not be named `.claude`.
+    let relocated = (harness == "claude")
+        .then(crate::adapters::claude::relocated)
+        .flatten()
+        .map(|(dir, _)| dir.join("skills"));
     std::iter::once(&skill.path).chain(skill.copies.iter().map(|(_, path)| path)).any(|path| {
         let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
-        parts.windows(2).any(|pair| homes.iter().any(|home| pair[0] == *home) && pair[1] == "skills")
+        relocated.as_ref().is_some_and(|root| path.starts_with(root))
+            || parts.windows(2).any(|pair| homes.iter().any(|home| pair[0] == *home) && pair[1] == "skills")
     })
 }
 

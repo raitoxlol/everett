@@ -19,6 +19,8 @@ pub(crate) fn stores() -> &'static [(&'static str, &'static str)] {
 pub(crate) fn store_path(harness: &str, relative: &str) -> std::path::PathBuf {
     if harness == "codex" {
         codex::data_home().join(relative)
+    } else if harness == "claude" {
+        crate::adapters::claude::config_dir().join("projects")
     } else if harness == "pi" {
         crate::adapters::pi::agent_dir().join("sessions")
     } else if harness == "hermes" {

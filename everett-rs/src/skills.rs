@@ -80,6 +80,7 @@ fn roots(cwd: &Path) -> Vec<(PathBuf, String)> {
         (crate::adapters::pi::agent_dir().join("skills"), "pi".to_string()),
         (hermes_home.join("skills"), "hermes".to_string()),
     ];
+    let claude = crate::adapters::claude::relocated();
     for (rel, source) in [
         (".claude/skills", "claude"),
         (".codex/skills", "codex"),
@@ -95,7 +96,12 @@ fn roots(cwd: &Path) -> Vec<(PathBuf, String)> {
         ),
         (".hermes/hermes-agent/optional-skills", "hermes"),
     ] {
-        out.push((home.join(rel), source.to_string()));
+        // Claude's own folders move with its config directory.
+        let path = match (rel.strip_prefix(".claude/"), &claude) {
+            (Some(folder), Some((dir, _))) => dir.join(folder),
+            _ => home.join(rel),
+        };
+        out.push((path, source.to_string()));
     }
     // Extra roots, each walked like the built-ins: EVERETT_SKILL_DIRS, else
     // `[skills] dirs` in config.toml (same path-list syntax, `~/` allowed).

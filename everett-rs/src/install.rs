@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-use crate::adapters::codex;
+use crate::adapters::{claude, codex};
 use crate::error::{EverettError, Result};
 use crate::proc::shlex_quote;
 use crate::session::home;
@@ -94,7 +94,7 @@ fn hook_command(script: &str) -> String {
 
 pub fn settings_path(harness: &str) -> PathBuf {
     home().join(match harness {
-        "claude" => ".claude/settings.json",
+        "claude" => return claude::config_dir().join("settings.json"),
         "codex" => return codex::data_home().join("hooks.json"),
         "devin" => return mcp_path("devin").with_file_name("config.json"),
         "muse" => return home().join(".config").join("muse").join("settings.json"),
@@ -113,6 +113,7 @@ pub fn pi_extension_source() -> String {
 /// Whether a harness looks installed: its home directory exists or its binary is on PATH.
 pub fn harness_present(harness: &str) -> bool {
     let dir = match harness {
+        "claude" => claude::config_dir(),
         "codex" => codex::data_home(),
         "devin" => mcp_path("devin").parent().map(PathBuf::from).unwrap_or_default(),
         "muse" => home().join(".config").join("muse"),
@@ -428,6 +429,9 @@ pub fn snippet(harness: &str) -> String {
         );
     }
     let note = match harness {
+        "claude" if claude::relocated().is_some() => {
+            format!("# merge into {} (keep your existing hooks)", settings_path("claude").display())
+        }
         "claude" => "# merge into ~/.claude/settings.json (keep your existing hooks)".to_string(),
         "codex" => format!(
             "# merge into {}\n# Codex needs `hooks = true` in {} and asks you to trust new hooks on first run",
@@ -452,10 +456,25 @@ fn open_codex_settings(name: &'static str) -> std::result::Result<SettingsFile, 
     SettingsFile::open(&codex::data_home(), name).map_err(|error| format!("CODEX_HOME: {error}"))
 }
 
+/// A Claude install under CLAUDE_CONFIG_DIR also saves which profile it chose.
+fn remember_profile(harness: &str, report: String) -> std::result::Result<String, String> {
+    if harness != "claude" {
+        return Ok(report);
+    }
+    Ok(match claude::remember_env_dir()? {
+        Some(saved) => format!("{report}; {saved}"),
+        None => report,
+    })
+}
+
 pub fn apply(harness: &str, events: Option<&[String]>) -> std::result::Result<String, String> {
     if events.map(|e| e.is_empty()).unwrap_or(false) {
         return Ok(format!("{}: skipped (no hooks selected)", harness));
     }
+    write_hooks(harness, events).and_then(|report| remember_profile(harness, report))
+}
+
+fn write_hooks(harness: &str, events: Option<&[String]>) -> std::result::Result<String, String> {
     if harness == "omp" || harness == "pi" {
         let (path, source) = if harness == "pi" {
             (pi_extension_path(), pi_extension_source())
@@ -550,8 +569,21 @@ pub fn mcp_args(harness: &str) -> Vec<String> {
     args
 }
 
+/// Environment this harness's Everett MCP entry sets. A relocated Claude entry
+/// lives in that profile, so it names the profile explicitly.
+fn mcp_env(harness: &str) -> HashMap<String, String> {
+    let mut env = mcp_launch().2;
+    if harness == "claude" {
+        if let Some(dir) = claude::relocated().and_then(|(dir, _)| dir.into_os_string().into_string().ok()) {
+            env.insert(claude::DIR_ENV.into(), dir);
+        }
+    }
+    env
+}
+
 fn mcp_json_entry(harness: &str) -> Map<String, Value> {
-    let (command, _, env) = mcp_launch();
+    let (command, _, _) = mcp_launch();
+    let env = mcp_env(harness);
     let args = mcp_args(harness);
     let mut entry = Map::new();
     if harness == "muse" {
@@ -573,7 +605,7 @@ fn mcp_json_entry(harness: &str) -> Map<String, Value> {
 pub fn mcp_path(harness: &str) -> PathBuf {
     match harness {
         "pi" => pi_extension_path(),
-        "claude" => home().join(".claude.json"),
+        "claude" => claude::state_file(),
         "codex" => codex::data_home().join("config.toml"),
         "grok" => home().join(".grok").join("config.toml"),
         "devin" => {
@@ -716,6 +748,15 @@ fn mcp_entry_status(
         Some(_) => return ("invalid".into(), "registration env must be an object".to_string()),
         None => None,
     };
+    if harness == "claude" {
+        // The entry's own variable overrides what Claude passes to the server.
+        let configured = env.and_then(|env| env.get(claude::DIR_ENV)).and_then(Value::as_str);
+        if let (Some(configured), Some((selected, _))) = (configured, claude::relocated()) {
+            if Path::new(configured) != selected {
+                return ("stale".into(), "registration forwards a different CLAUDE_CONFIG_DIR".into());
+            }
+        }
+    }
     if let Some(selected_home) = codex_home {
         let configured_home = env
             .and_then(|env| env.get("CODEX_HOME"))
@@ -764,7 +805,7 @@ fn repaired_entry(
     if cfg!(windows) && codex_home.is_some() {
         env.retain(|key, _| !key.eq_ignore_ascii_case("CODEX_HOME"));
     }
-    for (k, v) in mcp_launch_for(codex_home).2 {
+    for (k, v) in mcp_launch_for(codex_home).2.into_iter().chain(mcp_env(harness)) {
         env.insert(k, json!(v));
     }
     if !env.is_empty() {
@@ -866,6 +907,15 @@ fn resolve_codex_profile_for_preview(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Prefix that selects a Claude profile for one printed command.
+pub(crate) fn profile_assignment(dir: &str) -> String {
+    if cfg!(windows) {
+        format!("$env:{}='{}'; ", claude::DIR_ENV, dir.replace('\'', "''"))
+    } else {
+        format!("{}={} ", claude::DIR_ENV, shlex_quote(dir))
+    }
+}
+
 pub fn mcp_snippet(harness: &str) -> String {
     let (command, args, env) = mcp_launch();
     match harness {
@@ -888,7 +938,8 @@ pub fn mcp_snippet(harness: &str) -> String {
             )
         }
         "claude" => {
-            let env_flags = env
+            // `-e` takes several values, so another option must separate it from the name.
+            let env_flags = mcp_env(harness)
                 .iter()
                 .map(|(k, v)| format!(" -e {}={}", k, shlex_quote(v)))
                 .collect::<String>();
@@ -896,11 +947,21 @@ pub fn mcp_snippet(harness: &str) -> String {
             let mut servers = Map::new();
             servers.insert("everett".into(), Value::Object(mcp_json_entry(harness)));
             entry.insert("mcpServers".into(), Value::Object(servers));
+            // `claude mcp add` writes to whatever profile its own environment selects.
+            let (profile, state_file) = match claude::relocated() {
+                Some((dir, _)) => (
+                    profile_assignment(&dir.to_string_lossy()),
+                    mcp_path(harness).display().to_string(),
+                ),
+                None => (String::new(), "~/.claude.json".to_string()),
+            };
             format!(
-                "# user scope, all projects:\nclaude mcp add --scope user{} everett -- {} {}\n# (or add under \"mcpServers\" in ~/.claude.json)\n{}\n",
+                "# user scope, all projects:\n{}claude mcp add{} --scope user everett -- {} {}\n# (or add under \"mcpServers\" in {})\n{}\n",
+                profile,
                 env_flags,
                 shlex_quote(&command),
                 args.join(" "),
+                state_file,
                 serde_json::to_string_pretty(&entry).unwrap()
             )
         }
@@ -959,6 +1020,10 @@ pub fn mcp_snippet(harness: &str) -> String {
 }
 
 pub fn apply_mcp(harness: &str, repair: bool) -> std::result::Result<String, String> {
+    register_mcp(harness, repair).and_then(|report| remember_profile(harness, report))
+}
+
+fn register_mcp(harness: &str, repair: bool) -> std::result::Result<String, String> {
     if harness == "pi" {
         return apply("pi", None).map(|m| format!("{} (the extension exposes Everett tools through Pi)", m));
     }

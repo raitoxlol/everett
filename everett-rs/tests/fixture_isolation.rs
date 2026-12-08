@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 const POISONED_HOMES: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
     "DEVIN_HOME",
     "PI_CODING_AGENT_DIR",
     "HERMES_HOME",
@@ -44,6 +45,13 @@ fn seed_devin_db(dir: &Path) {
 fn fixture_children_ignore_exported_harness_homes() {
     let host = tempfile::tempdir().unwrap();
     seed_devin_db(&host.path().join("devin"));
+    let claude = host.path().join("devin/projects/host");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(
+        claude.join("host.jsonl"),
+        "{\"sessionId\":\"claude-leak\",\"type\":\"ai-title\",\"aiTitle\":\"Host session\"}\n",
+    )
+    .unwrap();
     for name in POISONED_HOMES {
         std::env::set_var(name, host.path().join("devin"));
     }
@@ -67,9 +75,11 @@ fn fixture_children_ignore_exported_harness_homes() {
         .env("PATH", common::HERMETIC_PATH)
         .output()
         .unwrap();
-    assert!(
-        String::from_utf8_lossy(&leaky.stdout).contains("host-leak"),
-        "poison did not reach an inheriting child: {}",
-        String::from_utf8_lossy(&leaky.stdout)
-    );
+    for leaked in ["host-leak", "claude-leak"] {
+        assert!(
+            String::from_utf8_lossy(&leaky.stdout).contains(leaked),
+            "poison did not reach an inheriting child: {}",
+            String::from_utf8_lossy(&leaky.stdout)
+        );
+    }
 }

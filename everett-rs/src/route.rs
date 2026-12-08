@@ -273,12 +273,19 @@ pub fn resume_command(session: &Session, text: &str) -> String {
     let cwd = if session.cwd.is_empty() { "." } else { &session.cwd };
     let cd = format!("cd {}", shlex_quote(cwd));
     match session.harness.as_str() {
-        "claude" => format!(
-            "{} && claude --resume {} {}",
-            cd,
-            shlex_quote(&session.id),
-            shlex_quote(text)
-        ),
+        "claude" => {
+            let profile = crate::adapters::claude::relocated()
+                .map(|(dir, _)| crate::install::profile_assignment(&dir.to_string_lossy()))
+                .unwrap_or_default();
+            let id = shlex_quote(&session.id);
+            let text = shlex_quote(text);
+            if cfg!(windows) {
+                // PowerShell sets the variable as its own statement, before `cd`.
+                format!("{profile}{cd} && claude --resume {id} {text}")
+            } else {
+                format!("{cd} && {profile}claude --resume {id} {text}")
+            }
+        }
         "codex" => {
             let home = session.codex_home.clone().or_else(|| {
                 crate::adapters::codex::home_override().map(|path| crate::paths::realpath(&path))
