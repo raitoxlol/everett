@@ -937,9 +937,14 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
         return 2;
     }
-    let result = match crate::send::send_inbox(session, args.text.as_deref().unwrap_or(""), args.wait, None, 1.0, args.idempotency_key.as_deref()) {
+    let text = args.text.as_deref().unwrap_or("");
+    let fallback = args.mode == "ping";
+    let result = match crate::send::send_inbox_with_options(session, text, None, None, crate::send::InboxOptions {
+        wait: args.wait, poll: 1.0, key: args.idempotency_key.as_deref(), t3_binding: None,
+        local_only: fallback, dispatch_local_webhook: true,
+    }) {
         Ok(mut r) => {
-            if args.mode == "ping" {
+            if fallback {
                 crate::send::mark_ping_fallback(&mut r, session);
             }
             r

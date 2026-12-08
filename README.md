@@ -423,7 +423,7 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett dashboard [--port 7347] [--no-open]` | Native Rust binary only: read-only local browser dashboard with session cards, filters, activity state, and copyable CLI actions. |
 | `everett route "<text>" [--router local\|jev] [--json]` | Picks the session a request continues: `SESSION`, `NEW`, or `ASK`, with a confidence and the resume command. It never sends. |
 | `everett send "<text>" [--dry-run] [--timeout S] [--router …]` | Routes and pings immediately. Idle local sessions run headless; verified local Claude background sessions receive a native inbox nudge. With no live path, a local ping queues in the inbox and the receipt says `QUEUED, NOT PINGED`. `NEW` and `ASK` send nothing unless explicitly resolved. See [Live delivery](#live-delivery). |
-| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` dispatches immediately or fails. Explicit `inbox` is legacy queue delivery for hooks, polling, or remote transports. `auto` and `resume` retain compatibility behavior. `--wait S` applies to explicit inbox delivery. |
+| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` can fall back to the local inbox when there is no live path. Explicit `inbox` queues for hooks, polling, or remote transports. `auto` and `resume` retain compatibility behavior. |
 | `everett status MESSAGE_ID [--json]` | Check a local request you sent. The original message ID shows pickup and any reply, even after the inbox has been read. |
 | `everett sent [--to ID] [--json]` | Recover up to 50 recent local request receipts for the current sender, newest first. `--to` filters by exact recipient session ID. |
 | `everett retry MESSAGE_ID [--json]` | Nudge the original T3 thread for a still-queued ping you sent. Reuses the inbox request and message ID. Check pickup with `everett status MESSAGE_ID`. |
@@ -674,10 +674,10 @@ SSH needs no registry, account sign-in, hosted relay, or Everett listener. See
 ## Live delivery
 
 Default sends use `ping`: an immediate headless run for an idle local session or a
-verified same-session native Claude background nudge. Unsupported immediate transports
-fail explicitly rather than silently queueing. A native nudge uses a durable inbox item;
-if attachment fails afterward, the error identifies that retained item. Dispatch is not
-inbox consumption or task completion.
+verified same-session native Claude background nudge. A local target without a live
+path can receive an inbox fallback. A native nudge uses a durable inbox item. If
+attachment fails afterward, the error identifies that retained item. Inbox consumption
+and task completion are reported separately from dispatch.
 See [agent support and wake](docs/agent-support.md) and the
 [delivery policy and explicit queue exceptions](docs/message-delivery.md).
 
@@ -902,7 +902,7 @@ After 2.6.1, the stdio server uses shorter initialization instructions and tool 
 |---|---|---|
 | `everett_ls` | `hours?`, `harness?`, `all?` | Set `all: true` to include automation sessions. Your own session is marked `you`. Like local `everett ls --json`, this includes `t3_thread_id` alongside the native session `id` when a T3 thread mapping is available. Overview only -- not for picking a send target. |
 | `everett_route` | `text`, `router?`, `hours?` | `SESSION` / `NEW` / `ASK`, confidence, router used, candidates. Never sends; excludes the caller when known. |
-| `everett_send` | `text`, `to?`, `hours?`, `spawn?`, `dir?`, `harness?`, `timeout?`, `mode?`, `wait?`, `reply_to?` | Routes then pings by default. Dispatch is separate from inbox pickup. Unsupported immediate paths fail explicitly; `mode: "inbox"` opts into legacy hooks/polling/remote queues. `reply_to` queues a correlated answer. |
+| `everett_send` | `text`, `to?`, `hours?`, `spawn?`, `dir?`, `harness?`, `timeout?`, `mode?`, `wait?`, `reply_to?` | Routes then pings by default, with a local inbox fallback when there is no live path. Remote queue delivery requires `mode: "inbox"`. `reply_to` queues a correlated answer. |
 | `everett_directory` | `ids`, `name?` | Labels supplied exact IDs with their canonical address and any available name, kind, project, and delivery details. Optionally filter those IDs by exact, case-insensitive name; lookup reports `unique`, `ambiguous`, or `none`. It does not discover additional IDs. The [gateway address book](docs/gateway.md#address-book-name-the-inboxes-you-share) uses its own allowlist instead of caller-supplied IDs. |
 | `everett_learn` | `fact`, `project?`, `scope?`, `key?`, `ttl_seconds?` | Stores a secret-filtered fact. Durable facts queue for shared core; temporary facts stay in local search until expiry. `key` names a fact that changes so a new value replaces the old in memory search. |
 | `everett_recall` | `query`, `project?`, `scope?`, `limit?`, `explain?` | Searches every learned fact in the shared memory.db with word, stem, and typo-tolerant matching. Reads the same file Python Teresis clients use; `limit` defaults to 5 (1 to 50). |

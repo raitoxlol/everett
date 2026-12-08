@@ -746,6 +746,9 @@ pub(crate) fn delivery_for(
     }
     if mode == "ping" {
         require_local_prompt_for(caller)?;
+        if external::is_external(&session.harness) && external::device_target(&session.id).is_some() {
+            return Err(EverettError::new(4, "No immediate remote ping transport. Nothing was queued. Use --mode inbox for remote delivery."));
+        }
         if ping_falls_back(session, transport) {
             return Ok(Delivery::Inbox);
         }
@@ -784,13 +787,9 @@ pub(crate) fn delivery_for(
 /// True when a ping has no live path to this session and should queue in its local inbox as the
 /// fallback instead of refusing: no wake transport at all (registered external agents, Hermes
 /// sessions without an armed watcher, other harnesses' open sessions), or an attached session
-/// whose harness has no native nudge. A registered external agent on another device keeps the
-/// refusal, because its inbox is remote. The caller reports the fallback with
+/// whose harness has no native nudge. The caller reports the fallback with
 /// [`mark_ping_fallback`], so the receipt says the request was queued, not pinged.
-pub(crate) fn ping_falls_back(session: &Session, transport: PingTransport) -> bool {
-    if external::is_external(&session.harness) && external::device_target(&session.id).is_some() {
-        return false;
-    }
+fn ping_falls_back(session: &Session, transport: PingTransport) -> bool {
     match transport {
         PingTransport::InboxOnly => true,
         PingTransport::Attached => crate::capability::wake_transport_kind(&session.harness)
@@ -801,7 +800,7 @@ pub(crate) fn ping_falls_back(session: &Session, transport: PingTransport) -> bo
     }
 }
 
-pub const PING_INBOX_FALLBACK_NOTE: &str = "No armed live wake for this Hermes session right now, so the request was queued in its inbox as the fallback. If its Hermes host is starting, the plugin wakes the session as soon as the host can start turns; otherwise the message surfaces on the session's next turn.";
+pub const PING_INBOX_FALLBACK_NOTE: &str = "Not pinged: no armed live wake for this Hermes session right now, so the request was queued in its inbox as the fallback. If its Hermes host is starting, the plugin wakes the session as soon as the host can start turns; otherwise the message surfaces on the session's next turn.";
 
 /// Why a ping to `session` queued instead of pinging, and when the recipient will see it.
 pub fn ping_fallback_note(session: &Session) -> String {
@@ -1004,10 +1003,11 @@ pub(crate) fn ping_execute(
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
     }
-    let falls_back = transport == PingTransport::InboxOnly
-        || matches!(delivery_for(session, "ping", None, caller_recipient)?, Delivery::Inbox);
-    if falls_back {
-        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
+    let delivery = delivery_for(session, "ping", None, caller_recipient)?;
+    if transport == PingTransport::InboxOnly || matches!(delivery, Delivery::Inbox) {
+        let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
+            wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: true, dispatch_local_webhook: true,
+        })?;
         mark_ping_fallback(&mut out, session);
         let evidence = inbox_evidence(&out);
         return Ok(PingOutcome { receipt: out, evidence });
@@ -1211,7 +1211,7 @@ pub(crate) fn send_inbox_with_options(
     if external::is_external(&session.harness) {
         if let Some(target) = external::device_target(&session.id) {
             if local_only {
-                return Err(EverettError::new(2, "Gateway destination must have a local inbox."));
+                return Err(EverettError::new(2, "Destination must have a local inbox."));
             }
             let out = crate::peer::send_as(&target, text, key, caller, caller_harness)?;
             let reply_inbox = sender_info_as(caller, caller_harness)

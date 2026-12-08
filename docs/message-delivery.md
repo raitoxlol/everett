@@ -65,9 +65,8 @@ Remote transports still fail without queueing, and `auto` keeps its refusal. Use
 target that would only queue.
 
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
-being alive does not prove it can receive a prompt. Legacy queue delivery requires
-an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
-previous behavior only when explicitly selected.
+being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
+`mode: "inbox"` to request queue delivery directly.
 
 ## Headless Codex
 
@@ -100,8 +99,8 @@ identity fails closed. Local CLI and MCP `ping` or `auto` sends then return
 `mode: "ping"`, `transport: "omp-extension"`, and
 `wake: {"state": "extension_pending"}`. This confirms inbox acceptance by the
 watcher transport. It does not confirm a nudge, pickup, or reply; `pinged` remains
-false. Missing, expired, malformed, or mismatched capabilities retain the refusal
-for attached OMP sessions, without queueing a request.
+false. If an attached OMP session lacks a valid, fresh capability, `ping` queues
+in its inbox and `auto` refuses delivery.
 
 The idle watcher calls `pi.sendMessage` with `triggerTurn: true`,
 `deliverAs: "nextTurn"`, and agent attribution. Its fixed text names only the

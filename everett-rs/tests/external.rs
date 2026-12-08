@@ -316,6 +316,7 @@ fn device_binding_roundtrips_and_validates_the_relay_target() {
 #[test]
 fn bound_external_send_uses_the_relay_and_never_writes_a_local_inbox() {
     let fx = fixture();
+    common::claude_inbox_owner(&fx.home(), "fixture-owner");
     let add = run(
         &fx,
         &[
@@ -348,6 +349,23 @@ fn bound_external_send_uses_the_relay_and_never_writes_a_local_inbox() {
         "",
     );
     assert_eq!(results[0]["isError"], true);
+    assert!(!fx.home().join(".everett/inbox/ext-hugo.jsonl").exists());
+
+    for extra in [None, Some("--dry-run")] {
+        let mut args = vec!["send", "Report status", "--to", "ext-hugo", "--json"];
+        args.extend(extra);
+        let ping = run(&fx, &args, None, "fixture-owner", "");
+        assert_eq!(ping.status.code(), Some(4), "{ping:?}");
+        assert!(String::from_utf8_lossy(&ping.stderr).contains("No immediate remote ping transport"), "{ping:?}");
+    }
+    let ping = mcp(
+        &fx,
+        &[("everett_send", json!({"to": "ext-hugo", "text": "Ping"}))],
+        "fixture-owner",
+        "",
+    );
+    assert_eq!(ping[0]["isError"], true, "{ping:?}");
+    assert!(ping[0].to_string().contains("No immediate remote ping transport"), "{ping:?}");
     assert!(!fx.home().join(".everett/inbox/ext-hugo.jsonl").exists());
 }
 
