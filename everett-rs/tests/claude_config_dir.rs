@@ -150,6 +150,88 @@ fn a_non_utf8_profile_is_refused_before_install_writes() {
 }
 
 #[test]
+fn an_unsaveable_everett_config_is_refused_before_install_writes() {
+    for args in [
+        &["install-hooks", "--claude", "--apply"][..],
+        &["install-mcp", "--claude", "--apply"][..],
+    ] {
+        let f = fixture();
+        let config = f.home().join(".everett/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"claude_config_dir = \xff\n").unwrap();
+        let dir = relocated(&f);
+        let out = run(&f, Some(&dir), args);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot save claude_config_dir"), "{out:?}");
+        assert!(!dir.exists(), "{args:?} wrote before refusing the config");
+        assert_default_profile_untouched(&f);
+    }
+}
+
+#[test]
+fn an_unwritable_everett_config_is_refused_before_install_writes() {
+    struct Restore<'a>(&'a Path);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    for args in [
+        &["install-hooks", "--claude", "--apply"][..],
+        &["install-mcp", "--claude", "--apply"][..],
+    ] {
+        let f = fixture();
+        let everett_dir = f.home().join(".everett");
+        std::fs::create_dir_all(&everett_dir).unwrap();
+        std::fs::write(everett_dir.join("config.toml"), "vault = \"local\"\n").unwrap();
+        std::fs::set_permissions(&everett_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _restore = Restore(&everett_dir);
+        let dir = relocated(&f);
+        let out = run(&f, Some(&dir), args);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot save claude_config_dir"), "{out:?}");
+        assert!(!dir.exists(), "{args:?} wrote before refusing the config");
+        assert_default_profile_untouched(&f);
+    }
+}
+
+#[test]
+fn saving_a_profile_preserves_a_symlinked_everett_config() {
+    let f = fixture();
+    let everett_dir = f.home().join(".everett");
+    let dotfiles = f.home().join("dotfiles");
+    std::fs::create_dir_all(&everett_dir).unwrap();
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    let target = dotfiles.join("config.toml");
+    std::fs::write(&target, "router = \"local\"\n").unwrap();
+    let link = everett_dir.join("config.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let dir = relocated(&f);
+    ok(&f, Some(&dir), &["install-hooks", "--claude", "--apply"]);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    let saved = std::fs::read_to_string(&target).unwrap();
+    assert!(saved.contains("router = \"local\""), "{saved}");
+    assert!(saved.contains(&format!("claude_config_dir = \"{}\"", dir.display())), "{saved}");
+}
+
+#[test]
+fn switching_saved_profiles_reports_the_old_and_new_directories() {
+    let f = both_profiles();
+    let first = f.home().join("claude-one");
+    let second = f.home().join("claude-two");
+    let initial = ok(&f, Some(&first), &["install-hooks", "--claude", "--apply"]);
+    assert!(initial.contains(&format!("saved claude_config_dir ({})", first.display())), "{initial}");
+    let switched = ok(&f, Some(&second), &["install-hooks", "--claude", "--apply"]);
+    assert!(
+        switched.contains(&format!("saved claude_config_dir ({} -> {})", first.display(), second.display())),
+        "{switched}"
+    );
+    assert!(saved_config(&f).contains(&format!("claude_config_dir = \"{}\"", second.display())));
+}
+
+#[test]
 fn processes_without_the_variable_use_the_saved_profile() {
     let f = both_profiles();
     let dir = relocated(&f);
@@ -291,6 +373,18 @@ fn doctor_names_the_selected_profile_and_flags_an_unsaved_one() {
     let saved = doctor(None);
     assert!(saved.contains("(from claude_config_dir in "), "{saved}");
     assert!(!saved.contains("not saved"), "{saved}");
+}
+
+
+#[test]
+fn doctor_warns_when_a_saved_profile_aliases_the_default_directory() {
+    let f = both_profiles();
+    let default = f.home().join(".claude");
+    ok(&f, Some(&default), &["install-mcp", "--claude", "--apply"]);
+    let doctor = String::from_utf8(run(&f, None, &["doctor"]).stdout).unwrap();
+    assert!(doctor.contains("this is the default directory"), "{doctor}");
+    assert!(doctor.contains(".claude/.claude.json"), "{doctor}");
+    assert!(doctor.contains("remove that line to use ~/.claude"), "{doctor}");
 }
 
 #[test]

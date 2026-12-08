@@ -137,23 +137,34 @@ fn claude_profile_check() -> Option<(Option<bool>, String)> {
     let (dir, source) = relocated()?;
     let config = crate::config::config_path();
     let missing = if dir.is_dir() { "" } else { "; the directory does not exist" };
+    let default = crate::session::home().join(".claude");
+    let default_alias = if dir == default {
+        format!(
+            "; this is the default directory, but treating it as relocated puts MCP state in {} while Claude started without CLAUDE_CONFIG_DIR reads {}",
+            dir.join(".claude.json").display(),
+            crate::session::home().join(".claude.json").display(),
+        )
+    } else {
+        String::new()
+    };
+    let healthy = missing.is_empty() && default_alias.is_empty();
     Some(match source {
         DirSource::Environment if saved_dir().as_ref() != Some(&dir) => (
             Some(false),
             format!(
-                "claude config: {} (from CLAUDE_CONFIG_DIR, not saved{missing}); Everett started without the variable reads {}. Run `everett install-mcp --claude --apply` to save it.",
+                "claude config: {} (from CLAUDE_CONFIG_DIR, not saved{missing}); Everett started without the variable reads {}. Run `everett install-mcp --claude --apply` to save it{default_alias}",
                 dir.display(),
                 saved_dir().unwrap_or_else(|| crate::session::home().join(".claude")).display(),
             ),
         ),
         DirSource::Environment => (
-            Some(missing.is_empty()),
-            format!("claude config: {} (from CLAUDE_CONFIG_DIR{missing})", dir.display()),
+            Some(healthy),
+            format!("claude config: {} (from CLAUDE_CONFIG_DIR{missing}){default_alias}", dir.display()),
         ),
         DirSource::EverettConfig => (
-            Some(missing.is_empty()),
+            Some(healthy),
             format!(
-                "claude config: {} (from claude_config_dir in {}{missing}); remove that line to use ~/.claude",
+                "claude config: {} (from claude_config_dir in {}{missing}); remove that line to use ~/.claude{default_alias}",
                 dir.display(),
                 config.display(),
             ),

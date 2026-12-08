@@ -77,10 +77,14 @@ pub(crate) fn hook_events(harness: &str) -> impl Iterator<Item = &'static str> {
     hooks_for(harness).iter().map(|(event, _, _)| *event)
 }
 
-fn exe() -> String {
+fn exe_identity() -> (String, bool) {
     launcher::current()
-        .map(|(path, _)| path.to_string_lossy().to_string())
-        .unwrap_or_else(|| "everett".to_string())
+        .map(|(path, on_path)| (path.to_string_lossy().to_string(), on_path))
+        .unwrap_or_else(|| ("everett".to_string(), false))
+}
+
+fn exe() -> String {
+    exe_identity().0
 }
 
 /// Whether two spellings name the same existing file.
@@ -198,14 +202,16 @@ fn command_tokens(command: &str) -> Option<Vec<String>> {
 /// `script`, else None. A registration that still mentions Everett + the script
 /// but whose Everett binary is gone or non-executable is stale: it fails silently.
 fn hook_state(command: &str, script: &str) -> Option<bool> {
-    hook_state_for(command, script, &exe())
+    let (own_exe, launcher_on_path) = exe_identity();
+    hook_state_identity(command, script, &own_exe, launcher_on_path)
 }
 
-/// `own_exe` is this binary's path. Our own `<own_exe> hook <script>` command is
-/// Everett's even when the path does not contain "everett" (a renamed binary or
-/// a build directory), so installing twice never stacks duplicate hooks. A
-/// launcher and the file it links to are the same binary.
-fn hook_state_for(command: &str, script: &str, own_exe: &str) -> Option<bool> {
+/// `own_exe` is this binary's recorded path. Our own `<own_exe> hook <script>`
+/// command is Everett's even when the path does not contain "everett" (a
+/// renamed binary or a build directory), so installing twice never stacks
+/// duplicate hooks. When a PATH launcher exists, only that stable spelling is
+/// healthy; a versioned spelling of the same file must migrate before upgrade.
+fn hook_state_identity(command: &str, script: &str, own_exe: &str, require_exact_spelling: bool) -> Option<bool> {
     if !command.contains(script) {
         return None;
     }
@@ -220,7 +226,22 @@ fn hook_state_for(command: &str, script: &str, own_exe: &str) -> Option<bool> {
         return Some(false); // launches the retired Python package
     }
     match tokens.and_then(|t| t.first().cloned()) {
-        Some(first) => Some(crate::proc::executable_ok(&first)),
+        Some(first) => {
+            if !crate::proc::executable_ok(&first) {
+                return Some(false);
+            }
+            let resolved = if first.contains('/') || (cfg!(windows) && first.contains('\\')) {
+                Some(first)
+            } else {
+                crate::proc::which(&first, &std::env::var("PATH").unwrap_or_default())
+            };
+            Some(resolved.is_some_and(|path| {
+                // Without a PATH launcher there is no more durable spelling to
+                // prefer, so keep the old executable health check. Once one exists,
+                // every Everett registration should move to that spelling.
+                path == own_exe || !require_exact_spelling
+            }))
+        }
         None => Some(false),
     }
 }
@@ -460,6 +481,7 @@ fn open_codex_settings(name: &'static str) -> std::result::Result<SettingsFile, 
 fn validate_profile(harness: &str) -> std::result::Result<(), String> {
     if harness == "claude" {
         claude::ensure_env_dir_representable()?;
+        claude::ensure_profile_saveable()?;
     }
     Ok(())
 }
@@ -469,7 +491,10 @@ fn remember_profile(harness: &str, report: String) -> std::result::Result<String
     if harness != "claude" {
         return Ok(report);
     }
-    Ok(match claude::remember_env_dir()? {
+    let saved = claude::remember_env_dir().map_err(|error| {
+        format!("{error}; install files were already written before the profile could be saved: {report}")
+    })?;
+    Ok(match saved {
         Some(saved) => format!("{report}; {saved}"),
         None => report,
     })
@@ -1655,10 +1680,10 @@ mod hook_identity_tests {
         assert!(!own.contains("everett"), "fixture path must not contain everett: {own}");
         let command = format!("{} hook grok_stop", shlex_quote(&own));
         // Our own command counts as installed, so a second install adds no duplicate.
-        assert_eq!(hook_state_for(&command, "grok_stop", &own), Some(true));
+        assert_eq!(hook_state_identity(&command, "grok_stop", &own, false), Some(true));
         // Another tool's hook with the same script name is not ours.
-        assert_eq!(hook_state_for("/usr/local/bin/other hook grok_stop", "grok_stop", &own), None);
+        assert_eq!(hook_state_identity("/usr/local/bin/other hook grok_stop", "grok_stop", &own, false), None);
         // The old substring rule still marks a missing Everett binary as stale.
-        assert_eq!(hook_state_for("/gone/everett hook grok_stop", "grok_stop", &own), Some(false));
+        assert_eq!(hook_state_identity("/gone/everett hook grok_stop", "grok_stop", &own, false), Some(false));
     }
 }

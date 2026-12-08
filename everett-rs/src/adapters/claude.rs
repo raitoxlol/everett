@@ -59,6 +59,22 @@ pub(crate) fn ensure_env_dir_representable() -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse before harness writes when the Everett config cannot even be read
+/// for the update that remembers this profile. This catches invalid UTF-8 and
+/// unreadable config files instead of leaving a partial install behind.
+pub(crate) fn ensure_profile_saveable() -> Result<(), String> {
+    let Some(dir) = env_dir() else { return Ok(()) };
+    if saved_dir().as_ref() == Some(&dir) {
+        return Ok(());
+    }
+    crate::config::ensure_saveable()
+        .map(|_| ())
+        .map_err(|error| format!(
+            "cannot save {DIR_KEY} in Everett's config at {}: {error}",
+            crate::config::config_path().display()
+        ))
+}
+
 /// `.claude.json` (user MCP servers) sits beside the default directory but
 /// inside a relocated one.
 pub(crate) fn state_file() -> PathBuf {
@@ -72,9 +88,14 @@ pub(crate) fn remember_env_dir() -> Result<Option<String>, String> {
         return Ok(None);
     }
     let text = dir.to_str().ok_or_else(|| format!("{DIR_ENV} {dir:?} is not valid UTF-8"))?;
+    let previous = saved_dir();
     let path = crate::config::set_value(DIR_KEY, text)
         .map_err(|error| format!("cannot save {DIR_KEY} in Everett's config: {error}"))?;
-    Ok(Some(format!("saved {DIR_KEY} in {}", path.display())))
+    let change = match previous {
+        Some(previous) => format!("{} -> {}", previous.display(), dir.display()),
+        None => dir.display().to_string(),
+    };
+    Ok(Some(format!("saved {DIR_KEY} ({change}) in {}", path.display())))
 }
 
 fn content_text(d: &Map<String, Value>, types: &[&str]) -> Option<String> {

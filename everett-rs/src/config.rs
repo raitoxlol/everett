@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::session::home;
 
@@ -212,6 +212,53 @@ fn toml_escape(value: &str) -> String {
     out
 }
 
+/// The file `set_value` atomically replaces. Following an existing symlink keeps
+/// dotfiles workflows intact: the symlink remains in `~/.everett` while its
+/// target is replaced. A broken symlink keeps the old behavior and is replaced.
+fn write_target(path: &Path) -> PathBuf {
+    let linked = fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if linked {
+        if let Ok(target) = fs::canonicalize(path) {
+            return target;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Validate the operations `set_value` needs before an installer writes harness
+/// files: create/open the lock, read the existing config as UTF-8, and write a
+/// temporary file beside it. The temporary file is removed before returning.
+pub(crate) fn ensure_saveable() -> io::Result<PathBuf> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_target = path.with_file_name(".config.lock");
+    let lock = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&lock_target)?;
+    use fs2::FileExt;
+    lock.lock_exclusive()?;
+    match fs::read_to_string(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // `set_value` writes a temporary file in this directory before replacing
+    // the config. Prove that is possible now rather than after a partial install.
+    let target = write_target(&path);
+    let tmp = target.with_file_name(format!(
+        ".{}.{}.preflight",
+        target.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    let written = fs::write(&tmp, b"");
+    let removed = fs::remove_file(&tmp);
+    written?;
+    removed?;
+    Ok(path)
+}
+
 pub fn set_value(key: &str, value: &str) -> io::Result<PathBuf> {
     let path = config_path();
     if let Some(parent) = path.parent() {
@@ -306,20 +353,21 @@ pub fn set_value(key: &str, value: &str) -> io::Result<PathBuf> {
             }
         }
     }
+    let target = write_target(&path);
     #[cfg(unix)]
     {
-        let tmp = path.with_file_name(format!(
+        let tmp = target.with_file_name(format!(
             ".{}.{}.tmp",
-            path.file_name().unwrap().to_string_lossy(),
+            target.file_name().unwrap().to_string_lossy(),
             std::process::id()
         ));
         fs::write(&tmp, lines.join("\n") + "\n")?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, &path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &target)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(windows)]
-    crate::storage::save(&path, (lines.join("\n") + "\n").as_bytes()).map_err(io::Error::other)?;
+    crate::storage::save(&target, (lines.join("\n") + "\n").as_bytes()).map_err(io::Error::other)?;
     Ok(path)
 }
 

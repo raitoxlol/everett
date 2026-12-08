@@ -170,7 +170,19 @@ pub(super) fn status() -> (Option<bool>, String) {
             r#"
 if (!$task) { 'missing' }
 elseif ($task.State -eq 'Disabled') { 'disabled' }
-else { 'enabled' }
+else {
+    $arguments = $task.Actions[0].Arguments
+    if ($arguments -match '-EncodedCommand\s+(\S+)') {
+        $outer = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
+        if ($outer -match "& \(\[Text\.Encoding\]::Unicode\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)\) trunk merge") {
+            $executable = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
+            if (Test-Path -LiteralPath $executable -PathType Leaf) { 'enabled' }
+            else { 'missing-executable' }
+        }
+        else { 'unknown-executable' }
+    }
+    else { 'unknown-executable' }
+}
 "#,
             &[],
         )
@@ -179,11 +191,19 @@ else { 'enabled' }
         Ok(state) if state == "enabled" => (Some(true), "configured Windows scheduled task".into()),
         Ok(state) if state == "missing" => (
             None,
-            "not scheduled (optional, Windows Task Scheduler)".into(),
+            "not scheduled (optional, Windows Task Scheduler; `everett trunk schedule --apply`)".into(),
+        ),
+        Ok(state) if state == "missing-executable" => (
+            Some(false),
+            "Windows scheduled task is configured, but its Everett executable is missing; run `everett trunk schedule --apply`".into(),
+        ),
+        Ok(state) if state == "unknown-executable" => (
+            Some(false),
+            "Windows scheduled task does not record a recognizable Everett executable; run `everett trunk schedule --apply`".into(),
         ),
         Ok(state) => (
             Some(false),
-            format!("Windows scheduled task state: {state}"),
+            format!("Windows scheduled task state: {state}; run `everett trunk schedule --apply`"),
         ),
         Err(err) => (Some(false), err.message),
     }

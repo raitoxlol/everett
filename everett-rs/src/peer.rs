@@ -653,7 +653,9 @@ fn install(request: Install) -> Result<Value> {
     let mut check = tempfile::NamedTempFile::new_in(root()).map_err(io_error)?;
     writeln!(check, "{} {}", pieces[0], pieces[1]).map_err(io_error)?;
     key_fingerprint(check.path())?;
-    let binary = fs::canonicalize(std::env::current_exe().map_err(io_error)?).map_err(io_error)?;
+    let binary = crate::install::launcher::current()
+        .map(|(path, _)| path)
+        .ok_or_else(|| bad("could not resolve the Everett executable"))?;
     let command = crate::proc::shlex_join(&[
         binary.to_string_lossy().into(),
         "peer".into(),

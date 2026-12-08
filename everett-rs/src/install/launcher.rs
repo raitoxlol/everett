@@ -15,6 +15,9 @@ fn find(running: &Path, path_env: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_env)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(NAME))
+        // A recorded TOML/JSON command must be valid UTF-8; lossy conversion would
+        // register a path that does not exist.
+        .filter(|candidate| candidate.to_str().is_some())
         .filter(|candidate| candidate.canonicalize().is_ok_and(|target| target == real))
         // First in PATH order within the best kind: a link (what an upgrade
         // retargets), then a path through a linked directory, then the file.
@@ -46,4 +49,25 @@ pub(crate) fn note() -> Option<String> {
             path.display()
         )
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn non_utf8_path_candidates_are_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = dir.path().join("cellar/everett");
+        std::fs::create_dir_all(running.parent().unwrap()).unwrap();
+        std::fs::write(&running, b"").unwrap();
+        let mut bytes = dir.path().as_os_str().as_encoded_bytes().to_vec();
+        bytes.extend_from_slice(b"/bin-\xff");
+        let non_utf8 = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        std::fs::create_dir_all(&non_utf8).unwrap();
+        symlink(&running, non_utf8.join(NAME)).unwrap();
+        assert!(find(&running, non_utf8.as_os_str()).is_none());
+    }
 }

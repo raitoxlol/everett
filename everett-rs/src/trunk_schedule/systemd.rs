@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -208,6 +207,18 @@ pub(super) fn remove() -> Result<Map<String, Value>> {
     Ok(serde_json::from_value(json!({"path":path, "removed":existed})).unwrap())
 }
 
+fn service_executable() -> Option<PathBuf> {
+    let text = fs::read_to_string(service_path()).ok()?;
+    let line = text.lines().find(|line| line.starts_with("ExecStart=:"))?;
+    let rest = line.strip_prefix("ExecStart=:")?.trim_start();
+    let quoted = rest.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    // Everett writes `%` as `%%` because `%` is a systemd specifier. The
+    // executable itself cannot contain quotes or backslashes (render_with
+    // rejects them), so the first closing quote terminates it unambiguously.
+    Some(PathBuf::from(quoted[..end].replace("%%", "%")))
+}
+
 pub(super) fn status() -> (Option<bool>, String) {
     if !timer_path().exists() && !service_path().exists() {
         return (
@@ -223,6 +234,27 @@ pub(super) fn status() -> (Option<bool>, String) {
                 unit_dir().display()
             ),
         );
+    }
+    match service_executable() {
+        Some(executable) if crate::proc::executable_ok(&executable.to_string_lossy()) => {}
+        Some(executable) => {
+            return (
+                Some(false),
+                format!(
+                    "systemd timer is configured, but its Everett executable {} is missing or not executable; run `everett trunk schedule --apply`",
+                    executable.display()
+                ),
+            )
+        }
+        None => {
+            return (
+                Some(false),
+                format!(
+                    "systemd service {} does not record a valid Everett executable; run `everett trunk schedule --apply`",
+                    service_path().display()
+                ),
+            )
+        }
     }
     for action in ["is-enabled", "is-active"] {
         match systemctl(&[action, &format!("{LABEL}.timer")]) {

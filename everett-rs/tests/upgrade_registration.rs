@@ -8,7 +8,8 @@ use common::{copy_executable, fixture, output_retrying_etxtbsy, Fixture, HERMETI
 use serde_json::{json, Value};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 fn cellar(f: &Fixture, version: &str) -> PathBuf {
     let path = f.home().join(format!("Cellar/everett/{version}/bin/everett"));
@@ -112,6 +113,33 @@ fn launcher_registration_survives_an_upgrade_and_cleanup() {
 }
 
 #[test]
+fn a_versioned_hook_path_moves_to_a_same_target_launcher() {
+    let f = claude_user();
+    let old = cellar(&f, "1.0.0");
+    install(&f, &old, &[]);
+    assert_recorded(&f, &old);
+
+    // Adding a package-manager launcher must move existing hook/extension
+    // registrations to that stable spelling even while it still targets the
+    // same versioned file. Waiting until the target changes leaves users with
+    // no warning before the old cellar is cleaned.
+    let launcher = link(&f, "brew/bin", &old);
+    let path = [f.home().join("brew/bin")];
+    let doctor = run(&f, &launcher, &path, &["doctor"]);
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(text.contains("claude  stale"), "{text}");
+
+    let out = run(&f, &launcher, &path, &["install-hooks", "--claude", "--omp", "--pi", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(!report.contains("claude: already installed"), "{report}");
+    let rows = recorded(&f);
+    assert_eq!(rows[0].1, launcher.display().to_string(), "claude hook");
+    assert!(rows[3].1.contains(&launcher.display().to_string()), "omp extension");
+    assert!(rows[4].1.contains(&launcher.display().to_string()), "pi extension");
+}
+
+#[test]
 fn launcher_is_found_when_the_versioned_directory_comes_first_on_path() {
     let f = fixture();
     let old = cellar(&f, "1.0.0");
@@ -143,6 +171,72 @@ fn relative_path_entries_are_never_recorded() {
     link(&f, "relative", &running);
     install(&f, &running, &[PathBuf::from("relative")]);
     assert_recorded(&f, &running);
+}
+
+#[test]
+fn a_working_versioned_hook_path_moves_to_the_launcher() {
+    let f = claude_user();
+    let old = cellar(&f, "1.0.0");
+    // Registered before any launcher existed. The old binary still exists, so a
+    // health check that only tests executability must not leave it behind.
+    install(&f, &old, &[]);
+    assert_recorded(&f, &old);
+
+    let launcher = link(&f, "brew/bin", &cellar(&f, "2.0.0"));
+    let path = [f.home().join("brew/bin")];
+    let doctor = run(&f, &launcher, &path, &["doctor"]);
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(text.contains("claude  stale"), "{text}");
+
+    let out = run(&f, &launcher, &path, &["install-hooks", "--claude", "--omp", "--pi", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(!report.contains("claude: already installed"), "{report}");
+    let out = run(&f, &launcher, &path, &["install-mcp", "--claude", "--codex", "--repair", "--apply"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_recorded(&f, &launcher);
+}
+
+
+#[test]
+fn peer_install_records_the_launcher() {
+    let f = fixture();
+    let versioned = cellar(&f, "1.0.0");
+    let launcher = link(&f, "brew/bin", &versioned);
+    let key = f.home().join("client_key");
+    assert!(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap()
+        .success());
+    let public_key = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let input = json!({"client_id":"client", "public_key":public_key.trim()}).to_string() + "
+";
+
+    let mut path = vec![f.home().join("brew/bin").display().to_string()];
+    path.push(HERMETIC_PATH.to_string());
+    let mut command = Command::new(&launcher);
+    command
+        .env_clear()
+        .current_dir(f.home())
+        .env("HOME", f.home())
+        .env("EVERETT_HOME", f.home())
+        .env("EVERETT_NOTIFY", "none")
+        .env("PATH", path.join(":"))
+        .args(["peer", "install"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let keys = std::fs::read_to_string(f.home().join(".ssh/authorized_keys")).unwrap();
+    let expected_command = format!("command={}{} peer serve --client client{}", '"', launcher.display(), '"');
+    assert!(keys.contains(&expected_command), "{keys}");
+    assert!(!keys.contains(&versioned.display().to_string()), "{keys}");
 }
 
 #[test]

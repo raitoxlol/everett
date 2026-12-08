@@ -147,8 +147,9 @@ builds `main`. From a checkout, use `cargo install --locked --path everett-rs`.
 Hooks, MCP entries, extensions and the nightly schedule record the `everett` on your `PATH` when
 it resolves to the binary doing the install, such as a Homebrew link, so they survive upgrades.
 Otherwise they record that binary's exact path and the install says so. If a registration points
-at a removed version, `everett doctor` reports it; run `everett install-hooks --apply` and
-`everett install-mcp --repair --apply`.
+at a removed version, `everett doctor` reports it; run `everett install-hooks --apply`,
+`everett install-mcp --repair --apply`, and `everett trunk schedule --apply` if you use the
+nightly schedule.
 
 To reproduce a specific release, replace both `vX.Y.Z` placeholders with the same published tag:
 
