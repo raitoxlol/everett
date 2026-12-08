@@ -160,6 +160,66 @@ fn pi_extension_current(source: &str) -> bool {
         && pi_extension_normalized(source) == pi_extension_normalized(&crate::install::pi_extension_source())
 }
 
+/// How a default `ping` reaches each harness on this machine: a live path (ok), or an honest
+/// inbox fallback (`--`, queued and not pinged). Informational; it adds no problems.
+fn ping_report(seen: &[String], sessions: &[crate::session::Session]) -> Vec<(Option<bool>, String)> {
+    let mut out = Vec::new();
+    let has = |h: &str| seen.iter().any(|s| s == h);
+    let armed = |harness: &str, check: &dyn Fn(&str) -> bool| {
+        sessions.iter().filter(|s| s.harness == harness && check(&s.id)).count()
+    };
+    let fallback = "open sessions: queued in the inbox, not pinged";
+    if has("claude") {
+        let installed = crate::install::installed("claude", None).unwrap_or_default();
+        let watcher = ["SessionStart", "Stop"].iter().all(|e| installed.get(*e).map(String::as_str) == Some("ok"));
+        let count = armed("claude", &|id| crate::rewake::armed(id));
+        out.push(if watcher {
+            (Some(true), format!("  {:<7} asyncRewake wake watcher (claude-rewake), armed in {count} session(s); idle closed sessions resume headlessly", "claude"))
+        } else {
+            (None, format!("  {:<7} no wake watcher hook: {fallback}; run `everett install-hooks --claude --apply`", "claude"))
+        });
+    }
+    if has("codex") {
+        out.push(if crate::codex_queue::supported(None) {
+            (Some(true), format!("  {:<7} open TUIs: `codex queue` (codex-queue); idle closed sessions resume headlessly", "codex"))
+        } else {
+            (None, format!("  {:<7} {fallback} (`codex queue` needs Codex 0.174+); idle closed sessions resume headlessly", "codex"))
+        });
+    }
+    if has("hermes") {
+        let count = armed("hermes", &|id| crate::inbox::wake_armed(id, "hermes"));
+        out.push((if count > 0 { Some(true) } else { None }, format!(
+            "  {:<7} native plugin live wake (hermes-wake), armed in {count} session(s); unarmed sessions: queued in the inbox, not pinged", "hermes")));
+    }
+    if has("omp") {
+        let ok = crate::install::installed("omp", None).ok()
+            .and_then(|e| e.get("extension").cloned()).as_deref() == Some("ok");
+        out.push((ok.then_some(true), format!("  {:<7} {}", "omp", if ok {
+            "live Everett extension watcher (omp-extension) on OMP 18.12.2+"
+        } else {
+            "extension not installed: open sessions queued in the inbox, not pinged; run `everett install-hooks --omp --apply`"
+        })));
+    }
+    for harness in ["pi", "grok", "devin"] {
+        if has(harness) {
+            out.push((None, format!("  {harness:<7} no live ping surface: {fallback}; idle closed sessions resume headlessly")));
+        }
+    }
+    if has("muse") {
+        out.push((None, format!("  {:<7} {fallback}; Muse cannot resume headlessly", "muse")));
+    }
+    if sessions.iter().any(crate::capability::session_is_t3_bound) {
+        out.push((Some(true), format!("  {:<7} owning T3 thread nudged with `t3 thread send` (t3)", "t3code")));
+    }
+    let externals: Vec<&crate::session::Session> = sessions.iter().filter(|s| crate::adapters::external::is_external(&s.harness)).collect();
+    if !externals.is_empty() {
+        out.push((None, format!(
+            "  {:<7} {} registered external agent(s): queued in the inbox; pinged only when an owner webhook rule accepts the nudge (receiver-webhook.json)",
+            "external", externals.len())));
+    }
+    out
+}
+
 fn line(warnings: &mut Vec<String>, ok: Option<bool>, text: &str) {
     if ok == Some(false) {
         warnings.push(text.to_string());
@@ -477,6 +537,10 @@ pub fn run(hours: f64) -> i32 {
     }
 
     let sessions = crate::registry::scan(hours, false, None, "");
+    println!("ping:");
+    for (ok, text) in ping_report(&seen, &sessions) {
+        line(&mut warnings, ok, &text);
+    }
     let (_, totals) = crate::cards::coverage(&sessions);
     line(
         &mut warnings,

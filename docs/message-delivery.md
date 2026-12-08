@@ -68,6 +68,19 @@ Remote-derived callers cannot resume, spawn, or wake local providers. A process
 being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
 `mode: "inbox"` to request queue delivery directly.
 
+## Check ping paths and latency
+
+`everett doctor` has a `ping:` section that shows, for each harness, how a default
+ping reaches it on this machine. `[ok]` lines name a live path and how many sessions
+are armed. `[--]` lines name harnesses where a ping is queued in the inbox, not
+pinged.
+
+`scripts/ping-latency.py TARGET... [--runs 3] [--timeout 120]` runs
+`everett proof wake` for each target and prints the median and range of the time
+from send to correlated reply. It sends as the local human, so replies never land in
+the calling agent's inbox. A target with no live path reports `no_transport`, and
+nothing is queued for it.
+
 ## Interactive Claude Code sessions
 
 `everett install-hooks --claude` registers `everett hook claude_wake_watch` on
