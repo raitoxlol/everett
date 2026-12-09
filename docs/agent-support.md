@@ -14,7 +14,7 @@ a verified database generation. Use `--mode inbox` to bind delivery through pick
 | Agent | Session discovery | Inbox pickup in an open session | Wake an existing session |
 | --- | --- | --- | --- |
 | Claude Code | Claude project transcripts | `UserPromptSubmit`, `PostToolUse`, or MCP polling | Interactive sessions: an `asyncRewake` wake watcher armed at `SessionStart` and re-armed on `Stop` (Claude Code 2.1.3xx, installed by `everett install-hooks --claude`) can wake an idle session. Background sessions: native nudge. Compatibility `--wake`; optional receiver policy |
-| Codex | Codex session transcripts | Supported Codex hooks or MCP polling | No native wake |
+| Codex | Codex session transcripts | Supported Codex hooks or MCP polling | An open Codex TUI (Codex 0.174+) is pinged with `codex queue`, which submits a fixed inbox nudge as its next turn. An idle closed session is resumed headlessly |
 | OMP | OMP session files | Everett extension watcher, agent start, tool results, or MCP polling | Attached idle OMP 18.12.2 wakes through its live Everett extension; local `ping`/`auto` requires a fresh per-session capability |
 | Pi | Pi session files | MCP polling; the Pi extension binds identity and records activity | No native wake |
 | Hermes Agent | Profile session databases | Default native plugin hooks surface validated message-ID notices at turn, tool-result, and verify events; call `everett_inbox` to read contents. Manual/portable MCP setups poll | Native plugin's opt-in `live_wake` sends ID-only nudges for local inbox messages when a session route is available; manual/portable MCP has no wake. Inbox delivery supports CLI and chat-platform sessions |

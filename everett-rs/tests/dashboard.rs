@@ -382,7 +382,10 @@ fn authored_card_omits_ping_for_attached_standalone_codex() {
         "harness": "codex",
         "ts": everett::session::now(),
     }).to_string());
-    let output = fixture.run(&["send", "Your message", "--to", "local:codex/x-1", "--dry-run"]);
+    let output = fixture.run_stdin(
+        &["send", "Your message", "--to", "local:codex/x-1", "--dry-run"],
+        "", &[("EVERETT_CODEX_QUEUE", "0")],
+    );
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("ping fallback; not pinged"), "{output:?}");
 
@@ -391,6 +394,9 @@ fn authored_card_omits_ping_for_attached_standalone_codex() {
         .into_iter()
         .map(|value| serde_json::from_value(value).unwrap())
         .collect();
+    // The dashboard renders in-process while the fixture holds the environment lock.
+    let queue = std::env::var_os("EVERETT_CODEX_QUEUE");
+    std::env::set_var("EVERETT_CODEX_QUEUE", "0");
     let page = everett::dashboard::render_with_authors(
         &sessions,
         std::slice::from_ref(&card),
@@ -400,6 +406,10 @@ fn authored_card_omits_ping_for_attached_standalone_codex() {
         72.0,
         10.0,
     );
+    match queue {
+        Some(value) => std::env::set_var("EVERETT_CODEX_QUEUE", value),
+        None => std::env::remove_var("EVERETT_CODEX_QUEUE"),
+    }
     assert!(page.contains("Session: x-1"));
     assert!(!page.contains("Copy ping command"));
 }
