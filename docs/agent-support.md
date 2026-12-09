@@ -13,7 +13,7 @@ a verified database generation. Use `--mode inbox` to bind delivery through pick
 
 | Agent | Session discovery | Inbox pickup in an open session | Wake an existing session |
 | --- | --- | --- | --- |
-| Claude Code | Claude project transcripts | `UserPromptSubmit`, `PostToolUse`, or MCP polling | Default local `ping` verifies and nudges an existing background session; compatibility `--wake`; optional receiver policy |
+| Claude Code | Claude project transcripts | `UserPromptSubmit`, `PostToolUse`, or MCP polling | Interactive sessions: an `asyncRewake` wake watcher armed at `SessionStart` and re-armed on `Stop` (Claude Code 2.1.3xx, installed by `everett install-hooks --claude`) can wake an idle session. Background sessions: native nudge. Compatibility `--wake`; optional receiver policy |
 | Codex | Codex session transcripts | Supported Codex hooks or MCP polling | No native wake |
 | OMP | OMP session files | Everett extension watcher, agent start, tool results, or MCP polling | Attached idle OMP 18.12.2 wakes through its live Everett extension; local `ping`/`auto` requires a fresh per-session capability |
 | Pi | Pi session files | MCP polling; the Pi extension binds identity and records activity | No native wake |

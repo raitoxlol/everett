@@ -263,3 +263,88 @@ fn explicit_queue_wait_reports_observed_pickup_and_reply() {
         assert!(fx.stdout(&fx.run(&["inbox"])).contains("empty"));
     });
 }
+
+#[test]
+fn armed_claude_wake_watcher_makes_ping_immediate_and_its_exit_drops_the_arm() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join("policy-target.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "claude-rewake", "{receipt}");
+    assert_eq!(receipt["pinged"], true, "{receipt}");
+    assert_eq!(receipt["wake"]["state"], "watcher_armed", "{receipt}");
+    assert!(receipt.get("fallback").is_none(), "{receipt}");
+    // A released lock is no arm: the ping falls back to the inbox and says so.
+    drop(lock);
+    let out = fx.run(&["send", "Second request", "--to", "policy-target", "--json"]);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((receipt["fallback"].as_str(), receipt["pinged"].as_bool()), (Some("inbox"), Some(false)), "{receipt}");
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_ping_ignores_a_symlink_to_a_held_lock() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let unrelated = fx.write("unrelated.lock", "");
+    let lock = std::fs::File::open(&unrelated).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    std::os::unix::fs::symlink(unrelated, dir.join("policy-target.lock")).unwrap();
+
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+    assert_eq!(receipt["pinged"], false, "{receipt}");
+}
+
+#[test]
+fn claude_wake_hook_requires_an_attended_session() {
+    let fx = live_target();
+    // No watcher is armed, so this ping falls back to the inbox, marked for a later watcher.
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target"]);
+    assert!(out.status.success(), "{out:?}");
+    let input = r#"{"session_id":"policy-target"}"#;
+    let args = ["hook", "claude_wake_watch"];
+    for env in [
+        vec![("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        vec![("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CLAUDE_CODE_SESSION_ATTENDED", "0")],
+        vec![("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"), ("CLAUDE_CODE_SESSION_ATTENDED", "1")],
+    ] {
+        let out = fx.run_stdin(&args, input, &env);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!fx.home().join(".everett/inbox/claude-wake").exists());
+    }
+
+    let out = fx.run_stdin(&args, input, &[("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CLAUDE_CODE_SESSION_ATTENDED", "1")]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Everett: 1 new message"), "{out:?}");
+}
+
+#[test]
+fn explicit_inbox_send_is_never_marked_for_a_wake_watcher() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join("policy-target.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = fx.run(&["send", "Just file this", "--to", "policy-target", "--mode", "inbox", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["wake"], false, "{receipt}");
+    assert!(receipt.get("pinged").is_none_or(|p| p == false), "{receipt}");
+    let out = fx.run(&["send", "Ping this", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let rows = std::fs::read_to_string(fx.home().join(".everett/inbox/policy-target.jsonl")).unwrap();
+    let rows: Vec<Value> = rows.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let marked = |text: &str| rows.iter().find(|r| r["text"] == text).map(|r| r["ping_wake"] == true).unwrap();
+    assert!(!marked("Just file this"), "an explicit inbox send must never wake: {rows:?}");
+    assert!(marked("Ping this"), "a ping must be marked for the armed watcher: {rows:?}");
+}

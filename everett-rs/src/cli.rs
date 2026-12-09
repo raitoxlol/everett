@@ -942,6 +942,8 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
     let result = match crate::send::send_inbox_with_options(session, text, None, None, crate::send::InboxOptions {
         wait: args.wait, poll: 1.0, key: args.idempotency_key.as_deref(), t3_binding: None,
         local_only: fallback, dispatch_local_webhook: true,
+        // A ping that fell back may still be woken by a watcher that arms later.
+        ping_wake: fallback,
     }) {
         Ok(mut r) => {
             if fallback {

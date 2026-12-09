@@ -67,6 +67,9 @@ impl Report {
 enum Transport {
     T3(String),
     Omp,
+    /// A watcher armed inside the recipient (Claude asyncRewake, Hermes live wake) reads the
+    /// inbox itself; dispatch is the inbox write.
+    Watcher(&'static str),
     ClaudeBg(claude_wake::PreparedWake),
     Resume,
 }
@@ -76,6 +79,7 @@ impl Transport {
         match self {
             Self::T3(_) => "t3",
             Self::Omp => "omp",
+            Self::Watcher(name) => name,
             Self::ClaudeBg(_) => "claude_bg",
             Self::Resume => "resume",
         }
@@ -88,6 +92,8 @@ fn resolve_transport(target: &Session, caller: &str, deadline: Instant) -> Resul
     }
     if target.source == "t3code" {
         Ok(Transport::T3(crate::t3_wake::validate_target(target)?))
+    } else if let transport @ (send::PingTransport::ClaudeRewake | send::PingTransport::HermesWake) = send::ping_transport(target, None) {
+        Ok(Transport::Watcher(transport.name()))
     } else if crate::omp_wake::available(target) {
         Ok(Transport::Omp)
     } else if send::attached(target, None) {
@@ -140,7 +146,12 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
         return Err(EverettError::new(7, "Hop limit reached; nothing was queued."));
     }
     let recipient = send::local_inbox_target(target)?;
-    let metadata = installation.as_ref().map(|binding| Map::from_iter([("from_hermes_profile".into(), json!(binding))]));
+    // A proof is a ping: mark the row so an armed wake watcher may start a turn for it.
+    let mut metadata = Map::from_iter([(crate::rewake::PING_WAKE.into(), json!(true))]);
+    if let Some(binding) = installation.as_ref() {
+        metadata.insert("from_hermes_profile".into(), json!(binding));
+    }
+    let metadata = Some(metadata);
     let message = inbox::post_with_deadline(recipient, body, sender.id, "message", "", hops + 1,
         sender.harness, who["from_card"].as_str().unwrap_or(""), metadata, Some(deadline))?;
     let mid = message["id"].as_str().unwrap();
@@ -155,6 +166,7 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
                 (json!({"state":"prompt_sent", "transport":"t3", "thread_id":thread, "receipt":receipt}), None)
             }
             Transport::Omp => (json!({"state":"extension_pending", "transport":"omp-extension"}), None),
+            Transport::Watcher(name) => (json!({"state":"watcher_armed", "transport":name}), None),
             Transport::ClaudeBg(prepared) => match claude_wake::wake_until(&prepared, mid, deadline) {
                 claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } =>
                     (json!({"state":"prompt_sent", "client_pid":client_pid, "target_pid":target_pid}), None),
