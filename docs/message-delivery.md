@@ -107,6 +107,19 @@ skip the watcher. `everett proof wake --to <session>` measures the full path
 from send to correlated reply. On Dec 9, 2026, it measured 10.8 to 12.8 s with
 Claude Haiku. The measured wake from a raw hook trigger took 1.3 s.
 
+## Interactive Pi sessions
+
+In an interactive Pi session, the Everett Pi extension (`everett install-hooks --pi`)
+starts `everett hook pi_wake_watch <session>` at `session_start`, `session_switch`,
+and `session_branch`. It stops the watcher at `session_shutdown`. Headless `pi -p`
+runs never start it. The watcher holds `inbox/pi-wake/<session>.lock` and uses the
+same filter, reservation, and fixed IDs-only nudge as the Claude watcher. It writes
+one JSON line per batch. The extension passes the line's text to
+`pi.sendMessage(..., {triggerTurn: true, deliverAs: "followUp"})`. That starts a turn
+when Pi is idle, or follows the current turn when Pi is busy. Senders report
+`transport: "pi-wake"` and `pinged: true`. On Dec 9, 2026, Pi 1.8.0 measured a
+12.1 s median (10.0 to 17.9 s) from send to correlated reply.
+
 ## Open Codex sessions
 
 On Codex 0.174 and newer, a ping to a Codex session open in a TUI runs

@@ -61,6 +61,7 @@ def main():
             "median_s": round(statistics.median(passed), 1) if passed else None,
             "min_s": round(min(passed), 1) if passed else None,
             "max_s": round(max(passed), 1) if passed else None,
+            "runs_s": [round(r.get("total_latency_ms", 0) / 1000, 1) for r in reports],
             "statuses": [r.get("status") for r in reports],
             "detail": next((r.get("detail") for r in reports if r.get("status") != "passed"), ""),
         })
@@ -68,12 +69,13 @@ def main():
         json.dump(rows, sys.stdout, indent=2)
         print()
         return
-    print("| target | harness | transport | passed | median | min-max |")
-    print("| --- | --- | --- | --- | --- | --- |")
+    print("| target | harness | transport | passed | median | min-max | runs |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
     for row in rows:
         span = f"{row['min_s']}-{row['max_s']} s" if row["median_s"] is not None else row["detail"][:60]
         median = f"{row['median_s']} s" if row["median_s"] is not None else "-"
-        print(f"| {row['target'][:24]} | {row['harness']} | {row['transport']} | {row['passed']} | {median} | {span} |")
+        runs = ", ".join(f"{t} s {'ok' if st == 'passed' else st}" for t, st in zip(row["runs_s"], row["statuses"]))
+        print(f"| {row['target'][:24]} | {row['harness']} | {row['transport']} | {row['passed']} | {median} | {span} | {runs} |")
 
 
 if __name__ == "__main__":

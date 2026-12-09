@@ -395,3 +395,36 @@ exit {exit}
         assert!(fx.home().join(".everett/inbox/x-1.jsonl").exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn open_codex_process_without_a_live_record_is_pinged_but_recent_activity_alone_is_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let rollout = common::plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+    // A freshly written transcript looks recent, but no live record or process names it.
+    std::fs::File::options().append(true).open(&rollout).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    let codex = fx.write("bin/codex", r#"#!/bin/sh
+if [ "$1" = queue ] && [ "$2" = --help ]; then echo 'Usage: codex queue --thread <THREAD> --message <TEXT>'; exit 0; fi
+if [ "$1" = resume ]; then sleep 30; exit 0; fi
+printf '%s\n' "$@" > "$HOME/queue-args"
+exit 0
+"#);
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+    // Without one, the send takes the closed-session path (here a resume this fixture cannot run).
+    let out = fx.run_stdin(&["send", "request", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    assert_ne!(receipt["transport"], "codex-queue", "recent activity is not an open TUI: {out:?}");
+    assert!(!fx.home().join("queue-args").exists(), "{out:?}");
+
+    // An open `codex resume x-1` TUI names the session in its argv: queue the nudge.
+    let mut tui = std::process::Command::new(&codex).args(["resume", "x-1"]).spawn().unwrap();
+    let out = fx.run_stdin(&["send", "request two", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
+    let _ = tui.kill();
+    let _ = tui.wait();
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "codex-queue", "{receipt}");
+    assert_eq!(receipt["pinged"], true, "{receipt}");
+}

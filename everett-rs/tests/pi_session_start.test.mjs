@@ -333,3 +333,61 @@ test("Pi runtimes with native MCP registration retain the existing path", async 
   assert.equal(calls[1][2].env.EVERETT_SESSION_ID, "pi-native-session");
   assert.equal((await readFile(fx.bindLog, "utf8")).trim(), JSON.stringify({ sessionId: "pi-native-session", cwd: canonicalNativeCwd }));
 });
+
+test("Pi wake watcher arms at session start and turns each nudge line into a triggered turn", async () => {
+  const fx = await fixture([]);
+  const extension = await import(pathToFileURL(fx.extension));
+  const spawned = [];
+  const fakeSpawn = (bin, args) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => { child.killed = true; };
+    spawned.push({ bin, args, child });
+    return child;
+  };
+  const sent = [];
+  const pi = { sendMessage: (message, options) => { sent.push({ message, options }); } };
+  const child = extension.armWakeWatcher(pi, { hasUI: true }, "pi-session", fx.dir ?? process.cwd(), fakeSpawn);
+  assert.ok(child);
+  assert.deepEqual(spawned[0].args, ["hook", "pi_wake_watch", "pi-session"]);
+  child.stdout.write(JSON.stringify({ ids: ["m1"], text: "Everett: 1 new message for this session (m1)." }) + "\n");
+  child.stdout.write("not json\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].message.content, "Everett: 1 new message for this session (m1).");
+  assert.deepEqual(sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  // Re-arming replaces the old watcher; headless runs never arm.
+  extension.armWakeWatcher(pi, { hasUI: true }, "pi-session", process.cwd(), fakeSpawn);
+  assert.equal(child.killed, true);
+  extension.disarmWakeWatcher();
+  assert.equal(extension.armWakeWatcher(pi, { hasUI: false }, "pi-session", process.cwd(), fakeSpawn), undefined);
+  assert.equal(spawned.length, 2);
+});
+
+test("Pi wake watcher ignores lines a superseded watcher prints after a session switch", async () => {
+  const fx = await fixture([]);
+  const extension = await import(pathToFileURL(fx.extension));
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => { child.killed = true; };
+    return child;
+  };
+  const sent = [];
+  const pi = { sendMessage: (message) => { sent.push(message.content); } };
+  const old = extension.armWakeWatcher(pi, { hasUI: true }, "old-session", process.cwd(), fakeSpawn);
+  const current = extension.armWakeWatcher(pi, { hasUI: true }, "new-session", process.cwd(), fakeSpawn);
+  assert.equal(old.killed, true);
+  old.stdout.write(JSON.stringify({ ids: ["old"], text: "Everett: old-session message (old)." }) + "\n");
+  current.stdout.write(JSON.stringify({ ids: ["new"], text: "Everett: new-session message (new)." }) + "\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(sent, ["Everett: new-session message (new)."]);
+  // A watcher that exits on its own still delivers what it printed.
+  current.emit("exit", 0);
+  current.stdout.write(JSON.stringify({ ids: ["late"], text: "Everett: late (late)." }) + "\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(sent, ["Everett: new-session message (new).", "Everett: late (late)."]);
+  extension.disarmWakeWatcher();
+});

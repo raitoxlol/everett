@@ -28,9 +28,10 @@ const SHIPPED_EXTENSIONS: &[&str] = &[
     "697565230d5c09ab25b8e75262375871acf7c9252d8b5f48e1f86f078f7b3b6e",
     "85163e6723a162d994313c35dd86e0453daeebd686a29ac75048c3de0c33dcf7",
     "a390ecf493b11c631e8aac645e39010d1e2f271f7960c204546751e60e33c9a7",
-    // Pi: 2.0-2.3, 2.4-2.6
+    // Pi: 2.0-2.3, 2.4-2.6, next (wake watcher)
     "c78e34142e0e413779a03b2fc121fffe5951ba6a6d25e75cdf364822c05e4f67",
     "be7080be951084ad29e586e93002c2a557d1c053f6ec953e745e32f3e3a71e76",
+    "37c7828ed427bae4fb37ef0f8365ea1ac12a651397cc6c207cd6e47ca985d336",
 ];
 
 const CODEX_PLUGIN: &str = "everett-direct@everett-direct-local";
