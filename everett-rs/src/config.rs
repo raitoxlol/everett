@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::session::home;
@@ -247,15 +245,14 @@ pub(crate) fn ensure_saveable() -> io::Result<PathBuf> {
     // `set_value` writes a temporary file in this directory before replacing
     // the config. Prove that is possible now rather than after a partial install.
     let target = write_target(&path);
-    let tmp = target.with_file_name(format!(
-        ".{}.{}.preflight",
-        target.file_name().unwrap().to_string_lossy(),
-        std::process::id()
-    ));
-    let written = fs::write(&tmp, b"");
-    let removed = fs::remove_file(&tmp);
-    written?;
-    removed?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{}.", target.file_name().unwrap().to_string_lossy()))
+        .suffix(".preflight")
+        .tempfile_in(parent)?;
+    use std::io::Write;
+    tmp.write_all(b"preflight")?;
+    tmp.close()?;
     Ok(path)
 }
 
@@ -354,20 +351,8 @@ pub fn set_value(key: &str, value: &str) -> io::Result<PathBuf> {
         }
     }
     let target = write_target(&path);
-    #[cfg(unix)]
-    {
-        let tmp = target.with_file_name(format!(
-            ".{}.{}.tmp",
-            target.file_name().unwrap().to_string_lossy(),
-            std::process::id()
-        ));
-        fs::write(&tmp, lines.join("\n") + "\n")?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, &target)?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(windows)]
-    crate::storage::save(&target, (lines.join("\n") + "\n").as_bytes()).map_err(io::Error::other)?;
+    let rendered = lines.join("\n") + "\n";
+    crate::storage::save(&target, rendered.as_bytes()).map_err(io::Error::other)?;
     Ok(path)
 }
 
@@ -386,6 +371,107 @@ mod tests {
         let text = fs::read_to_string(config_path()).unwrap();
         assert!(text.contains(r#"vault = "a\"b\\c\nline""#), "{text}");
         assert_eq!(get("vault", None, ""), "a\"b\\c\nline");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_use_the_open_temp_file_under_a_restrictive_umask() {
+        const CHILD_HOME: &str = "EVERETT_CONFIG_UMASK_CHILD_HOME";
+        const CHILD_OPERATION: &str = "EVERETT_CONFIG_UMASK_CHILD_OPERATION";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            std::env::set_var("EVERETT_HOME", PathBuf::from(home));
+            let operation = std::env::var(CHILD_OPERATION).unwrap();
+            match operation.as_str() {
+                "preflight" => {
+                    ensure_saveable().unwrap();
+                }
+                "set_value" => {
+                    set_value("vault", "local").unwrap();
+                }
+                operation => panic!("unknown umask child operation {operation}"),
+            }
+            eprintln!("config restrictive-umask {operation} child completed");
+            return;
+        }
+
+        for operation in ["preflight", "set_value"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join(".everett")).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "config::tests::writes_use_the_open_temp_file_under_a_restrictive_umask",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env(CHILD_HOME, dir.path())
+                .env(CHILD_OPERATION, operation);
+            if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+                command.env("TMPDIR", tmpdir);
+            }
+            use std::os::unix::process::CommandExt;
+            // SAFETY: umask is async-signal-safe and runs before exec.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::umask(0o777);
+                    Ok(())
+                });
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "restrictive-umask {operation} child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("config restrictive-umask {operation} child completed")),
+                "restrictive-umask {operation} child did not execute"
+            );
+            if operation == "set_value" {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(dir.path().join(".everett/config.toml")).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_does_not_clobber_an_existing_file() {
+        if !crate::test_support::isolated("config::tests::preflight_does_not_clobber_an_existing_file") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", dir.path());
+        let config_dir = dir.path().join(".everett");
+        fs::create_dir_all(&config_dir).unwrap();
+        let occupied = config_dir.join(format!(".config.toml.{}.preflight", std::process::id()));
+        fs::write(&occupied, b"keep me").unwrap();
+
+        ensure_saveable().unwrap();
+
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn set_value_does_not_clobber_an_existing_temp_file() {
+        if !crate::test_support::isolated("config::tests::set_value_does_not_clobber_an_existing_temp_file") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", dir.path());
+        let config_dir = dir.path().join(".everett");
+        fs::create_dir_all(&config_dir).unwrap();
+        let occupied = config_dir.join(format!(".config.toml.{}.tmp", std::process::id()));
+        fs::write(&occupied, b"keep me").unwrap();
+
+        set_value("vault", "local").unwrap();
+
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep me");
     }
 
     #[test]
