@@ -65,7 +65,13 @@ try {
     $cases = @(
         @{ Name = 'variable entry'; Value = $before; Kind = 'ExpandString'; Expect = "$before;$install" },
         @{ Name = 'trailing separators'; Value = 'C:\everett-ci-a;;'; Kind = 'String'; Expect = "C:\everett-ci-a;;$install" },
-        @{ Name = 'missing value'; Value = $null; Kind = $null; Expect = $install }
+        @{ Name = 'missing value'; Value = $null; Kind = $null; Expect = $install },
+        # Edited after install: rollback removes only the install folder and keeps everything else as written.
+        @{ Name = 'edited after install'; Value = 'C:\everett-ci-a;;'; Kind = 'String'; Expect = "C:\everett-ci-a;;$install"
+           Edit = "C:\everett-ci-b;$install;C:\everett-ci-c"; Undone = 'C:\everett-ci-b;C:\everett-ci-c' },
+        @{ Name = 'folder text inside another entry'; Value = 'C:\everett-ci-a;;'; Kind = 'String'; Expect = "C:\everett-ci-a;;$install"
+           Edit = "C:\everett-ci-b$install"; Undone = "C:\everett-ci-b$install" },
+        @{ Name = 'already removed by hand'; Value = $null; Kind = $null; Expect = $install; Edit = $null; Undone = $null }
     )
     foreach ($case in $cases) {
         Set-UserPath $case.Value $case.Kind
@@ -82,13 +88,20 @@ try {
         $setup = [array]::IndexOf($added, '  everett doctor')
         $undoAt = [array]::IndexOf($added, 'To undo the PATH change later, run these lines in PowerShell:')
         if ($setup -lt 0 -or $undoAt -lt $setup) { throw "$($case.Name): rollback is not after setup: $added" }
+        $expectValue = $case.Value
+        $expectKind = $case.Kind
+        if ($case.ContainsKey('Edit')) {
+            Set-UserPath $case.Edit $kind
+            $expectValue = $case.Undone
+            $expectKind = $kind
+        }
         Invoke-PastedLines (Get-PrintedBlock $added 'To undo the PATH change later, run these lines in PowerShell:')
 
-        if ($null -eq $case.Value) {
+        if ($null -eq $expectValue) {
             if (Test-HasPath) { throw "$($case.Name): rollback left a Path value: '$(Get-UserPath)'" }
         } else {
-            if ((Get-UserPath) -cne $case.Value) { throw "$($case.Name): rollback left: $(Get-UserPath)" }
-            if ($key.GetValueKind('Path') -ne $case.Kind) { throw "$($case.Name): rollback changed the value type" }
+            if ((Get-UserPath) -cne $expectValue) { throw "$($case.Name): rollback left: $(Get-UserPath)" }
+            if ($key.GetValueKind('Path') -ne $expectKind) { throw "$($case.Name): rollback changed the value type" }
         }
         if ([string] $key.GetValue('EVERETT_PATH_REFRESH', '', 'DoNotExpandEnvironmentNames') -cne 'keep me') { throw 'The installer changed a pre-existing user variable' }
         if (Compare-Object $initialValueNames @($key.GetValueNames())) { throw "$($case.Name): environment variables were left behind" }

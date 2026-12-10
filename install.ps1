@@ -19,9 +19,7 @@ $ErrorActionPreference = 'Stop'
 function Add-PathEntry($Key, [string] $Folder) {
     # Read unexpanded and keep the value type, so %VARIABLE% entries survive.
     $current = [string] $Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $present = $current -split ';' | Where-Object {
-        [System.Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $Folder.TrimEnd('\')
-    }
+    $present = $current -split ';' | Where-Object { Test-SamePathEntry $_ $Folder }
     if ($present) {
         return $false
     }
@@ -35,6 +33,33 @@ function Add-PathEntry($Key, [string] $Folder) {
 function Invoke-EnvironmentChangeNotification {
     $name = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
     [System.Environment]::SetEnvironmentVariable($name, [System.Management.Automation.Language.NullString]::Value, 'User')
+}
+
+# Windows compares paths ignoring case but nothing else, so compare ordinally (PowerShell's -eq also
+# ignores characters such as soft hyphens). A trailing backslash does not make a different folder.
+function Test-SamePathEntry([string] $Entry, [string] $Folder) {
+    $want = $Folder.TrimEnd('\')
+    foreach ($candidate in @($Entry, [System.Environment]::ExpandEnvironmentVariables($Entry))) {
+        if ([string]::Equals($candidate.TrimEnd('\'), $want, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# Lines that undo one -AddToPath. While PATH still holds exactly what the installer wrote, they put
+# back the earlier value (or remove a value the installer created). After any other edit they only
+# remove entries naming the install folder and leave the rest as written. Each line works when
+# pasted on its own, in order, in one PowerShell window.
+function Get-PathRollback([string] $Folder, [bool] $Existed, [string] $Before, [string] $Kind, [string] $After) {
+    $q = { param($s) "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
+    $restore = if ($Existed) { "`$key.SetValue('Path', $(& $q $Before), '$Kind')" } else { "`$key.DeleteValue('Path')" }
+    $folderTrimmed = & $q $Folder.TrimEnd('\')
+    @(
+        "`$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)",
+        "`$path = `$key.GetValue('Path', `$null, 'DoNotExpandEnvironmentNames')",
+        "if ([string]::Equals(`$path, $(& $q $After), [System.StringComparison]::Ordinal)) { $restore } elseif (`$null -ne `$path) { `$key.SetValue('Path', ((([string] `$path) -split ';' | Where-Object { -not [string]::Equals(`$_.TrimEnd('\'), $folderTrimmed, [System.StringComparison]::OrdinalIgnoreCase) }) -join ';'), `$key.GetValueKind('Path')) }",
+        "`$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')",
+        "[System.Environment]::SetEnvironmentVariable(`$refresh, [System.Management.Automation.Language.NullString]::Value, 'User')"
+    )
 }
 
 $package = 'everett-x86_64-pc-windows-msvc'
@@ -109,7 +134,9 @@ try {
         try {
             $pathExisted = $environment.GetValueNames() -contains 'Path'
             $pathBefore = [string] $environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $pathKind = if ($pathExisted) { [string] $environment.GetValueKind('Path') } else { 'ExpandString' }
             $added = Add-PathEntry $environment $installation
+            $pathAfter = [string] $environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         } finally {
             $environment.Dispose()
         }
@@ -153,16 +180,7 @@ try {
     if ($added) {
         Write-Output ''
         Write-Output 'To undo the PATH change later, run these lines in PowerShell:'
-        Write-Output "  `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)"
-        # Remove exactly what was appended. If PATH was edited since, drop the entry by name instead.
-        $suffix = if (!$pathBefore -or $pathBefore.EndsWith(';')) { $installation } else { ";$installation" }
-        $suffixLiteral = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($suffix)
-        $keep = if ($pathExisted) { '$true' } else { '$false' }
-        Write-Output "  `$path = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')"
-        Write-Output "  `$rest = if (`$path.EndsWith('$suffixLiteral', [System.StringComparison]::Ordinal)) { `$path.Substring(0, `$path.Length - '$suffixLiteral'.Length) } else { (`$path -split ';' | Where-Object { `$_ -ne '$literal' }) -join ';' }"
-        Write-Output "  if (`$rest -or $keep) { `$key.SetValue('Path', `$rest, `$key.GetValueKind('Path')) } else { `$key.DeleteValue('Path') }"
-        Write-Output "  `$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')"
-        Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, [System.Management.Automation.Language.NullString]::Value, 'User')"
+        foreach ($line in Get-PathRollback $installation $pathExisted $pathBefore $pathKind $pathAfter) { Write-Output "  $line" }
     }
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {

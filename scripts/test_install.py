@@ -271,8 +271,7 @@ class WindowsInstallerOutputTests(unittest.TestCase):
         script = r'''
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile('INSTALLER', [ref]$null, [ref]$null)
-$function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Add-PathEntry' }, $true)
-Invoke-Expression $function.Extent.Text
+foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { Invoke-Expression $function.Extent.Text }
 $env:EVERETT_FAKE = 'C:\Users\me'
 foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;;', 'C:\a', 'C:\a;%EVERETT_FAKE%\bin\', 'c:\users\ME\BIN')) {
     $key = [pscustomobject]@{ value = $start; kind = 'String'; writes = 0 }
@@ -298,6 +297,88 @@ foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;;', 'C:\a', 'C:\
             r'False False 0 String C:\a;%EVERETT_FAKE%\bin' + '\\',
             r'False False 0 String c:\users\ME\BIN',
         ])
+
+    def run_installer_functions(self, body):
+        """Load install.ps1's functions and run body with a fake user Environment key."""
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('INSTALLER', [ref]$null, [ref]$null)
+foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { Invoke-Expression $f.Extent.Text }
+function New-FakeKey($Value, $Kind) {
+    $k = [pscustomobject]@{ value = $Value; kind = $Kind }
+    $k | Add-Member ScriptMethod GetValue { param($name, $default, $options) if ($null -eq $this.value) { $default } else { $this.value } }
+    $k | Add-Member ScriptMethod GetValueNames { if ($null -eq $this.value) { @() } else { @('Path') } }
+    $k | Add-Member ScriptMethod GetValueKind { param($name) if ($null -eq $this.value) { throw 'no Path value' } else { $this.kind } }
+    $k | Add-Member ScriptMethod SetValue { param($name, $value, $kind) $this.value = [string] $value; $this.kind = "$kind" }
+    $k | Add-Member ScriptMethod DeleteValue { param($name) if ($null -eq $this.value) { throw 'no Path value' } else { $this.value = $null } }
+    return $k
+}
+# Install into a fake key, optionally edit PATH, then paste each printed rollback line on its own.
+function Test-Undo($Folder, $Start, $Kind, [scriptblock] $Edit) {
+    $fake = New-FakeKey $Start $Kind
+    $existed = $null -ne $Start
+    $before = [string] $fake.GetValue('Path', '', 0)
+    $kindBefore = if ($existed) { $Kind } else { 'ExpandString' }
+    [void](Add-PathEntry $fake $Folder)
+    $after = [string] $fake.GetValue('Path', '', 0)
+    if ($Edit) { & $Edit $fake }
+    $lines = Get-PathRollback $Folder $existed $before $kindBefore $after
+    $env:PATH = $env:PATH
+    foreach ($line in $lines) {
+        if ($line -like '*OpenSubKey*') { $key = $fake; continue }
+        if ($line -like '*EVERETT_PATH_REFRESH*' -or $line -like '*SetEnvironmentVariable*') { continue }
+        $global:Error.Clear(); Invoke-Expression $line
+        if ($global:Error.Count) { throw "line failed: $line" }
+    }
+    $shown = if ($null -eq $fake.value) { '<none>' } else { "$($fake.kind) $($fake.value)" }
+    return $shown
+}
+BODY
+""".replace('INSTALLER', str(WINDOWS_INSTALLER).replace("'", "''")).replace('BODY', body)
+        path = self.root / 'rollback.ps1'
+        path.write_text(script)
+        result = self.pwsh(['-File', str(path)])
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return result.stdout.splitlines()
+
+    def test_printed_rollback_restores_or_only_removes_the_install_folder(self):
+        lines = self.run_installer_functions(r"""
+$e = 'C:\Everett'
+Test-Undo $e 'C:\A;;' 'String' $null
+Test-Undo $e $null $null $null
+Test-Undo $e '' 'ExpandString' $null
+Test-Undo $e '%USERPROFILE%\x' 'ExpandString' $null
+Test-Undo "it's C:\E`u{2019}v" 'C:\A' 'String' $null
+# Edited after install: only entries naming the folder go; everything else stays as written.
+Test-Undo $e 'C:\A;;' 'String' { param($k) $k.value = 'C:\B;C:\Everett' }
+Test-Undo '\\server\share\Everett' 'C:\A' 'String' { param($k) $k.value = 'C:\tools\\server\share\Everett' }
+Test-Undo $e 'C:\A' 'String' { param($k) $k.value = "C:\Ever`u{00AD}ett;C:\A;c:\everett\;C:\Everett" }
+Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A;C:\Everett;C:\Z' }
+# Already undone by hand: nothing to do and no error.
+Test-Undo $e $null $null { param($k) $k.value = $null }
+Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A' }
+""")
+        self.assertEqual(lines, [
+            r'String C:\A;;',
+            '<none>',
+            'ExpandString ',
+            r'ExpandString %USERPROFILE%\x',
+            r'String C:\A',
+            r'String C:\B',
+            r'String C:\tools\\server\share\Everett',
+            'String C:\\Ever\u00adett;C:\\A',
+            r'String C:\A;C:\Z',
+            '<none>',
+            r'String C:\A',
+        ])
+
+    def test_duplicate_check_is_ordinal(self):
+        lines = self.run_installer_functions(r"""
+$fake = New-FakeKey "C:\Ever`u{00AD}ett" 'String'
+Add-PathEntry $fake 'C:\Everett'
+$fake.value
+""")
+        self.assertEqual(lines, ['True', 'C:\\Ever\u00adett;C:\\Everett'])
 
     def test_add_to_path_is_refused_before_installing_off_windows(self):
         result = self.install('-AddToPath')
