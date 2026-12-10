@@ -276,10 +276,12 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         let Ok(session) = registry::find_cli_target(&target, send_sessions) else {
             return unavailable.into();
         };
-        let inbox = crate::send::ping_transport(&session, None) == crate::send::PingTransport::InboxOnly;
-        let mode = if inbox { "inbox" } else { "ping" };
         let identity = crate::host::caller_identity();
         let caller = crate::inbox::Recipient::caller(&identity);
+        // A ping with no live path falls back to the inbox; show the inbox command for it.
+        let inbox = crate::send::ping_transport(&session, None) == crate::send::PingTransport::InboxOnly
+            || matches!(crate::send::delivery_for(&session, "ping", None, caller), Ok(crate::send::Delivery::Inbox));
+        let mode = if inbox { "inbox" } else { "ping" };
         if crate::send::hop_env_for_recipient(caller).is_err()
             || crate::send::refuse_self(&session, identity["session_id"].as_str()).is_err()
         {

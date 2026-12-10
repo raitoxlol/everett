@@ -4,6 +4,8 @@ pub mod build_info;
 pub mod adapters;
 pub mod auth;
 pub mod capability;
+pub mod codex_queue;
+pub mod rewake;
 pub mod cards;
 mod delivery_status;
 pub mod claude_wake;

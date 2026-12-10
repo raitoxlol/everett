@@ -245,13 +245,14 @@ fn native_ping_cli_and_mcp_prompt_sent_without_interactive_stdin() {
 }
 
 #[test]
-fn native_ping_cli_and_mcp_prepare_failure_queues_nothing() {
+fn native_ping_cli_and_mcp_prepare_failure_falls_back_to_the_inbox() {
     for mcp in [false, true] {
         let f = native_ping_fixture("prepare-failure");
         let (ok, result) = native_ping_call(&f, mcp);
-        assert!(!ok, "{result}");
-        assert!(!f.home().join(format!(".everett/inbox/{NATIVE_SESSION}.jsonl")).exists(), "{result}");
-        assert!(result.to_string().contains("Nothing was queued"), "{result}");
+        assert!(ok, "{result}");
+        assert_eq!(native_ping_inbox(&f).len(), 1, "{result}");
+        assert_eq!(result["fallback"], "inbox", "{result}");
+        assert_eq!(result["pinged"], false, "{result}");
         assert!(!f.home().join("attach-args").exists());
     }
 }
@@ -263,7 +264,8 @@ fn native_ping_without_background_agent_does_not_create_wake_lock() {
     let path = format!("{}:{}", f.home().join("bin").display(), common::HERMETIC_PATH);
     let result = common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
         &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
-    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(common::tool_json(&result)["fallback"], "inbox", "{result}");
     assert!(!f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock")).exists(), "ineligible wake created a lock file");
 }
 
@@ -308,9 +310,10 @@ fn unsupported_claude_version_is_refused_before_wake_lock_and_second_valid_wake_
     let call = || common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
         &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
     let refused = call();
-    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(refused["isError"], false, "{refused}");
+    assert_eq!(common::tool_json(&refused)["fallback"], "inbox", "{refused}");
     let lock = f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock"));
-    assert!(!lock.exists(), "unsupported-version refusal created a wake lock");
+    assert!(!lock.exists(), "unsupported-version fallback created a wake lock");
     f.write("wake-outcome", "success");
     let accepted = call();
     assert_ne!(accepted["isError"], true, "{accepted}");
@@ -324,9 +327,10 @@ fn background_agent_loss_after_precheck_retains_but_releases_wake_lock() {
     let call = || common::mcp_calls(&f, &[], &[("PATH", &path), ("EVERETT_SESSION_ID", "native-caller")],
         &[("everett_control", json!({"action":"send","session":NATIVE_SESSION,"text":"private native request","timeout":5}))]).remove(0);
     let refused = call();
-    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(refused["isError"], false, "{refused}");
+    assert_eq!(common::tool_json(&refused)["fallback"], "inbox", "{refused}");
     let lock = f.home().join(format!(".everett/wake-locks/{NATIVE_SESSION}.lock"));
-    assert!(lock.exists(), "post-lock refusal must not unlink the shared wake lock");
+    assert!(lock.exists(), "post-lock fallback must not unlink the shared wake lock");
     let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
     assert!(fs2::FileExt::try_lock_exclusive(&file).is_ok(), "refusal left the wake lock held");
     drop(file);

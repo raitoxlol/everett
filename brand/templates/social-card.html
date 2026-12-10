@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset=utf-8>
+<title>Everett card</title>
+<style>
+@font-face{font-family:Sora;src:url(../assets/fonts/Sora-var.woff2) format("woff2");font-weight:100 800}
+@font-face{font-family:Geist;src:url(../../site/assets/fonts/Geist-var.woff2) format("woff2");font-weight:100 900}
+@font-face{font-family:"Geist Mono";src:url(../../site/assets/fonts/GeistMono-400.woff2) format("woff2");font-weight:400}
+:root{--ink:#0E0C0B;--paper:#F3EEE5;--bone:#EDE6DC;--signal:#FF5A1F;--ink2:#5E5751;--bone2:#A39A8F;--rule-paper:#D9D0C3;--rule-ink:#2A2522;--oxide:#A84716}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Geist,sans-serif;-webkit-font-smoothing:antialiased}
+.sora{font-family:Sora;font-weight:700}
+.mono{font-family:"Geist Mono",monospace}
+.kicker{font-family:"Geist Mono",monospace;font-size:12px;letter-spacing:.08em;text-transform:uppercase}
+
+body{width:1200px;height:630px;background:var(--ink);color:var(--bone);overflow:hidden}
+.c{position:relative;width:1200px;height:630px;padding:64px 72px;display:flex;flex-direction:column}
+.top{display:flex;justify-content:space-between;align-items:center}
+.bot{margin-top:auto;border-top:1px solid var(--rule-ink);padding-top:20px;display:flex;justify-content:space-between;font-family:"Geist Mono";font-size:16px;color:var(--bone2)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--signal);margin-right:10px;vertical-align:1px}
+</style>
+</head>
+<body>
+<div class="c">
+<div class="top">
+<img src="../assets/everett-lockup-dark.svg" height="35" alt="Everett">
+<span class="kicker" style="font-size:14px;color:var(--bone2)">Open source · MIT</span>
+</div>
+<div class="sora" style="font-size:64px;line-height:1.02;letter-spacing:-0.04em;margin-top:92px;max-width:900px">Let your agents<br>talk to each other.</div>
+<div style="font-size:24px;line-height:1.5;color:var(--bone2);margin-top:28px;letter-spacing:-0.01em">Message your agents and share memory.</div>
+<div style="position:absolute;right:72px;top:150px">
+<img src="../assets/everett-mark-sun-dark.svg" width="300" height="300" alt="">
+</div>
+<div class="bot">
+<span>github.com/raitoxlol/everett</span>
+<span>Claude Code · Codex · Hermes · Pi · any MCP harness</span>
+</div>
+</div>
+</body>
+</html>

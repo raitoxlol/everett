@@ -124,8 +124,12 @@ fn install_hooks_print_apply_backup_and_idempotence() {
     assert_eq!(data["model"], "x");
     assert_eq!(data["hooks"]["PreToolUse"], json!([{"hooks": [other]}]));
     assert_eq!(data["hooks"]["Stop"][0], json!({"hooks": [other]}));
-    assert_eq!(data["hooks"]["Stop"].as_array().unwrap().len(), 2);
-    assert_eq!(data["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    // Stop and SessionStart also carry the Claude wake watcher, registered with asyncRewake.
+    assert_eq!(data["hooks"]["Stop"].as_array().unwrap().len(), 3);
+    assert_eq!(data["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+    let watcher = &data["hooks"]["SessionStart"][1]["hooks"][0];
+    assert!(watcher["command"].as_str().unwrap().ends_with(" hook claude_wake_watch"), "{watcher}");
+    assert_eq!(watcher["asyncRewake"], true, "{watcher}");
     let backups = || std::fs::read_dir(settings.parent().unwrap()).unwrap().flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("settings.json.everett-bak-")).map(|e| e.path()).collect::<Vec<_>>();
     assert_eq!(backups().len(), 1);

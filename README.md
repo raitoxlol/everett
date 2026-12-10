@@ -1,47 +1,23 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-hero-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-hero-light.svg" />
-    <img alt="Everett: let your agents talk to each other" src="brand/assets/everett-hero-light.svg" width="560" />
+    <source media="(prefers-color-scheme: dark)" srcset="brand/assets/everett-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/assets/everett-lockup-light.svg" />
+    <img alt="Everett: let your agents talk to each other" src="brand/assets/everett-lockup-light.svg" width="300" />
   </picture>
 </p>
 
-<h3 align="center">Let your agents talk to each other.</h3>
+Everett lets your agents message each other and share memory. See your sessions and send a ping from the same machine while signed out. Sign in to use the Cloudflare relay across your devices.
 
-<p align="center">
-  Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
-</p>
+Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
 
-<p align="center">
-  <a href="https://github.com/raitoxlol/everett/releases"><img alt="Release" src="https://img.shields.io/github/v/release/raitoxlol/everett?style=flat-square&color=b64f1a&labelColor=242825" /></a>
-  <a href="https://github.com/raitoxlol/everett/actions/workflows/rust.yml"><img alt="Rust CI" src="https://img.shields.io/github/actions/workflow/status/raitoxlol/everett/rust.yml?style=flat-square&label=CI&labelColor=242825&color=216b4c" /></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/Rust-1.89%2B-b64f1a?style=flat-square&labelColor=242825" />
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20x64-5d625d?style=flat-square&labelColor=242825" />
-  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-24%20tools-b64f1a?style=flat-square&labelColor=242825" />
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-216b4c?style=flat-square&labelColor=242825" /></a>
-</p>
+```bash
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
+```
 
-<p align="center">
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#demo">Demo</a> ·
-  <a href="#for-agents-mcp">MCP tools for agents</a> ·
-  <a href="docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md">Claude Session Messaging</a> ·
-  <a href="docs/everett-vs-agent-coordination-alternatives.md">Alternatives</a> ·
-  <a href="docs/agent-support.md">Supported agents and wake limits</a> ·
-  <a href="docs/message-delivery.md">Agent-to-agent messaging policy</a> ·
-  <a href="docs/relay-threat-model.md">Threat Model</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
+[Quickstart](#quickstart) · [Supported agents](#supported-agents) · [MCP tools for agents](#for-agents-mcp) · [raitox.tech/everett ↗](https://raitox.tech/everett)
 
-# Everett: let your agents talk to each other
-
-Everett lists your agent sessions, routes a task to the session that already has the context, delivers messages and correlated replies, and shares `SKILL.md` playbooks and memory between sessions. It has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents. The table below lists current support and limits.
-
-| Area | Current support and limits |
-| --- | --- |
-| Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery. Headless resume, spawn, inbox pickup, and wake vary by agent and session type. See [what each agent supports](docs/agent-support.md) and the generated [control capability matrix](docs/capabilities.md). |
-| GUI and cloud | T3 Code threads are recognized through their underlying agent sessions. OpenAI dots and Grok Bot connect through registered external MCP inboxes. ChatGPT uses the [Everett hosted plugin](plugins/everett/README.md), Everett Local, or gateway HTTPS / Secure MCP Tunnel ([ChatGPT setup](docs/chatgpt.md)). Muse Code is supported as a local CLI below; the Meta Muse VM agent registers as an external inbox agent (`muse-agent`, [Muse setup](docs/muse.md)); Hark compatibility is unverified. |
-| Wake support | Claude Code, OMP, Hermes, and T3 Code have local wake or nudge paths with different requirements. Registered Dots and Grok Bot can use owner-configured webhook nudges. See [agent support and wake](docs/agent-support.md). |
+[![Release](https://img.shields.io/github/v/release/raitoxlol/everett?style=flat-square&color=FF5A1F&labelColor=0E0C0B)](https://github.com/raitoxlol/everett/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0E0C0B?style=flat-square&labelColor=0E0C0B)](LICENSE)
 
 ## How Everett works
 
@@ -54,7 +30,7 @@ In an agent-to-agent handoff:
 3. The receiving agent gets the message via a hook or reads it with `everett_inbox`, then replies with `everett_send(reply_to=...)`.
 4. The sender checks delivery and reads the reply with `everett_status`. Delivery alone does not prove the task is finished.
 
-Discovery, inbox pickup, and wake support vary by agent and session type; the table above is the source of truth. For a step-by-step walkthrough, read [how to get two Claude Code sessions to talk to each other](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md). For trade-offs against other options, read [Everett vs other agent-coordination tools](docs/everett-vs-agent-coordination-alternatives.md).
+Discovery, inbox pickup, and wake support vary by agent and session type; see [Supported agents](#supported-agents). For a step-by-step walkthrough, read [how to get two Claude Code sessions to talk to each other](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md). For trade-offs against other options, read [Everett vs other agent-coordination tools](docs/everett-vs-agent-coordination-alternatives.md).
 
 ## Quickstart
 
@@ -70,6 +46,7 @@ Local use needs no account. Each network feature is optional and separate:
 | The Cloudflare relay (optional) | `everett login`, verified online before each relay operation; see [Accounts](#accounts). |
 
 Releases up to 2.6.1 require `everett login` for every MCP tool call.
+
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
 `https://everett.raitox.tech`. Hosted enrollment follows the deployed service's
 account policy. The repository's public deployment profile enables separate
@@ -338,6 +315,16 @@ Manage local bindings with `everett external add`, `list`, and `remove`.
 Keep an OpenAI tunnel client forwarding with `everett tunnel watch`; a ready
 health check does not show a stuck control-plane poll. See the dots doc.
 
+## Supported agents
+
+Everett lists your agent sessions, routes a task to the session that already has the context, delivers messages and correlated replies, and shares `SKILL.md` playbooks and memory between sessions. It has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents. The table below lists current support and limits.
+
+| Area | Current support and limits |
+| --- | --- |
+| Local CLIs (8) | Claude Code · Codex · OMP · Pi · Hermes Agent · Grok CLI · Devin CLI · Muse Code. Read-only discovery. Headless resume, spawn, inbox pickup, and wake vary by agent and session type. See [what each agent supports](docs/agent-support.md) and the generated [control capability matrix](docs/capabilities.md). |
+| GUI and cloud | T3 Code threads are recognized through their underlying agent sessions. OpenAI dots and Grok Bot connect through registered external MCP inboxes. ChatGPT uses the [Everett hosted plugin](plugins/everett/README.md), Everett Local, or gateway HTTPS / Secure MCP Tunnel ([ChatGPT setup](docs/chatgpt.md)). Muse Code is supported as a local CLI below; the Meta Muse VM agent registers as an external inbox agent (`muse-agent`, [Muse setup](docs/muse.md)); Hark compatibility is unverified. |
+| Wake support | Claude Code, OMP, Hermes, and T3 Code have local wake or nudge paths with different requirements. Registered Dots and Grok Bot can use owner-configured webhook nudges. See [agent support and wake](docs/agent-support.md). |
+
 ## Demo
 
 ### Local dashboard (Rust binary)
@@ -424,8 +411,8 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett peer identity / list / remove <name> / revoke <client-id>` | Inspect device keys/peers; remove a remote authorization or revoke a local tagged client key. |
 | `everett dashboard [--port 7347] [--no-open]` | Native Rust binary only: read-only local browser dashboard with session cards, filters, activity state, and copyable CLI actions. |
 | `everett route "<text>" [--router local\|jev] [--json]` | Picks the session a request continues: `SESSION`, `NEW`, or `ASK`, with a confidence and the resume command. It never sends. |
-| `everett send "<text>" [--dry-run] [--timeout S] [--router …]` | Routes and pings immediately. Idle local sessions run headless; verified local Claude background sessions receive a native inbox nudge. Unsupported transports fail without queue fallback. `NEW` and `ASK` send nothing unless explicitly resolved. See [Live delivery](#live-delivery). |
-| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` dispatches immediately or fails. Explicit `inbox` is legacy queue delivery for hooks, polling, or remote transports. `auto` and `resume` retain compatibility behavior. `--wait S` applies to explicit inbox delivery. |
+| `everett send "<text>" [--dry-run] [--timeout S] [--router …]` | Routes and pings immediately. Idle local sessions run headless; verified local Claude background sessions receive a native inbox nudge. With no live path, a local ping queues in the inbox and the receipt says `QUEUED, NOT PINGED`. `NEW` and `ASK` send nothing unless explicitly resolved. See [Live delivery](#live-delivery). |
+| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` can fall back to the local inbox when there is no live path. Explicit `inbox` queues for hooks, polling, or remote transports. `auto` and `resume` retain compatibility behavior. |
 | `everett status MESSAGE_ID [--json]` | Check a local request you sent. The original message ID shows pickup and any reply, even after the inbox has been read. |
 | `everett sent [--to ID] [--json]` | Recover up to 50 recent local request receipts for the current sender, newest first. `--to` filters by exact recipient session ID. |
 | `everett retry MESSAGE_ID [--json]` | Nudge the original T3 thread for a still-queued ping you sent. Reuses the inbox request and message ID. Check pickup with `everett status MESSAGE_ID`. |
@@ -676,14 +663,14 @@ SSH needs no registry, account sign-in, hosted relay, or Everett listener. See
 ## Live delivery
 
 Default sends use `ping`: an immediate headless run for an idle local session or a
-verified same-session native Claude background nudge. Unsupported immediate transports
-fail explicitly rather than silently queueing. A native nudge uses a durable inbox item;
-if attachment fails afterward, the error identifies that retained item. Dispatch is not
-inbox consumption or task completion.
+verified same-session native Claude background nudge. A local target without a live
+path can receive an inbox fallback. A native nudge uses a durable inbox item. If
+attachment fails afterward, the error identifies that retained item. Inbox consumption
+and task completion are reported separately from dispatch.
 See [agent support and wake](docs/agent-support.md) and the
 [delivery policy and explicit queue exceptions](docs/message-delivery.md).
 
-1. **Which path.** `send --mode ping` is the default in CLI and MCP. Native Claude dispatch requires a full UUID, supported version, and verified background state. Attached OMP 18.12.2 sessions accept local `ping`/`auto` through the running Everett extension when a fresh per-session capability proves support. The receipt reports `transport: "omp-extension"` and `extension_pending`; pickup and reply remain unconfirmed. T3 pings nudge the owning thread through `t3 thread send`; confirmed dispatch is not pickup. External agents, attached sessions without a supported wake transport, and remote transports require explicit legacy `--mode inbox`. `auto` and `resume` are compatibility options, not defaults. Remote provenance never permits a local provider wake or resume. See the [OMP behavior and trust boundary](docs/message-delivery.md#attached-omp-sessions).
+1. **Which path.** `send --mode ping` is the default in CLI and MCP. Native Claude dispatch requires a full UUID, supported version, and verified background state. Attached OMP 18.12.2 sessions accept local `ping`/`auto` through the running Everett extension when a fresh per-session capability proves support. The receipt reports `transport: "omp-extension"` and `extension_pending`; pickup and reply remain unconfirmed. T3 pings nudge the owning thread through `t3 thread send`; confirmed dispatch is not pickup. For external agents and attached sessions without a supported wake transport, a ping queues in the inbox as the fallback and the receipt says it was not pinged ([inbox fallback](docs/message-delivery.md#inbox-fallback)). Remote transports require explicit `--mode inbox`. `auto` and `resume` are compatibility options, not defaults. Remote provenance never permits a local provider wake or resume. See the [OMP behavior and trust boundary](docs/message-delivery.md#attached-omp-sessions).
 2. **Explicit Claude wake.** `send --to <full-session-UUID> --wake` is a separate local CLI opt-in. Everett verifies the Claude version and exact background-session state, queues the original request, then attaches to that same session in a PTY with a fixed nudge to read and answer the queued inbox item. It reports the native prompt receipt separately from a real Everett reply. `--wake` rejects prefixes, routed destinations, remote sessions, T3 Code, relay-derived callers, and non-Claude sessions. The request remains recorded if the attach or reply wait fails, but Claude may already have read it. A timeout does not mean the request is still pending. MCP, gateway, and ordinary `auto` sends cannot request wake.
 3. **Inbox.** `~/.everett/inbox/<session-id>.jsonl`, one message per line: `id`, `from` (the sender's session id, or `human` from a terminal), `from_harness`, `from_card`, `text`, `ts`, `reply_to`, `hops`, `kind` (`message`, `reply`, or `event`). Delivered ids go to `<session-id>.done`. Undelivered messages expire after 7 days.
 4. **Injection.** The hook adds at most 5 messages (2,000 characters each, 6,000 in total) as context, marked as coming from Everett with the sender's session and card, and marks exactly those delivered. The rest arrive at the next hook. The hook reads local files only, takes about 40 ms, and prints nothing on any error.
@@ -904,7 +891,7 @@ After 2.6.1, the stdio server uses shorter initialization instructions and tool 
 |---|---|---|
 | `everett_ls` | `hours?`, `harness?`, `all?` | Set `all: true` to include automation sessions. Your own session is marked `you`. Like local `everett ls --json`, this includes `t3_thread_id` alongside the native session `id` when a T3 thread mapping is available. Overview only -- not for picking a send target. |
 | `everett_route` | `text`, `router?`, `hours?` | `SESSION` / `NEW` / `ASK`, confidence, router used, candidates. Never sends; excludes the caller when known. |
-| `everett_send` | `text`, `to?`, `hours?`, `spawn?`, `dir?`, `harness?`, `timeout?`, `mode?`, `wait?`, `reply_to?` | Routes then pings by default. Dispatch is separate from inbox pickup. Unsupported immediate paths fail explicitly; `mode: "inbox"` opts into legacy hooks/polling/remote queues. `reply_to` queues a correlated answer. |
+| `everett_send` | `text`, `to?`, `hours?`, `spawn?`, `dir?`, `harness?`, `timeout?`, `mode?`, `wait?`, `reply_to?` | Routes then pings by default, with a local inbox fallback when there is no live path. Remote queue delivery requires `mode: "inbox"`. `reply_to` queues a correlated answer. |
 | `everett_directory` | `ids`, `name?` | Labels supplied exact IDs with their canonical address and any available name, kind, project, and delivery details. Optionally filter those IDs by exact, case-insensitive name; lookup reports `unique`, `ambiguous`, or `none`. It does not discover additional IDs. The [gateway address book](docs/gateway.md#address-book-name-the-inboxes-you-share) uses its own allowlist instead of caller-supplied IDs. |
 | `everett_learn` | `fact`, `project?`, `scope?`, `key?`, `ttl_seconds?` | Stores a secret-filtered fact. Durable facts queue for shared core; temporary facts stay in local search until expiry. `key` names a fact that changes so a new value replaces the old in memory search. |
 | `everett_recall` | `query`, `project?`, `scope?`, `limit?`, `explain?` | Searches every learned fact in the shared memory.db with word, stem, and typo-tolerant matching. Reads the same file Python Teresis clients use; `limit` defaults to 5 (1 to 50). |

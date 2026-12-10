@@ -85,7 +85,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_send",
-                "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). Unsupported transports fail without queue fallback. Use mode=inbox for legacy/remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
+                "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). With no live path, a local ping can queue in the inbox and report pinged=false. Use mode=inbox for remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
                 "inputSchema": {"type": "object", "properties": {
                     "text": s("Self-contained request text."),
                     "to": s("Session ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE (remote requires mode=inbox)."),
@@ -1073,8 +1073,10 @@ pub(crate) fn tool_send(
                 poll: 1.0,
                 key: (!exact_ids && !idempotency_key.is_empty()).then_some(idempotency_key.as_str()),
                 t3_binding: None,
-                local_only: exact_ids,
+                local_only: exact_ids || mode == "ping",
                 dispatch_local_webhook: !(queue_only_inbox && mode == "inbox"),
+                // Explicit inbox sends never wake; a ping that fell back may be woken later.
+                ping_wake: mode == "ping",
             },
         )
         .map_err(ToolFailure::Tool)?;
@@ -1104,7 +1106,7 @@ pub(crate) fn tool_send(
         }
         out.insert("note".into(), json!(note));
         if mode == "ping" {
-            crate::send::mark_ping_fallback(&mut out);
+            crate::send::mark_ping_fallback(&mut out, &session);
         }
         return Ok(out);
     }

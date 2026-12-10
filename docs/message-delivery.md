@@ -47,12 +47,92 @@ For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
 `transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
-thread. External agents, Hermes chat-platform sessions, attached sessions
-without a supported wake transport, and remote transports fail without queueing.
+thread.
+
+### Inbox fallback
+
+When a local ping has no live path, it queues in the recipient's inbox instead of
+failing. This covers registered external agents, Hermes sessions without an armed
+watcher, Muse sessions, and open sessions whose harness Everett cannot nudge. The
+receipt says so: `fallback: "inbox"`, `requested_mode: "ping"`, `pinged: false`,
+`transport: "inbox"`, and a `note` that starts with `Not pinged` and says when the
+recipient will see it. The CLI prints `QUEUED, NOT PINGED`. A dry run previews the
+fallback without queueing. If an external agent's owner webhook accepts the nudge,
+the receipt reports `transport: "webhook"` and `pinged: true` instead.
+
+Remote transports still fail without queueing, and `auto` keeps its refusal. Use
+`everett proof wake` to check that a target has a real ping path: it refuses a
+target that would only queue.
+
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
-being alive does not prove it can receive a prompt. Legacy queue delivery requires
-an explicit `--mode inbox` or MCP `mode: "inbox"`; `auto` and `resume` retain their
-previous behavior only when explicitly selected.
+being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
+`mode: "inbox"` to request queue delivery directly.
+
+## Check ping paths and latency
+
+`everett doctor` has a `ping:` section that shows, for each harness, how a default
+ping reaches it on this machine. `[ok]` lines name a live path and how many sessions
+are armed. `[--]` lines name harnesses where a ping is queued in the inbox, not
+pinged.
+
+`scripts/ping-latency.py TARGET... [--runs 3] [--timeout 120]` runs
+`everett proof wake` for each target and prints the median and range of the time
+from send to correlated reply. It sends as the local human, so replies never land in
+the calling agent's inbox. A target with no live path reports `no_transport`, and
+nothing is queued for it.
+
+## Interactive Claude Code sessions
+
+`everett install-hooks --claude` registers `everett hook claude_wake_watch` on
+`SessionStart` and `Stop` with `asyncRewake: true`. The watcher requires Claude
+Code to identify the session as attended. Claude Code runs the watcher in the
+background. It holds an exclusive lock on `inbox/claude-wake/<session>.lock` while
+it watches, so it is armed when the session starts, before any message arrives.
+It polls the session's inbox every 300 ms. When a local ping arrives that is
+addressed to the session and is neither external nor relay-derived, the watcher
+records the ID in `claude-wake/<session>.nudged` and exits 2 with a fixed nudge.
+The nudge names only validated message IDs and tells Claude to read them with
+`everett_inbox` and answer with `everett_send(reply_to=...)`. Claude Code then wakes
+the model, even if the session is idle. `Stop` re-arms the watcher after the turn.
+Each message is nudged at most once, and the nudge consumes nothing. Only pings
+wake: an explicit `--mode inbox` send never starts a turn. A ping counts as
+pinged only if, after the row is written, the watcher still holds the arm or has
+already nudged that message; otherwise the receipt reports the inbox fallback.
+
+A sender sees the held lock and pings with `transport: "claude-rewake"`,
+`pinged: true`, and `wake: {"state": "watcher_armed"}`. Without an armed watcher, an
+interactive session gets the [inbox fallback](#inbox-fallback). The watcher exits
+when its Claude process exits on Unix. Headless `claude -p` and Agent SDK sessions
+skip the watcher. `everett proof wake --to <session>` measures the full path
+from send to correlated reply. On Dec 9, 2026, it measured 10.8 to 12.8 s with
+Claude Haiku. The measured wake from a raw hook trigger took 1.3 s.
+
+## Interactive Pi sessions
+
+In an interactive Pi session, the Everett Pi extension (`everett install-hooks --pi`)
+starts `everett hook pi_wake_watch <session>` at `session_start`, `session_switch`,
+and `session_branch`. It stops the watcher at `session_shutdown`. Headless `pi -p`
+runs never start it. The watcher holds `inbox/pi-wake/<session>.lock` and uses the
+same filter, reservation, and fixed IDs-only nudge as the Claude watcher. It writes
+one JSON line per batch. The extension passes the line's text to
+`pi.sendMessage(..., {triggerTurn: true, deliverAs: "followUp"})`. That starts a turn
+when Pi is idle, or follows the current turn when Pi is busy. Senders report
+`transport: "pi-wake"` and `pinged: true`. On Dec 9, 2026, Pi 1.8.0 measured a
+12.1 s median (10.0 to 17.9 s) from send to correlated reply.
+
+## Open Codex sessions
+
+On Codex 0.174 and newer, a ping to a Codex session open in a TUI runs
+`codex queue --thread <session> --message <nudge>`. The nudge is the same fixed
+text the Claude watcher uses: message IDs and read/reply instructions only, never
+the sender's text. A TUI reading the same Codex queue can submit it as the next
+turn, after the current turn when busy. In the local idle test, submission took
+about 2 s after queueing. With Everett hooks installed, `UserPromptSubmit` then
+surfaces the message itself. The receipt confirms queue acceptance and reports
+`transport: "codex-queue"`, `pinged: true`, and
+`wake: {"state": "prompt_queued"}`. If `codex queue` fails, the request stays in
+the inbox and the receipt reports the [inbox fallback](#inbox-fallback) with the
+error. Set `EVERETT_CODEX_QUEUE=0` to turn this transport off.
 
 ## Headless Codex
 
@@ -85,8 +165,8 @@ identity fails closed. Local CLI and MCP `ping` or `auto` sends then return
 `mode: "ping"`, `transport: "omp-extension"`, and
 `wake: {"state": "extension_pending"}`. This confirms inbox acceptance by the
 watcher transport. It does not confirm a nudge, pickup, or reply; `pinged` remains
-false. Missing, expired, malformed, or mismatched capabilities retain the refusal
-for attached OMP sessions, without queueing a request.
+false. If an attached OMP session lacks a valid, fresh capability, `ping` queues
+in its inbox and `auto` refuses delivery.
 
 The idle watcher calls `pi.sendMessage` with `triggerTurn: true`,
 `deliverAs: "nextTurn"`, and agent attribution. Its fixed text names only the
@@ -319,7 +399,8 @@ and MCP ping timeouts keep their existing behavior. Idle headless resumes also
 get a durable inbox canary and a fixed pickup/reply nudge, so stdout alone cannot
 pass. It reports UTC observation timestamps for target resolution, dispatch with
 the wake receipt, pickup via the original's `.done` entry, and a matching reply,
-plus total latency. Transports are `t3`, `omp`, `claude_bg`, `resume`, or `none`.
+plus total latency. Transports are `t3`, `omp`, `claude_bg`, `claude-rewake`,
+`hermes-wake`, `codex-queue`, `resume`, or `none`.
 OMP dispatch retains its `extension_pending` receipt; acceptance does not prove
 that the watcher nudged the agent. Resume dispatch reports the connector PID as
 `resume_started` and observes the inbox while that client runs. The proof stops

@@ -86,16 +86,19 @@ esac
 }
 
 #[test]
-fn invalid_attached_claude_preview_is_refused_without_queueing() {
+fn invalid_attached_claude_preview_shows_the_inbox_fallback_without_queueing() {
     let fx = live_target();
     let out = fx.run(&["send", "request", "--to", "policy-target", "--dry-run", "--json"]);
-    assert!(!out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("full Claude session UUID"));
+    assert!(out.status.success(), "{out:?}");
+    let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(preview["fallback"], "inbox", "{preview}");
+    assert_eq!(preview["pinged"], false, "{preview}");
+    assert_eq!(preview["queued"], false, "{preview}");
     assert!(!fx.home().join(".everett/inbox/policy-target.jsonl").exists());
 }
 
 #[test]
-fn automatic_cli_send_refuses_passive_delivery_without_enqueuing() {
+fn automatic_cli_ping_without_a_live_path_queues_and_says_not_pinged() {
     let fx = live_target();
     let out = fx.run(&[
         "send",
@@ -104,19 +107,24 @@ fn automatic_cli_send_refuses_passive_delivery_without_enqueuing() {
         "policy-target",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(4), "{}", String::from_utf8_lossy(&out.stderr));
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("Nothing was queued"), "{error}");
-    assert!(error.contains("--mode inbox"), "{error}");
-    assert!(error.contains("policy-target"), "{error}");
-    assert!(!fx
-        .home()
-        .join(".everett/inbox/policy-target.jsonl")
-        .exists());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+    assert_eq!(receipt["requested_mode"], "ping", "{receipt}");
+    assert_eq!(receipt["pinged"], false, "{receipt}");
+    assert_eq!(receipt["queued"], true, "{receipt}");
+    assert!(receipt["note"].as_str().unwrap().starts_with("Not pinged"), "{receipt}");
+    assert!(fx.home().join(".everett/inbox/policy-target.jsonl").exists());
+    let text = fx.run(&["send", "Second request", "--to", "policy-target"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("QUEUED, NOT PINGED"), "{text:?}");
+    // auto keeps refusing: only ping falls back.
+    let auto = fx.run(&["send", "Third request", "--to", "policy-target", "--mode", "auto"]);
+    assert_eq!(auto.status.code(), Some(4), "{auto:?}");
+    assert!(String::from_utf8_lossy(&auto.stderr).contains("Nothing was queued"));
 }
 
 #[test]
-fn automatic_mcp_send_refuses_passive_delivery_without_enqueuing() {
+fn automatic_mcp_ping_without_a_live_path_queues_and_says_not_pinged() {
     let fx = live_target();
     let results = mcp_calls(
         &fx,
@@ -127,12 +135,12 @@ fn automatic_mcp_send_refuses_passive_delivery_without_enqueuing() {
             json!({"to":"policy-target", "text":"Review this request"}),
         )],
     );
-    assert_eq!(results[0]["isError"], true, "{}", results[0]);
-    assert!(results[0].to_string().contains("Nothing was queued"));
-    assert!(!fx
-        .home()
-        .join(".everett/inbox/policy-target.jsonl")
-        .exists());
+    assert_eq!(results[0]["isError"], false, "{}", results[0]);
+    let receipt = &results[0]["structuredContent"];
+    assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+    assert_eq!(receipt["pinged"], false, "{receipt}");
+    assert_eq!(receipt["queued"], true, "{receipt}");
+    assert!(fx.home().join(".everett/inbox/policy-target.jsonl").exists());
 }
 
 #[test]
@@ -254,4 +262,169 @@ fn explicit_queue_wait_reports_observed_pickup_and_reply() {
         assert_eq!(sent["wake"], false);
         assert!(fx.stdout(&fx.run(&["inbox"])).contains("empty"));
     });
+}
+
+#[test]
+fn armed_claude_wake_watcher_makes_ping_immediate_and_its_exit_drops_the_arm() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join("policy-target.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "claude-rewake", "{receipt}");
+    assert_eq!(receipt["pinged"], true, "{receipt}");
+    assert_eq!(receipt["wake"]["state"], "watcher_armed", "{receipt}");
+    assert!(receipt.get("fallback").is_none(), "{receipt}");
+    // A released lock is no arm: the ping falls back to the inbox and says so.
+    drop(lock);
+    let out = fx.run(&["send", "Second request", "--to", "policy-target", "--json"]);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((receipt["fallback"].as_str(), receipt["pinged"].as_bool()), (Some("inbox"), Some(false)), "{receipt}");
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_ping_ignores_a_symlink_to_a_held_lock() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let unrelated = fx.write("unrelated.lock", "");
+    let lock = std::fs::File::open(&unrelated).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    std::os::unix::fs::symlink(unrelated, dir.join("policy-target.lock")).unwrap();
+
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+    assert_eq!(receipt["pinged"], false, "{receipt}");
+}
+
+#[test]
+fn claude_wake_hook_requires_an_attended_session() {
+    let fx = live_target();
+    // No watcher is armed, so this ping falls back to the inbox, marked for a later watcher.
+    let out = fx.run(&["send", "Review this request", "--to", "policy-target"]);
+    assert!(out.status.success(), "{out:?}");
+    let input = r#"{"session_id":"policy-target"}"#;
+    let args = ["hook", "claude_wake_watch"];
+    for env in [
+        vec![("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        vec![("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CLAUDE_CODE_SESSION_ATTENDED", "0")],
+        vec![("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"), ("CLAUDE_CODE_SESSION_ATTENDED", "1")],
+    ] {
+        let out = fx.run_stdin(&args, input, &env);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!fx.home().join(".everett/inbox/claude-wake").exists());
+    }
+
+    let out = fx.run_stdin(&args, input, &[("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CLAUDE_CODE_SESSION_ATTENDED", "1")]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Everett: 1 new message"), "{out:?}");
+}
+
+#[test]
+fn explicit_inbox_send_is_never_marked_for_a_wake_watcher() {
+    let fx = live_target();
+    let dir = fx.home().join(".everett/inbox/claude-wake");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join("policy-target.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = fx.run(&["send", "Just file this", "--to", "policy-target", "--mode", "inbox", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["wake"], false, "{receipt}");
+    assert!(receipt.get("pinged").is_none_or(|p| p == false), "{receipt}");
+    let out = fx.run(&["send", "Ping this", "--to", "policy-target", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let rows = std::fs::read_to_string(fx.home().join(".everett/inbox/policy-target.jsonl")).unwrap();
+    let rows: Vec<Value> = rows.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let marked = |text: &str| rows.iter().find(|r| r["text"] == text).map(|r| r["ping_wake"] == true).unwrap();
+    assert!(!marked("Just file this"), "an explicit inbox send must never wake: {rows:?}");
+    assert!(marked("Ping this"), "a ping must be marked for the armed watcher: {rows:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_codex_tui_is_pinged_through_codex_queue_with_an_ids_only_nudge() {
+    use std::os::unix::fs::PermissionsExt;
+    for works in [true, false] {
+        let fx = fixture();
+        common::plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+        fx.write(".everett/inbox/live/x-1.json", &json!({
+            "pid": std::process::id(), "harness": "codex", "ts": everett::session::now(),
+        }).to_string());
+        let exit = if works { 0 } else { 3 };
+        let codex = fx.write("bin/codex", &format!(r#"#!/bin/sh
+if [ "$1" = queue ] && [ "$2" = --help ]; then
+    touch "$HOME/queue-probed"
+    echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'
+    exit 0
+fi
+printf '%s\n' "$@" > "$HOME/queue-args"
+echo "Queued message q1 for thread $3."
+exit {exit}
+"#));
+        std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+        let inbox = fx.run_stdin(&["send", "inbox only", "--to", "x-1", "--mode", "inbox"], "", &[("PATH", &path)]);
+        assert!(inbox.status.success(), "{inbox:?}");
+        assert!(!fx.home().join("queue-probed").exists(), "inbox delivery must not launch Codex");
+        let out = fx.run_stdin(&["send", "secret sender text", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
+        assert!(out.status.success(), "{out:?}");
+        let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mid = receipt["message_id"].as_str().unwrap();
+        let args = std::fs::read_to_string(fx.home().join("queue-args")).unwrap();
+        assert!(args.starts_with("queue\n--thread\nx-1\n--message\n"), "{args}");
+        assert!(args.contains(mid) && !args.contains("secret sender text"), "{args}");
+        if works {
+            assert_eq!(receipt["transport"], "codex-queue", "{receipt}");
+            assert_eq!(receipt["pinged"], true, "{receipt}");
+            assert_eq!(receipt["wake"]["state"], "prompt_queued", "{receipt}");
+        } else {
+            // A failed queue keeps the inbox copy and says it was not pinged.
+            assert_eq!(receipt["fallback"], "inbox", "{receipt}");
+            assert_eq!(receipt["pinged"], false, "{receipt}");
+            assert!(receipt["note"].as_str().unwrap().contains("codex queue exited 3"), "{receipt}");
+        }
+        assert!(fx.home().join(".everett/inbox/x-1.jsonl").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_codex_process_without_a_live_record_is_pinged_but_recent_activity_alone_is_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let rollout = common::plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+    // A freshly written transcript looks recent, but no live record or process names it.
+    std::fs::File::options().append(true).open(&rollout).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    let codex = fx.write("bin/codex", r#"#!/bin/sh
+if [ "$1" = queue ] && [ "$2" = --help ]; then echo 'Usage: codex queue --thread <THREAD> --message <TEXT>'; exit 0; fi
+if [ "$1" = resume ]; then sleep 30; exit 0; fi
+printf '%s\n' "$@" > "$HOME/queue-args"
+exit 0
+"#);
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+    // Without one, the send takes the closed-session path (here a resume this fixture cannot run).
+    let out = fx.run_stdin(&["send", "request", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    assert_ne!(receipt["transport"], "codex-queue", "recent activity is not an open TUI: {out:?}");
+    assert!(!fx.home().join("queue-args").exists(), "{out:?}");
+
+    // An open `codex resume x-1` TUI names the session in its argv: queue the nudge.
+    let mut tui = std::process::Command::new(&codex).args(["resume", "x-1"]).spawn().unwrap();
+    let out = fx.run_stdin(&["send", "request two", "--to", "x-1", "--json"], "", &[("PATH", &path)]);
+    let _ = tui.kill();
+    let _ = tui.wait();
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "codex-queue", "{receipt}");
+    assert_eq!(receipt["pinged"], true, "{receipt}");
 }

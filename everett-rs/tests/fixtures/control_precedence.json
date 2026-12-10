@@ -4125,6 +4125,19 @@
           ],
           "isError": true
         }
+      },
+      "changed_response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Cannot authenticate the calling session for delivery; use a host-bound MCP session."
+            }
+          ],
+          "isError": true
+        }
       }
     },
     {

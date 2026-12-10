@@ -8,7 +8,7 @@ colors:
   ink: "#1d211f"
   ink-soft: "#5d625d"
   carbon: "#242825"
-  orange: "#b64f1a"
+  orange: "#a84716"
   orange-deep: "#8e3811"
   orange-wash: "#f2d7c5"
   green: "#216b4c"
@@ -61,6 +61,8 @@ components:
     rounded: "{rounded.tag}"
     padding: "4px 7px"
 ---
+
+> The dashboard is the paper surface of [BRAND.md](BRAND.md); its orange text token moves to oxide `#A84716`.
 
 ## Overview
 

@@ -67,6 +67,10 @@ impl Report {
 enum Transport {
     T3(String),
     Omp,
+    /// A watcher armed inside the recipient (Claude asyncRewake, Hermes live wake) reads the
+    /// inbox itself; dispatch is the inbox write.
+    Watcher(&'static str),
+    CodexQueue,
     ClaudeBg(claude_wake::PreparedWake),
     Resume,
 }
@@ -76,6 +80,8 @@ impl Transport {
         match self {
             Self::T3(_) => "t3",
             Self::Omp => "omp",
+            Self::Watcher(name) => name,
+            Self::CodexQueue => "codex-queue",
             Self::ClaudeBg(_) => "claude_bg",
             Self::Resume => "resume",
         }
@@ -83,19 +89,27 @@ impl Transport {
 }
 
 fn resolve_transport(target: &Session, caller: &str, deadline: Instant) -> Result<Transport> {
-    send::delivery_mode_for(target, "ping", None, Some(caller))?;
-    if target.source == "t3code" {
-        Ok(Transport::T3(crate::t3_wake::validate_target(target)?))
-    } else if crate::omp_wake::available(target) {
-        Ok(Transport::Omp)
-    } else if send::attached(target, None) {
-        Ok(Transport::ClaudeBg(claude_wake::prepare_until(target, deadline)?))
-    } else {
-        send::resume_command(target, "Everett inbox nudge", None)?;
-        if !send::wait_idle(target, 0.0, 1.0) {
-            return Err(EverettError::new(4, "Resume target is busy. Nothing was queued."));
+    let identity = crate::host::caller_identity();
+    let caller = inbox::Recipient::caller_as(&identity, Some(caller), None);
+    let send::Delivery::Ping { transport, .. } =
+        send::delivery_for_until(target, "ping", None, caller, Some(deadline))?
+    else {
+        return Err(EverettError::new(4, "No live ping path to this session; a send would only queue in its inbox. Nothing was queued."));
+    };
+    match transport {
+        send::PingTransport::T3 => Ok(Transport::T3(crate::t3_wake::validate_target(target)?)),
+        send::PingTransport::ClaudeRewake | send::PingTransport::HermesWake | send::PingTransport::PiWake => Ok(Transport::Watcher(transport.name())),
+        send::PingTransport::CodexQueue => Ok(Transport::CodexQueue),
+        send::PingTransport::OmpExtension => Ok(Transport::Omp),
+        send::PingTransport::Attached => Ok(Transport::ClaudeBg(claude_wake::prepare_until(target, deadline)?)),
+        send::PingTransport::Headless => {
+            send::resume_command(target, "Everett inbox nudge", None)?;
+            if !send::wait_idle(target, 0.0, 1.0) {
+                return Err(EverettError::new(4, "Resume target is busy. Nothing was queued."));
+            }
+            Ok(Transport::Resume)
         }
-        Ok(Transport::Resume)
+        send::PingTransport::InboxOnly => Err(EverettError::new(4, "No local ping transport. Nothing was queued.")),
     }
 }
 
@@ -138,7 +152,12 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
         return Err(EverettError::new(7, "Hop limit reached; nothing was queued."));
     }
     let recipient = send::local_inbox_target(target)?;
-    let metadata = installation.as_ref().map(|binding| Map::from_iter([("from_hermes_profile".into(), json!(binding))]));
+    // A proof is a ping: mark the row so an armed wake watcher may start a turn for it.
+    let mut metadata = Map::from_iter([(crate::rewake::PING_WAKE.into(), json!(true))]);
+    if let Some(binding) = installation.as_ref() {
+        metadata.insert("from_hermes_profile".into(), json!(binding));
+    }
+    let metadata = Some(metadata);
     let message = inbox::post_with_deadline(recipient, body, sender.id, "message", "", hops + 1,
         sender.harness, who["from_card"].as_str().unwrap_or(""), metadata, Some(deadline))?;
     let mid = message["id"].as_str().unwrap();
@@ -153,6 +172,11 @@ fn dispatch(target: &Session, body: &str, caller: &str, transport: Transport, de
                 (json!({"state":"prompt_sent", "transport":"t3", "thread_id":thread, "receipt":receipt}), None)
             }
             Transport::Omp => (json!({"state":"extension_pending", "transport":"omp-extension"}), None),
+            Transport::Watcher(name) => (json!({"state":"watcher_armed", "transport":name}), None),
+            Transport::CodexQueue => {
+                let receipt = crate::codex_queue::dispatch(target, mid, remaining)?;
+                (json!({"state":"prompt_queued", "transport":"codex-queue", "receipt":receipt}), None)
+            }
             Transport::ClaudeBg(prepared) => match claude_wake::wake_until(&prepared, mid, deadline) {
                 claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } =>
                     (json!({"state":"prompt_sent", "client_pid":client_pid, "target_pid":target_pid}), None),

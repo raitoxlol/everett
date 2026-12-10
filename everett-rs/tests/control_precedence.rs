@@ -438,6 +438,9 @@ fn normalize_text_json(mut response: Value) -> Value {
     response
 }
 
+/// Rows whose b5d5993 refusal became an inbox fallback receipt (queued, not pinged).
+const PING_FALLBACK_ROWS: &[&str] = &["control/send/attached-codex-bound"];
+
 fn fixture_file() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH)
 }
@@ -488,13 +491,25 @@ fn control_and_send_match_b5d5993_precedence_rows() {
         let before = everett_files(&fixture.home());
         let actual = call(&binary, &fixture, row);
         let expected_response = expected.get("changed_response").unwrap_or(&expected["response"]);
-        if normalize_text_json(actual.clone()) != normalize_text_json(expected_response.clone()) {
+        // Since all-ping delivery, a ping with no live path to an open session queues in its
+        // inbox as the fallback instead of refusing. The receipt must say it was not pinged.
+        let ping_fallback = PING_FALLBACK_ROWS.contains(&row.name.as_str());
+        if ping_fallback {
+            let receipt = &actual["result"]["structuredContent"];
+            if actual["result"]["isError"] != json!(false) || receipt["fallback"] != "inbox"
+                || receipt["pinged"] != false || receipt["queued"] != true || receipt["requested_mode"] != "ping" {
+                mismatches.push(format!("{}\nexpected an honest inbox fallback receipt\nactual {}", row.name, actual));
+            }
+        } else if normalize_text_json(actual.clone()) != normalize_text_json(expected_response.clone()) {
             mismatches.push(format!("{}\nexpected {}\nactual {}", row.name, expected_response, actual));
         }
         let after = everett_files(&fixture.home());
-        let unexpected = after.iter().filter(|path| path.as_str() != ".everett/mcp.log" && !before.contains(*path)).collect::<Vec<_>>();
+        let unexpected = after.iter()
+            .filter(|path| path.as_str() != ".everett/mcp.log" && !before.contains(*path))
+            .filter(|path| !(ping_fallback && path.starts_with(".everett/inbox/target.")))
+            .collect::<Vec<_>>();
         let log = fs::read_to_string(fixture.home().join(".everett/mcp.log")).unwrap_or_default();
-        let call_logged = row.interface == "mcp" && row.tool == "everett_control" && !row.allow_call_log && log.contains("\"event\":\"call\"");
+        let call_logged = row.interface == "mcp" && row.tool == "everett_control" && !row.allow_call_log && !ping_fallback && log.contains("\"event\":\"call\"");
         if !unexpected.is_empty() || call_logged {
             side_effects.push(format!("{}: unexpected {unexpected:?}, call-logged {}", row.name, call_logged));
         }

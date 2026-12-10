@@ -42,7 +42,8 @@ fn install_hooks_replaces_python_package_hooks() {
     for event in ["SessionStart", "Stop", "UserPromptSubmit", "PostToolUse"] {
         let cmds = commands(&merged, event);
         assert!(cmds.iter().all(|c| !c.ends_with(".py'")), "{} kept legacy hook: {:?}", event, cmds);
-        assert_eq!(cmds.iter().filter(|c| c.contains(" hook claude_")).count(), 1, "{}: {:?}", event, cmds);
+        let expected = if matches!(event, "SessionStart" | "Stop") { 2 } else { 1 };
+        assert_eq!(cmds.iter().filter(|c| c.contains(" hook claude_")).count(), expected, "{}: {:?}", event, cmds);
     }
     assert!(commands(&merged, "Stop").contains(&"notify-send done".to_string()));
     assert!(commands(&merged, "UserPromptSubmit").contains(&"my-own-prompt-hook".to_string()));

@@ -13,10 +13,10 @@ a verified database generation. Use `--mode inbox` to bind delivery through pick
 
 | Agent | Session discovery | Inbox pickup in an open session | Wake an existing session |
 | --- | --- | --- | --- |
-| Claude Code | Claude project transcripts | `UserPromptSubmit`, `PostToolUse`, or MCP polling | Default local `ping` verifies and nudges an existing background session; compatibility `--wake`; optional receiver policy |
-| Codex | Codex session transcripts | Supported Codex hooks or MCP polling | No native wake |
+| Claude Code | Claude project transcripts | `UserPromptSubmit`, `PostToolUse`, or MCP polling | Interactive sessions: an `asyncRewake` wake watcher armed at `SessionStart` and re-armed on `Stop` (Claude Code 2.1.3xx, installed by `everett install-hooks --claude`) can wake an idle session. Background sessions: native nudge. Compatibility `--wake`; optional receiver policy |
+| Codex | Codex session transcripts | Supported Codex hooks or MCP polling | An open Codex TUI (Codex 0.174+) is pinged with `codex queue`, which submits a fixed inbox nudge as its next turn. An idle closed session is resumed headlessly |
 | OMP | OMP session files | Everett extension watcher, agent start, tool results, or MCP polling | Attached idle OMP 18.12.2 wakes through its live Everett extension; local `ping`/`auto` requires a fresh per-session capability |
-| Pi | Pi session files | MCP polling; the Pi extension binds identity and records activity | No native wake |
+| Pi | Pi session files | MCP polling; the Pi extension binds identity and records activity | Interactive sessions: the Everett extension holds an `everett hook pi_wake_watch` watcher from `session_start` and starts a turn with `pi.sendMessage(..., {triggerTurn: true})` |
 | Hermes Agent | Profile session databases | Default native plugin hooks surface validated message-ID notices at turn, tool-result, and verify events; call `everett_inbox` to read contents. Manual/portable MCP setups poll | Native plugin's opt-in `live_wake` sends ID-only nudges for local inbox messages when a session route is available; manual/portable MCP has no wake. Inbox delivery supports CLI and chat-platform sessions |
 | Grok CLI | Grok session files | `PostToolUse` or MCP polling | No native wake; Grok CLI is separate from Grok Bot |
 | Devin CLI | Devin database and transcripts | MCP polling; Devin hooks bind identity but do not inject inbox messages | No native wake |
@@ -60,9 +60,9 @@ See [dots setup](openai-dots.md) and [Grok Bot webhook wake](grok-bot.md#wake-a-
    An attached OMP session with a live extension capability accepts the request
    for an idle watcher nudge, reported separately as `extension_pending`.
    A supported T3 thread accepts a fixed inbox nudge through the T3 CLI.
-   Unsupported immediate transports fail without a queue fallback. Attached and
-   chat-platform Hermes sessions, external registrations, and remote transports
-   require explicit inbox mode.
+   A local target without a live path, including a chat-platform Hermes session
+   with no armed watcher or an external agent registered locally, can receive an
+   inbox fallback. Remote transports require explicit inbox mode.
 2. **Wake Claude.** Local `send --to FULL_UUID --wake` requires an interactive
    terminal, Claude Code 2.1.285 or newer, and a verified idle background session
    in its recorded project directory. MCP cannot request this flag. A receiving

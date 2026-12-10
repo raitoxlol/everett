@@ -1371,7 +1371,9 @@ fn install_hooks_apply_is_idempotent() {
             .flat_map(|e| e["hooks"].as_array().unwrap())
             .filter(|h| h["command"].as_str().unwrap_or("").contains("everett hook"))
             .count();
-        assert_eq!(count, 1, "{event} duplicated:\n{first}\n{second}");
+        // SessionStart and Stop also carry the Claude wake watcher (asyncRewake).
+        let expected = if matches!(event, "SessionStart" | "Stop") { 2 } else { 1 };
+        assert_eq!(count, expected, "{event} duplicated:\n{first}\n{second}");
     }
     // The untouched parts of the file survive a re-apply.
     assert!(second.contains("SessionStart"));

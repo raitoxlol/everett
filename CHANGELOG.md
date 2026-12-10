@@ -5,6 +5,14 @@
 ### Added
 
 - `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
+- Live ping for interactive Claude Code sessions. `everett install-hooks --claude` adds an `asyncRewake` wake watcher on `SessionStart` and `Stop`. It is armed as soon as the session starts. When a local message arrives, it can wake the session while it is idle. Sends report `transport: "claude-rewake"` and `pinged: true`. `everett proof wake` measures the path end to end; with Haiku, a send got its reply in 10.8 to 12.8 s.
+
+- Live ping for open Codex TUIs. On Codex 0.174 and newer, Everett queues a fixed, ID-only inbox nudge with `codex queue`, and the TUI submits it as its next turn. Sends report `transport: "codex-queue"` and `pinged: true`. If the queue fails, the request is kept in the inbox and the receipt says it was not pinged.
+
+- `everett doctor` has a `ping:` section. It shows each harness's live ping path, with armed-session counts, or says plainly that sends to it are queued in the inbox, not pinged. `scripts/ping-latency.py` measures send-to-reply latency per target with `everett proof wake`.
+
+- Live ping for interactive Pi sessions. The Everett Pi extension holds a wake watcher from session start and starts a turn with `pi.sendMessage(..., {triggerTurn: true})`. Sends report `transport: "pi-wake"` and `pinged: true`. Rerun `everett install-hooks --pi --apply` to update the extension.
+
 - `install.ps1 -AddToPath` appends the install folder to your user PATH, once, and prints how to undo it. The installer does not change PATH without the flag.
 
 ### Changed
@@ -13,6 +21,7 @@
 - Local stdio MCP tools and prompts work signed out and offline. `everett login` is only needed for Cloudflare relay and cross-device operations. Those verify the account online and otherwise fail with an `account_required` or `account_unverified` error that names the action, without sending anything. `everett_whoami` reports `signed_out`, `verified` or `unverified`. Servers bound to the gateway still require a verified account.
 - `everett doctor` runs a real MCP tool call, checks Pi's extension and Devin's hooks, and lists missing or stale hooks under Next.
 - First-run screens say sign-in is optional, `everett --help` lists `control` and `access`, and an empty `everett ls` suggests a next step.
+- A default `ping` with no live path to a local session now queues in its inbox instead of failing. This covers external agents, Muse, and open sessions with no native nudge. The receipt reports `fallback: "inbox"` and `pinged: false`, with a note saying when the recipient will see it, and the CLI prints `QUEUED, NOT PINGED`. Remote targets and `auto` still refuse. `everett proof wake` refuses targets that would only queue.
 - HostedAuth uses fewer SQLite reads and writes. Newly rotated refresh-token records are eligible for cleanup after 24 hours or at their original expiry, whichever is earlier. Revocation now deletes affected OAuth token rows; bounded sweeps also prune rows from previously revoked families. The fixed 30-day refresh-family lifetime is unchanged (#352).
 - The stdio MCP server sends shorter startup instructions and tool descriptions, and uses compact JSON for text results. Tool names, schema constraints, annotations, and structured result data are unchanged. The Hermes fallback catalog uses the same shorter descriptions (#352).
 
