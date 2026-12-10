@@ -21,9 +21,9 @@ It skips browser approval and older session cards. To inspect registration examp
 `everett install-hooks` and `everett install-mcp` without `--apply`. These commands do not
 change files, but can show agents that onboarding has not detected.
 
-Default onboarding installs the Pi extension and registers Devin MCP when detected.
-The Pi extension exposes Everett tools through Pi's `registerTool` API and binds the MCP bridge
-to each session. Run `everett install-hooks --devin --apply` to add Devin's session-binding hooks.
+Default onboarding installs the Pi extension, and registers Devin MCP and its session-binding
+hooks, when those clients are detected. The Pi extension exposes Everett tools through Pi's
+`registerTool` API and binds the MCP bridge to each session.
 For Hermes, use the [native plugin](../plugins/everett-hermes/README.md): when Hermes is detected,
 onboarding prints its install and enable commands but does not run them. The separate
 `everett install-mcp --hermes` command prints native-plugin install/enable instructions and a

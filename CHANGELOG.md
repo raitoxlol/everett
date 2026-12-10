@@ -13,8 +13,11 @@
 
 - Live ping for interactive Pi sessions. The Everett Pi extension holds a wake watcher from session start and starts a turn with `pi.sendMessage(..., {triggerTurn: true})`. Sends report `transport: "pi-wake"` and `pinged: true`. Rerun `everett install-hooks --pi --apply` to update the extension.
 
+- `install.ps1 -AddToPath` appends the install folder to your user PATH, once, and prints how to undo it. The installer does not change PATH without the flag.
+
 ### Changed
 
+- `install.sh` and `install.ps1` end by printing the next commands to run, with a PATH line when a plain `everett` would not run the new copy.
 - Local stdio MCP tools and prompts work signed out and offline. `everett login` is only needed for Cloudflare relay and cross-device operations. Those verify the account online and otherwise fail with an `account_required` or `account_unverified` error that names the action, without sending anything. `everett_whoami` reports `signed_out`, `verified` or `unverified`. Servers bound to the gateway still require a verified account.
 - `everett doctor` runs a real MCP tool call, checks Pi's extension and Devin's hooks, and lists missing or stale hooks under Next.
 - First-run screens say sign-in is optional, `everett --help` lists `control` and `access`, and an empty `everett ls` suggests a next step.
@@ -29,6 +32,7 @@
 - Hermes plugin approval gate (Hermes catalog review, NousResearch/hermes-agent#161469): every `everett_send` and `everett_broadcast` whose mode is not exactly `inbox` now needs approval, including replies, unrecognized modes and a missing mode (ping). `everett_retry` always needs approval, with or without a message ID. The owner setting `allow_ping_without_prompt` still covers only ordinary `everett_send` pings. The gate is Hermes-side only: the binary and other harnesses are unchanged.
 - The native Hermes plugin now checks handoff approval after tool argument rewrites on hosts that support `pre_tool_authorize`. Older Hermes hosts still apply the approval policy through the earlier `pre_tool_call` hook ([#349](https://github.com/raitoxlol/everett/pull/349)).
 - Resume eligible idle local Codex sessions outside Git repositories, matching headless start (#346).
+- Correct install and setup docs: the Claude Code and Codex walkthrough no longer pins 2.4.0, onboarding already installs Devin's hooks, and the dashboard demo needs no Rust toolchain.
 
 ### Security
 

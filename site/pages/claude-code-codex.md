@@ -1,8 +1,9 @@
 This walkthrough connects two local coding agents — Claude Code and Codex — so they can see
 each other's sessions and hand work back and forth through Everett. It covers install, agent
 registration, session identification, sending a request, delivery, and reading the correlated
-reply. Commands were exercised on Everett 2.4.0 (Linux, revision `53f0d53`); where a step was
-not re-run for this page, the limit is stated.
+reply. The install, setup, listing, routing, and inbox commands were last re-run on Everett
+2.6.1 (Linux, a throwaway home with sample sessions). Sign-in, agent tool calls, and live
+delivery were not re-run then.
 
 ## The problem
 
@@ -15,19 +16,22 @@ continues, and delivers messages plus replies between them.
 ## Prerequisites
 
 - macOS or Linux with [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) installed.
-- Everett 2.4.0 or newer (`everett --version` to check).
-- An Everett account is not needed for local MCP tool calls in current releases. Releases up
-  to 2.6.1 require sign-in for every MCP tool call; because this walkthrough pins 2.4.0, its
-  commands include sign-in. Cloudflare relay actions need `everett login` in any release.
+- The latest Everett release (step 1 installs it).
+- An Everett account for MCP tool calls on Everett 2.6.1 or older. Step 1 currently installs
+  2.6.1, so this walkthrough includes sign-in. Releases after 2.6.1 need no account for local
+  MCP tool calls; Cloudflare relay actions need `everett login` in every release.
 
 ## 1. Install Everett
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/v2.4.0/install.sh | EVERETT_VERSION=v2.4.0 sh
-export PATH="$HOME/.local/bin:$PATH"   # add to your shell profile too
+curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-With Homebrew instead:
+Add the same `PATH` line to your shell profile to keep it. This installs the latest release. To install a specific one, see
+[other install methods](/quickstart/#other-install-methods).
+
+With Homebrew instead (the tap can trail the latest release):
 
 ```sh
 brew tap raitoxlol/tap
@@ -37,8 +41,8 @@ brew install everett
 Check the install:
 
 ```sh
-everett --version   # expect everett 2.4.0
-everett doctor      # verifies launchers and prints exact next commands
+everett --version
+everett doctor
 ```
 
 ## 2. Sign in (required on 2.6.1 or older)
@@ -49,9 +53,9 @@ everett whoami
 ```
 
 `everett login` opens a device-approval page; compare the code shown there with your terminal
-before approving. `everett whoami` should print your account and device. The pinned 2.4.0
-release verifies the account online on every MCP tool call. On newer releases, skip this step
-for local MCP tools; sign in only for Cloudflare relay actions or when using 2.6.1 or older.
+before approving. `everett whoami` should print your account and device. Releases up to 2.6.1
+verify the account online on every MCP tool call. On releases after 2.6.1, skip this step for
+local MCP tools; sign in only for Cloudflare relay actions or when using 2.6.1 or older.
 
 ## 3. Connect both agents
 
@@ -134,9 +138,9 @@ recipient replies with `reply_to`, and the correlated reply lands in the inbox o
 the sending session or terminal:
 
 ```sh
-everett inbox --peek            # what is waiting, without marking it read
-everett status <message-id>     # pickup state for one send
-everett sent                    # requests you sent recently
+everett inbox --peek
+everett status <message-id>
+everett sent
 ```
 
 Inside an agent, `everett_inbox` and `everett_status` do the same. Receipts are evidence, not
@@ -154,9 +158,9 @@ support is listed in [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor`, then restart the client. In current
-  releases, local MCP tools work signed out; only Cloudflare relay actions need `everett login`
-  in the same profile. On 2.6.1 or older, every MCP tool call needs sign-in.
+- **Tools missing in the agent** — run `everett doctor`, then restart the client. On releases
+  after 2.6.1, local MCP tools work signed out; only Cloudflare relay actions need
+  `everett login` in the same profile. On 2.6.1 or older, every MCP tool call needs sign-in.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
 - **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either

@@ -7,13 +7,75 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Local')]
     [string] $Archive,
 
-    [string] $InstallDir = (Join-Path $env:LOCALAPPDATA 'Everett\bin')
+    [string] $InstallDir = (Join-Path $env:LOCALAPPDATA 'Everett\bin'),
+
+    # Opt in to adding InstallDir to your user PATH. PATH is not changed without this.
+    [switch] $AddToPath
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Appends a folder to the Path value of a registry key. Returns what it read and wrote, so the
+# rollback depends on nothing written later; returns $null if the folder is already there.
+function Add-PathEntry($Key, [string] $Folder) {
+    # Read unexpanded and keep the value type, so %VARIABLE% entries survive.
+    $current = [string] $Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $present = $current -split ';' | Where-Object { Test-SamePathEntry $_ $Folder }
+    if ($present) {
+        return $null
+    }
+    $existed = $Key.GetValueNames() -contains 'Path'
+    $kind = if ($existed) { $Key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    # Keep the existing value as written, including any trailing separators, so the rollback can restore it.
+    $updated = if (!$current -or $current.EndsWith(';')) { $current + $Folder } else { "$current;$Folder" }
+    $Key.SetValue('Path', $updated, $kind)
+    return @{ Existed = $existed; Before = $current; Kind = [string] $kind; After = $updated }
+}
+
+function Invoke-EnvironmentChangeNotification {
+    $name = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
+    [System.Environment]::SetEnvironmentVariable($name, [System.Management.Automation.Language.NullString]::Value, 'User')
+}
+
+# Windows compares paths ignoring case but nothing else, so compare ordinally (PowerShell's -eq also
+# ignores characters such as soft hyphens). A trailing backslash does not make a different folder.
+function Test-SamePathEntry([string] $Entry, [string] $Folder) {
+    $want = $Folder.TrimEnd('\')
+    foreach ($candidate in @($Entry, [System.Environment]::ExpandEnvironmentVariables($Entry))) {
+        if ([string]::Equals($candidate.TrimEnd('\'), $want, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# Lines that undo one -AddToPath. While PATH still holds exactly the text and value type the
+# installer wrote, they put back the earlier value (or remove a value the installer created). After any other edit they only
+# remove entries naming the install folder and leave the rest as written. Each line works when
+# pasted on its own, in order, in one PowerShell window.
+function Get-PathRollback([string] $Folder, $Change) {
+    $Existed = [bool] $Change.Existed; $Before = [string] $Change.Before; $Kind = [string] $Change.Kind; $After = [string] $Change.After
+    $q = { param($s) "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
+    $restore = if ($Existed) { "`$key.SetValue('Path', $(& $q $Before), '$Kind')" } else { "`$key.DeleteValue('Path')" }
+    $folderTrimmed = & $q $Folder.TrimEnd('\')
+    @(
+        "`$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)",
+        "`$path = `$key.GetValue('Path', `$null, 'DoNotExpandEnvironmentNames')",
+        "if (`$null -ne `$path -and [string]::Equals(`$path, $(& $q $After), [System.StringComparison]::Ordinal) -and [string] `$key.GetValueKind('Path') -eq '$Kind') { $restore } elseif (`$null -ne `$path) { `$key.SetValue('Path', ((([string] `$path) -split ';' | Where-Object { -not [string]::Equals(`$_.TrimEnd('\'), $folderTrimmed, [System.StringComparison]::OrdinalIgnoreCase) }) -join ';'), `$key.GetValueKind('Path')) }",
+        "`$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')",
+        "[System.Environment]::SetEnvironmentVariable(`$refresh, [System.Management.Automation.Language.NullString]::Value, 'User')"
+    )
+}
+
 $package = 'everett-x86_64-pc-windows-msvc'
 $archiveName = "$package.zip"
 $installation = [System.IO.Path]::GetFullPath($InstallDir)
+if ($AddToPath) {
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+        throw '-AddToPath is only supported on Windows.'
+    }
+    if ($installation.Contains(';')) {
+        throw "-AddToPath cannot add a folder with ';' in its name: $installation"
+    }
+}
 $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('everett-install-' + [guid]::NewGuid())
 $stage = $null
 
@@ -66,6 +128,60 @@ try {
         [System.IO.File]::Move($stage, $destination)
     }
     Write-Output "Installed $destination"
+
+    $literal = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($installation)
+    $found = Get-Command everett.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $added = $false
+    if ($AddToPath) {
+        $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        try {
+            $change = Add-PathEntry $environment $installation
+            $added = $null -ne $change
+        } finally {
+            $environment.Dispose()
+        }
+        Write-Output ''
+        if ($added) {
+            # Tell Windows to reload the environment without touching a fixed user variable.
+            Invoke-EnvironmentChangeNotification
+            Write-Output "Added $installation to the end of your user PATH; it does not move ahead of other everett.exe copies."
+        } else {
+            Write-Output "$installation is already on your user PATH. PATH was not changed."
+        }
+    }
+
+    # Unless a plain `everett` already runs this copy, first put its folder ahead on PATH.
+    Write-Output ''
+    if (!$found -or $found.Source -ne $destination) {
+        if ($found) {
+            if ($AddToPath) {
+                Write-Output "$($found.Source) comes first in this window and may also win in new terminals. For this PowerShell window:"
+            } else {
+                Write-Output "$($found.Source) comes first on your PATH. Put this install ahead of it in this PowerShell window:"
+            }
+        } else {
+            Write-Output "$installation is not on your PATH in this window. Run this in PowerShell:"
+        }
+        Write-Output "  `$env:PATH = '$literal$([System.IO.Path]::PathSeparator)' + `$env:PATH"
+        if (!$AddToPath) {
+            if ($found) {
+                Write-Output 'For new terminals, remove or reorder that copy; -AddToPath only appends and cannot put this install ahead.'
+            } else {
+                Write-Output 'To keep it for new terminals, rerun the installer with -AddToPath.'
+            }
+        }
+    }
+    Write-Output 'Next, connect your agents and check the setup:'
+    Write-Output 'Backs up configs, then connects detected agents:'
+    Write-Output '  everett onboard --yes --no-backfill'
+    Write-Output 'Checks the setup:'
+    Write-Output '  everett doctor'
+    Write-Output 'To review each change first, run `everett onboard` instead of the --yes command.'
+    if ($added) {
+        Write-Output ''
+        Write-Output 'To undo the PATH change later, run these lines in PowerShell:'
+        foreach ($line in Get-PathRollback $installation $change) { Write-Output "  $line" }
+    }
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {
         [System.IO.File]::Delete($stage)

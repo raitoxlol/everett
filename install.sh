@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install or update the prebuilt everett binary from GitHub releases.
 #   curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
-# EVERETT_VERSION=v1.4.0 pins a release; EVERETT_INSTALL_DIR overrides ~/.local/bin.
+# EVERETT_VERSION=vX.Y.Z pins a release; EVERETT_INSTALL_DIR overrides ~/.local/bin.
 set -eu
 
 repo="raitoxlol/everett"
@@ -67,8 +67,28 @@ if [ "$version" != latest ] && [ "$first_line" != "everett ${version#v}" ]; then
 fi
 mv -f "$staged" "$dir/everett"
 staged=""
-echo "installed $installed_version to $dir/everett"
-case ":$PATH:" in
-  *":$dir:"*) ;;
-  *) echo "add $dir to your PATH" ;;
-esac
+echo "installed $first_line to $dir/everett"
+
+# Print commands that work when pasted as they are. Unless a plain `everett`
+# already runs this copy, first put its folder ahead on PATH.
+bin="$(CDPATH='' cd -- "$dir" && pwd)"
+found="$(command -v everett || true)"
+echo
+if [ ! "$found" -ef "$bin/everett" ]; then
+  if [ -n "$found" ]; then
+    printf '%s comes first on your PATH. Put this install ahead of it (add the line to your shell profile to keep it):\n' "$found"
+  else
+    printf '%s is not on your PATH. Run this (and add the line to your shell profile to keep it):\n' "$bin"
+  fi
+  if [ "$bin" = "${HOME:-}/.local/bin" ]; then
+    echo '  export PATH="$HOME/.local/bin:$PATH"'
+  else
+    printf "  export PATH='%s':\"\$PATH\"\n" "$(printf '%s' "$bin" | sed "s/'/'\\\\''/g")"
+  fi
+fi
+echo "Next, connect your agents and check the setup:"
+echo "Backs up configs, then connects detected agents:"
+echo "  everett onboard --yes --no-backfill"
+echo "Checks the setup:"
+echo "  everett doctor"
+echo "To review each change first, run \`everett onboard\` instead of the --yes command."
