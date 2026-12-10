@@ -26,7 +26,8 @@ function Add-PathEntry($Key, [string] $Folder) {
         return $false
     }
     $kind = if ($Key.GetValueNames() -contains 'Path') { $Key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
-    $updated = if ($current) { $current.TrimEnd(';') + ';' + $Folder } else { $Folder }
+    # Keep the existing value as written, including any trailing separators, so the rollback can restore it.
+    $updated = if (!$current -or $current.EndsWith(';')) { $current + $Folder } else { "$current;$Folder" }
     $Key.SetValue('Path', $updated, $kind)
     return $true
 }
@@ -106,6 +107,8 @@ try {
     if ($AddToPath) {
         $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         try {
+            $pathExisted = $environment.GetValueNames() -contains 'Path'
+            $pathBefore = [string] $environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             $added = Add-PathEntry $environment $installation
         } finally {
             $environment.Dispose()
@@ -151,8 +154,13 @@ try {
         Write-Output ''
         Write-Output 'To undo the PATH change later, run these lines in PowerShell:'
         Write-Output "  `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)"
-        Write-Output "  `$rest = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { `$_ -ne '$literal' }"
-        Write-Output "  `$key.SetValue('Path', (`$rest -join ';'), `$key.GetValueKind('Path'))"
+        # Remove exactly what was appended. If PATH was edited since, drop the entry by name instead.
+        $suffix = if (!$pathBefore -or $pathBefore.EndsWith(';')) { $installation } else { ";$installation" }
+        $suffixLiteral = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($suffix)
+        $keep = if ($pathExisted) { '$true' } else { '$false' }
+        Write-Output "  `$path = [string] `$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')"
+        Write-Output "  `$rest = if (`$path.EndsWith('$suffixLiteral', [System.StringComparison]::Ordinal)) { `$path.Substring(0, `$path.Length - '$suffixLiteral'.Length) } else { (`$path -split ';' | Where-Object { `$_ -ne '$literal' }) -join ';' }"
+        Write-Output "  if (`$rest -or $keep) { `$key.SetValue('Path', `$rest, `$key.GetValueKind('Path')) } else { `$key.DeleteValue('Path') }"
         Write-Output "  `$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')"
         Write-Output "  [System.Environment]::SetEnvironmentVariable(`$refresh, [System.Management.Automation.Language.NullString]::Value, 'User')"
     }

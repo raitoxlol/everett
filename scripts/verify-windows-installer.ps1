@@ -1,5 +1,5 @@
 # CI-only: this edits the user PATH of the account that runs it, then puts it back.
-# Run it with Windows PowerShell, the engine the README uses for install.ps1.
+# The README runs install.ps1 under Windows PowerShell; rust.yml also runs this under PowerShell 7.
 param([Parameter(Mandatory)][string] $Archive)
 $ErrorActionPreference = 'Stop'
 
@@ -13,7 +13,30 @@ function Invoke-Installer([switch] $AddToPath) {
 
 $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 function Get-UserPath { [string] $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
-$existed = $key.GetValueNames() -contains 'Path'
+function Test-HasPath { $key.GetValueNames() -contains 'Path' }
+function Set-UserPath($Value, $Kind) {
+    if ($null -eq $Value) { $key.DeleteValue('Path', $false) } else { $key.SetValue('Path', $Value, $Kind) }
+}
+
+# Paste each printed line on its own, in one session, and stop on the first failing line.
+function Invoke-PastedLines([string[]] $Lines) {
+    foreach ($pasted in $Lines) {
+        $global:Error.Clear()
+        Invoke-Expression $pasted
+        if (!$? -or $global:Error.Count) { throw "Pasted line failed: $pasted" }
+    }
+}
+
+function Get-PrintedBlock($Output, [string] $Heading) {
+    $start = [array]::IndexOf($Output, $Heading)
+    if ($start -lt 0) { throw "Missing '$Heading' in: $Output" }
+    $lines = @()
+    for ($i = $start + 1; $i -lt $Output.Count -and $Output[$i].StartsWith('  '); $i++) { $lines += $Output[$i].Substring(2) }
+    if (!$lines) { throw "No commands under '$Heading'" }
+    return , $lines
+}
+
+$existed = Test-HasPath
 $original = Get-UserPath
 $originalKind = if ($existed) { $key.GetValueKind('Path') } else { 'ExpandString' }
 $refreshExisted = $key.GetValueNames() -contains 'EVERETT_PATH_REFRESH'
@@ -22,43 +45,55 @@ $refreshOriginalKind = if ($refreshExisted) { $key.GetValueKind('EVERETT_PATH_RE
 $key.SetValue('EVERETT_PATH_REFRESH', 'keep me', 'String')
 
 try {
-    # A %VARIABLE% entry must come through unexpanded.
+    # Without -AddToPath nothing is saved, and the printed line works for this window.
     $before = $original.TrimEnd(';') + ';%USERPROFILE%\everett-ci-marker'
-    $key.SetValue('Path', $before, 'ExpandString')
-    $initialValueNames = @($key.GetValueNames())
-
+    Set-UserPath $before 'ExpandString'
     $plain = Invoke-Installer
     if ((Get-UserPath) -cne $before) { throw 'The installer changed PATH without -AddToPath' }
     $line = @($plain | Where-Object { $_ -like '  $env:PATH*' })
     if ($line.Count -ne 1) { throw "Expected one PATH command: $plain" }
     $processPath = $env:PATH
     try {
-        Invoke-Expression $line[0]
+        Invoke-PastedLines @($line[0].Substring(2))
         $found = (Get-Command everett.exe -CommandType Application | Select-Object -First 1).Source
         if ($found -ne $exe) { throw "The printed PATH command resolves $found" }
     } finally {
         $env:PATH = $processPath
     }
 
-    $added = Invoke-Installer -AddToPath
-    $once = Get-UserPath
-    if ($once -cne "$before;$install") { throw "Unexpected user PATH: $once" }
-    if ($key.GetValueKind('Path') -ne 'ExpandString') { throw 'The PATH value type changed' }
-    $again = Invoke-Installer -AddToPath
-    if ((Get-UserPath) -cne $once) { throw 'A second -AddToPath changed PATH' }
-    if (!($again -match 'already on your user PATH')) { throw "Expected a no-change notice: $again" }
+    # Each start state must come back exactly: value, separators, %VARIABLE% text, type, or absence.
+    $cases = @(
+        @{ Name = 'variable entry'; Value = $before; Kind = 'ExpandString'; Expect = "$before;$install" },
+        @{ Name = 'trailing separators'; Value = 'C:\everett-ci-a;;'; Kind = 'String'; Expect = "C:\everett-ci-a;;$install" },
+        @{ Name = 'missing value'; Value = $null; Kind = $null; Expect = $install }
+    )
+    foreach ($case in $cases) {
+        Set-UserPath $case.Value $case.Kind
+        $initialValueNames = @($key.GetValueNames())
+        $added = Invoke-Installer -AddToPath
+        $once = Get-UserPath
+        if ($once -cne $case.Expect) { throw "$($case.Name): unexpected user PATH: $once" }
+        $kind = if ($case.Kind) { $case.Kind } else { 'ExpandString' }
+        if ($key.GetValueKind('Path') -ne $kind) { throw "$($case.Name): the PATH value type changed" }
+        $again = Invoke-Installer -AddToPath
+        if ((Get-UserPath) -cne $once) { throw "$($case.Name): a second -AddToPath changed PATH" }
+        if (!($again -match 'already on your user PATH')) { throw "$($case.Name): expected a no-change notice: $again" }
 
-    # Run the printed rollback exactly as written.
-    $start = [array]::IndexOf($added, 'To undo the PATH change later, run these lines in PowerShell:')
-    if ($start -lt 0) { throw "No rollback instructions: $added" }
-    $setup = [array]::IndexOf($added, '  everett doctor')
-    if ($setup -lt 0 -or $start -lt $setup) { throw "Rollback instructions are not after setup: $added" }
-    $undo = @()
-    for ($i = $start + 1; $i -lt $added.Count -and $added[$i].StartsWith('  '); $i++) { $undo += $added[$i] }
-    & ([scriptblock]::Create($undo -join "`n"))
-    if ((Get-UserPath) -cne $before) { throw "The printed rollback left: $(Get-UserPath)" }
-    if ([string] $key.GetValue('EVERETT_PATH_REFRESH', '', 'DoNotExpandEnvironmentNames') -cne 'keep me') { throw 'The installer changed a pre-existing user variable' }
-    if (Compare-Object $initialValueNames @($key.GetValueNames())) { throw 'The installer left environment variables behind' }
+        $setup = [array]::IndexOf($added, '  everett doctor')
+        $undoAt = [array]::IndexOf($added, 'To undo the PATH change later, run these lines in PowerShell:')
+        if ($setup -lt 0 -or $undoAt -lt $setup) { throw "$($case.Name): rollback is not after setup: $added" }
+        Invoke-PastedLines (Get-PrintedBlock $added 'To undo the PATH change later, run these lines in PowerShell:')
+
+        if ($null -eq $case.Value) {
+            if (Test-HasPath) { throw "$($case.Name): rollback left a Path value: '$(Get-UserPath)'" }
+        } else {
+            if ((Get-UserPath) -cne $case.Value) { throw "$($case.Name): rollback left: $(Get-UserPath)" }
+            if ($key.GetValueKind('Path') -ne $case.Kind) { throw "$($case.Name): rollback changed the value type" }
+        }
+        if ([string] $key.GetValue('EVERETT_PATH_REFRESH', '', 'DoNotExpandEnvironmentNames') -cne 'keep me') { throw 'The installer changed a pre-existing user variable' }
+        if (Compare-Object $initialValueNames @($key.GetValueNames())) { throw "$($case.Name): environment variables were left behind" }
+        Write-Output "PATH case passed: $($case.Name)"
+    }
 } finally {
     if ($refreshExisted) { $key.SetValue('EVERETT_PATH_REFRESH', $refreshOriginal, $refreshOriginalKind) } else { $key.DeleteValue('EVERETT_PATH_REFRESH', $false) }
     if ($existed) { $key.SetValue('Path', $original, $originalKind) } else { $key.DeleteValue('Path', $false) }

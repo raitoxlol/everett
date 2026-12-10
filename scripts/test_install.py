@@ -274,7 +274,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile('INSTALLER', [r
 $function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Add-PathEntry' }, $true)
 Invoke-Expression $function.Extent.Text
 $env:EVERETT_FAKE = 'C:\Users\me'
-foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;%EVERETT_FAKE%\bin\', 'c:\users\ME\BIN')) {
+foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;;', 'C:\a', 'C:\a;%EVERETT_FAKE%\bin\', 'c:\users\ME\BIN')) {
     $key = [pscustomobject]@{ value = $start; kind = 'String'; writes = 0 }
     $key | Add-Member ScriptMethod GetValue { param($name, $default, $options) if ($null -eq $this.value) { $default } else { $this.value } }
     $key | Add-Member ScriptMethod GetValueNames { if ($null -eq $this.value) { @() } else { @('Path') } }
@@ -293,6 +293,8 @@ foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;%EVERETT_FAKE%\b
             r'True False 1 ExpandString C:\Users\me\bin',
             r'True False 1 String C:\Users\me\bin',
             r'True False 1 String C:\a;%EVERETT_FAKE%\x;C:\Users\me\bin',
+            r'True False 1 String C:\a;;C:\Users\me\bin',
+            r'True False 1 String C:\a;C:\Users\me\bin',
             r'False False 0 String C:\a;%EVERETT_FAKE%\bin' + '\\',
             r'False False 0 String c:\users\ME\BIN',
         ])
