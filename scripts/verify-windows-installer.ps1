@@ -71,6 +71,8 @@ try {
            Edit = "C:\everett-ci-b;$install;C:\everett-ci-c"; Undone = 'C:\everett-ci-b;C:\everett-ci-c' },
         @{ Name = 'folder text inside another entry'; Value = 'C:\everett-ci-a;;'; Kind = 'String'; Expect = "C:\everett-ci-a;;$install"
            Edit = "C:\everett-ci-b$install"; Undone = "C:\everett-ci-b$install" },
+        @{ Name = 'value type changed after install'; Value = 'C:\everett-ci-a'; Kind = 'String'; Expect = "C:\everett-ci-a;$install"
+           Edit = "C:\everett-ci-a;$install"; EditKind = 'ExpandString'; Undone = 'C:\everett-ci-a' },
         @{ Name = 'already removed by hand'; Value = $null; Kind = $null; Expect = $install; Edit = $null; Undone = $null }
     )
     foreach ($case in $cases) {
@@ -91,9 +93,10 @@ try {
         $expectValue = $case.Value
         $expectKind = $case.Kind
         if ($case.ContainsKey('Edit')) {
-            Set-UserPath $case.Edit $kind
+            $editKind = if ($case.EditKind) { $case.EditKind } else { $kind }
+            Set-UserPath $case.Edit $editKind
             $expectValue = $case.Undone
-            $expectKind = $kind
+            $expectKind = $editKind
         }
         Invoke-PastedLines (Get-PrintedBlock $added 'To undo the PATH change later, run these lines in PowerShell:')
 

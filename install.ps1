@@ -15,19 +15,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Appends a folder to the Path value of a registry key. Returns $false if it is already there.
+# Appends a folder to the Path value of a registry key. Returns what it read and wrote, so the
+# rollback depends on nothing written later; returns $null if the folder is already there.
 function Add-PathEntry($Key, [string] $Folder) {
     # Read unexpanded and keep the value type, so %VARIABLE% entries survive.
     $current = [string] $Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     $present = $current -split ';' | Where-Object { Test-SamePathEntry $_ $Folder }
     if ($present) {
-        return $false
+        return $null
     }
-    $kind = if ($Key.GetValueNames() -contains 'Path') { $Key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    $existed = $Key.GetValueNames() -contains 'Path'
+    $kind = if ($existed) { $Key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
     # Keep the existing value as written, including any trailing separators, so the rollback can restore it.
     $updated = if (!$current -or $current.EndsWith(';')) { $current + $Folder } else { "$current;$Folder" }
     $Key.SetValue('Path', $updated, $kind)
-    return $true
+    return @{ Existed = $existed; Before = $current; Kind = [string] $kind; After = $updated }
 }
 
 function Invoke-EnvironmentChangeNotification {
@@ -45,18 +47,19 @@ function Test-SamePathEntry([string] $Entry, [string] $Folder) {
     return $false
 }
 
-# Lines that undo one -AddToPath. While PATH still holds exactly what the installer wrote, they put
-# back the earlier value (or remove a value the installer created). After any other edit they only
+# Lines that undo one -AddToPath. While PATH still holds exactly the text and value type the
+# installer wrote, they put back the earlier value (or remove a value the installer created). After any other edit they only
 # remove entries naming the install folder and leave the rest as written. Each line works when
 # pasted on its own, in order, in one PowerShell window.
-function Get-PathRollback([string] $Folder, [bool] $Existed, [string] $Before, [string] $Kind, [string] $After) {
+function Get-PathRollback([string] $Folder, $Change) {
+    $Existed = [bool] $Change.Existed; $Before = [string] $Change.Before; $Kind = [string] $Change.Kind; $After = [string] $Change.After
     $q = { param($s) "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
     $restore = if ($Existed) { "`$key.SetValue('Path', $(& $q $Before), '$Kind')" } else { "`$key.DeleteValue('Path')" }
     $folderTrimmed = & $q $Folder.TrimEnd('\')
     @(
         "`$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)",
         "`$path = `$key.GetValue('Path', `$null, 'DoNotExpandEnvironmentNames')",
-        "if ([string]::Equals(`$path, $(& $q $After), [System.StringComparison]::Ordinal)) { $restore } elseif (`$null -ne `$path) { `$key.SetValue('Path', ((([string] `$path) -split ';' | Where-Object { -not [string]::Equals(`$_.TrimEnd('\'), $folderTrimmed, [System.StringComparison]::OrdinalIgnoreCase) }) -join ';'), `$key.GetValueKind('Path')) }",
+        "if (`$null -ne `$path -and [string]::Equals(`$path, $(& $q $After), [System.StringComparison]::Ordinal) -and [string] `$key.GetValueKind('Path') -eq '$Kind') { $restore } elseif (`$null -ne `$path) { `$key.SetValue('Path', ((([string] `$path) -split ';' | Where-Object { -not [string]::Equals(`$_.TrimEnd('\'), $folderTrimmed, [System.StringComparison]::OrdinalIgnoreCase) }) -join ';'), `$key.GetValueKind('Path')) }",
         "`$refresh = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')",
         "[System.Environment]::SetEnvironmentVariable(`$refresh, [System.Management.Automation.Language.NullString]::Value, 'User')"
     )
@@ -132,11 +135,8 @@ try {
     if ($AddToPath) {
         $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         try {
-            $pathExisted = $environment.GetValueNames() -contains 'Path'
-            $pathBefore = [string] $environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            $pathKind = if ($pathExisted) { [string] $environment.GetValueKind('Path') } else { 'ExpandString' }
-            $added = Add-PathEntry $environment $installation
-            $pathAfter = [string] $environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $change = Add-PathEntry $environment $installation
+            $added = $null -ne $change
         } finally {
             $environment.Dispose()
         }
@@ -180,7 +180,7 @@ try {
     if ($added) {
         Write-Output ''
         Write-Output 'To undo the PATH change later, run these lines in PowerShell:'
-        foreach ($line in Get-PathRollback $installation $pathExisted $pathBefore $pathKind $pathAfter) { Write-Output "  $line" }
+        foreach ($line in Get-PathRollback $installation $change) { Write-Output "  $line" }
     }
 } finally {
     if ($stage -and [System.IO.File]::Exists($stage)) {

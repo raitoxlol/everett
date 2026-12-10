@@ -281,7 +281,7 @@ foreach ($start in @($null, '', 'C:\a;%EVERETT_FAKE%\x;', 'C:\a;;', 'C:\a', 'C:\
     $key | Add-Member ScriptMethod SetValue { param($name, $value, $kind) $this.value = $value; $this.kind = "$kind"; $this.writes++ }
     $first = Add-PathEntry $key 'C:\Users\me\bin'
     $second = Add-PathEntry $key 'C:\Users\me\bin'
-    "$first $second $($key.writes) $($key.kind) $($key.value)"
+    "$($null -ne $first) $($null -ne $second) $($key.writes) $($key.kind) $($key.value)"
 }
 '''.replace('INSTALLER', str(WINDOWS_INSTALLER).replace("'", "''"))
         path = self.root / 'path-entry.ps1'
@@ -316,13 +316,9 @@ function New-FakeKey($Value, $Kind) {
 # Install into a fake key, optionally edit PATH, then paste each printed rollback line on its own.
 function Test-Undo($Folder, $Start, $Kind, [scriptblock] $Edit) {
     $fake = New-FakeKey $Start $Kind
-    $existed = $null -ne $Start
-    $before = [string] $fake.GetValue('Path', '', 0)
-    $kindBefore = if ($existed) { $Kind } else { 'ExpandString' }
-    [void](Add-PathEntry $fake $Folder)
-    $after = [string] $fake.GetValue('Path', '', 0)
+    $change = Add-PathEntry $fake $Folder
     if ($Edit) { & $Edit $fake }
-    $lines = Get-PathRollback $Folder $existed $before $kindBefore $after
+    $lines = Get-PathRollback $Folder $change
     $env:PATH = $env:PATH
     foreach ($line in $lines) {
         if ($line -like '*OpenSubKey*') { $key = $fake; continue }
@@ -354,6 +350,9 @@ Test-Undo $e 'C:\A;;' 'String' { param($k) $k.value = 'C:\B;C:\Everett' }
 Test-Undo '\\server\share\Everett' 'C:\A' 'String' { param($k) $k.value = 'C:\tools\\server\share\Everett' }
 Test-Undo $e 'C:\A' 'String' { param($k) $k.value = "C:\Ever`u{00AD}ett;C:\A;c:\everett\;C:\Everett" }
 Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A;C:\Everett;C:\Z' }
+# Another writer adds an entry, or the value type changes after install: keep that change.
+Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A;C:\Everett;C:\UserEdit' }
+Test-Undo $e 'C:\A' 'String' { param($k) $k.kind = 'ExpandString' }
 # Already undone by hand: nothing to do and no error.
 Test-Undo $e $null $null { param($k) $k.value = $null }
 Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A' }
@@ -368,6 +367,8 @@ Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A' }
             r'String C:\tools\\server\share\Everett',
             'String C:\\Ever\u00adett;C:\\A',
             r'String C:\A;C:\Z',
+            r'String C:\A;C:\UserEdit',
+            r'ExpandString C:\A',
             '<none>',
             r'String C:\A',
         ])
@@ -375,7 +376,7 @@ Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A' }
     def test_duplicate_check_is_ordinal(self):
         lines = self.run_installer_functions(r"""
 $fake = New-FakeKey "C:\Ever`u{00AD}ett" 'String'
-Add-PathEntry $fake 'C:\Everett'
+$null -ne (Add-PathEntry $fake 'C:\Everett')
 $fake.value
 """)
         self.assertEqual(lines, ['True', 'C:\\Ever\u00adett;C:\\Everett'])
