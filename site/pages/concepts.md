@@ -84,9 +84,9 @@ hooks classify the last assistant message automatically; agents can report one w
 The **shared core** is the memory every session shares. `everett learn` queues a secret-filtered
 fact; `everett trunk merge` distills queued facts into a global core and per-project cores of at
 most 300 words each; SessionStart hooks inject them into new sessions. Facts are also searchable
-beyond the cap, can be forgotten or corrected, and can be temporary with a TTL. Every learned fact is
-also saved to a Teresis `memory.db` that `everett recall` searches, for the project plus global by
-default. See [Shared core](/shared-core/).
+beyond the cap, can be forgotten or corrected, and can be temporary with a TTL. Everett tries to save a copy
+in `memory.db`. Use `everett recall` to check for it in the project and global scopes.
+`EVERETT_MEMORY_DB=off` disables this copy. See [Shared core](/shared-core/).
 
 ## Project
 
@@ -110,9 +110,9 @@ A **peer** is another computer. Two transports exist, both inbox-only:
 Cross-account sends use private addressed inboxes and explicit grants scoped to one sender
 account/device and one recipient inbox; see the [cross-account relay guide](/agent-relay/#cross-account-addressed-inboxes).
 
-**Native MCP tools** work locally without an account. Cloudflare relay operations require
-`everett login` in the client's Everett profile and are verified online each time. Releases
-up to 2.6.1 require sign-in for every tool call.
+**Native MCP tools** on release 2.6.1 require `everett login` in the client's
+Everett profile and online verification on every call. Cloudflare relay operations also
+require it. See [native MCP sign-in](/auth/#native-mcp-sign-in) for source builds.
 
 Remote sends require `--mode inbox`. Remote provenance never permits a local wake or resume
 (except an owner's opt-in receiver policy).
@@ -133,7 +133,7 @@ restricted tool set. See [MCP gateway](/gateway/).
 | `~/.everett/events.jsonl`, `state/` | Events and current session state (`state/*.json` mode 0600 on write; pre-upgrade files keep their mode until replaced) |
 | `~/.everett/subscriptions.json` | Event subscriptions (mode 0600 on write; pre-upgrade files keep their mode until replaced) |
 | `~/.everett/core/` | Shared core, pending inbox, search store, history |
-| `~/.local/share/teresis/memory.db` | Every learned fact, shared with Teresis clients (path set by `EVERETT_MEMORY_DB`; see [Shared core](/shared-core/)) |
+| `~/.local/share/teresis/memory.db` | Optional searchable copy for clients using the same file. See [Shared core](/shared-core/) |
 | `~/.everett/spawned.jsonl` | Sessions Everett started headless |
 | `~/.everett/codex-replies/` | Private temporary reply capture for [headless Codex starts](/message-delivery/#headless-codex) |
 | `~/.everett/mcp.log` | MCP call log (names and status, never argument values) |

@@ -18,7 +18,7 @@ This page covers the local case first. For sessions on different devices, remote
 
 ## Install and verify Everett in both sessions
 
-Local discovery, hooks and MCP tools need no account. On Everett 2.6.1 or older, run `everett login` first: those releases require it for MCP tool calls. Run the one-time setup in a terminal:
+Discovery and hooks need no account. For MCP calls on release 2.6.1, run `everett login` in the same profile first. See [native MCP sign-in](auth.md#native-mcp-sign-in) for source builds. Run the one-time setup in a terminal:
 
 ```bash
 everett install-hooks --claude --apply
@@ -192,7 +192,7 @@ Everett refuses a self-send when the caller identity is known. The optional hop 
 | Symptom | Next check |
 | --- | --- |
 | Everett tools are missing in Claude | Run `everett doctor`; inspect `everett install-mcp --claude` and `everett install-hooks --claude`, repair with `--apply` when appropriate, then restart Claude. |
-| MCP tools exist but fail authentication | Local tools need no sign-in; only relay actions do. On 2.6.1 or older, run `everett login` in the same Everett profile, restart the client, and verify with `everett_ls`. |
+| MCP tools exist but fail authentication | On release 2.6.1, run `everett login` in the same Everett profile, restart the client, and verify with `everett_ls`. |
 | `everett_whoami` is unbound | Fix the host binding. Claude identity comes from `CLAUDE_CODE_SESSION_ID`; do not invent or pass another session ID. |
 | Routing returns `ASK` | Nothing was sent. Choose one returned candidate intentionally and send again with its exact full ID. |
 | Default ping says no immediate transport and nothing was queued | The target is not eligible for immediate Claude delivery. Choose explicit `mode="inbox"` only if hook or polling pickup is acceptable. |

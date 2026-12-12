@@ -4,11 +4,11 @@ instructions for one. It condenses the rules from the [MCP tools reference](/mcp
 
 ## Before you act
 
-Local stdio MCP tools need no account. Tool discovery alone is not verification: call
-`everett_ls` and accept an empty returned list as success. Only Cloudflare relay actions need
-the owner to run `everett login`. They fail with `account_required` or `account_unverified` and
-send nothing, so tell the owner instead of switching to another delivery path. On Everett 2.6.1
-or older, every tool call needs sign-in.
+Release 2.6.1 requires `everett login` for every MCP tool call. Source builds with
+[signed-out local MCP](/auth/) still need login for Cloudflare relay actions.
+Call `everett_ls` to verify access. An empty list is valid. If the tool requests login
+or returns `account_required` or `account_unverified`, stop and tell the owner which
+profile needs sign-in. Never change delivery paths to work around that error.
 
 1. **Check that the tools exist.** You should see tools named `everett_ls`, `everett_send`,
    `everett_inbox`, `everett_learn`, `everett_core`, and others. If none are listed, ask the owner to
@@ -87,7 +87,8 @@ been read: check status before retrying.
 - `everett_learn(fact, ttl_seconds=3600)` stores a temporary fact that stays searchable until it expires.
 - `everett_learn(fact, key="user.editor")` names a fact that changes; a new value replaces the old
   one in memory search.
-- `everett_recall(query)` searches every learned fact, with word, stem, and typo-tolerant matching.
+- `everett_recall(query)` searches facts saved in `memory.db`. Check the project and database
+  when a result is missing. `EVERETT_MEMORY_DB=off` disables the database copy.
 - `everett_core(action="search", query="…")` finds facts beyond the compact core.
 - `everett_core(action="forget" | "correct", fact="…", replacement="…")` fixes a wrong fact.
   Copy the whole fact exactly. `changed=false` means no match.

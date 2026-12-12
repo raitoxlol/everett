@@ -1,9 +1,11 @@
-This walkthrough connects two local coding agents — Claude Code and Codex — so they can see
-each other's sessions and hand work back and forth through Everett. It covers install, agent
-registration, session identification, sending a request, delivery, and reading the correlated
-reply. The install, setup, listing, routing, and inbox commands were last re-run on Everett
-2.6.1 (Linux, a throwaway home with sample sessions). Sign-in, agent tool calls, and live
-delivery were not re-run then.
+Ask a specific Codex session to review a Claude Code change and read its reply
+without copying a transcript. Use the signed-out CLI to queue a message, or
+connect both agents over MCP so they can exchange it themselves.
+
+On 12 December 2026 we checked release 2.6.1 on Linux with a temporary home,
+two sample sessions and scripted replies. We verified install, registration,
+listing, inbox delivery and status in both directions. The check included a
+signed-out MCP call. It did not include device approval or a live model turn.
 
 ## The problem
 
@@ -17,9 +19,7 @@ continues, and delivers messages plus replies between them.
 
 - macOS or Linux with [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) installed.
 - The latest Everett release (step 1 installs it).
-- An Everett account for MCP tool calls on Everett 2.6.1 or older. Step 1 currently installs
-  2.6.1, so this walkthrough includes sign-in. Releases after 2.6.1 need no account for local
-  MCP tool calls; Cloudflare relay actions need `everett login` in every release.
+- For agent tools on release 2.6.1, an Everett account. Skip sign-in if you only want to use the local CLI. See [native MCP sign-in](/auth/#native-mcp-sign-in) for source builds.
 
 ## 1. Install Everett
 
@@ -45,7 +45,7 @@ everett --version
 everett doctor
 ```
 
-## 2. Sign in (required on 2.6.1 or older)
+## 2. Sign in for MCP on release 2.6.1
 
 ```sh
 everett login
@@ -53,9 +53,9 @@ everett whoami
 ```
 
 `everett login` opens a device-approval page; compare the code shown there with your terminal
-before approving. `everett whoami` should print your account and device. Releases up to 2.6.1
-verify the account online on every MCP tool call. On releases after 2.6.1, skip this step for
-local MCP tools; sign in only for Cloudflare relay actions or when using 2.6.1 or older.
+before approving. `everett whoami` should print your account and device. The published
+2.6.1 build (revision `4e161a7`) verifies the account online for every MCP tool call.
+The Cloudflare relay also requires sign-in.
 
 ## 3. Connect both agents
 
@@ -96,9 +96,14 @@ Agents write their own cards; the Stop hook writes a fallback when one is missin
 
 ## 5. Identify the sessions
 
-You need each session's ID only when addressing it explicitly. `everett ls` prints short IDs;
-`everett ls --json` gives the full records. To preview where a request would go without sending
-anything:
+For an existing Codex session, find the `id` for the right project and recent work.
+Use JSON for the full ID. A recent session can be idle or closed.
+
+```sh
+everett ls --harness codex --hours 72 --json
+```
+
+If you are unsure which session has the context, preview routing without sending.
 
 ```sh
 everett route "cap upload retries at 5 and add a test"
@@ -110,26 +115,32 @@ Routing answers `SESSION` (one clear match — `send` would deliver there), `NEW
 
 ## 6. Send a request from one agent to the other
 
-Three equivalent ways:
+### Ask a specific session for a review
 
-- **Let the agent do it.** In Claude Code, ask: *"Use Everett to ask the Codex session working
-  on `<project>` to …"* The agent calls `everett_send` with just `text`; Everett routes and
-  reports which session it picked. See the [agent operating guide](/agent-guide/) for the rules
-  agents follow.
-- **From your terminal.** `everett send "<request>"` routes and delivers the same way, prints
-  the reply, and waits up to `--timeout` seconds (default 120).
-- **Address a session directly.** `everett send --to <session-id-or-project> "<request>"`
-  skips routing. `--dry-run` shows the chosen transport without sending.
+Substitute the full `id` for `SESSION_ID`. Preview first and check the selected project.
+Run the second command only when you want to queue the request. Save its `message_id`.
 
-Delivery **mode** matters. The default `ping` is immediate: a verified idle local session is
-resumed headless and returns its reply inline; paths that cannot deliver immediately **fail**
-rather than silently queue. `--mode inbox` queues the message for the session's next hook or
-polling pass instead — use it when you want pickup, not interruption. See
-[Delivery policy](/message-delivery/) and [Agent support and wake](/agent-support/) for which
-agents support live wake.
+```sh
+everett send --to SESSION_ID --mode inbox --dry-run "Review the upload retry limit"
+everett send --to SESSION_ID --mode inbox "Review the upload retry limit" --json
+```
 
-An idle local Codex session can be pinged even when its working directory is
-outside a Git repository.
+From Claude Code, ask it to call `everett_send` with the same text, the chosen `to` and
+`mode` set to `inbox`. Have the receiving session read `everett_inbox` and call
+`everett_send` with the original message ID as `reply_to`. From the original sender,
+check `everett_status` with that ID. A request from a terminal belongs to that terminal,
+even if it is in the same directory as Claude Code.
+
+### Let Everett choose the session
+
+Use `everett_send` with just `text`, or run `everett send "<request>"`. Check the selected
+session and delivery result. See the [agent operating guide](/agent-guide/).
+
+Inbox mode queues the request until a hook or poll reads it. It cannot guarantee an
+immediate response. The default `ping` mode can resume a verified idle local session
+and return the reply inline. Fallback behavior varies by build. Choose `--mode inbox`
+explicitly for this workflow. See [Delivery policy](/message-delivery/) and
+[Agent support and wake](/agent-support/).
 
 ## 7. Read the reply
 
@@ -139,28 +150,26 @@ the sending session or terminal:
 
 ```sh
 everett inbox --peek
-everett status <message-id>
+everett status MESSAGE_ID --json
 everett sent
 ```
 
-Inside an agent, `everett_inbox` and `everett_status` do the same. Receipts are evidence, not
-completion: `queued` means written, `picked_up` means the inbox was read, `replied` means a
-correlated reply exists. A queued message is not a read receipt.
+Replace `MESSAGE_ID` with the original `message_id`. In the same sender's output,
+`queued` means saved, `picked_up` means read and `replied` means a correlated reply
+exists. Check the reply text to see whether the review is complete.
 
 ## Expected result
 
-A request sent from Claude Code (or your terminal on its behalf) is routed to the matching
-Codex session. Headless ping returns output inline; inbox mode can return a reply to the
-sender's inbox with a correlated message ID. Verified live on 2.4.0: an inbox-mode send was
-picked up by the receiving session's hook and a `reply` returned a new message ID
-(`m…` → `m…`). Headless resume delivery was verified in earlier release checks; per-agent wake
-support is listed in [Agent support and wake](/agent-support/).
+In the Linux check, `everett ls` found both sample sessions. The sender saw
+`queued`, then `picked_up` after the scripted recipient read its inbox and `replied`
+after it answered “Retries are capped at five.” A queue receipt alone does not show
+that a session is running. See [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor`, then restart the client. On releases
-  after 2.6.1, local MCP tools work signed out; only Cloudflare relay actions need
-  `everett login` in the same profile. On 2.6.1 or older, every MCP tool call needs sign-in.
+- **Tools missing in the agent** — run `everett doctor` and restart the client. If
+  `everett_ls` asks for an account on release 2.6.1, use `everett login` in the
+  client's profile even if Doctor said “Ready”.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
 - **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either

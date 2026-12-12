@@ -118,8 +118,8 @@ file. Replies still arrive through the relay listener into the sender's inbox.
 The owner must connect a supported MCP endpoint and ask the Bot to poll. For a
 local Grok Bot **Command** integration, launch `everett mcp` on the machine
 holding these registrations/inboxes. Run `everett login` in the Everett profile
-used by that process only if the Bot needs the Cloudflare relay (releases up to
-2.6.1 need it for every call). Supply `EVERETT_SESSION_ID=ext-grok-wright`
+used by that process for every MCP call on release 2.6.1. Source builds with
+signed-out local MCP still need it for the Cloudflare relay. Supply `EVERETT_SESSION_ID=ext-grok-wright`
 and `EVERETT_HARNESS_NAME=grok-bot` in that process's environment. These are
 logical identity labels, not secrets. The owner should test the endpoint in
 their own conversation before scheduling unattended work.

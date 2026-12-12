@@ -1,10 +1,8 @@
-# Everett vs Claude Code agent teams, Codex subagents, AgentDM, and codex-orchestrator
+# Everett vs MCP Agent Mail, Claude Code agent teams, Codex subagents and other tools
 
-Everett is a neutral coordination layer over existing coding-agent sessions, not a replacement for a harness's own parallel-worker runtime. It reads the session stores agents already write, summarizes sessions as cards, routes a follow-up request to the session it continues, moves messages and correlated replies between sessions, shares memory, and connects sessions across devices.
+Use Everett to reach a specific session that already knows your project, even when you started it in a different coding agent. For registered mailboxes and advisory file reservations, try MCP Agent Mail. If you run only Claude Code or only Codex, start with that agent’s native features.
 
-Use Everett when work crosses coding-agent harnesses or must continue sessions that already exist. If every participant is inside Claude Code or inside Codex, the native feature is often enough; adding Everett only adds another layer. The tools compared here solve four different jobs: same-harness parallelism, cross-session messaging, a logical-agent messaging bus, or a fixed orchestration recipe. They are not interchangeable.
-
-The external behavior below is limited to the linked public documentation checked on 2026-12-04. "Not documented" means no public documentation was found in those sources, not proof that the feature is impossible. These products change quickly. This is a documentation comparison, not a benchmark or hands-on evaluation.
+The MCP Agent Mail and Codex plugin sections use their public documentation as of 12 December 2026. The other external tools were checked on 4 December. “Not documented” means the cited sources did not cover the feature. These are documentation comparisons.
 
 ## Short answer
 
@@ -13,6 +11,8 @@ The external behavior below is limited to the linked public documentation checke
 | Parallel research, review, or implementation where every worker is Claude Code | Claude Code subagents, agent view, agent teams, projects, or dynamic workflows | No |
 | Messages between your own Claude Code sessions, including supported cloud or other-machine sessions | Claude Code cross-session messaging | Usually no |
 | Parallel Codex workers with role-specific instructions, models, or reasoning effort | Codex subagents and custom agents | No |
+| Threaded mail and advisory reservations for file paths in one project | MCP Agent Mail | Usually no |
+| A one-off Codex review inside Claude Code | OpenAI’s Codex plugin for Claude Code | No |
 | A fixed local workflow with Claude Code as coordinator/QA and ephemeral Codex CLI workers | `shuaige121/codex-orchestrator` | No |
 | Stable `@alias` or `#channel` messaging between registered logical agents, including MCP/A2A bridging or Slack integration | AgentDM | Usually no |
 | Discovery, routing, continuation, messaging, receipts, and shared memory across existing Claude Code, Codex, and other supported harness sessions | Everett | Yes |
@@ -35,7 +35,20 @@ Everett's unit of work is the real harness session. It can:
 
 Everett is not a team runtime. It does not provide an autonomous lead that decomposes a project, supervises teammates, or prevents file conflicts. It also does not make every agent wakeable: some sessions can be resumed headless, some open sessions have native or extension wake paths, and others rely on hooks or explicit MCP polling. Remote delivery is inbox-only. Receipts are evidence about queueing, pickup, and replies, not proof that the requested task succeeded. See [Delivery policy](message-delivery.md) and [Agent support and wake](agent-support.md).
 
-Local CLI discovery, routing, inboxes, hooks, MCP tools, and SSH peers need no account (releases up to 2.6.1 require `everett login` for MCP tool calls). Optional Jev routing and the optional Cloudflare relay use network services; the relay encrypts message bodies but still exposes account, device, timing, and routing metadata described in the [relay threat model](relay-threat-model.md).
+Local CLI discovery, routing, inboxes, hooks and SSH peers need no Everett account. Release 2.6.1 requires `everett login` for all MCP calls. See [native MCP sign-in](auth.md#native-mcp-sign-in) for source builds. Optional Jev routing and the optional Cloudflare relay use network services; the relay encrypts message bodies but still exposes account, device, timing, and routing metadata described in the [relay threat model](relay-threat-model.md).
+
+### Is Everett an alternative to MCP Agent Mail?
+
+Yes, if the job is to contact a session you already started. For example, use `everett ls --harness codex --hours 72 --json` to find the Codex session that built a feature, then [send a review request](https://www.raitox.tech/everett/setup/claude-code-codex). Choose [MCP Agent Mail for Rust](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) when coordinating edits across registered agents matters more.
+
+| Decision | Everett | MCP Agent Mail for Rust |
+| --- | --- | --- |
+| Who gets the request? | An existing session, by ID or a routing match | An agent registered in a project |
+| How do you follow up? | Check the original message ID for pickup and a reply | Read the threaded mailbox or search the archive |
+| Who is editing a path? | Agree on ownership separately | Agents can reserve paths for a time. The reservations are advisory. |
+| What can you try locally? | The free CLI lists eight supported agent types. Release 2.6.1 requires login for MCP calls. | The README walks through project registration, agent names, a reservation and a message. See its [license and rider](https://github.com/Dicklesworthstone/mcp_agent_mail_rust/blob/main/LICENSE). |
+
+If you only need another opinion on the diff, [OpenAI’s Codex plugin for Claude Code](https://github.com/openai/codex-plugin-cc) offers `/codex:review`. Use Everett when the reply needs to come from a particular session with its own history.
 
 ### Claude Code agent teams and cross-session messaging
 
