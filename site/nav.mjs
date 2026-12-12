@@ -37,7 +37,7 @@ export const groups = [
         summary: 'Sessions, cards, routing, delivery modes, inboxes, events, shared core, and transports in one place.',
         readWhen: 'You want the vocabulary used by every other page.' },
       { slug: 'everett-alternatives', title: 'Everett and alternatives', file: 'docs/everett-vs-agent-coordination-alternatives.md',
-        summary: 'Honest comparison with Claude Code Agent Teams, Codex subagents, AgentDM, and codex-orchestrator.',
+        summary: 'Choose between Everett, MCP Agent Mail, native Claude Code and Codex tools, AgentDM and codex-orchestrator.',
         readWhen: 'You are deciding whether native single-harness features are enough or you need cross-harness coordination.' },
       { slug: 'dashboard', title: 'Local dashboard', file: 'README.md', sections: ['Demo'],
         summary: 'The read-only loopback dashboard and example CLI output.',

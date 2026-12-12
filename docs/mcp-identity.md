@@ -4,7 +4,8 @@ Everett tools that act as "you" (`everett_card`, `everett_inbox`, `everett_event
 `everett_subscribe`, replies and delivery through `everett_send`) need to know which session is
 calling. Everett binds the caller from the host, never from tool arguments. Check the result with
 `everett_whoami`: `session_id`, `harness`, `source`, and a `note` with the fix when unbound.
-Local MCP tools need no sign-in; Cloudflare relay actions need `everett login`.
+Release 2.6.1 requires `everett login` for every MCP call. Source builds with
+signed-out local MCP still require login for Cloudflare relay actions.
 See [native MCP sign-in](auth.md#native-mcp-sign-in).
 
 | Harness | How it binds | Setup |

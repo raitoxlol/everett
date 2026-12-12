@@ -56,3 +56,33 @@ test("introduction FAQPage JSON-LD matches the visible questions and answers", a
     assert.ok(text.includes(q.acceptedAnswer.text), `answer not visible: ${q.name}`);
   }
 });
+
+test("published install paths distinguish MCP calls from signed-out CLI use", async () => {
+  for (const name of ["quickstart.md", "auth.md", "agent-guide.md", "introduction.md", "claude-code-codex.md", "llms.txt"]) {
+    const text = (await readFile(path.join(SITE_DIR, "dist", name), "utf8")).replace(/\s+/g, " ");
+    assert.match(text, /2\.6\.1.{0,110}everett login/i, name);
+    assert.match(text, /everett_ls/, name);
+    assert.doesNotMatch(text, /releases after 2\.6\.1/i, name);
+  }
+});
+
+test("memory guides distinguish immediate recall from startup context", async () => {
+  for (const page of ["shared-core", "agent-guide", "memory", "concepts"]) {
+    const text = await readFile(path.join(SITE_DIR, "dist", page + ".md"), "utf8");
+    assert.match(text, /everett[ _]recall/, page);
+    assert.match(text, /memory\.db/, page);
+    assert.match(text, /EVERETT_MEMORY_DB.{0,80}off/, page);
+    assert.doesNotMatch(text, /every learned fact is\s+also saved/i, page);
+  }
+});
+
+test("the handoff guide identifies the right session before sending and checks the original ID", async () => {
+  for (const page of ["quickstart", "claude-code-codex"]) {
+    const guide = await readFile(path.join(SITE_DIR, "dist", page + ".md"), "utf8");
+    const list = guide.indexOf("everett ls --harness codex --hours 72 --json");
+    const preview = guide.indexOf("everett send --to SESSION_ID --mode inbox --dry-run");
+    const send = guide.indexOf('everett send --to SESSION_ID --mode inbox "');
+    const status = guide.indexOf("everett status MESSAGE_ID --json");
+    assert.ok(list >= 0 && list < preview && preview < send && send < status, page);
+  }
+});

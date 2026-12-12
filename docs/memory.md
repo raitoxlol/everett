@@ -34,7 +34,9 @@ There is no automatic import, bidirectional reconciliation, or shared deletion b
 
 Everett stores the active core, pending learnings, project files, and merge history under `~/.everett/core/`. `EVERETT_HOME` selects the home containing that directory. A configured vault receives a generated mirror.
 
-Every learned fact is also saved to the Teresis `memory.db`, by default `~/.local/share/teresis/memory.db`. Python Teresis clients such as Hermes and the Teresis CLI and MCP server read and write the same file, so a fact learned through Everett is visible to them and `everett recall` finds facts they saved in the searched scopes. `EVERETT_MEMORY_DB` sets another path or `off`; the full lookup order is in [Shared core](../README.md#shared-core-one-mind-many-sessions).
+By default, Everett tries to store a searchable copy in `~/.local/share/teresis/memory.db`. A Teresis client can read the same facts when it uses that file and scope. For example, after `everett learn "Atlas deploys from main" --project atlas`, check `everett recall "deploys" --project atlas` in the other session. This lookup can work before the core merge.
+
+`EVERETT_MEMORY_DB` selects a different database. Setting it to `off` disables this copy. A successful `learn` can still add a permanent fact to the core inbox when the database copy is disabled or unavailable. See [Shared core](../README.md#shared-core-one-mind-many-sessions) for the lookup order.
 
 The current encrypted device relay carries messages and replies. It does not synchronize core files, the memory inbox, memory.db, or the vault. Pairing devices or signing into the same account does not copy their memory. The existing [cross-device trust and revocation rules](cross-device.md) remain in effect.
 

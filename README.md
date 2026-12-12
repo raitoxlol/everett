@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Everett lets your agents message each other and share memory. See your sessions and send a ping from the same machine while signed out. Sign in to use the Cloudflare relay across your devices.
+Find the Codex session that knows your project, ask it to review a change from Claude Code, and follow the reply without copying a transcript.
 
 Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
 
@@ -36,16 +36,20 @@ Discovery, inbox pickup, and wake support vary by agent and session type; see [S
 
 Everett is one native binary for macOS, Linux, and Windows x64. Have at least one harness CLI on your PATH.
 Everett is not published on crates.io, PyPI, or npm. The packages named `everett` on those registries are unrelated projects.
-Local use needs no account. Each network feature is optional and separate:
+
+**Is Everett free?** Yes. The MIT-licensed CLI can list sessions, route a task and queue a local message without an Everett account. Your coding agent can still incur provider charges when it runs.
+
+**Does MCP require sign-in?** The published **2.6.1** binary requires `everett login` and an online check for every MCP tool call, including `everett_ls`. The installer from `main` downloads a release. It does not build the source tree.
 
 | What you want | What it needs |
 | --- | --- |
-| Sessions, cards, routing, inboxes, messages, shared memory and MCP tools on this machine | Nothing: signed out and offline. Resuming or starting an agent still uses that agent's own provider. |
+| Local CLI, hooks and MCP registration | No Everett account. Run `everett ls` to see recent sessions. |
+| Local MCP tool calls | Sign in on release 2.6.1. Source builds containing [the local MCP change](https://github.com/raitoxlol/everett/commit/ce00afde23310b6e394b3248c469452076c46b6b) work signed out. |
 | Smarter routing (optional) | A Jev key. Routing context is sent to Jev. |
-| Another computer over SSH (optional) | Your own SSH access; see [cross-device peers](#cross-device-peers-ssh-or-cloudflare). |
-| The Cloudflare relay (optional) | `everett login`, verified online before each relay operation; see [Accounts](#accounts). |
+| Another computer over SSH (optional) | Your own SSH access. See [cross-device peers](#cross-device-peers-ssh-or-cloudflare). |
+| The Cloudflare relay (optional) | `everett login`, verified online before each relay operation. See [Accounts](#accounts). |
 
-Releases up to 2.6.1 require `everett login` for every MCP tool call.
+Check `everett --version`. Both builds can say `2.6.1`. The release revision starts with `4e161a7`.
 
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
 `https://everett.raitox.tech`. Hosted enrollment follows the deployed service's
@@ -62,7 +66,10 @@ curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh |
 export PATH="$HOME/.local/bin:$PATH"
 everett onboard --yes --no-backfill
 everett doctor
+everett ls
 ```
+
+For MCP on release 2.6.1, run `everett login` in the same profile, then restart the client and call `everett_ls`. Even if `everett doctor` reports “Ready”, the tool call can still require sign-in.
 
 Rerun the installer to update.
 
@@ -114,12 +121,37 @@ CLI session in the server's directory. An explicit `EVERETT_SESSION_ID` or `HERM
 the MCP server's environment binds that one session instead; it does not provide the native
 plugin's per-session gateway binding. Prefer the plugin for native Hermes features, and do not
 configure both because they expose duplicate tools.
-Restart configured clients and run `everett ls`. Doctor checks registered launchers and lists next steps.
-Restart each MCP client and ask it to call `everett_ls`. A returned list, even empty,
-verifies the tool; no sign-in is needed.
+
+For manual registration, `everett install-hooks --codex` and `everett install-mcp --codex` print a preview. Add `--apply` to each to back up and write the files. Use `--claude` for Claude Code. Skip this step if onboarding already registered them.
+
+Restart the configured clients and ask each to call `everett_ls`. An empty list is valid. If release 2.6.1 asks for an account, run `everett login` in the client's profile and retry.
 See [MCP caller identity](docs/mcp-identity.md) and the
 [per-platform identity support matrix](docs/identity.md).
 No router key or model call is needed for this setup. Codex may ask you to enable/trust its hooks.
+
+### How do I ask an existing Codex session for a review?
+
+Use the local CLI to find the session, preview the target, then follow the reply. These commands work without an Everett login. The recipient needs a hook or an inbox poll to read the request.
+
+```sh
+everett ls --harness codex --hours 72 --json
+```
+
+Match the project and task. This list can include closed sessions. Replace `SESSION_ID` with the full `id` from the right row.
+
+```sh
+everett send --to SESSION_ID --mode inbox --dry-run "Review the upload retry limit"
+```
+
+Check the preview. When ready, queue one message and keep its `message_id`.
+
+```sh
+everett send --to SESSION_ID --mode inbox "Review the upload retry limit" --json
+```
+
+In the same terminal, replace `MESSAGE_ID` with that value in `everett status MESSAGE_ID --json`. The `state` changes from `queued` to `picked_up` when the recipient reads it, then to `replied` when it answers. Read the reply before marking the review complete.
+
+If the session is unclear, preview a match with `everett route "cap upload retries at 5 and add a test"`. For a conversation inside both agents, follow the [Claude Code and Codex walkthrough](https://www.raitox.tech/everett/setup/claude-code-codex).
 
 ### Other install methods
 
@@ -201,7 +233,7 @@ wizard was applied, not that an agent has loaded its tools. Cancellation or an a
 first-run setup pending. Later bare runs show help. Run `everett onboard` to repeat setup. Explicit
 commands and noninteractive bare runs do not prompt.
 
-The welcome says "Local setup needs no Everett account. Local MCP tools work signed out; sign in
+In source builds with signed-out local MCP, the welcome says "Local setup needs no Everett account. Local MCP tools work signed out; sign in
 only for Cloudflare relay."
 Its primary action is "Choose setup path"; the next screen is "Choose how to connect".
 Press `l` to continue locally. When the wizard offers sign-in, Enter starts device approval.
@@ -430,11 +462,11 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett skills [QUERY] [--match TASK] [--get NAME] [--source S] [--shortlist] [--json]` | The skill hub over every harness's `SKILL.md` playbooks. `--match` prints the one skill that fits a task (exit 1 when none does); `--get` prints a named skill from the best source that has it; `--shortlist` shows what sessions in this project are told up front; a bare query lists. |
 | `everett onboard [--yes] [--span-days N] [--no-backfill] [--no-mcp]` | Human setup TUI (welcome, account approval, agents, guides, review/apply and instruction prompt; optional settings under Advanced); `--yes` runs it non-interactively for scripts. |
 | `everett install-hooks [--claude] [--codex] [--omp] [--grok] [--pi] [--devin] [--muse] [--apply]` | Prints the hook registrations. `--apply` backs up the file, then merges idempotently. |
-| `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). Local tools work signed out; Cloudflare relay actions require `everett login`. |
+| `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). Release 2.6.1 requires `everett login` for all calls. See [Accounts](#accounts) for source builds and relay access. |
 | `everett install-mcp [--claude] [--codex] [--omp] [--grok] [--devin] [--pi] [--hermes] [--muse] [--repair] [--apply]` | Prints or registers MCP. Pi uses its extension; `--hermes` prints native-plugin install/enable guidance plus a manual stdio fallback, but does not edit Hermes config or support `--apply`. Use one setup path. `--repair --apply` refreshes stale registrations. |
 | `everett uninstall [--apply]` | Lists (default) or, with `--apply`, backs up and removes the hooks, MCP servers and extensions Everett writes. Keeps your entries, `~/.everett` and the binary. See [Uninstall](#uninstall). |
 | `everett doctor` | Installed CLIs, stores, hooks (including Pi's extension and Devin's), a real stdio MCP tool call per registration, cards, router, and account diagnostics; when Hermes is present, also checks the active profile's native plugin and duplicate manual MCP entry. SSH revocation remains explicit. |
-| `everett learn "<fact>" [--project P] [--scope global\|project] [--key K]` | Queues a fact for shared core and saves it to `memory.db` (see [Shared core](#shared-core-one-mind-many-sessions)). Add `--ttl-seconds N` (1 to 31536000) to keep it only in local memory search until expiry. `--key` names a fact that changes, such as `user.editor`, so a new value replaces the old one in memory search. Secrets are rejected. |
+| `everett learn "<fact>" [--project P] [--scope global\|project] [--key K]` | Queues a fact for shared core and tries to save a copy in `memory.db` (see [Shared core](#shared-core-one-mind-many-sessions)). Add `--ttl-seconds N` (1 to 31536000) to keep it only in local memory search until expiry. `--key` names a fact that changes, such as `user.editor`, so a new value replaces the old one in memory search. Secrets are rejected. |
 | `everett recall "<query>" [--project P] [--scope global\|project] [--limit N] [--json] [--explain]` | Searches every learned fact in `memory.db` with word, stem, and typo-tolerant matching. Defaults to the current or named project plus global, five results (`--limit` 1 to 50). `--explain` shows each score. |
 | `everett trunk merge [--llm claude\|codex\|none] [--dry-run]` | Distills the inbox into the shared core. |
 | `everett core [show\|edit-path\|history] [--project P]` | Shows the core a new session in this folder receives, the file to edit, or past merges. |
@@ -806,6 +838,8 @@ everett install-hooks --apply    # back up, then merge into the real config file
 
 Parallel sessions each build their own context and drift apart. The shared core is the part they all have in common. Their context and actions differ, but the core is the same.
 
+Keep decisions that teammates need to review in a versioned project file. For a quick local handoff, see [how Claude Code and Codex share project decisions](#how-do-claude-code-and-codex-share-project-decisions).
+
 1. **Push.** Any session (or you) runs `everett learn "Atlas deploys from main; staging is auto"`. The fact is checked by a secret filter (key and token patterns plus an entropy check), capped at 500 characters, and appended to `~/.everett/core/inbox.jsonl` with the time, session id, harness, folder, and project.
 2. **Merge (slow path).** `everett trunk merge` distills the inbox into `~/.everett/core/core.md` (global) and `~/.everett/core/projects/<project>.md`, at most 300 words each. With `--llm claude` or `--llm codex`, a headless harness run is prompted to deduplicate and resolve contradictions; invalid or secret-bearing output changes nothing. `--llm none` appends and removes normalized duplicates with no LLM. Previous core files and the processed inbox are archived under `~/.everett/core/history/<time>/`. Facts learned during a merge stay pending for the next one; a second simultaneous merge is refused. A configured vault gets a generated `Core.md` mirror.
 3. **Pull.** The SessionStart hooks (Claude Code, Codex, OMP, Muse Code) add the global core plus the current project's core (at most 350 words in total) to each new session's context, with one line telling the agent to run `everett learn` when it finds something other sessions should know. The hooks read local files only, take about 40 ms, and stay silent on any error.
@@ -824,7 +858,18 @@ Local MCP sessions can update memory immediately with `everett_core(action="forg
 
 Changes default to global scope. Pass `project="atlas"` for project scope, or `scope="project"` for the current project. Forget/correct also update exact matches in the searchable store, including facts dropped from the compact core. They do not match semantic paraphrases. A running merge makes either action fail with a retry message. File and search-store writes are separate: a storage error can leave a partial change; retry the same action after resolving the error to finish it. Generated vault mirrors update after a successful change. History backups stay intact and are never merge inputs. Gateway connections remain read-only for compact shared core and reject local search or mutation arguments.
 
-Every learned fact is also saved to `memory.db`, a SQLite database Everett shares with Python Teresis clients, and `everett recall "cost reports" --project orbit` (or the `everett_recall` MCP tool) searches all of them with word, stem, and typo-tolerant matching. The database lives at `EVERETT_MEMORY_DB`, else `$EVERETT_HOME/.local/share/teresis/memory.db`, else `$TERESIS_DB`, else `$XDG_DATA_HOME/teresis/memory.db`, else `~/.local/share/teresis/memory.db`; `EVERETT_MEMORY_DB=off` disables it. `everett learn --key user.editor` names a fact that changes, so a new value replaces the old one in memory search while `everett recall` still returns only the latest. Forget and correct through `everett_core` update memory.db too. Everett uses word and fuzzy matching only; it does not write vectors or rerank.
+### How do Claude Code and Codex share project decisions?
+
+On the same machine and profile, save a fact from one terminal and look it up from the other.
+
+```bash
+everett learn "Atlas deploys from main" --project atlas
+everett recall "deploys" --project atlas
+```
+
+By default, Everett also tries to save the fact in `memory.db`, the SQLite database that Teresis clients can use when pointed at the same file. Recall searches this copy immediately, before a core merge. For the next session's startup context, run `everett trunk merge --llm none` and start a session with the project's hooks enabled. The merge processes all pending facts in this profile.
+
+The database lives at `EVERETT_MEMORY_DB`, else `$EVERETT_HOME/.local/share/teresis/memory.db`, else `$TERESIS_DB`, else `$XDG_DATA_HOME/teresis/memory.db`, else `~/.local/share/teresis/memory.db`; `EVERETT_MEMORY_DB=off` disables it. `everett learn --key user.editor` names a fact that changes, so a new value replaces the old one in memory search while `everett recall` still returns only the latest. Forget and correct through `everett_core` update memory.db too. Everett uses word and fuzzy matching only; it does not write vectors or rerank.
 
 Before taking a shared-core lock, Everett prepares private `~/.everett/` and
 `~/.everett/core/` directories. On Windows it can tighten inherited permissions
@@ -863,10 +908,10 @@ Linux requires systemd and a reachable user manager. If activation fails, Everet
 <a id="for-agents-mcp"></a>
 ## Everett MCP tools for coding agents
 
-Local tools need no account: they work signed out and offline. Only Cloudflare relay and
-cross-device actions need `everett login` in the client's Everett profile; see
-[Accounts](#accounts). Registration and `tools/list` do not prove a client loaded the tools,
-so verify by calling `everett_ls` after restarting the client.
+On release 2.6.1, run `everett login` before calling any MCP tool. Source builds with
+[signed-out local MCP](#accounts) require sign-in for Cloudflare relay actions only.
+Restart the client and call `everett_ls` to verify access. Registration and `tools/list`
+can succeed even when a tool call would fail.
 
 Everett is listed on [Glama](https://glama.ai/mcp/servers/raitoxlol/everett), where you can browse its tools and quality score.
 
@@ -894,7 +939,7 @@ After 2.6.1, the stdio server uses shorter initialization instructions and tool 
 | `everett_send` | `text`, `to?`, `hours?`, `spawn?`, `dir?`, `harness?`, `timeout?`, `mode?`, `wait?`, `reply_to?` | Routes then pings by default, with a local inbox fallback when there is no live path. Remote queue delivery requires `mode: "inbox"`. `reply_to` queues a correlated answer. |
 | `everett_directory` | `ids`, `name?` | Labels supplied exact IDs with their canonical address and any available name, kind, project, and delivery details. Optionally filter those IDs by exact, case-insensitive name; lookup reports `unique`, `ambiguous`, or `none`. It does not discover additional IDs. The [gateway address book](docs/gateway.md#address-book-name-the-inboxes-you-share) uses its own allowlist instead of caller-supplied IDs. |
 | `everett_learn` | `fact`, `project?`, `scope?`, `key?`, `ttl_seconds?` | Stores a secret-filtered fact. Durable facts queue for shared core; temporary facts stay in local search until expiry. `key` names a fact that changes so a new value replaces the old in memory search. |
-| `everett_recall` | `query`, `project?`, `scope?`, `limit?`, `explain?` | Searches every learned fact in the shared memory.db with word, stem, and typo-tolerant matching. Reads the same file Python Teresis clients use; `limit` defaults to 5 (1 to 50). |
+| `everett_recall` | `query`, `project?`, `scope?`, `limit?`, `explain?` | Searches facts saved in `memory.db` by word, stem or approximate match. Teresis clients can use the same file. The `limit` defaults to 5 (1 to 50). |
 | `everett_core` | `action?`, `project?`, `query?`, `limit?`, `fact?`, `replacement?`, `scope?` | Reads the latest core by default. Local `search` ranks original learnings beyond the core cap. `forget` and `correct` update exact facts in active, pending, and searchable memory. |
 | `everett_card` | `what`, `state`, `next` | Writes the calling session's card. |
 | `everett_skill` | `action?`, `task?`, `name?`, `query?`, `source?` | The skill hub. `match` returns the one skill that fits `task`, or null; `get` returns a named skill's instructions, sibling files, and path; `list` (default) browses. Every skill is also an MCP prompt (`prompts/list`, `prompts/get`) for clients that support them. |
@@ -997,11 +1042,12 @@ Environment overrides: `EVERETT_VAULT`, `EVERETT_VAULT_DIR`, `EVERETT_HARNESS`, 
 
 ## Accounts
 
-The local stdio MCP server needs no account. Listing, search, cards, routing, send, inbox,
-status, retry, replies, events, subscriptions, shared memory, skills and SSH peers work signed
-out and offline. Each harness session keeps its own binding and inbox.
+**Release 2.6.1** verifies the account online for every MCP tool call. Local CLI
+commands such as `everett ls`, inbox delivery and SSH peers work signed out.
+**Source builds with [ce00afd](https://github.com/raitoxlol/everett/commit/ce00afde23310b6e394b3248c469452076c46b6b)** also allow local stdio MCP tools without an account.
+Each harness session keeps its own binding and inbox.
 
-`everett login` (once per Everett profile) is for Cloudflare features: relay devices and
+Both builds require `everett login` once per Everett profile for Cloudflare relay devices and
 pairing, addressed inboxes, grants, relay sends, replies to relayed messages and relay status.
 Everett verifies the saved credential online before each of these, so sign-out and revocation
 take effect on the next call. Signed out, they fail with `account_required`; when the check
@@ -1010,8 +1056,7 @@ the request is never turned into a local delivery. `everett_whoami` reports the 
 `signed_out`, `verified` or `unverified`.
 
 A server started with `EVERETT_GATEWAY_*` settings still requires a verified account for every
-request. Hosted gateway clients use their configured gateway authentication. Releases up to
-2.6.1 require `everett login` for every MCP tool call.
+request. Hosted gateway clients use their configured gateway authentication.
 
 The optional [private mesh console](web-mesh/README.md) is separate from the local
 dashboard. It is read-only, disabled by default, and needs an owner-approved, expiring
