@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+## 2.7.0 (2026-12-14)
+
+Verification scope: release checks cover isolated local CLI/MCP inbox delivery, offline diagnostics, and Worker fixture/mixed-version recovery. Hosted remote MCP deployment and cross-provider live wake/pickup acceptance remain separate operational gates.
+
 ### Added
 
 - `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
+- Add an account-scoped hosted remote MCP implementation for Streamable HTTP clients, with OAuth-authorized `whoami`, identity, directory, card, inbox and send tools. It is not available until the Worker is configured with `/mcp` as an OAuth resource, a device key is installed, deployment completes, and a test account verifies `whoami` (#370).
 - Live ping for interactive Claude Code sessions. `everett install-hooks --claude` adds an `asyncRewake` wake watcher on `SessionStart` and `Stop`. It is armed as soon as the session starts. When a local message arrives, it can wake the session while it is idle. Sends report `transport: "claude-rewake"` and `pinged: true`. `everett proof wake` measures the path end to end; with Haiku, a send got its reply in 10.8 to 12.8 s.
 
 - Live ping for open Codex TUIs. On Codex 0.174 and newer, Everett queues a fixed, ID-only inbox nudge with `codex queue`, and the TUI submits it as its next turn. Sends report `transport: "codex-queue"` and `pinged: true`. If the queue fails, the request is kept in the inbox and the receipt says it was not pinged.
