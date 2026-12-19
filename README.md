@@ -49,7 +49,7 @@ Everett is not published on crates.io, PyPI, or npm. The packages named `everett
 | Another computer over SSH (optional) | Your own SSH access. See [cross-device peers](#cross-device-peers-ssh-or-cloudflare). |
 | The Cloudflare relay (optional) | `everett login`, verified online before each relay operation. See [Accounts](#accounts). |
 
-Check `everett --version`. Both builds can say `2.6.1`. The release revision starts with `4e161a7`.
+Run `everett --version`. The release candidate built from source reports `2.7.0` and allows local MCP calls without sign-in. If you see `2.6.1`, check the revision: the published binary starts with `4e161a7`, but older source builds can also report `2.6.1`.
 
 The hosted relay is `https://relay.raitox.tech`. Account identity stays
 `https://everett.raitox.tech`. Hosted enrollment follows the deployed service's
