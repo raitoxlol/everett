@@ -4,10 +4,13 @@
 Indexing, local CLI routing, inboxes, hooks, MCP registration and explicit SSH peers
 work without an Everett account. The Cloudflare relay always needs sign-in.
 
-Run `everett --version` and check the revision as well as the version number. Release
-2.6.1 starts with `4e161a7`. A source build containing [ce00afd](https://github.com/raitoxlol/everett/commit/ce00afde23310b6e394b3248c469452076c46b6b)
-can have the same version number and allow local MCP calls signed out. The installer
-on `main` downloads a release binary.
+The installer on `main` downloads a release binary rather than building from source.
+Run `everett --version` to check which build you have:
+
+- The release candidate built from source reports `2.7.0` and allows local MCP calls without sign-in.
+- If you see `2.6.1`, check the revision. The published release starts with `4e161a7`.
+  Older source builds that include [ce00afd](https://github.com/raitoxlol/everett/commit/ce00afde23310b6e394b3248c469452076c46b6b)
+  also report `2.6.1` but allow local MCP calls without sign-in.
 
 Cloudflare is the only hosted relay. See [two-device setup](cloudflare-native.md)
 and the [relay threat model](relay-threat-model.md).
