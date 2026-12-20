@@ -69,7 +69,7 @@ test("install guides explain signed-out local MCP since 2.7.0", async () => {
 test("memory guides distinguish immediate recall from startup context", async () => {
   for (const page of ["shared-core", "agent-guide", "memory", "concepts"]) {
     const text = await readFile(path.join(SITE_DIR, "dist", page + ".md"), "utf8");
-    assert.match(text, /everett[ _]recall/, page);
+    assert.match(text, /everett(?: memory |_)recall/, page);
     assert.match(text, /memory\.db/, page);
     assert.match(text, /EVERETT_MEMORY_DB.{0,80}off/, page);
     assert.doesNotMatch(text, /every learned fact is\s+also saved/i, page);

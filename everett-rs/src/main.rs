@@ -11,7 +11,7 @@ const HELP: &str = r#"Usage: everett [OPTIONS] [COMMAND]
   everett setup                 Configure agents or check setup
   everett ls                    Find a session and copy its address
   everett send "Review this" --to SESSION --mode inbox --dry-run
-  everett status [MESSAGE_ID]   List sent requests or check one reply
+  everett status [MESSAGE_ID]   See delivery states or read a reply
   everett inbox                 Read messages or reply
 
 Remove --dry-run to queue. Omit --mode inbox to allow a live agent turn.
@@ -111,6 +111,9 @@ enum Cmd {
     /// list sent requests, or show pickup and replies for one message
     Status {
         message_id: Option<String>,
+        /// check a remote message and import any SSH reply
+        #[arg(long, requires = "message_id", conflicts_with_all = ["retry", "to"])]
+        peer: Option<String>,
         /// filter the list by exact recipient session ID
         #[arg(long, conflicts_with = "message_id")]
         to: Option<String>,
@@ -449,7 +452,7 @@ enum ConnectCmd {
         #[command(subcommand)]
         action: ThreadCmd,
     },
-    /// pair devices and make restricted SSH inbox requests
+    /// pair and manage devices (use ls or status with --peer)
     Peer {
         #[command(subcommand)]
         action: PeerCmd,
@@ -557,7 +560,8 @@ enum PeerCmd {
     },
     /// remove a client's tagged key from this machine's authorized_keys
     Revoke { client: String },
-    /// list sessions on a peer
+    // Older clients use positional peer names. Both paths share the ls and status handlers.
+    #[command(hide = true)]
     Ls {
         name: String,
         #[arg(long)]
@@ -569,7 +573,7 @@ enum PeerCmd {
     },
     /// fetch one remote session card
     Card { target: String },
-    /// poll observed delivery state and import any reply into the original sender's inbox
+    #[command(hide = true)]
     Status { name: String, message_id: String },
     /// serve one bounded stdin/stdout RPC (invoked by sshd's forced command)
     Serve {
@@ -581,16 +585,7 @@ enum PeerCmd {
 }
 
 fn peer_output(result: everett::error::Result<serde_json::Value>) -> i32 {
-    match result {
-        Ok(value) => {
-            println!("{}", serde_json::to_string_pretty(&value).unwrap());
-            0
-        }
-        Err(e) => {
-            eprintln!("everett: {e}");
-            e.code
-        }
-    }
+    cli::report(result, |value| println!("{value:#}"))
 }
 
 #[derive(Subcommand)]
@@ -857,7 +852,7 @@ fn migrate(args: &mut Vec<std::ffi::OsString>) {
         "control" => (1, &["ls"]),
         "route" | "dashboard" | "cards" | "skills" => (0, &["ls"]),
         "reply" => (0, &["inbox"]),
-        "sent" if !args[i + 1..].iter().any(|a| a == "--retry") => (1, &["status"]),
+        "sent" if !args[i + 1..].iter().any(|a| a == "--retry" || a == "--peer" || a.as_encoded_bytes().starts_with(b"--peer=")) => (1, &["status"]),
         "retry" if help => (1, &["status"]),
         "retry" => (1, &["status", "--retry"]),
         "event" => (1, &["events", "post"]),
@@ -909,10 +904,8 @@ fn main() {
         }
         Cmd::Account(AccountCmd::Devices { action: Some(Devices::Revoke { device_id }), .. }) =>
             peer_output(everett::relay::revoke_device(&device_id)),
-        Cmd::Account(AccountCmd::Devices { names: true, .. }) => match everett::relay::device_names() {
-            Ok(text) => { print!("{text}"); 0 }
-            Err(e) => { eprintln!("everett: {e}"); e.code }
-        },
+        Cmd::Account(AccountCmd::Devices { names: true, .. }) =>
+            cli::report(everett::relay::device_names(), |text| print!("{text}")),
         Cmd::Account(AccountCmd::Devices { .. }) => peer_output(everett::relay::devices()),
         Cmd::Connect(ConnectCmd::Relay { action }) => match action {
             Some(RelayCmd::Diagnose) => peer_output(Ok(everett::relay::diagnostics())),
@@ -1001,9 +994,7 @@ fn main() {
             }
             PeerCmd::Revoke { client } => peer_output(everett::peer::revoke(&client)),
             PeerCmd::Card { target } => peer_output(everett::peer::card(&target)),
-            PeerCmd::Status { name, message_id } => {
-                peer_output(everett::peer::status(&name, &message_id))
-            }
+            PeerCmd::Status { name, message_id } => cli::cmd_status(&message_id, Some(&name), true),
             PeerCmd::Serve { client } => {
                 everett::peer::serve(client.as_deref(), false)
             }
@@ -1054,7 +1045,7 @@ fn main() {
         Cmd::Inbox { action: Some(InboxCmd::Reply { id, text }), .. } => cli::cmd_reply(&id, &text),
         Cmd::Status { message_id: None, to, json, .. } => cli::cmd_sent(to.as_deref(), json),
         Cmd::Status { message_id: Some(id), retry: true, json, .. } => cli::cmd_retry(&id, json),
-        Cmd::Status { message_id: Some(id), json, .. } => cli::cmd_status(&id, json),
+        Cmd::Status { message_id: Some(id), peer, json, .. } => cli::cmd_status(&id, peer.as_deref(), json),
         Cmd::Inbox { action: None, options } => cli::cmd_inbox(&options),
         Cmd::Memory(MemoryCmd::Trunk(args)) => cli::cmd_trunk(&args, cli.hours),
         Cmd::Memory(MemoryCmd::Learn { ttl_seconds, fact, project, scope, key }) =>
@@ -1141,16 +1132,9 @@ fn main() {
                 }
                 AccessCmd::Reset => everett::access::reset(config.as_deref()).map(|(p, pol)| (p, pol, None)),
             };
-            match outcome {
-                Ok((path, policy, grant)) => {
-                    println!("{}", everett::access::format_output(&path, &policy, grant.as_ref(), json));
-                    0
-                }
-                Err(error) => {
-                    eprintln!("everett: {error}");
-                    error.code
-                }
-            }
+            cli::report(outcome, |(path, policy, grant)| {
+                println!("{}", everett::access::format_output(&path, &policy, grant.as_ref(), json));
+            })
         }
         Cmd::Connect(ConnectCmd::GatewayPermissions { file, all, allow, deny_all }) =>
             everett::gateway::permissions::run(&file, all, allow, deny_all),

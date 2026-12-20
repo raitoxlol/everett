@@ -423,7 +423,10 @@ fn legacy_commands_resolve_to_the_same_help_as_their_replacements() {
 fn invalid_action_combinations_fail_before_dispatch() {
     let fx = fixture();
     for args in [
-        &["status", "--retry"][..], &["status", "id", "--to", "dest"],
+        &["status", "--peer", "remote"][..],
+        &["status", "--peer", "remote", "id", "--retry"],
+        &["status", "--peer", "remote", "--to", "other", "id"],
+        &["status", "--retry"], &["status", "id", "--to", "dest"],
         &["inbox", "--peek", "reply", "id", "answer"], &["setup", "--yes", "uninstall"],
         &["sent", "--retry", "id"], &["relay", "devices", "revoke", "id"],
         &["account", "devices", "--names", "revoke", "id"],

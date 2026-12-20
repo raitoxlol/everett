@@ -72,7 +72,19 @@ fn sender_can_recover_lost_request_ids_without_reading_the_target_inbox() {
     let ids: Vec<_> = requests.iter().map(|request| request["message_id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["newest", "older", "forwarded"]);
     assert_eq!(requests[0]["to"], "worker");
+    assert!(requests[0].get("state").is_none(), "keep the JSON receipt format stable");
     assert!(!sent.to_string().contains("private body"));
+    let mut wrong_author = item("unrelated", "other", "sender", now);
+    wrong_author["kind"] = json!("reply");
+    wrong_author["reply_to"] = json!(ids[0]);
+    let mut relayed = wrong_author.clone();
+    relayed["id"] = json!("relayed");
+    relayed["from"] = json!("worker");
+    relayed["relay_device"] = json!("remote");
+    fx.write(".everett/inbox/sender.jsonl", &jsonl(&[wrong_author, relayed]));
+    let summary = run(&fx, "sender", &["status"]);
+    assert_eq!(summary.matches("QUEUED").count(), 3, "{summary}");
+    assert!(!summary.contains("private body"));
     let status = run_json(&fx, "sender", &["status", ids[0], "--json"]);
     assert_eq!(status["state"], "queued");
     let forwarded = run_json(&fx, "sender", &["status", ids[2], "--json"]);
@@ -85,11 +97,13 @@ fn unreadable_pickup_or_reply_evidence_is_a_status_error_for_cli_and_mcp() {
     for path in ["worker.done", "sender.jsonl"] {
         let fx = fixture();
         fx.write(".everett/inbox/worker.jsonl", &jsonl(&[json!({
-            "id":"ask", "kind":"message", "from":"sender", "to":"worker", "ts":everett::session::now()
+            "id":"ask", "kind":"message", "from":"sender", "to":"worker", "text":"question", "ts":everett::session::now()
         })]));
         assert_eq!(run_json(&fx, "sender", &["status", "ask", "--json"])["state"], "queued");
         std::fs::create_dir(fx.home().join(".everett/inbox").join(path)).unwrap();
         let env = [("CLAUDE_SESSION_ID", "sender")];
+        let listing = run(&fx, "sender", &["status"]);
+        assert!(listing.contains("UNKNOWN") && !listing.contains("QUEUED"), "{listing}");
         let cli = fx.run_stdin(&["status", "ask", "--json"], "", &env);
         assert!(!cli.status.success() && cli.stdout.is_empty(), "{path}: {cli:?}");
         assert!(String::from_utf8_lossy(&cli.stderr).contains("cannot read inbox"));
@@ -118,7 +132,10 @@ fn sender_can_follow_a_local_request_and_recover_its_read_reply() {
     let sent = run_json(&fx, "sender", &["send", "Check the retry cap", "--to", worker, "--mode", "inbox", "--json"]);
     let id = sent["message_id"].as_str().unwrap();
     let status = || run_json(&fx, "sender", &["status", id, "--json"]);
+    let summary = || run(&fx, "sender", &["status"]);
     let queued = status();
+    assert!(summary().contains("QUEUED"));
+    assert!(!summary().contains("Check the retry cap"));
     assert_eq!(queued["message_id"], id);
     assert_eq!(queued["to"], worker);
     assert_eq!(queued["state"], "queued");
@@ -134,12 +151,15 @@ fn sender_can_follow_a_local_request_and_recover_its_read_reply() {
     let read = run_json(&fx, worker, &["inbox", "--message", id, "--json"]);
     assert_eq!(read["messages"][0]["id"], id);
     let picked_up = status();
+    assert!(summary().contains("PICKED UP"));
     assert_eq!(picked_up["state"], "picked_up");
     assert_eq!(picked_up["picked_up"], true);
     assert!(picked_up["reply"].is_null());
 
     let answer = "The retry cap is five.";
     run(&fx, worker, &["inbox", "reply", id, answer]);
+    let report = summary();
+    assert!(report.contains("REPLIED") && !report.contains(answer), "{report}");
     let replied = status();
     assert_eq!(replied["state"], "replied");
     assert_eq!(replied["picked_up"], true);

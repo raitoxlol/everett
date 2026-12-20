@@ -42,7 +42,7 @@ observation.
 5. If a request already exists, inspect the recipient's inbox with
    `everett inbox --session SESSION --peek --json`. A peek leaves messages unread.
 
-For a remote destination, use `everett connect peer status PEER MESSAGE_ID` with the
+For a remote destination, use `everett status --peer PEER MESSAGE_ID` with the
 original peer and message ID. SSH status can import a correlated reply into the
 sender's inbox. Hosted relay status queries signed observations. These commands
 contact the selected peer or service, so they are not offline diagnostics.
@@ -129,7 +129,7 @@ Have the recipient read that message and run
 sending session, run `everett status MESSAGE_ID --json` with the original ID.
 Check `picked_up` for inbox pickup and `reply.text` for the answer. Status
 can show the reply after an inbox read, for as long as Everett retains both
-records. For a remote target, use `everett connect peer status`.
+records. For a remote target, use `everett status --peer`.
 An enqueue receipt, HTTP success, process heartbeat, or provider acceptance alone
 does not pass this check.
 

@@ -90,7 +90,7 @@ everett send 'Report backup status' --to ext-grok-wright --mode inbox --json
 `--device` is a literal `PEER/HARNESS/SESSION` target — the remote session ID
 must be exchanged out of band since relay sends do not list remote sessions.
 The send result reports `transport: "relay"` with the relay `message_id`; poll
-`everett connect peer status <peer> <id>` for signed delivery observations. Unpinned
+`everett status --peer <peer> <id>` for signed delivery observations. Unpinned
 peers fail closed with an error; they never silently fall back to the local
 file. Replies still arrive through the relay listener into the sender's inbox.
 

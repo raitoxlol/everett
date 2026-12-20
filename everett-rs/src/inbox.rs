@@ -17,6 +17,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::adapters::hermes::{self, Installation};
+use crate::delivery_status::DeliveryState;
 use crate::error::{EverettError, Result};
 use crate::paths;
 use crate::proc::{parent_args, pid_alive};
@@ -1119,9 +1120,11 @@ pub(crate) struct SentRequest {
     pub message_id: String,
     pub to: String,
     pub ts: f64,
+    #[serde(skip)]
+    pub state: DeliveryState,
 }
 
-pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str>) -> Result<Vec<SentRequest>> {
+pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str>, show_state: bool) -> Result<Vec<SentRequest>> {
     let installation = sender.installation(true)?;
     let sender = sender.pinned(installation.as_ref());
     let files = match recipient {
@@ -1138,28 +1141,59 @@ pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str
             }
             let Some(id) = request.get("id").and_then(Value::as_str).filter(|id| valid_id(id)) else { continue };
             let Some(ts) = request.get("ts").and_then(Value::as_f64).filter(|ts| at - ts < TTL) else { continue };
-            requests.push(SentRequest { message_id: id.into(), to: target.into(), ts });
+            requests.push(SentRequest { message_id: id.into(), to: target.into(), ts, state: DeliveryState::Unknown });
         }
     }
     requests.sort_by(|a, b| b.ts.total_cmp(&a.ts).then_with(|| a.message_id.cmp(&b.message_id)));
     requests.truncate(50);
+    if show_state && !requests.is_empty() {
+        update_delivery_states(sender, &mut requests);
+    }
     sender.verify_current(true)?;
     Ok(requests)
 }
 
-fn sent_reply(messages: Vec<Map<String, Value>>, sender: Recipient<'_>, target: &str, message_id: &str) -> Option<Map<String, Value>> {
+// Summaries never reveal reply bodies or update the caller's hop context.
+// Read each acknowledgment file once, and only for the displayed requests.
+fn update_delivery_states(sender: Recipient<'_>, requests: &mut [SentRequest]) {
+    let Ok(messages) = read_inbox(sender.id, false) else { return };
+    let replies: HashSet<_> = local_replies(&messages, sender).filter_map(|item| Some((
+        item.get("reply_to")?.as_str()?, item.get("from")?.as_str()?,
+    ))).collect();
+    let mut pickups = BTreeMap::new();
+    for row in requests {
+        let id = row.message_id.as_str();
+        if replies.contains(&(id, row.to.as_str())) || replies.contains(&(id, HUMAN)) {
+            row.state = DeliveryState::Replied;
+            continue;
+        }
+        row.state = match pickups.entry(&row.to).or_insert_with(|| read_done_ids(&row.to)) {
+            Ok(ids) if ids.contains(id) => DeliveryState::PickedUp,
+            Ok(_) => DeliveryState::Queued,
+            Err(_) => DeliveryState::Unknown,
+        };
+    }
+}
+
+fn local_replies<'a>(messages: &'a [Map<String, Value>], sender: Recipient<'a>) -> impl Iterator<Item = &'a Map<String, Value>> {
     let addressed = sender.matching();
-    messages
-        .into_iter()
+    messages.iter().filter(move |item| {
+        item.get("kind").and_then(Value::as_str) == Some("reply")
+            && !item.contains_key("relay_device")
+            && !item.contains_key("peer_reply_id")
+            && addressed(item)
+    })
+}
+
+fn sent_reply(messages: Vec<Map<String, Value>>, sender: Recipient<'_>, target: &str, message_id: &str) -> Option<Map<String, Value>> {
+    local_replies(&messages, sender)
         .filter(|item| {
             let author = item.get("from").and_then(Value::as_str);
-            is_reply_to(item, message_id)
-                && addressed(item)
+            item.get("reply_to").and_then(Value::as_str) == Some(message_id)
                 && (author == Some(target) || author == Some(HUMAN))
-                && !item.contains_key("relay_device")
-                && !item.contains_key("peer_reply_id")
         })
         .min_by_key(|item| item.get("from").and_then(Value::as_str) != Some(target))
+        .cloned()
 }
 
 fn request_expired(request: &Map<String, Value>) -> bool {
@@ -1190,7 +1224,7 @@ pub(crate) fn sent_status(sender: Recipient<'_>, message_id: &str) -> Result<(Va
     let (target, request) = sent_request(sender, message_id)?;
     let picked_up = read_done_ids(&target)?.contains(message_id);
     let reply = sent_reply(read_inbox(sender.id, false)?, sender, &target, message_id);
-    use crate::delivery_status::{unix_ms, with_status, DeliveryState, Evidence};
+    use crate::delivery_status::{unix_ms, with_status, Evidence};
     let state = if reply.is_some() {
         DeliveryState::Replied
     } else if picked_up {

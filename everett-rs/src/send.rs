@@ -463,7 +463,7 @@ pub(crate) fn guard_delivery_for(mode: &str, spawn: bool, caller: Recipient<'_>)
 
 pub(crate) fn validate_remote_send(mode: &str, spawn: bool, wait: f64) -> Result<()> {
     if spawn || mode == "resume" || wait != 0.0 {
-        return Err(EverettError::new(2, "Remote sends are inbox-only; no spawn, resume, or wait. Poll everett connect peer status."));
+        return Err(EverettError::new(2, "Remote sends are inbox-only; no spawn, resume, or wait. Poll everett status --peer."));
     }
     if mode != "inbox" {
         return Err(EverettError::new(4, "No immediate remote ping transport. Nothing was queued. Use --mode inbox (MCP mode=\"inbox\") for remote delivery."));
@@ -1279,7 +1279,7 @@ pub(crate) fn send_inbox_with_options(
             result.insert("reply_inbox".into(), json!(reply_inbox));
             result.insert("reply".into(), Value::Null);
             result.insert("pickup_note".into(), json!(
-                "Queued for the remote device. Check pickup and replies with everett connect peer status <peer> <message-id>."
+                "Queued for the remote device. Check pickup and replies with everett status --peer <peer> <message-id>."
             ));
             return Ok(result);
         }

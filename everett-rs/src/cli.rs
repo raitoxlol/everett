@@ -9,6 +9,20 @@ use unicode_truncate::{Alignment, UnicodeTruncateStr};
 
 use crate::session::{now, project_label, Session};
 
+/// Keep the exit code and diagnostic identical across text and JSON output.
+pub fn report<T>(result: crate::error::Result<T>, render: impl FnOnce(T)) -> i32 {
+    match result {
+        Ok(value) => {
+            render(value);
+            0
+        }
+        Err(error) => {
+            eprintln!("everett: {error}");
+            error.code
+        }
+    }
+}
+
 pub fn cmd_external_add(id: &str, harness: &str, title: &str, cwd: &str, device: Option<&str>, replace: bool) -> i32 {
     match crate::adapters::external::register(id, harness, title, cwd, device, replace) {
         Ok(record) => {
@@ -193,20 +207,28 @@ fn clipped(text: &str, columns: usize) -> std::borrow::Cow<'_, str> {
 
 pub fn cmd_ls(hours: f64, peer: Option<&str>, harness: Option<&str>, all: bool, json: bool) -> i32 {
     if let Some(peer) = peer {
-        return match crate::peer::ls(peer, hours, all, harness.unwrap_or("")) {
-            Ok(rows) => {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
-                } else {
-                    for row in rows.as_array().unwrap() {
-                        println!("{}  {}  {}", row["id"].as_str().unwrap_or(""), row["cwd"].as_str().unwrap_or(""), row["card"].as_str().filter(|s| !s.is_empty()).or_else(|| row["title"].as_str()).unwrap_or(""));
-                    }
-                    if rows.as_array().unwrap().is_empty() { println!("no sessions on {peer}"); }
-                }
-                0
+        return report(crate::peer::ls(peer, hours, all, harness.unwrap_or("")), |rows| {
+            if json {
+                println!("{rows:#}");
+                return;
             }
-            Err(e) => { eprintln!("everett: {e}"); e.code }
-        };
+            let rows = rows.as_array().expect("peer::ls validates the response");
+            let columns = width();
+            for row in rows {
+                let cwd = row["cwd"].as_str().unwrap_or_default();
+                let title = row["card"].as_str().filter(|s| !s.is_empty()).or_else(|| row["title"].as_str()).unwrap_or_default();
+                let label = format!("{cwd}  {title}").replace(char::is_control, " ");
+                println!("{}", clipped(&label, columns));
+                let id = row["id"].as_str().expect("peer::ls validates each id");
+                if crate::peer::target(id).is_ok() {
+                    let sep = if id.starts_with('-') { "=" } else { " " };
+                    println!("  --to{sep}{} --mode inbox --dry-run", crate::proc::shlex_quote(id));
+                } else {
+                    println!("  Invalid peer address {id:?}");
+                }
+            }
+            if rows.is_empty() { println!("no sessions on {peer}"); }
+        });
     }
     let sessions = crate::registry::scan(hours, all, Some(crate::registry::CAP), harness.unwrap_or(""));
     if json {
@@ -521,7 +543,9 @@ fn spawn_cmd(args: &SendArgs, r: &Map<String, Value>, sessions: &[Session]) -> i
 }
 
 fn peer_status_command(peer: &str, id: &str) -> String {
-    crate::proc::shlex_join(&["everett", "connect", "peer", "status", "--", peer, id].map(str::to_owned))
+    let peer_sep = if peer.starts_with('-') { "=" } else { " " };
+    let id_sep = if id.starts_with('-') { " -- " } else { " " };
+    format!("everett status --peer{peer_sep}{}{id_sep}{}", crate::proc::shlex_quote(peer), crate::proc::shlex_quote(id))
 }
 
 fn cmd_remote_send(args: &SendArgs, to: &str) -> i32 {
@@ -537,39 +561,30 @@ fn cmd_remote_send(args: &SendArgs, to: &str) -> i32 {
             }));
             return 0;
         }
-        return match crate::peer::target(to).and_then(|(peer, harness, _)| {
+        let preview = crate::peer::target(to).and_then(|(peer, harness, _)| {
             let relay = crate::peer::uses_cloudflare(peer)?;
             if relay {
                 crate::relay::validate_unaddressed_recipient(harness)?;
             }
-            Ok((peer, relay))
-        }) {
-            Ok((peer, relay)) => {
-                println!("{}", json!({
-                    "peer":peer, "target":to, "mode":"inbox", "dry_run":true,
-                    "transport":if relay { "cloudflare" } else { "ssh" },
-                    "pickup":if relay { "Cloudflare relay" } else { "status polling" }
-                }));
-                0
-            }
-            Err(e) => { eprintln!("everett: {e}"); e.code }
-        };
+            Ok(json!({
+                "peer":peer, "target":to, "mode":"inbox", "dry_run":true,
+                "transport":if relay { "cloudflare" } else { "ssh" },
+                "pickup":if relay { "Cloudflare relay" } else { "status polling" }
+            }))
+        });
+        return report(preview, |value| println!("{value}"));
     }
-    match crate::peer::send(to, args.text.as_str(), args.idempotency_key.as_deref(), None) {
-        Ok(value) => {
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap());
-            } else {
-                let state = value["state"].as_str().unwrap_or("queued").to_uppercase();
-                let id = value["message_id"].as_str().unwrap_or_default();
-                let follow = peer_status_command(value["peer"].as_str().unwrap_or_default(), id);
-                println!("{state}  remote inbox {to} message {id}. Poll: {follow}");
-                println!("idempotency key: {}", value["idempotency_key"].as_str().unwrap_or(""));
-            }
-            0
+    report(crate::peer::send(to, &args.text, args.idempotency_key.as_deref(), None), |value| {
+        if args.json {
+            println!("{value:#}");
+            return;
         }
-        Err(e) => { eprintln!("everett: {e}"); e.code }
-    }
+        let state = value["state"].as_str().unwrap_or("queued").to_uppercase();
+        let id = value["message_id"].as_str().unwrap_or_default();
+        let follow = peer_status_command(value["peer"].as_str().unwrap_or_default(), id);
+        println!("{state}  remote inbox {to} message {id}. Poll: {follow}");
+        println!("idempotency key: {}", value["idempotency_key"].as_str().unwrap_or(""));
+    })
 }
 
 pub fn cmd_proof_wake(to: &str, hours: f64, timeout: f64, dry_run: bool, json: bool) -> i32 {
@@ -1097,53 +1112,43 @@ fn send_inbox_cmd(args: &SendArgs, r: &Map<String, Value>, session: &Session, la
 
 pub fn cmd_reply(id: &str, text: &str) -> i32 {
     let caller = crate::host::caller_session_id();
-    match crate::send::reply(
-        id,
-        text,
-        (!caller.is_empty()).then_some(caller.as_str()),
-    ) {
-        Ok(result) => {
-            if result.get("mode").and_then(Value::as_str) == Some("peer-reply") {
-                println!("RETAINED  reply to {} for status polling by the sender; no callback or remote inbox delivery claimed", result["reply_to"].as_str().unwrap_or(""));
-                return 0;
-            }
-            println!(
-                "REPLIED  to {} (inbox {}), message {}",
-                result.get("reply_to").and_then(|v| v.as_str()).unwrap_or(""),
-                result.get("to").and_then(|v| v.as_str()).unwrap_or(""),
-                result.get("message_id").and_then(|v| v.as_str()).unwrap_or("")
-            );
-            0
+    report(crate::send::reply(id, text, (!caller.is_empty()).then_some(caller.as_str())), |result| {
+        let field = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default();
+        let original = field("reply_to");
+        if field("mode") == "peer-reply" {
+            println!("RETAINED  reply to {original} for status polling by the sender; no callback or remote inbox delivery claimed");
+        } else {
+            let inbox = field("to");
+            let message = field("message_id");
+            println!("REPLIED  to {original} (inbox {inbox}), message {message}");
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
-        }
-    }
+    })
 }
 
 pub fn cmd_sent(to: Option<&str>, json: bool) -> i32 {
     let identity = crate::host::caller_identity();
     let sender = crate::inbox::Recipient::caller(&identity);
-    let requests = match crate::inbox::recent_sent_requests(sender, to) {
-        Ok(requests) => requests,
-        Err(error) => {
-            eprintln!("everett: {}", error.message);
-            return error.code;
+    report(crate::inbox::recent_sent_requests(sender, to, !json), |requests| {
+        if json {
+            println!("{:#}", json!({"requests": requests}));
+        } else if requests.is_empty() {
+            println!("No recent local requests sent.");
+        } else {
+            for request in requests {
+                let stamp = crate::timefmt::strftime_local("%m-%d %H:%M", request.ts);
+                use crate::delivery_status::DeliveryState::*;
+                let state = match request.state {
+                    Queued => "QUEUED",
+                    PickedUp => "PICKED UP",
+                    Replied => "REPLIED",
+                    Expired => "EXPIRED",
+                    Unknown => "UNKNOWN",
+                };
+                println!("{state:<9}  {}  {stamp}  to {}", request.message_id, request.to);
+            }
+            println!("Read a reply with `everett status MESSAGE_ID`.");
         }
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&json!({"requests": requests})).unwrap());
-    } else if requests.is_empty() {
-        println!("No recent local requests sent.");
-    } else {
-        for request in requests {
-            let stamp = crate::timefmt::strftime_local("%m-%d %H:%M", request.ts);
-            println!("{}  {stamp}  to {}", request.message_id, request.to);
-        }
-        println!("Check pickup and reply with `everett status MESSAGE_ID`.");
-    }
-    0
+    })
 }
 
 pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
@@ -1172,34 +1177,41 @@ pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
     }
 }
 
-pub fn cmd_status(message_id: &str, json: bool) -> i32 {
-    let identity = crate::host::caller_identity();
-    let sender = crate::inbox::Recipient::caller(&identity);
-    match crate::inbox::sent_status(sender, message_id).and_then(|(status, reply)| {
-        crate::inbox::reveal_status_reply(sender, reply.as_ref())?;
-        Ok(status)
-    }) {
-        Ok(status) => {
-            if json {
-                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+pub fn cmd_status(message_id: &str, peer: Option<&str>, json: bool) -> i32 {
+    let result = if let Some(peer) = peer {
+        crate::peer::status(peer, message_id)
+    } else {
+        let identity = crate::host::caller_identity();
+        let sender = crate::inbox::Recipient::caller(&identity);
+        crate::inbox::sent_status(sender, message_id).and_then(|(status, reply)| {
+            crate::inbox::reveal_status_reply(sender, reply.as_ref())?;
+            Ok(status)
+        })
+    };
+    report(result, |status| {
+        if json {
+            println!("{status:#}");
+            return;
+        }
+        let state = status["state"].as_str().unwrap_or("unknown").replace('_', " ").to_uppercase();
+        let to = peer.or_else(|| status["to"].as_str()).unwrap_or_default();
+        println!("{state}  {message_id}  to {to}");
+        if let Some(note) = status["note"].as_str() {
+            println!("  {note}");
+        }
+        if let Some(reply) = status["reply"].as_object() {
+            let author = reply.get("from").and_then(Value::as_str).unwrap_or(to);
+            let text = if peer.is_some() {
+                crate::inbox::consumption_text(reply)
             } else {
-                let state = status["state"].as_str().unwrap_or_default().replace('_', " ").to_uppercase();
-                println!("{state}  {message_id}  to {}", status["to"].as_str().unwrap_or_default());
-                if let Some(text) = status["reply"]["text"].as_str() {
-                    let pickup = if status["picked_up"] == true { "observed" } else { "unconfirmed" };
-                    let author = status["reply"]["from"].as_str().unwrap_or_default();
-                    println!("  Inbox pickup {pickup}");
-                    println!("  Reply from {author}");
-                    println!("{text}");
-                }
-            }
-            0
+                let pickup = if status["picked_up"] == true { "observed" } else { "unconfirmed" };
+                println!("  Inbox pickup {pickup}");
+                // Local status has already labeled external replies.
+                reply.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()
+            };
+            println!("  Reply from {author}\n{text}");
         }
-        Err(error) => {
-            eprintln!("everett: {error}");
-            error.code
-        }
-    }
+    })
 }
 
 pub fn cmd_inbox(args: &InboxArgs) -> i32 {
@@ -1573,75 +1585,54 @@ fn cmd_trunk_schedule(args: &TrunkArgs) -> i32 {
 }
 
 pub fn cmd_learn(fact: &str, project: Option<&str>, scope: Option<&str>, ttl_seconds: Option<u64>, key: Option<&str>) -> i32 {
-    match crate::core::learn_keyed(
-        fact,
-        project,
-        scope,
-        None,
-        ttl_seconds,
-        key,
-    ) {
-        Ok(entry) => {
-            let where_ = if entry.get("scope").and_then(|v| v.as_str()) == Some("project") {
-                format!("project {}", entry.get("project").and_then(|v| v.as_str()).unwrap_or(""))
-            } else {
-                "global".to_string()
-            };
-            if let Some(expires_at) = entry.get("expires_at") {
-                println!("learned ({where_}) for local search; expires at Unix time {expires_at}");
-            } else {
-                println!("learned ({}); it joins the shared core at the next `everett memory trunk merge`", where_);
-            }
-            if let Some(memory) = entry.get("memory") {
-                if let Some(error) = memory.get("error").and_then(Value::as_str) {
-                    eprintln!("everett: learned, but memory.db was not updated: {error}");
-                }
-                let redacted: Vec<&str> = memory
-                    .get("redacted")
-                    .and_then(Value::as_array)
-                    .map(|kinds| kinds.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                if !redacted.is_empty() {
-                    eprintln!("everett: memory.db copy had {} redacted", redacted.join(", "));
-                }
-            }
-            0
+    report(crate::core::learn_keyed(fact, project, scope, None, ttl_seconds, key), |entry| {
+        let where_ = if entry.get("scope").and_then(|v| v.as_str()) == Some("project") {
+            format!("project {}", entry.get("project").and_then(|v| v.as_str()).unwrap_or(""))
+        } else {
+            "global".to_string()
+        };
+        if let Some(expires_at) = entry.get("expires_at") {
+            println!("learned ({where_}) for local search; expires at Unix time {expires_at}");
+        } else {
+            println!("learned ({}); it joins the shared core at the next `everett memory trunk merge`", where_);
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
+        if let Some(memory) = entry.get("memory") {
+            if let Some(error) = memory.get("error").and_then(Value::as_str) {
+                eprintln!("everett: learned, but memory.db was not updated: {error}");
+            }
+            let redacted: Vec<&str> = memory
+                .get("redacted")
+                .and_then(Value::as_array)
+                .map(|kinds| kinds.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if !redacted.is_empty() {
+                eprintln!("everett: memory.db copy had {} redacted", redacted.join(", "));
+            }
         }
-    }
+    })
 }
 
 pub fn cmd_recall(query: &str, project: Option<&str>, scope: Option<&str>, limit: usize, json: bool, explain: bool) -> i32 {
-    match crate::memory::recall(query, project, scope, limit, explain) {
-        Ok(result) if json => {
+    report(crate::memory::recall(query, project, scope, limit, explain), |result| {
+        if json {
             println!("{}", Value::Object(result));
-            0
+            return;
         }
-        Ok(result) => {
-            let memories = result["memories"].as_array().expect("recall returns a memories array");
-            if memories.is_empty() {
-                println!("No matching memories.");
+        let memories = result["memories"].as_array().expect("recall returns a memories array");
+        if memories.is_empty() {
+            println!("No matching memories.");
+        }
+        for memory in memories {
+            println!(
+                "{}  [{}]",
+                memory["content"].as_str().expect("memories contain content"),
+                memory["scope"].as_str().expect("memories contain scope")
+            );
+            if explain {
+                println!("    score {} {}", memory["score"], memory["why"]);
             }
-            for memory in memories {
-                println!(
-                    "{}  [{}]",
-                    memory["content"].as_str().expect("memories contain content"),
-                    memory["scope"].as_str().expect("memories contain scope")
-                );
-                if explain {
-                    println!("    score {} {}", memory["score"], memory["why"]);
-                }
-            }
-            0
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
-        }
-    }
+    })
 }
 
 fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
@@ -1655,7 +1646,7 @@ fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
 pub fn cmd_control_threads(project: &str) -> i32 {
     let mut intent = crate::control::Intent::new(crate::control::Action::Threads);
     intent.project = project.to_string();
-    print_control_result(run_control(intent))
+    report(run_control(intent), |value| println!("{value}"))
 }
 
 pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, hours: f64) -> i32 {
@@ -1664,61 +1655,36 @@ pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, ho
     intent.session = session.unwrap_or_default().to_string();
     intent.messages = messages;
     intent.since_hours = hours;
-    print_control_result(run_control(intent))
+    report(run_control(intent), |value| println!("{value}"))
 }
 
 pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
     let mut intent = crate::control::Intent::new(crate::control::Action::Capabilities);
     intent.harness = harness.to_string();
     intent.markdown = markdown;
-    let result = run_control(intent);
-    if markdown {
-        return match result {
-            Ok(Value::String(text)) => {
-                print!("{text}");
-                0
-            }
-            Ok(_) => unreachable!("capabilities markdown returns text"),
-            Err(error) => print_control_result(Err(error)),
-        };
-    }
-    print_control_result(result)
-}
-
-fn print_control_result(result: crate::error::Result<Value>) -> i32 {
-    match result {
-        Ok(value) => {
+    report(run_control(intent), |value| {
+        if markdown {
+            print!("{}", value.as_str().expect("capabilities markdown returns text"));
+        } else {
             println!("{value}");
-            0
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
-        }
-    }
+    })
 }
 
 pub fn cmd_core_search(query: &str, project: Option<&str>, json: bool) -> i32 {
-    match crate::core::search(query, project, None, 5) {
-        Ok(result) if json => {
+    report(crate::core::search(query, project, None, 5), |result| {
+        if json {
             println!("{}", Value::Object(result));
-            0
+            return;
         }
-        Ok(result) => {
-            let facts = result["facts"].as_array().expect("core search returns a facts array");
-            if facts.is_empty() {
-                println!("No matching facts.");
-            }
-            for fact in facts {
-                println!("{}", fact["text"].as_str().expect("stored facts contain text"));
-            }
-            0
+        let facts = result["facts"].as_array().expect("core search returns a facts array");
+        if facts.is_empty() {
+            println!("No matching facts.");
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
+        for fact in facts {
+            println!("{}", fact["text"].as_str().expect("stored facts contain text"));
         }
-    }
+    })
 }
 
 pub fn cmd_core(action: &str, requested: Option<&str>) -> i32 {
@@ -1879,7 +1845,8 @@ mod tests {
 
     #[test]
     fn peer_status_preserves_the_name_as_one_argument() {
-        assert_eq!(peer_status_command("Max NUC", "123"), "everett connect peer status -- 'Max NUC' 123");
+        assert_eq!(peer_status_command("-box", "-id"), "everett status --peer=-box -- -id");
+        assert_eq!(peer_status_command("Max NUC", "123"), "everett status --peer 'Max NUC' 123");
     }
 
     #[test]

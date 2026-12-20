@@ -52,7 +52,7 @@ or MCP `mode="inbox"`. Remote `ping` and `auto` leave the queue untouched. Use
 `--mode inbox --dry-run --json` to see the destination and `transport` (`cloudflare` or `ssh`)
 from local configuration. When a local name points to another device, `everett ls` and
 the dashboard include `--dry-run`. Check the destination, then remove that flag to send.
-Remote sends do not support `--wait`. Use `everett connect peer status PEER MESSAGE_ID` to check for a reply.
+Remote sends do not support `--wait`. Use `everett status --peer PEER MESSAGE_ID` to check for a reply.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
 thread.

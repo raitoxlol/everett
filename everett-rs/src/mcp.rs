@@ -1433,7 +1433,7 @@ fn tool_sent(
     }
     let recipient = args.get("to").and_then(Value::as_str);
     let sender = crate::inbox::Recipient::caller(identity);
-    let requests = crate::inbox::recent_sent_requests(sender, recipient)?;
+    let requests = crate::inbox::recent_sent_requests(sender, recipient, false)?;
     Ok(Map::from_iter([("requests".into(), json!(requests))]))
 }
 

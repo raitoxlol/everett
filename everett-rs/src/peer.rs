@@ -1049,7 +1049,7 @@ pub fn send_as(
     let mut result = result;
     result["peer"] = json!(name);
     result["idempotency_key"] = json!(key);
-    result["pickup"] = json!("remote inbox polling or hook; replies via peer status");
+    result["pickup"] = json!("remote inbox polling or hook; check replies with everett status --peer <peer> <message-id>");
     Ok(result)
 }
 

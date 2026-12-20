@@ -352,7 +352,7 @@ Use `everett <command> --help` for the actions and options in each group.
 | `everett setup` | Configure agents. Run `everett setup doctor` to check them. |
 | `everett ls` | Copy a session address. Use `everett ls route "your request"` to preview a match. |
 | `everett send "your request" --to SESSION` | Add `--dry-run` to preview or `--mode inbox` to queue without starting an agent turn. |
-| `everett status` | List recent requests. Add a message ID to read the reply, or `--retry ID` to nudge T3 again. |
+| `everett status` | See which requests are queued, picked up or answered. Add an ID to read a reply or `--retry ID` to nudge T3 again. |
 | `everett inbox` | Read waiting messages. Use `--peek` to leave them unread or `everett inbox reply ID "answer"` to reply. |
 | `everett events` | Read [activity](#events), post an update or subscribe. |
 | `everett memory` | [Learn and recall facts](#shared-core-one-mind-many-sessions), inspect the core or schedule a merge. |
@@ -558,14 +558,17 @@ Existing noninteractive SSH login access is required for setup. The dedicated pe
 only run Everett RPC: no shell, PTY, or forwarding. Host-key changes fail closed.
 
 ```sh
-everett ls --peer linux-box --json
+everett ls --peer linux-box
 everett send --to linux-box/claude/<full-session-id> --mode inbox --idempotency-key task-42 --json 'Check the failing test'
-everett connect peer status linux-box <returned-message-id>
+everett status --peer linux-box <returned-message-id>
 ```
+
+Copy the `--to` line from the listing to preview a send. Remove `--dry-run` to queue it.
+Use `--json` with `ls` or `status` for scripts.
 
 SSH delivery is inbox-only; it never resumes/spawns a harness or silently queues on your
 device. The receiving agent replies normally, but Everett retains that reply on the receiver
-until the sender polls `peer status`. No reverse SSH pairing is needed for replies.
+until the sender runs `everett status --peer PEER MESSAGE_ID`. No reverse SSH pairing is needed for replies.
 `queued` means inbox write, `delivered` means inbox pickup (`.done`), and `replied` means a
 correlated reply exists. A timeout can leave remote delivery uncertain: retry the same explicit
 idempotency key. Requests have a 64 KiB cap and 20-second deadline; hops follow `hop_limit` (docs/hop-limit.md).
@@ -582,7 +585,7 @@ Start with the receipt. A session can pick up a message without finishing the wo
 | A reply from a resumed agent | Read the answer in the send result. |
 | `PINGED` or `PENDING` with a message ID | The request is recorded. Check `everett status MESSAGE_ID` for pickup and a reply. |
 | `QUEUED, NOT PINGED` | The local inbox already has the request. Have the agent call `everett_inbox`. Reuse the ID to check progress. |
-| A remote inbox receipt | Follow its `everett connect peer status` command. Remote delivery requires explicit `--mode inbox`. |
+| A remote inbox receipt | Follow its `everett status --peer` command. Remote delivery requires explicit `--mode inbox`. |
 
 The default `ping` can run an idle agent, nudge the current session or [queue locally](docs/message-delivery.md#inbox-fallback).
 A verified T3 dispatch or an [OMP watcher](docs/message-delivery.md#attached-omp-sessions) accepting a request

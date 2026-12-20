@@ -48,7 +48,7 @@ file, relay keys or an existing device identity to another computer.
    directories are rejected. An exact `id:DEVICE_ID` selector needs no label metadata.
    Read on the recipient with `everett inbox --session EXACT_SESSION_ID --json`, then run
    `everett inbox reply LOCAL_MESSAGE_ID "test reply"`. Check on the sender with
-   `everett connect peer status 'Other Computer' REMOTE_MESSAGE_ID`. Queued means retained by the relay;
+   `everett status --peer 'Other Computer' REMOTE_MESSAGE_ID`. Queued means retained by the relay;
    claimed means the recipient read its inbox; replied requires a signed reply observation.
 5. Revoke that computer from the owner approval page, or self-revoke with
    `everett account logout --revoke-device --json` after registration. Verify the revoked listener

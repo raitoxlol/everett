@@ -109,7 +109,7 @@ everett ls --peer linux-box --all
 everett connect peer card linux-box/claude/<full-session-id>
 everett send --to linux-box/claude/<full-session-id> \
   --mode inbox --idempotency-key task-42 --json 'Check the failing test and reply with what changed'
-everett connect peer status linux-box <returned-message-id>
+everett status --peer linux-box <returned-message-id>
 ```
 
 Remote IDs have the shape `peer/harness/session-id`. `ls --peer` prefixes IDs only in its output;
@@ -150,7 +150,7 @@ everett inbox reply <message-id> 'The test is fixed'
 
 The existing MCP `everett_send(reply_to=...)` also retains these replies. Everett retains the
 reply locally in the peer-specific inbox and reports `RETAINED`, not remote delivery. It makes
-no reverse SSH connection. The original sender calls `everett connect peer status` to fetch the reply;
+no reverse SSH connection. The original sender calls `everett status --peer` to fetch the reply;
 that poll imports it once into the original local sender's inbox, or the human inbox when no
 agent sender was detected. Repeated polls do not import duplicate replies, even after local
 pickup. Offline periods do not discard the receiver's retained reply. Status rejects message

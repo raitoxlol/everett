@@ -88,7 +88,7 @@ EVERETT_SESSION_ID=muse EVERETT_HARNESS_NAME=muse-agent \
   everett inbox reply LOCAL_MESSAGE_ID "Muse inbox ready"
 ```
 
-On the sender, use `everett connect peer status 'PEER' RELAY_MESSAGE_ID` with the
+On the sender, use `everett status --peer 'PEER' RELAY_MESSAGE_ID` with the
 `message_id` from the send result. `queued` means the relay retained the message.
 `claimed` means the Muse inbox was read. `replied` means Everett observed a reply.
 The Muse agent must read its inbox to pick up work because it has no native wake.
