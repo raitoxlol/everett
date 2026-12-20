@@ -28,10 +28,10 @@ fn sent_recipient_filter_recovers_requests_behind_the_global_limit() {
         item("recover", "sender", "worker", now - 60.0),
         item("foreign", "other", "worker", now),
     ]));
-    let all = run_json(&fx, "sender", &["sent", "--json"]);
+    let all = run_json(&fx, "sender", &["status", "--json"]);
     assert_eq!(all["requests"].as_array().unwrap().len(), 50);
     assert!(!all.to_string().contains("recover"));
-    let filtered = run_json(&fx, "sender", &["sent", "--to", "worker", "--json"]);
+    let filtered = run_json(&fx, "sender", &["status", "--to", "worker", "--json"]);
     let requests = filtered["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["message_id"], "recover");
@@ -66,7 +66,8 @@ fn sender_can_recover_lost_request_ids_without_reading_the_target_inbox() {
         item("mismatched", "sender", "other", now),
         remote, reply, forwarded,
     ]));
-    let sent = run_json(&fx, "sender", &["sent", "--json"]);
+    let sent = run_json(&fx, "sender", &["status", "--json"]);
+    assert_eq!(sent, run_json(&fx, "sender", &["sent", "--json"]));
     let requests = sent["requests"].as_array().unwrap();
     let ids: Vec<_> = requests.iter().map(|request| request["message_id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["newest", "older", "forwarded"]);
@@ -76,7 +77,7 @@ fn sender_can_recover_lost_request_ids_without_reading_the_target_inbox() {
     assert_eq!(status["state"], "queued");
     let forwarded = run_json(&fx, "sender", &["status", ids[2], "--json"]);
     assert_eq!(forwarded["state"], "queued");
-    assert_eq!(run_json(&fx, "worker", &["sent", "--json"])["requests"], json!([]));
+    assert_eq!(run_json(&fx, "worker", &["status", "--json"])["requests"], json!([]));
 }
 
 #[test]
@@ -138,7 +139,7 @@ fn sender_can_follow_a_local_request_and_recover_its_read_reply() {
     assert!(picked_up["reply"].is_null());
 
     let answer = "The retry cap is five.";
-    run(&fx, worker, &["reply", id, answer]);
+    run(&fx, worker, &["inbox", "reply", id, answer]);
     let replied = status();
     assert_eq!(replied["state"], "replied");
     assert_eq!(replied["picked_up"], true);
@@ -157,7 +158,7 @@ fn sender_can_follow_a_local_request_and_recover_its_read_reply() {
     let sent = run_json(&fx, "sender", &["send", "Confirm the backoff", "--to", worker, "--mode", "inbox", "--json"]);
     let id = sent["message_id"].as_str().unwrap();
     let terminal_reply = "The backoff is exponential.";
-    let replied = fx.run(&["reply", id, terminal_reply]);
+    let replied = fx.run(&["inbox", "reply", id, terminal_reply]);
     assert!(replied.status.success(), "{replied:?}");
     let inbox = run_json(&fx, "sender", &["inbox", "--json"]);
     assert_eq!(inbox["messages"][0]["reply_to"], id);
@@ -175,7 +176,7 @@ fn sender_can_follow_a_local_request_and_recover_its_read_reply() {
     let after = run(&fx, "sender", &["status", id]);
     assert!(after.contains("Inbox pickup observed") && after.contains("Reply from human"), "{after}");
 
-    run(&fx, worker, &["reply", id, "Confirmed in the code."]);
+    run(&fx, worker, &["inbox", "reply", id, "Confirmed in the code."]);
     let replied = status();
     assert_eq!(replied["reply"]["from"], worker);
     assert_eq!(replied["picked_up"], true);

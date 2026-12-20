@@ -82,7 +82,7 @@ fn regression_unbound_hook_reply_instruction_binds_recipient() {
     let text = context["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(text.contains("mHook"), "{text}");
     let instruction = text.split('`').skip(1).step_by(2)
-        .find(|command| command.contains("everett reply ")).unwrap()
+        .find(|command| command.contains("everett inbox reply ")).unwrap()
         .replace("<text>", "hook answer");
     common::copy_executable(&fx.home().join("everett"));
     let answer = common::output_retrying_etxtbsy(Command::new("/bin/sh")

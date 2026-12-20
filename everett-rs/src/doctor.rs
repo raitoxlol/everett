@@ -1,4 +1,4 @@
-//! `everett doctor`: one screen of what Everett can see and what is missing.
+//! `everett setup doctor`: one screen of what Everett can see and what is missing.
 
 use serde_json::{json, Value};
 
@@ -33,13 +33,13 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         Ok(r) => r,
         Err(e) => {
             return (false, format!(
-                "MCP stdio probe failed: {}; reinstall Everett and run `everett doctor`",
+                "MCP stdio probe failed: {}; reinstall Everett and run `everett setup doctor`",
                 e
             ))
         }
     };
     if result.timed_out {
-        return (false, "MCP stdio probe failed: TimeoutExpired; reinstall Everett and run `everett doctor`".to_string());
+        return (false, "MCP stdio probe failed: TimeoutExpired; reinstall Everett and run `everett setup doctor`".to_string());
     }
     let mut replies: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
     for line in result.stdout.lines() {
@@ -64,7 +64,7 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         crate::mcp::tools().iter().filter_map(|t| t["name"].as_str()).collect();
     if result.code != 0 || names != expected || tools.len() != crate::mcp::tools().len() {
         return (false, format!(
-            "MCP probe failed: expected {} tools, received {}; run `everett mcp`",
+            "MCP probe failed: expected {} tools, received {}; run `everett connect mcp`",
             crate::mcp::tools().len(),
             tools.len()
         ));
@@ -86,7 +86,7 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if version != env!("CARGO_PKG_VERSION") {
-        return (false, "registered server runs an older Everett; refresh it with `everett install-mcp --repair --apply`".to_string());
+        return (false, "registered server runs an older Everett; refresh it with `everett setup mcp --repair --apply`".to_string());
     }
     let call = replies.get(&3);
     let called = call
@@ -176,7 +176,7 @@ fn ping_report(seen: &[String], sessions: &[crate::session::Session]) -> Vec<(Op
         out.push(if watcher {
             (Some(true), format!("  {:<7} asyncRewake wake watcher (claude-rewake), armed in {count} session(s); idle closed sessions resume headlessly", "claude"))
         } else {
-            (None, format!("  {:<7} no wake watcher hook: {fallback}; run `everett install-hooks --claude --apply`", "claude"))
+            (None, format!("  {:<7} no wake watcher hook: {fallback}; run `everett setup hooks --claude --apply`", "claude"))
         });
     }
     if has("codex") {
@@ -197,7 +197,7 @@ fn ping_report(seen: &[String], sessions: &[crate::session::Session]) -> Vec<(Op
         out.push((ok.then_some(true), format!("  {:<7} {}", "omp", if ok {
             "live Everett extension watcher (omp-extension) on OMP 18.12.2+"
         } else {
-            "extension not installed: open sessions queued in the inbox, not pinged; run `everett install-hooks --omp --apply`"
+            "extension not installed: open sessions queued in the inbox, not pinged; run `everett setup hooks --omp --apply`"
         })));
     }
     if has("pi") {
@@ -205,7 +205,7 @@ fn ping_report(seen: &[String], sessions: &[crate::session::Session]) -> Vec<(Op
         out.push(if count > 0 {
             (Some(true), format!("  {:<7} Everett extension wake watcher (pi-wake), armed in {count} session(s); idle closed sessions resume headlessly", "pi"))
         } else {
-            (None, format!("  {:<7} no armed wake watcher: {fallback}; `everett install-hooks --pi --apply` installs the extension that arms it", "pi"))
+            (None, format!("  {:<7} no armed wake watcher: {fallback}; `everett setup hooks --pi --apply` installs the extension that arms it", "pi"))
         });
     }
     for harness in ["grok", "devin"] {
@@ -256,7 +256,7 @@ fn account_check() -> (Option<bool>, String) {
         "cloudflare" => match crate::cloudflare_auth::load() {
             Ok(Some(stored)) if stored.expired() => (
                 Some(false),
-                "account: Cloudflare credential expired; run `everett login` (only Cloudflare relay features need it)".into(),
+                "account: Cloudflare credential expired; run `everett account login` (only Cloudflare relay features need it)".into(),
             ),
             Ok(Some(stored)) => (
                 None,
@@ -293,7 +293,7 @@ fn claude_profile_check() -> Option<(Option<bool>, String)> {
         DirSource::Environment if saved_dir().as_ref() != Some(&dir) => (
             Some(false),
             format!(
-                "claude config: {} (from CLAUDE_CONFIG_DIR, not saved{missing}); Everett started without the variable reads {}. Run `everett install-mcp --claude --apply` to save it{default_alias}",
+                "claude config: {} (from CLAUDE_CONFIG_DIR, not saved{missing}); Everett started without the variable reads {}. Run `everett setup mcp --claude --apply` to save it{default_alias}",
                 dir.display(),
                 saved_dir().unwrap_or_else(|| crate::session::home().join(".claude")).display(),
             ),
@@ -315,7 +315,7 @@ fn claude_profile_check() -> Option<(Option<bool>, String)> {
 
 pub fn run(hours: f64) -> i32 {
     if !hours.is_finite() || hours < 0.0 {
-        eprintln!("everett doctor: --hours must be finite and nonnegative.");
+        eprintln!("everett setup doctor: --hours must be finite and nonnegative.");
         return 2;
     }
     let mut problems = 0;
@@ -388,7 +388,7 @@ pub fn run(hours: f64) -> i32 {
     }
     if seen.is_empty() {
         line(&mut warnings, Some(false), "No harness CLI or session store found. Install a supported harness first.");
-        next_steps.push("Install a harness, then run `everett onboard --yes`.".to_string());
+        next_steps.push("Install a harness, then run `everett setup --yes`.".to_string());
     }
 
     println!("hooks:");
@@ -404,7 +404,7 @@ pub fn run(hours: f64) -> i32 {
                 Ok(source) if !pi_extension_current(&source) => {
                     problems += 1;
                     broken_hooks.push(harness);
-                    (false, "stale extension; run `everett install-hooks --pi --apply`")
+                    (false, "stale extension; run `everett setup hooks --pi --apply`")
                 }
                 Ok(source) if crate::proc::executable_ok(&pi_extension_binary(&source)) => {
                     pi_binary = Some(pi_extension_binary(&source));
@@ -412,12 +412,12 @@ pub fn run(hours: f64) -> i32 {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     broken_hooks.push(harness);
-                    (false, "missing extension; run `everett install-hooks --pi --apply`")
+                    (false, "missing extension; run `everett setup hooks --pi --apply`")
                 }
                 _ => {
                     problems += 1;
                     broken_hooks.push(harness);
-                    (false, "stale extension (it cannot start everett); run `everett install-hooks --pi --apply`")
+                    (false, "stale extension (it cannot start everett); run `everett setup hooks --pi --apply`")
                 }
             };
             line(&mut warnings, Some(ok), &format!("  {:<7} {}", harness, state));
@@ -440,7 +440,7 @@ pub fn run(hours: f64) -> i32 {
             problems += 1;
             let names: Vec<String> = stale.iter().map(|m| m.to_string()).collect();
             line(&mut warnings, Some(false), &format!(
-                "  {:<7} stale {}; run `everett install-hooks --{} --apply`",
+                "  {:<7} stale {}; run `everett setup hooks --{} --apply`",
                 harness,
                 names.join(", "),
                 harness
@@ -448,7 +448,7 @@ pub fn run(hours: f64) -> i32 {
         } else if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(|m| m.to_string()).collect();
             line(&mut warnings, Some(false), &format!(
-                "  {:<7} missing {}; run `everett install-hooks --{} --apply`",
+                "  {:<7} missing {}; run `everett setup hooks --{} --apply`",
                 harness,
                 names.join(", "),
                 harness
@@ -459,7 +459,7 @@ pub fn run(hours: f64) -> i32 {
     }
     if !broken_hooks.is_empty() {
         next_steps.push(format!(
-            "everett install-hooks {} --apply",
+            "everett setup hooks {} --apply",
             broken_hooks.iter().map(|h| format!("--{}", h)).collect::<Vec<_>>().join(" ")
         ));
     }
@@ -523,18 +523,18 @@ pub fn run(hours: f64) -> i32 {
     }
     if !missing_mcp.is_empty() {
         next_steps.push(format!(
-            "everett install-mcp {} --apply",
+            "everett setup mcp {} --apply",
             missing_mcp.iter().map(|h| format!("--{}", h)).collect::<Vec<_>>().join(" ")
         ));
     }
     if !stale_mcp.is_empty() {
         next_steps.push(format!(
-            "everett install-mcp {} --repair --apply",
+            "everett setup mcp {} --repair --apply",
             stale_mcp.iter().map(|h| format!("--{}", h)).collect::<Vec<_>>().join(" ")
         ));
     }
     if !missing_mcp.is_empty() || !stale_mcp.is_empty() {
-        next_steps.push("Restart your MCP client after registering or repairing Everett, then run `everett doctor`.".to_string());
+        next_steps.push("Restart your MCP client after registering or repairing Everett, then run `everett setup doctor`.".to_string());
     }
     if seen.iter().any(|s| s == "hermes") || crate::install::hermes_active_home().exists() {
         let (hermes_ok, hermes_detail, hermes_step) = crate::install::hermes_plugin_status();
@@ -592,7 +592,7 @@ pub fn run(hours: f64) -> i32 {
                     ),
                 );
                 next_steps.push(format!(
-                    "Replace the Jev key ({}): `everett onboard --yes --jev-key-env VAR`, or delete it to route locally.",
+                    "Replace the Jev key ({}): `everett setup --yes --jev-key-env VAR`, or delete it to route locally.",
                     source
                 ));
             }
@@ -636,7 +636,7 @@ pub fn run(hours: f64) -> i32 {
         line(
             &mut warnings,
             None,
-            "trunk schedule: automatic scheduling requires macOS launchd or Linux systemd; run `everett trunk merge --llm none` manually",
+            "trunk schedule: automatic scheduling requires macOS launchd or Linux systemd; run `everett memory trunk merge --llm none` manually",
         );
     }
     let (ok, detail) = account_check();

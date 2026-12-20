@@ -52,7 +52,7 @@ fn authored_cards_copy_inbox_for_remote_and_ping_for_current_device() {
         "Session: session-1",
         "Agent: local",
         "Repair login\n&lt;script&gt;alert(1)&lt;/script&gt;",
-        "everett relay authors",
+        "everett connect relay authors",
     ] {
         assert!(page.contains(text), "missing {text}");
     }

@@ -9,13 +9,13 @@ checks your Everett account online. Local MCP works signed out starting with 2.7
 Install a supported harness CLI, then run:
 
 ```sh
-everett onboard --yes --no-backfill
-everett doctor
+everett setup --yes --no-backfill
+everett setup doctor
 ```
 
 This applies default hooks and MCP registrations for detected agents, with backups.
 It skips browser approval and older session cards. To inspect registration examples, run
-`everett install-hooks` and `everett install-mcp` without `--apply`. These commands do not
+`everett setup hooks` and `everett setup mcp` without `--apply`. These commands do not
 change files, but can show agents that onboarding has not detected.
 
 Default onboarding installs the Pi extension, and registers Devin MCP and its session-binding
@@ -23,7 +23,7 @@ hooks, when those clients are detected. The Pi extension exposes Everett tools t
 `registerTool` API and binds the MCP bridge to each session.
 For Hermes, use the [native plugin](../plugins/everett-hermes/README.md): when Hermes is detected,
 onboarding prints its install and enable commands but does not run them. The separate
-`everett install-mcp --hermes` command prints native-plugin install/enable instructions and a
+`everett setup mcp --hermes` command prints native-plugin install/enable instructions and a
 separate manual stdio fallback; it does not edit Hermes configuration or support `--apply`. The
 fallback entry has no session-ID override, so process detection can bind one unambiguous
 interactive Hermes CLI session in its directory. An explicit `EVERETT_SESSION_ID` or
@@ -33,12 +33,12 @@ avoid duplicate registrations.
 
 Restart each configured client. Ask it to call `everett_ls`, then `everett_whoami`.
 A returned list, even empty, verifies that the tool works. The second call checks caller
-identity. For Hermes, `everett doctor` can detect a disabled plugin or a duplicate
+identity. For Hermes, `everett setup doctor` can detect a disabled plugin or a duplicate
 `mcp_servers.everett` entry. Only a tool call checks what the client loaded.
 
 On 2.7.0 choose the setup path and press `l` for local setup. In this source build, press Enter or `l` on the welcome screen to continue locally.
 When GitHub approval is available, press `g` to start it. Local setup leaves existing credentials
-in place. You can run `everett login` later to use the Cloudflare relay.
+in place. You can run `everett account login` later to use the Cloudflare relay.
 
 The local stdio server skips the account check for local tools and prompts.
 `everett_whoami` checks it to report `signed_out`, `verified` or `unverified`.
@@ -61,10 +61,10 @@ Cloudflare enrollment uses its own native API and credential, separate from clou
 `https://relay.raitox.tech/enroll` with this device's approval code. Continue with GitHub,
 compare and approve the named device, and return to the terminal; verified approval
 automatically opens agent selection. Successful wizard sign-in needs no additional login;
-if you chose local setup or skipped sign-in with `--yes`, run `everett login` before using Cloudflare
+if you chose local setup or skipped sign-in with `--yes`, run `everett account login` before using Cloudflare
 relay features.
 Existing explicit account configuration is preserved, and authenticated normal launches
-skip automatic onboarding. Use `everett onboard` to repeat setup. Cancelled approval can
+skip automatic onboarding. Use `everett setup` to repeat setup. Cancelled approval can
 be retried or followed by explicit local setup; headless bare runs print help.
 
 The [2.1.0 release notes](https://github.com/raitoxlol/everett/releases/tag/v2.1.0)
@@ -74,8 +74,8 @@ Production uses `EVERETT_ENROLLMENT=public`; self-hosted deployments can retain 
 For a custom deployment or an explicit repair:
 
 ```sh
-everett login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --device laptop --open
-everett whoami --provider cloudflare --json
+everett account login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --device laptop --open
+everett account whoami --provider cloudflare --json
 ```
 
 The browser compares the full code and device name and approves the request. The CLI
@@ -85,11 +85,11 @@ is a display label. Approval never signs into Claude, Codex or another agent's p
 
 | Action | Command / result |
 | --- | --- |
-| Start without waiting | `everett login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --no-wait` prints a public approval link/code. |
-| Resume | Run `everett login --provider cloudflare` again; pending issuer and request are retained privately. |
-| Cancel | Ctrl-C during waiting, or `everett login --provider cloudflare --cancel`. Approval racing cancellation is never claimed as cancelled. |
+| Start without waiting | `everett account login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --no-wait` prints a public approval link/code. |
+| Resume | Run `everett account login --provider cloudflare` again; pending issuer and request are retained privately. |
+| Cancel | Ctrl-C during waiting, or `everett account login --provider cloudflare --cancel`. Approval racing cancellation is never claimed as cancelled. |
 | Retry | Denied, expired and cancelled requests clear pending state; rerun login. `--force` requests a new approval. |
-| Verify / sign out | `everett whoami --provider cloudflare` checks the server. `everett logout --provider cloudflare` removes the local credential only. |
+| Verify / sign out | `everett account whoami --provider cloudflare` checks the server. `everett account logout --provider cloudflare` removes the local credential only. |
 
 For a configured installation, `[auth] provider = "cloudflare"` (environment
 `EVERETT_AUTH_PROVIDER`) and `issuer` (`EVERETT_AUTH_ISSUER`) select identity.
@@ -123,7 +123,7 @@ Hark compatibility remains unverified.
 
 ## Native MCP sign-in
 
-Run `everett login` for Cloudflare relay features. Use
+Run `everett account login` for Cloudflare relay features. Use
 the same Everett profile (`EVERETT_HOME` or `HOME`) used by your harnesses. They share the saved
 credential. Everett verifies it with the configured service before each relay operation,
 including in already-running `everett mcp` processes, so signing out, expiry or server
@@ -141,6 +141,6 @@ transport. See [gateway authentication](gateway.md).
 Protect the local OS account: it holds the native bearer credential and unencrypted
 device keys. Never paste credentials in chat, logs or commands. Local sign-out does
 not revoke previously delivered plaintext or remote credentials. Revoke a device
-through the owner page or `everett devices revoke DEVICE-ID`; use
-`everett peer revoke SSH-DEVICE-ID` separately for SSH authorizations.
+through the owner page or `everett account devices revoke DEVICE-ID`; use
+`everett connect peer revoke SSH-DEVICE-ID` separately for SSH authorizations.
 Cloudflare does not publish SSH addresses or propagate SSH revocations.

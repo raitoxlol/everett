@@ -52,7 +52,7 @@ before writing. Prefer an isolated test home configured for both MCP connections
 3. After the owner-approved merge, read `everett_core` again from the second
    client's existing MCP connection. Verify that the exact fact appears.
 
-`everett trunk merge --llm none` processes the whole local pending inbox. Run it
+`everett memory trunk merge --llm none` processes the whole local pending inbox. Run it
 only in the isolated test home or under explicit approval for all pending facts.
 A pending count alone does not prove that the other client read the exact fact.
 

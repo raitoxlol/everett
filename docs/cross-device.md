@@ -24,24 +24,24 @@ On the receiving machine, locate a stable absolute Everett binary path and run:
 
 ```sh
 command -v everett
-everett peer identity
+everett connect peer identity
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 ```
 
 On macOS, enable Remote Login; on Linux, enable the SSH service. Confirm the printed SSH host-key
 and Everett device-key SHA256 fingerprints on the remote terminal or another trusted
 out-of-band channel. Neither an SSH prompt nor a registry row proves first-pair identity.
-Also run `everett peer identity` locally and confirm that this is the caller key the receiver
+Also run `everett connect peer identity` locally and confirm that this is the caller key the receiver
 intends to authorize. Private keys stay on their device.
 
 From the sending machine:
 
 ```sh
-everett peer add linux-box --ssh wright@linux-box.tailnet.ts.net \
+everett connect peer add linux-box --ssh wright@linux-box.tailnet.ts.net \
   --binary /home/wright/.local/bin/everett \
   --host-key SHA256:<confirmed-host-fingerprint> \
   --device-key SHA256:<confirmed-everett-fingerprint>
-everett peer list
+everett connect peer list
 ```
 
 Use actual fingerprint values, not the angle-bracket placeholders. Add `--port 2222` for a
@@ -79,10 +79,10 @@ error. Confirm the effective sshd configuration yourself; Everett does not inspe
 
 ```sh
 # On the sender: revoke remotely, then remove the local config and pin (peer must be online).
-everett peer remove linux-box
+everett connect peer remove linux-box
 
 # On the receiver: remove only this caller's tagged authorization; works while sender is offline.
-everett peer revoke <caller-device-id>
+everett connect peer revoke <caller-device-id>
 ```
 
 `peer remove` leaves local configuration intact on connection failure. For a host-key rotation,
@@ -93,23 +93,23 @@ backup can restore access. Revocation takes effect on new SSH connections, not a
 A failed `peer add` deletes the known-hosts pin it created and saves no config. A pin left by an
 older failed pairing does not block a new `peer add`, and `peer remove` deletes it with
 `"orphaned_pin": true`. That cleanup is local only: the failed pairing may already have installed
-the sender's key on the receiver, so run `everett peer revoke <caller-device-id>` there as well.
+the sender's key on the receiver, so run `everett connect peer revoke <caller-device-id>` there as well.
 
 ### Device revocation
 
 Cloudflare device revocation does not revoke SSH authorizations.
-Use receiver-side `everett peer revoke CALLER-DEVICE-ID` for offline local cleanup.
+Use receiver-side `everett connect peer revoke CALLER-DEVICE-ID` for offline local cleanup.
 Doctor reports the lack of a Cloudflare SSH revocation feed and leaves SSH keys unchanged.
 
 ## Use the peer
 
 ```sh
 everett ls --peer linux-box --json
-everett peer ls linux-box --all
-everett peer card linux-box/claude/<full-session-id>
+everett ls --peer linux-box --all
+everett connect peer card linux-box/claude/<full-session-id>
 everett send --to linux-box/claude/<full-session-id> \
   --mode inbox --idempotency-key task-42 --json 'Check the failing test and reply with what changed'
-everett peer status linux-box <returned-message-id>
+everett connect peer status linux-box <returned-message-id>
 ```
 
 Remote IDs have the shape `peer/harness/session-id`. `ls --peer` prefixes IDs only in its output;
@@ -145,12 +145,12 @@ On the receiver, the agent uses its ordinary local inbox and reply commands:
 
 ```sh
 everett inbox --session <full-session-id> --json
-everett reply <message-id> 'The test is fixed'
+everett inbox reply <message-id> 'The test is fixed'
 ```
 
 The existing MCP `everett_send(reply_to=...)` also retains these replies. Everett retains the
 reply locally in the peer-specific inbox and reports `RETAINED`, not remote delivery. It makes
-no reverse SSH connection. The original sender calls `everett peer status` to fetch the reply;
+no reverse SSH connection. The original sender calls `everett connect peer status` to fetch the reply;
 that poll imports it once into the original local sender's inbox, or the human inbox when no
 agent sender was detected. Repeated polls do not import duplicate replies, even after local
 pickup. Offline periods do not discard the receiver's retained reply. Status rejects message

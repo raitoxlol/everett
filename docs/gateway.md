@@ -1,6 +1,6 @@
 # Owner-bound Rust MCP gateway
 
-The native `everett gateway` command lets an existing cloud agent call Everett's
+The native `everett connect gateway` command lets an existing cloud agent call Everett's
 scoped tools. The official Rust MCP SDK is compiled into the binary.
 The gateway does not
 create an OpenAI or xAI model instance.
@@ -11,7 +11,7 @@ Build the native binary from this branch:
 
 ```sh
 cargo build --locked --manifest-path everett-rs/Cargo.toml
-everett-rs/target/debug/everett gateway --help
+everett-rs/target/debug/everett connect gateway --help
 ```
 
 Use an installed Rust Everett binary that supports `gateway`. If `backend_command`
@@ -47,7 +47,7 @@ and destination IDs with absolute paths and complete authorized session IDs:
 
 Keep the configuration and executable writable only by the trusted local owner.
 A suggested path is `~/.config/everett/dot.json`. `agent_id` must be the same
-string as `everett external add --id` for that binding.
+string as `everett connect external add --id` for that binding.
 `agent_id` must match `[A-Za-z0-9_-]{1,100}` and cannot be `human` or `live`
 (case-insensitive). Use `openai-dot`, `grok-bot`, or `devin-bot` for `harness`.
 The fixed project slug is lowercase, begins with a letter or digit,
@@ -90,7 +90,7 @@ Everett account, written `id:DEVICE_ID/HARNESS/SESSION_ID`:
 }
 ```
 
-Use the device ID that `everett relay whoami` prints on the receiving device
+Use the device ID that `everett connect relay whoami` prints on the receiving device
 (`deviceId`). Device names are refused because a rename could point the grant
 at a different device. An inbox that is not in `destinations` is refused before
 any relay call.
@@ -100,12 +100,12 @@ scoped device sends. Legacy or custom backends do not support this send path,
 even if the gateway lists a `device_inbox` in the directory. Those backends
 receive only local IDs for directory lookups.
 
-Run `everett login` and `everett relay register` in the gateway's own Everett
+Run `everett account login` and `everett connect relay register` in the gateway's own Everett
 profile and in the receiving relay's profile, on the
 [same Cloudflare relay account](cloudflare-native.md#approve-and-connect-each-computer).
 The gateway worker uses that profile's native relay credentials, not the MCP
 connection's bearer or OAuth token. Sends use the encrypted device relay, not
-SSH. Run `everett relay` on the receiving device to import messages and in the
+SSH. Run `everett connect relay` on the receiving device to import messages and in the
 gateway profile to import replies.
 
 To import a new message, the receiving profile must discover the exact
@@ -137,7 +137,7 @@ The gateway uses `EVERETT_HOME`, or the current user's home, captured at startup
 When a call needs a worker, the gateway starts one with that home, the fixed
 working directory, and the selected session and harness. Starting the
 restricted gateway and using its built-in local tools, including directory
-lookups, do not require native `everett login`. HTTP connection authentication
+lookups, do not require native `everett account login`. HTTP connection authentication
 still applies. Sending to a device inbox and running the relay to import
 replies do require a native sign-in in the gateway profile.
 
@@ -170,7 +170,7 @@ outside MCP tool calls can use [HTTP conversation identity](#http-conversation-i
 ### Require a private inbox
 
 Add the top-level JSON field `"require_identity_handle": true` to the owner's
-gateway binding file (the file passed to `everett gateway --config`) and restart
+gateway binding file (the file passed to `everett connect gateway --config`) and restart
 the gateway. The default is `false`, which allows existing clients to use the
 legacy connection inbox without a handle. In strict mode:
 
@@ -212,7 +212,7 @@ store a private handle on the client's behalf.
    if supplied, it must match the selected identity. Handles never grant more
    destinations, memory, directory access or tool permissions.
 4. The server registers the returned `session_id` in the local external directory.
-   Other local clients can discover it with `everett ls` or `everett external list`.
+   Other local clients can discover it with `everett ls` or `everett connect external list`.
    The local owner must still authorize exact destination IDs before chats send
    to one another. Registration does not grant new destinations or relay exposure.
 5. `everett_identity(action="list")` lists this authorization's identities without
@@ -251,7 +251,7 @@ The external-session registration contract is:
 {id, harness: "openai-dot" | "grok-bot" | "devin-bot", title, cwd, updated: epoch_seconds}
 ```
 
-Use the native `everett external add`, `list`, and `remove` commands to manage
+Use the native `everett connect external add`, `list`, and `remove` commands to manage
 registrations. The gateway writes registrations only for explicitly created chat
 identities. It does not invent native provider transcripts or resume cloud Bots.
 Register the legacy connection ID manually before using its inbox for handoffs. External registration is durable, requires no periodic timestamp refresh,
@@ -535,14 +535,14 @@ with a synthetic issuer and T3 subprocess; it makes no model calls.
 ## Private stdio / OpenAI Secure MCP Tunnel
 
 ```sh
-/absolute/path/to/everett gateway --config /absolute/path/to/dot.json
+/absolute/path/to/everett connect gateway --config /absolute/path/to/dot.json
 ```
 
 This has no HTTP listener. The owner-authorized tunnel runs this command inside
 the host that contains Everett's stores. Follow [OpenAI dots setup](openai-dots.md),
-including `everett tunnel watch` so a stuck control-plane poll is restarted.
+including `everett connect tunnel watch` so a stuck control-plane poll is restarted.
 `/readyz` on the tunnel client is not proof that calls are still being forwarded.
-Configure `everett tunnel watch --health-url http://127.0.0.1:8080/health?details=true`
+Configure `everett connect tunnel watch --health-url http://127.0.0.1:8080/health?details=true`
 with the actual tunnel-client health port. This requires its structured JSON logs
 and detailed operator health, supported by tunnel-client0.0.16. The supervisor
 matches the health snapshot to the child instance from its logs and checks recent
@@ -579,7 +579,7 @@ configuration examples, or logs. For OpenAI/ChatGPT, use [OAuth mode](#oauth-res
 
 ```sh
 # Set EVERETT_GATEWAY_TOKEN securely in this process's environment first.
-/absolute/path/to/everett gateway \
+/absolute/path/to/everett connect gateway \
   --config /absolute/path/to/grok.json --transport http --port 8788
 ```
 
@@ -689,10 +689,10 @@ Keep the configuration and permission file in an owner-controlled directory.
 Use one file per client. Inspect or replace its grant on the gateway host:
 
 ```sh
-everett gateway-permissions --file /absolute/path/to/client-tools.json
-everett gateway-permissions --file /absolute/path/to/client-tools.json --allow everett_whoami,everett_inbox
-everett gateway-permissions --file /absolute/path/to/client-tools.json --all
-everett gateway-permissions --file /absolute/path/to/client-tools.json --deny-all
+everett connect gateway-permissions --file /absolute/path/to/client-tools.json
+everett connect gateway-permissions --file /absolute/path/to/client-tools.json --allow everett_whoami,everett_inbox
+everett connect gateway-permissions --file /absolute/path/to/client-tools.json --all
+everett connect gateway-permissions --file /absolute/path/to/client-tools.json --deny-all
 ```
 
 The file contains the JSON string `"all"` or an array of exact native tool
@@ -741,7 +741,7 @@ execution. Even `"all"` allows only `everett_whoami`, `everett_inbox`,
 `everett_card`, `everett_send`, and `everett_directory`. An OAuth conversation
 binding exposes these five tools. A tool-list grant written before 2.4.1 omits
 `everett_directory`, which keeps the address book hidden after an upgrade; add
-it with `everett gateway-permissions --file <path> --allow
+it with `everett connect gateway-permissions --file <path> --allow
 everett_whoami,everett_inbox,everett_card,everett_send,everett_directory` and
 refresh the client's tool list. Owners can grant session inspection, global memory, control,
 and relay administration through a separate fixed owner binding and credential.
@@ -789,12 +789,12 @@ denied calls. A legacy gateway rejects the new handle header, so a
 misconfigured client fails instead of falling back to a shared inbox.
 
 The private SQLite store retains up to 256 registrations per scope, including
-revoked keys. The owner can inspect registrations with `everett external list`
+revoked keys. The owner can inspect registrations with `everett connect external list`
 and back up the store privately. Bearer scope includes the bearer credential,
 configured `agent_id`, and harness. Rotating the connection bearer invalidates
 that binding's existing handles. Revoke active registrations before rotation
 when possible, then provision fresh inboxes through the new credential. The
-owner can remove obsolete local directory entries with `everett external remove`.
+owner can remove obsolete local directory entries with `everett connect external remove`.
 Removing a directory entry alone leaves its stored handle valid.
 OAuth scope includes the verified issuer, resource, account, client ID, and
 configured harness. A fresh token for those same values keeps existing handles.

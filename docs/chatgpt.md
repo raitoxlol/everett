@@ -187,7 +187,7 @@ No production deployment is implied by these local checks.
 A `tunnel_client_not_seen` response establishes that the selected route has no
 recently seen client. It does not establish which binary is deployed or whether
 its credentials, host, or service manager are operational. Use the owner-managed
-`everett tunnel watch` service described in [the tunnel runbook](openai-dots.md#keep-the-tunnel-forwarding).
+`everett connect tunnel watch` service described in [the tunnel runbook](openai-dots.md#keep-the-tunnel-forwarding).
 Its scheduled renewal bounds silent connection wedges; `/readyz` and a running
 PID alone are not end-to-end health evidence. Do not install or restart a live
 service as part of a read-only verification.

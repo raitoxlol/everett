@@ -315,7 +315,7 @@ fn doctor_flags_stale_hook() {
     let out = fx.run(&["doctor"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("stale"), "{text}");
-    assert!(text.contains("install-hooks --claude --apply"), "{text}");
+    assert!(text.contains("setup hooks --claude --apply"), "{text}");
 }
 
 #[test]

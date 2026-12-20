@@ -162,7 +162,7 @@ fn unconfirmed_relay_status_expires_without_a_retry_instruction() {
         assert_eq!(result["state"], if expired { "expired" } else { "unconfirmed" }, "{result}");
         assert_eq!(result["posted"], false);
         if expired {
-            assert!(!result["note"].as_str().unwrap().contains("Run everett relay to retry"), "{result}");
+            assert!(!result["note"].as_str().unwrap().contains("Run everett connect relay to retry"), "{result}");
         }
         assert_eq!(server.status_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }

@@ -222,7 +222,7 @@ pub fn cmd_ls(hours: f64, peer: Option<&str>, harness: Option<&str>, all: bool, 
     }
     if sessions.is_empty() {
         println!("no sessions");
-        println!("Next: start a coding agent, or look back further with `everett ls --hours 168`; `everett doctor` shows what Everett can read.");
+        println!("Next: start a coding agent, or look back further with `everett ls --hours 168`; `everett setup doctor` shows what Everett can read.");
         return 0;
     }
     let columns = width();
@@ -299,7 +299,7 @@ fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// `everett skills --match TASK`: the one skill that fits, exit 1 when none does.
+/// `everett ls skills --match TASK`: the one skill that fits, exit 1 when none does.
 pub fn cmd_skill_match(task: &str, json: bool) -> i32 {
     let result = crate::skill_match::match_result(task, &cwd());
     if json {
@@ -319,7 +319,7 @@ pub fn cmd_skill_match(task: &str, json: bool) -> i32 {
     }
 }
 
-/// `everett skills --shortlist`: what every session in this project is told up front.
+/// `everett ls skills --shortlist`: what every session in this project is told up front.
 pub fn cmd_skill_shortlist(json: bool) -> i32 {
     let cwd = cwd();
     if json {
@@ -331,7 +331,7 @@ pub fn cmd_skill_shortlist(json: bool) -> i32 {
     0
 }
 
-/// `everett skills`: the CLI face of the MCP skill hub.
+/// `everett ls skills`: the CLI face of the MCP skill hub.
 pub fn cmd_skills(query: Option<&str>, get: Option<&str>, source: Option<&str>, json: bool) -> i32 {
     if let Some(name) = get {
         let matches = crate::skills::find(name, source);
@@ -521,7 +521,7 @@ fn spawn_cmd(args: &SendArgs, r: &Map<String, Value>, sessions: &[Session]) -> i
 }
 
 fn peer_status_command(peer: &str, id: &str) -> String {
-    crate::proc::shlex_join(&["everett", "peer", "status", "--", peer, id].map(str::to_owned))
+    crate::proc::shlex_join(&["everett", "connect", "peer", "status", "--", peer, id].map(str::to_owned))
 }
 
 fn cmd_remote_send(args: &SendArgs, to: &str) -> i32 {
@@ -1522,7 +1522,7 @@ fn cmd_merge(args: &TrunkArgs) -> i32 {
 
 fn cmd_trunk_schedule(args: &TrunkArgs) -> i32 {
     let Some(scheduler) = crate::trunk_schedule::Scheduler::current() else {
-        eprintln!("everett: automatic scheduling requires macOS launchd or Linux systemd. Run `everett trunk merge --llm none` manually.");
+        eprintln!("everett: automatic scheduling requires macOS launchd or Linux systemd. Run `everett memory trunk merge --llm none` manually.");
         return 2;
     };
     let llm = args.llm.clone().unwrap_or_else(|| "claude".to_string());
@@ -1590,7 +1590,7 @@ pub fn cmd_learn(fact: &str, project: Option<&str>, scope: Option<&str>, ttl_sec
             if let Some(expires_at) = entry.get("expires_at") {
                 println!("learned ({where_}) for local search; expires at Unix time {expires_at}");
             } else {
-                println!("learned ({}); it joins the shared core at the next `everett trunk merge`", where_);
+                println!("learned ({}); it joins the shared core at the next `everett memory trunk merge`", where_);
             }
             if let Some(memory) = entry.get("memory") {
                 if let Some(error) = memory.get("error").and_then(Value::as_str) {
@@ -1772,7 +1772,7 @@ pub fn cmd_core(action: &str, requested: Option<&str>) -> i32 {
             println!("{}", if text.is_empty() { "(empty)" } else { &text });
             let pending = crate::core::read_inbox().len();
             if pending > 0 {
-                println!("\n({} learning(s) waiting in the inbox; run `everett trunk merge`)", pending);
+                println!("\n({} learning(s) waiting in the inbox; run `everett memory trunk merge`)", pending);
             }
             0
         }
@@ -1855,21 +1855,21 @@ fn auth_provider(provider: Option<&str>) -> crate::error::Result<()> {
 pub fn cmd_login(provider: Option<&str>, options: &crate::cloudflare_auth::LoginOptions, json: bool) -> i32 {
     match auth_provider(provider) {
         Ok(()) => crate::cloudflare_auth::cmd_login(options, json),
-        Err(e) => { eprintln!("everett login: {e}"); e.code },
+        Err(e) => { eprintln!("everett account login: {e}"); e.code },
     }
 }
 
 pub fn cmd_whoami(provider: Option<&str>, json: bool) -> i32 {
     match auth_provider(provider) {
         Ok(()) => crate::cloudflare_auth::cmd_whoami(json),
-        Err(e) => { eprintln!("everett whoami: {e}"); e.code },
+        Err(e) => { eprintln!("everett account whoami: {e}"); e.code },
     }
 }
 
 pub fn cmd_logout(provider: Option<&str>, revoke_device: bool, json: bool) -> i32 {
     match auth_provider(provider) {
         Ok(()) => crate::cloudflare_auth::cmd_logout(revoke_device, json),
-        Err(e) => { eprintln!("everett logout: {e}"); e.code },
+        Err(e) => { eprintln!("everett account logout: {e}"); e.code },
     }
 }
 
@@ -1879,7 +1879,7 @@ mod tests {
 
     #[test]
     fn peer_status_preserves_the_name_as_one_argument() {
-        assert_eq!(peer_status_command("Max NUC", "123"), "everett peer status -- 'Max NUC' 123");
+        assert_eq!(peer_status_command("Max NUC", "123"), "everett connect peer status -- 'Max NUC' 123");
     }
 
     #[test]

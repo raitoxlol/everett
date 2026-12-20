@@ -736,12 +736,12 @@ impl RemoteConnection {
             Self::Computer => &[
                 "Give the other computer its own identity.",
                 "1. Install Everett on that computer.",
-                "2. Run everett login --provider cloudflare.",
+                "2. Run everett account login --provider cloudflare.",
                 "Open its URL on your phone or any browser.",
                 "Compare the code and approve the same account.",
-                "3. Run everett relay register on both devices.",
+                "3. Run everett connect relay register on both devices.",
                 "Compare fingerprints; use peer add-relay.",
-                "4. Run everett relay on both devices.",
+                "4. Run everett connect relay on both devices.",
                 "Test a send, inbox read and reply.",
                 "5. Revoke one device from the owner page.",
                 "Hosted sign-in needs a configured deployment.",
@@ -752,17 +752,17 @@ impl RemoteConnection {
                 "The Muse agent runs inside Meta's Muse VM.",
                 "Everett treats it as an external inbox agent.",
                 "1. On the sending computer, run",
-                "   everett external add --id muse --harness muse-agent",
+                "   everett connect external add --id muse --harness muse-agent",
                 "2. Install Everett in the Muse VM. In the VM run",
-                "   everett login --provider cloudflare",
+                "   everett account login --provider cloudflare",
                 "   Approve the same Everett account.",
                 "3. Register the receiving inbox inside the Muse VM.",
-                "   everett external add --id muse --harness muse-agent",
-                "4. On both devices run everett relay register.",
-                "   Find the VM name with everett relay devices --names.",
-                "   Keep everett relay running on both devices.",
+                "   everett connect external add --id muse --harness muse-agent",
+                "4. On both devices run everett connect relay register.",
+                "   Find the VM name with everett account devices --names.",
+                "   Keep everett connect relay running on both devices.",
                 "5. On the sending computer, replace the registration.",
-                "   everett external add --id muse --harness muse-agent \\",
+                "   everett connect external add --id muse --harness muse-agent \\",
                 "     --replace --device 'PEER/muse-agent/muse'",
                 "   Use the VM's unique device name for PEER.",
                 "Send to muse. Read the message in the Muse VM with",
@@ -1091,7 +1091,7 @@ fn draw_agents(
             "Install an agent or run its CLI once, then run",
             Style::default(),
         );
-        put(f, y + 3, 2, "everett onboard again.", p.cyan);
+        put(f, y + 3, 2, "everett setup again.", p.cyan);
         put(
             f,
             y + 4,
@@ -1673,7 +1673,7 @@ fn confirm_lines(cfg: &OnboardConfig) -> Vec<String> {
     }
     lines.push("Nightly merge:".to_string());
     lines.push(if cfg.trunk_schedule_enabled {
-        "  schedule `everett trunk merge` at 04:00 via launchd".to_string()
+        "  schedule `everett memory trunk merge` at 04:00 via launchd".to_string()
     } else {
         "  skip".to_string()
     });
@@ -1900,7 +1900,7 @@ fn screen_summary(
         ("No local changes selected", "Existing settings are unchanged.", p.dim)
     };
     let next = if !result.errors.is_empty() {
-        "Run: everett doctor\nCheck the settings and the MCP launcher.".to_string()
+        "Run: everett setup doctor\nCheck the settings and the MCP launcher.".to_string()
     } else if !clients.is_empty() {
         let (names, who) = match clients.as_slice() {
             [one] => (one.name().to_string(), "it"),

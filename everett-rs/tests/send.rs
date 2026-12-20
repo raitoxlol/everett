@@ -1259,7 +1259,7 @@ fn hook_reply_command_runs_with_the_recipient_harness() {
     }).to_string(), &[]);
     let hook: Value = serde_json::from_slice(&out.stdout).unwrap();
     let context = hook["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-    let reply = context.split('`').find(|part| part.contains("everett reply ")).unwrap()
+    let reply = context.split('`').find(|part| part.contains("everett inbox reply ")).unwrap()
         .replace("<text>", "Answer");
     f.write(
         ".codex/archived_sessions/rollout-receiver.jsonl",

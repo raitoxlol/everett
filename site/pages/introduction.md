@@ -31,15 +31,15 @@ A supported integration does not mean every agent can be woken. See
   by reading their existing files read-only. You do not need to launch sessions through Everett first.
 - **Keep short summaries.** Each session gets a [card](/session-cards/) of 50 words or fewer: what it is
   working on, where it stands, and what is next. Agents write their own; hooks write a fallback.
-- **Route to the right session.** `everett route "<text>"` finds the session a request belongs to and answers
+- **Route to the right session.** `everett ls route "<text>"` finds the session a request belongs to and answers
   `SESSION`, `NEW`, or `ASK` with a confidence score. See [Routing](/routing/).
 - **Send messages and get replies.** `everett send` routes and delivers: idle sessions run headless, verified Claude
   background sessions get a native inbox nudge, and replies land in the sender's inbox. See
   [Sending and live delivery](/live-delivery/).
 - **Track status.** Sessions record `done`, `blocked`, `needs-input`, or `info` [events](/events/);
   blocked sessions notify you.
-- **Share memory.** `everett learn` queues a project decision for the next [core merge](/shared-core/).
-  By default it also tries to save a copy in `memory.db` for immediate lookup with `everett recall`.
+- **Share memory.** `everett memory learn` queues a project decision for the next [core merge](/shared-core/).
+  By default it also tries to save a copy in `memory.db` for immediate lookup with `everett memory recall`.
 - **Connect other devices.** Inbox-only [SSH peers](/cross-device/) or the end-to-end encrypted
   [Cloudflare relay](/cloudflare-relay/) connect sessions on other computers.
 
@@ -50,7 +50,7 @@ A supported integration does not mean every agent can be woken. See
  ───────────────────────────    ─────────────────────────    ───────────────────────────
  ~/.claude/projects        ─┐   discover → cards → route     everett ls / route / send
  ~/.codex/sessions          │   inbox  ~/.everett/inbox/      everett mcp  (everett_* tools)
- ~/.omp, ~/.pi, ~/.grok     ├─▶ events ~/.everett/events.jsonl everett dashboard (loopback)
+ ~/.omp, ~/.pi, ~/.grok     ├─▶ events ~/.everett/events.jsonl everett ls dashboard (loopback)
  Hermes / Devin databases   │   core   ~/.everett/core/
  T3 Code statev2.sqlite    ─┘   peers  SSH · Cloudflare relay  hooks inject messages + core
 ```

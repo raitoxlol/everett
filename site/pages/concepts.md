@@ -11,7 +11,7 @@ session a T3 thread drives with source `t3code` and can address the thread throu
 See [T3 Code](/t3code/).
 
 **External agents** (OpenAI dots, Grok Bot) have no local session store. They are registered
-explicitly with `everett external add` and reach their inbox through the
+explicitly with `everett connect external add` and reach their inbox through the
 [MCP gateway](/gateway/).
 
 `everett ls` marks a session `●` (running) when its ID appears in a live process or its file
@@ -25,7 +25,7 @@ none, the Stop hook writes an automatic card from the transcript, marked
 `<!-- everett:auto -->`. Routing and `ls` prefer cards over raw transcript text. A card summarizes
 one session; it is not project-wide truth. See [Session cards and hooks](/session-cards/).
 Refresh existing AUTO-marked cards for Claude Code, Codex, Grok CLI, and Muse Code with
-`everett cards --regenerate-auto`; add `--dry-run` to preview changes or `--hours N` to set the
+`everett ls cards --regenerate-auto`; add `--dry-run` to preview changes or `--hours N` to set the
 look-back window. Agent-written and missing cards are left alone.
 
 ## Route
@@ -81,11 +81,11 @@ hooks classify the last assistant message automatically; agents can report one w
 
 ## Shared core
 
-The **shared core** is the memory every session shares. `everett learn` queues a secret-filtered
-fact; `everett trunk merge` distills queued facts into a global core and per-project cores of at
+The **shared core** is the memory every session shares. `everett memory learn` queues a secret-filtered
+fact; `everett memory trunk merge` distills queued facts into a global core and per-project cores of at
 most 300 words each; SessionStart hooks inject them into new sessions. Facts are also searchable
 beyond the cap, can be forgotten or corrected, and can be temporary with a TTL. Everett tries to save a copy
-in `memory.db`. Use `everett recall` to check for it in the project and global scopes.
+in `memory.db`. Use `everett memory recall` to check for it in the project and global scopes.
 `EVERETT_MEMORY_DB=off` disables this copy. See [Shared core](/shared-core/).
 
 ## Project
@@ -117,7 +117,7 @@ Remote sends require `--mode inbox`. Remote provenance never permits a local wak
 
 ## Gateway
 
-The **gateway** (`everett gateway`) is an owner-bound MCP server for cloud agents. It runs with
+The **gateway** (`everett connect gateway`) is an owner-bound MCP server for cloud agents. It runs with
 fixed access grants over private stdio, loopback HTTP, or OAuth-protected HTTPS, and exposes a
 restricted tool set. See [MCP gateway](/gateway/).
 

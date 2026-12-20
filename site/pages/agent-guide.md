@@ -11,7 +11,7 @@ profile needs sign-in. Never change delivery paths to work around that error.
 
 1. **Check that the tools exist.** You should see tools named `everett_ls`, `everett_send`,
    `everett_inbox`, `everett_learn`, `everett_core`, and others. If none are listed, ask the owner to
-   run `everett doctor` and restart your client.
+   run `everett setup doctor` and restart your client.
 2. **Check who you are.** Call `everett_whoami`. It returns your session ID, harness, hop count, and
    how they were detected. If it cannot identify you, stop and ask the owner to bind the MCP launch
    environment (see [MCP caller identity](/mcp-identity/)). Never pass a guessed `session_id`; the

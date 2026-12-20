@@ -534,7 +534,7 @@ function homePage() {
   <section class="col">
     <h2><span class="n" aria-hidden="true">Start here</span>Who is reading?</h2>
     <div class="agent-grid">
-      ${card(`${root}quickstart/`, glyph('$_'), 'A person setting up', 'Install, onboard, then `everett doctor`')}
+      ${card(`${root}quickstart/`, glyph('$_'), 'A person setting up', 'Install, onboard, then `everett setup doctor`')}
       ${card(`${root}agent-guide/`, PI('pi-mini'), 'An agent with Everett tools', 'Identity, routing-first sends, replies, memory')}
       ${card(`${root}concepts/`, glyph('[]'), 'Learning the model', 'Sessions, cards, routing, inboxes, core')}
       ${card(`${root}cli/`, glyph('--'), 'Looking something up', 'Every command, flag and exit code')}
@@ -546,7 +546,7 @@ function homePage() {
     <ol class="cmds">
       <li><span class="k">Homebrew</span>${cmd('brew install raitoxlol/tap/everett')}</li>
       <li><span class="k">Or the native binary</span><p>macOS and Linux. Verifies the release checksum.</p>${cmd('curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh')}</li>
-      <li><span class="k">Then</span><p>A guided terminal setup, then a health check.</p>${cmd('everett onboard')}${cmd('everett doctor')}</li>
+      <li><span class="k">Then</span><p>A guided terminal setup, then a health check.</p>${cmd('everett setup')}${cmd('everett setup doctor')}</li>
     </ol>
     <p class="setup-note">Scripting it? <a class="u" href="${root}onboarding/">Onboarding flags</a> cover <code>--yes</code>, backfill and MCP options.</p>
   </section>
@@ -643,7 +643,7 @@ Key facts:
 - Everett is not published on crates.io, PyPI, or npm. Packages named \`everett\` there are unrelated projects.
 - Default routing is local and makes no model call. Jev is an optional router that needs its own API key.
 - Everett is free under the MIT license. Local CLI listing, routing and inboxes need no account. Agent providers may charge for model use.
-- Local MCP tools work signed out since 2.7.0. Cloudflare relay actions require \`everett login\`. Verify local access with \`everett_ls\`.
+- Local MCP tools work signed out since 2.7.0. Cloudflare relay actions require \`everett account login\`. Verify local access with \`everett_ls\`.
 - Wake support varies by agent. A delivery receipt does not mean the task is done.
 - Everett has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents.
 

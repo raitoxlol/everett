@@ -144,7 +144,7 @@ pub fn wait_idle_with(
 }
 
 fn missing_harness(harness: &str) -> EverettError {
-    EverettError::new(5, format!("`{}` is not on PATH. Install its CLI, then run `everett doctor`.", harness))
+    EverettError::new(5, format!("`{}` is not on PATH. Install its CLI, then run `everett setup doctor`.", harness))
 }
 
 pub(crate) fn validate_process_args<S: AsRef<str>>(harness: &str, args: &[S]) -> Result<()> {
@@ -189,7 +189,7 @@ pub(crate) fn resume_command(
         &cwd,
         env.get("PATHEXT").and_then(|value| value.to_str()),
     ).ok_or_else(|| EverettError::new(5, format!(
-        "`{}` is not on PATH in the session working directory. Install its CLI, then run `everett doctor`.", command[0]
+        "`{}` is not on PATH in the session working directory. Install its CLI, then run `everett setup doctor`.", command[0]
     )))?;
     if !cwd.is_dir() {
         return Err(invalid_cwd());
@@ -236,7 +236,7 @@ fn require_idle(session: &Session, wait: f64) -> Result<()> {
         4,
         format!(
             "Target session stayed busy for {}s; nothing was sent. \
-             Use `everett route` for a manual resume command.",
+             Use `everett ls route` for a manual resume command.",
             crate::fmt::g(wait)
         ),
     ))
@@ -463,7 +463,7 @@ pub(crate) fn guard_delivery_for(mode: &str, spawn: bool, caller: Recipient<'_>)
 
 pub(crate) fn validate_remote_send(mode: &str, spawn: bool, wait: f64) -> Result<()> {
     if spawn || mode == "resume" || wait != 0.0 {
-        return Err(EverettError::new(2, "Remote sends are inbox-only; no spawn, resume, or wait. Poll everett peer status."));
+        return Err(EverettError::new(2, "Remote sends are inbox-only; no spawn, resume, or wait. Poll everett connect peer status."));
     }
     if mode != "inbox" {
         return Err(EverettError::new(4, "No immediate remote ping transport. Nothing was queued. Use --mode inbox (MCP mode=\"inbox\") for remote delivery."));
@@ -1103,7 +1103,7 @@ fn dispatch_t3(
         let (status, retry) = if caller.is_some() {
             (format!("everett_status(message_id={mid:?})"), format!("everett_retry(message_id={mid:?})"))
         } else {
-            (format!("everett status {mid}"), format!("everett retry {mid}"))
+            (format!("everett status {mid}"), format!("everett status --retry {mid}"))
         };
         let recovery = if failure.retryable {
             format!(" If it's still queued, use `{retry}` to nudge the same request.")
@@ -1279,7 +1279,7 @@ pub(crate) fn send_inbox_with_options(
             result.insert("reply_inbox".into(), json!(reply_inbox));
             result.insert("reply".into(), Value::Null);
             result.insert("pickup_note".into(), json!(
-                "Queued for the remote device. Check pickup and replies with everett peer status <peer> <message-id>."
+                "Queued for the remote device. Check pickup and replies with everett connect peer status <peer> <message-id>."
             ));
             return Ok(result);
         }

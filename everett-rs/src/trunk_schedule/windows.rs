@@ -98,7 +98,7 @@ pub(super) fn preview(at: &str, llm: &str) -> Result<String> {
     let (hour, minute) = parse_at(at)?;
     validate_llm(llm)?;
     Ok(format!(
-        "would register {} for the current Windows user daily at {hour:02}:{minute:02}\nwill run everett trunk merge --llm {llm}",
+        "would register {} for the current Windows user daily at {hour:02}:{minute:02}\nwill run everett memory trunk merge --llm {llm}",
         task_name(&profile()?),
     ))
 }
@@ -191,19 +191,19 @@ else {
         Ok(state) if state == "enabled" => (Some(true), "configured Windows scheduled task".into()),
         Ok(state) if state == "missing" => (
             None,
-            "not scheduled (optional, Windows Task Scheduler; `everett trunk schedule --apply`)".into(),
+            "not scheduled (optional, Windows Task Scheduler; `everett memory trunk schedule --apply`)".into(),
         ),
         Ok(state) if state == "missing-executable" => (
             Some(false),
-            "Windows scheduled task is configured, but its Everett executable is missing; run `everett trunk schedule --apply`".into(),
+            "Windows scheduled task is configured, but its Everett executable is missing; run `everett memory trunk schedule --apply`".into(),
         ),
         Ok(state) if state == "unknown-executable" => (
             Some(false),
-            "Windows scheduled task does not record a recognizable Everett executable; run `everett trunk schedule --apply`".into(),
+            "Windows scheduled task does not record a recognizable Everett executable; run `everett memory trunk schedule --apply`".into(),
         ),
         Ok(state) => (
             Some(false),
-            format!("Windows scheduled task state: {state}; run `everett trunk schedule --apply`"),
+            format!("Windows scheduled task state: {state}; run `everett memory trunk schedule --apply`"),
         ),
         Err(err) => (Some(false), err.message),
     }

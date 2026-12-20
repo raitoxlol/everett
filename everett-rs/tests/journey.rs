@@ -1837,7 +1837,7 @@ fn onboard_tui_agents_empty_and_hermes_plugin_guide() {
     p.see("Welcome to Everett");
     p.send("\r");
     p.see("No supported agents found");
-    p.see("everett onboard again.");
+    p.see("everett setup again.");
     p.send("q");
     p.see("Setup stopped. Applied changes, if any, are kept.");
 
@@ -2243,7 +2243,7 @@ fn onboard_tui_cloud_vm_choices_remain_pending_and_cancel_without_writes() {
     assert!(vm_step.next().is_some(), "{screen}");
     assert_eq!(
         vm_step.next().map(str::trim),
-        Some("everett external add --id muse --harness muse-agent"),
+        Some("everett connect external add --id muse --harness muse-agent"),
         "{screen}"
     );
     p.see("--replace --device 'PEER/muse-agent/muse'");
@@ -2316,7 +2316,7 @@ fn onboard_tui_apply_failure_has_no_completion_marker() {
     p.see("Review your setup");
     p.send("a");
     p.see("Setup needs attention");
-    p.see("Run: everett doctor");
+    p.see("Run: everett setup doctor");
     p.send("d");
     p.see("Needs attention:");
     p.see("claude tools:");

@@ -111,7 +111,7 @@
     "state": "unconfirmed",
     "posted": false,
     "expires_at": 1795168800000,
-    "note": "A local retry record exists; relay queueing has not been confirmed. Run everett relay to retry before expiry.",
+    "note": "A local retry record exists; relay queueing has not been confirmed. Run everett connect relay to retry before expiry.",
     "schema_version": 1,
     "delivery": {
       "state": "unknown",

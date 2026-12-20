@@ -11,14 +11,14 @@ discover cloud conversations, or prove a vendor-issued identity.
 Use the native executable to register the inbox.
 
 ```sh
-everett external add \
+everett connect external add \
   --id ext-grok-wright --harness grok-bot \
   --title 'Grok Bot: database backup reports' --cwd /work/backups
 
-everett external add \
+everett connect external add \
   --id ext-dot-wright --harness openai-dot --title 'Owner-authorized Dot'
 
-everett external list
+everett connect external list
 everett ls --json
 everett send 'Report backup status' --to ext-grok-wright --mode inbox --json
 ```
@@ -60,9 +60,9 @@ false`; Everett has no provider liveness evidence.
 Update an existing binding explicitly, or remove it before changing harness:
 
 ```sh
-everett external add --id ext-grok-wright --harness grok-bot \
+everett connect external add --id ext-grok-wright --harness grok-bot \
   --title 'Grok Bot: revised backup scope' --replace
-everett external remove --id ext-grok-wright
+everett connect external remove --id ext-grok-wright
 ```
 
 Removal deletes the registration, **not its inbox**. Re-registering the same
@@ -81,8 +81,8 @@ instead: envelopes queue server-side until the remote device picks them up, so
 delivery survives this host sleeping.
 
 ```sh
-everett peer add-relay hugo-box --device agent-… --fingerprint CONFIRMED_HEX
-everett external add --id ext-grok-wright --harness grok-bot \
+everett connect peer add-relay hugo-box --device agent-… --fingerprint CONFIRMED_HEX
+everett connect external add --id ext-grok-wright --harness grok-bot \
   --title 'Grok Bot: status' --device hugo-box/grok-bot/hugo
 everett send 'Report backup status' --to ext-grok-wright --mode inbox --json
 ```
@@ -90,7 +90,7 @@ everett send 'Report backup status' --to ext-grok-wright --mode inbox --json
 `--device` is a literal `PEER/HARNESS/SESSION` target — the remote session ID
 must be exchanged out of band since relay sends do not list remote sessions.
 The send result reports `transport: "relay"` with the relay `message_id`; poll
-`everett peer status <peer> <id>` for signed delivery observations. Unpinned
+`everett connect peer status <peer> <id>` for signed delivery observations. Unpinned
 peers fail closed with an error; they never silently fall back to the local
 file. Replies still arrive through the relay listener into the sender's inbox.
 
@@ -103,7 +103,7 @@ file. Replies still arrive through the relay listener into the sender's inbox.
   message, `hooked: false`, and `wake: false`.
 - `resume` is refused, even if process evidence contains the ID. Everett never
   runs `grok --resume`, OMP, or another provider CLI for these records.
-- External agents cannot be spawned. `everett route` gives an `everett send
+- External agents cannot be spawned. `everett ls route` gives an `everett send
   ... --mode inbox` command, not a fabricated resume command.
 - MCP's `delivered: true` field means accepted into Everett's inbox, **not**
   confirmed provider consumption. With no matching webhook rule, the external-send
@@ -118,7 +118,7 @@ file. Replies still arrive through the relay listener into the sender's inbox.
 The owner must connect a supported MCP endpoint and ask the Bot to poll. For a
 local Grok Bot **Command** integration, launch `everett mcp` on the machine
 holding these registrations/inboxes. Since 2.7.0, local MCP works signed out.
-For Cloudflare relay access, run `everett login` in the same profile. Supply `EVERETT_SESSION_ID=ext-grok-wright`
+For Cloudflare relay access, run `everett account login` in the same profile. Supply `EVERETT_SESSION_ID=ext-grok-wright`
 and `EVERETT_HARNESS_NAME=grok-bot` in that process's environment. These are
 logical identity labels, not secrets. The owner should test the endpoint in
 their own conversation before scheduling unattended work.
@@ -129,7 +129,7 @@ publish the unrestricted stdio tools as an anonymous HTTP endpoint. Registration
 alone does not provide Remote HTTPS transport, TLS, credential provisioning,
 or cross-device synchronization.
 
-Use the native [`everett gateway`](gateway.md) command for the restricted stdio
+Use the native [`everett connect gateway`](gateway.md) command for the restricted stdio
 or authenticated loopback HTTP connection. It defaults to the same binary's
 scoped gateway worker. The owner must provide TLS and reachability
 for a Remote HTTPS connector.
@@ -159,7 +159,7 @@ any Grok setup. It needs only the `everett` binary (2.2.1 or newer) and Python 3
 ```sh
 scratch="$(mktemp -d)"
 export HOME="$scratch" EVERETT_HOME="$scratch" EVERETT_NOTIFY=none
-everett external add --id ext-grok-acceptance --harness grok-bot --title 'Grok Bot inbox'
+everett connect external add --id ext-grok-acceptance --harness grok-bot --title 'Grok Bot inbox'
 everett send 'check backup status' --to ext-grok-acceptance --mode inbox --json
 # expect "mode":"inbox", "queued":true, "wake":false
 python3 - "$scratch" <<'PYTHON'
@@ -177,7 +177,7 @@ root = Path(sys.argv[1]).resolve()
     "allow_shared_core": False,
 }))
 PYTHON
-everett gateway --config "$scratch/gateway.json"
+everett connect gateway --config "$scratch/gateway.json"
 ```
 
 In that MCP session, `everett_whoami` must return `session_id`
@@ -243,7 +243,7 @@ process, or the gateway file's `agent_id` and `harness` for Remote HTTPS).
 
 ### 2. Register the inbox and write the policy
 
-Sign in on the receiving computer first. `everett whoami --json` prints `owner`
+Sign in on the receiving computer first. `everett account whoami --json` prints `owner`
 and `agent_id`. Copy both exactly. `owner` is one compact JSON array string,
 for example `["https://everett.raitox.tech","account","github:OWNER_ID"]`.
 Do not insert spaces.
@@ -256,15 +256,15 @@ The policy file is `receiver-webhook.json` in the selected relay directory:
 
 That is the same directory as `receiver-wake.json`. The Claude wake file does
 not wake a Grok Bot. Same-owner Cloudflare devices can also write this file with
-`everett relay webhook <inbox-id> --harness grok-bot --url-file … --bearer-file …`;
+`everett connect relay webhook <inbox-id> --harness grok-bot --url-file … --bearer-file …`;
 omitted sender filters accept eligible same-owner arrivals.
 
 ```sh
-everett external add \
+everett connect external add \
   --id ext-grok-acceptance --harness grok-bot \
   --title 'Grok Bot inbox'
 
-everett whoami --json
+everett account whoami --json
 ```
 
 Same-machine rule. Both device fields are this computer's `agent_id`.
@@ -281,7 +281,7 @@ is not posted. `cooldown_seconds` is an integer from 1 through 86400.
 umask 077
 DIR="$HOME/.everett/relay-cloudflare"
 mkdir -p "$DIR"
-WHO=$(everett whoami --json)
+WHO=$(everett account whoami --json)
 jq -n \
   --arg owner "$(jq -r .owner <<<"$WHO")" \
   --arg agent "$(jq -r .agent_id <<<"$WHO")" \
@@ -324,7 +324,7 @@ A missing file, or `"enabled": false`, does not add a
 
 ### 3. Send and confirm the wake
 
-Same-machine send does not need `everett relay`. Unset session variables so the
+Same-machine send does not need `everett connect relay`. Unset session variables so the
 sender is the terminal identity the rule names:
 
 ```sh
@@ -349,7 +349,7 @@ Confirm the Bot chat shows a routine run that calls `everett_inbox`. The POST
 body is `source`, `event`, `session`, `harness`, `message_id`, and `rule_id`.
 It has no inbox text. The header is `Authorization: Bearer <key>`. Only HTTP 200
 is acceptance. 408, 429, and 5xx retry, up to 5 attempts, on the next matching
-local send or `everett relay` poll. Other 4xx do not. After any HTTP attempt the
+local send or `everett connect relay` poll. Other 4xx do not. After any HTTP attempt the
 rule waits `cooldown_seconds`. Extra messages stay queued for `everett_inbox`.
 Replies, external or untrusted messages, and rows older than `activated_at` do
 not POST. A policy error does not roll back the inbox write and does not print
@@ -359,7 +359,7 @@ the bearer.
 
 On the receiver, `recipient_device` is that computer's `agent_id` and
 `sender_device` is the sending computer's `agent_id`. `sender_session` and
-`sender_harness` still come from the sending process. Run `everett relay` on
+`sender_harness` still come from the sending process. Run `everett connect relay` on
 the receiver. The sender uses the peer target:
 
 ```sh

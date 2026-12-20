@@ -18,7 +18,7 @@ Hostile browser request replay remains covered by synthetic-provider runtime tes
 ## Approve and connect each computer
 
 On each new computer, choose sign-in during first-run `everett` setup or run
-`everett login` explicitly. Local-only setup does not authorize relay operations.
+`everett account login` explicitly. Local-only setup does not authorize relay operations.
 For a custom deployment, set `EVERETT_AUTH_PROVIDER=cloudflare`
 and `EVERETT_AUTH_ISSUER` to that deployment's identity origin, optionally with
 `EVERETT_AUTH_BASE_URL` / `[auth] base_url` when the relay hostname differs, or the
@@ -33,12 +33,12 @@ file, relay keys or an existing device identity to another computer.
    Open the printed approval URL on your phone or any browser. Compare the full code and device
    name, then approve the same Everett account. The terminal polls outbound HTTPS and verifies
    the server identity. It needs no incoming port or localhost browser callback.
-2. Run `everett relay register` on both computers, then `everett relay devices --names`.
+2. Run `everett connect relay register` on both computers, then `everett account devices --names`.
    Same-owner devices trust the authenticated Cloudflare directory automatically. No
    fingerprint exchange or local pin is required. Each device has independent Ed25519
    and X25519 keys. Same-owner key rotation is discovered through active bundle checks.
-3. Keep `everett relay` running on both computers. The receiver uses push notifications and
-   makes no recurring inbox requests while idle. If a send stays queued, run `everett relay diagnose`
+3. Keep `everett connect relay` running on both computers. The receiver uses push notifications and
+   makes no recurring inbox requests while idle. If a send stays queued, run `everett connect relay diagnose`
    on the receiving computer and check that its receiver is running for that Everett profile.
    Temporary failures retain encrypted staging and retry with backoff.
    The CLI does not install a background service. Receiver-side Claude wake is disabled
@@ -47,11 +47,11 @@ file, relay keys or an existing device identity to another computer.
    Use the unique device name from the directory. Duplicate names and incomplete
    directories are rejected. An exact `id:DEVICE_ID` selector needs no label metadata.
    Read on the recipient with `everett inbox --session EXACT_SESSION_ID --json`, then run
-   `everett reply LOCAL_MESSAGE_ID "test reply"`. Check on the sender with
-   `everett peer status 'Other Computer' REMOTE_MESSAGE_ID`. Queued means retained by the relay;
+   `everett inbox reply LOCAL_MESSAGE_ID "test reply"`. Check on the sender with
+   `everett connect peer status 'Other Computer' REMOTE_MESSAGE_ID`. Queued means retained by the relay;
    claimed means the recipient read its inbox; replied requires a signed reply observation.
 5. Revoke that computer from the owner approval page, or self-revoke with
-   `everett logout --revoke-device --json` after registration. Verify the revoked listener
+   `everett account logout --revoke-device --json` after registration. Verify the revoked listener
    stops and the other computer remains signed in. Local logout alone does not revoke
    server authorization. SSH peer pairing remains an optional advanced transport.
 

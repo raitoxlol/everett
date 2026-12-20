@@ -200,7 +200,7 @@ pub fn check_outgoing_cross_org() -> Result<()> {
     if policy.mode == AccessMode::Deny || !policy.allow_external_send {
         return Err(EverettError::new(
             3,
-            "cross-org sends are disabled by local access policy; run `everett access set --mode allowlist --external-send on` to allow",
+            "cross-org sends are disabled by local access policy; run `everett connect access set --mode allowlist --external-send on` to allow",
         ));
     }
     Ok(())

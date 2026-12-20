@@ -845,9 +845,9 @@ fn route_with_selection(
 pub fn jev_fallback_warning(message: &str) -> String {
     let reason = jev_reason(message);
     let hint = if reason.contains("401") || reason.contains("403") {
-        "the Jev key was rejected; replace it with `everett onboard --yes --jev-key-env VAR` or remove typesafe_api_key from ~/.everett/config.toml"
+        "the Jev key was rejected; replace it with `everett setup --yes --jev-key-env VAR` or remove typesafe_api_key from ~/.everett/config.toml"
     } else {
-        "run `everett doctor` to check the Jev key and network"
+        "run `everett setup doctor` to check the Jev key and network"
     };
     format!("Jev routing failed ({}); used local matching instead. Fix: {}.", reason, hint)
 }

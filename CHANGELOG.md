@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Start with nine top-level commands instead of 39. Setup, session tools, inbox replies, events, memory, accounts and connections each have one place in help. Existing 2.x command lines still work.
+- Run `everett status` to list recent sends, `everett status ID` to read a reply or `everett status --retry ID` to nudge a queued T3 request. Use `everett account devices` for device IDs or add `--names` for labels.
 - Find a session, preview a send and check the reply from one screen of help. In the terminal wizard, press Enter for local setup, Enter to review detected agents and `a` to apply. Sign-in and historical cards are optional.
 - Copy exact `--to local:HARNESS/SESSION` addresses from `everett ls` or ambiguous matches. Local MCP accepts the same addresses. JSON listings stay compatible.
 - Skip historical counts during setup, read T3 threads once per directory lookup and skip unrelated cards for exact targets. The dashboard and CLI share card freshness rules.

@@ -212,7 +212,7 @@ pub(crate) fn device_entry(id: &str) -> Option<Value> {
         "state": "remote",
         "label": format!("{harness} inbox on device {device}"),
         "actions": ["send"],
-        "note": "on another of the owner's devices; a send travels through the owner's encrypted device relay and waits in that inbox. Replies arrive in this connection's inbox while both devices run everett relay.",
+        "note": "on another of the owner's devices; a send travels through the owner's encrypted device relay and waits in that inbox. Replies arrive in this connection's inbox while both devices run everett connect relay.",
     }))
 }
 

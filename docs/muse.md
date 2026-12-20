@@ -18,7 +18,7 @@ Give your coding agent this setup request.
 Run this on the computer that will send messages to Muse.
 
 ```bash
-everett external add --id muse --harness muse-agent --title "Muse VM agent"
+everett connect external add --id muse --harness muse-agent --title "Muse VM agent"
 ```
 
 The sender will use `muse` as its local name for the remote inbox after step 4.
@@ -29,7 +29,7 @@ Ask the Muse agent to install Everett in the VM and start sign-in there.
 
 ```bash
 # inside the Muse VM
-everett login --provider cloudflare
+everett account login --provider cloudflare
 ```
 
 Open the approval URL and approve the same Everett account used on the sending
@@ -42,18 +42,18 @@ registration before it imports a message.
 
 ```bash
 # inside the Muse VM
-everett external add --id muse --harness muse-agent
+everett connect external add --id muse --harness muse-agent
 ```
 
 ## 3. Start the relay on both devices
 
 ```bash
 # on both devices
-everett relay register
+everett connect relay register
 ```
 
-On the sender, run `everett relay devices --names` and identify the VM's unique
-device name. Keep `everett relay` running on both devices, in separate terminal
+On the sender, run `everett account devices --names` and identify the VM's unique
+device name. Keep `everett connect relay` running on both devices, in separate terminal
 sessions from the remaining commands. See [Cloudflare native relay](cloudflare-native.md)
 for device selection and same-account pairing.
 
@@ -64,7 +64,7 @@ the name is ambiguous, use `id:DEVICE_ID` in its place. Keep `muse-agent/muse`
 to match the VM registration from step 2.
 
 ```bash
-everett external add --id muse --harness muse-agent --title "Muse VM agent" \
+everett connect external add --id muse --harness muse-agent --title "Muse VM agent" \
   --replace --device 'PEER/muse-agent/muse'
 ```
 
@@ -85,10 +85,10 @@ local `id` from the inbox output.
 ```bash
 everett inbox --session muse --json
 EVERETT_SESSION_ID=muse EVERETT_HARNESS_NAME=muse-agent \
-  everett reply LOCAL_MESSAGE_ID "Muse inbox ready"
+  everett inbox reply LOCAL_MESSAGE_ID "Muse inbox ready"
 ```
 
-On the sender, use `everett peer status 'PEER' RELAY_MESSAGE_ID` with the
+On the sender, use `everett connect peer status 'PEER' RELAY_MESSAGE_ID` with the
 `message_id` from the send result. `queued` means the relay retained the message.
 `claimed` means the Muse inbox was read. `replied` means Everett observed a reply.
 The Muse agent must read its inbox to pick up work because it has no native wake.

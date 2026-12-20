@@ -130,10 +130,10 @@ impl Scheduler {
         match self {
             Self::Launchd => {
                 if !is_scheduled(None) {
-                    return (None, "not scheduled (optional, launchd; `everett trunk schedule --apply`)".into());
+                    return (None, "not scheduled (optional, launchd; `everett memory trunk schedule --apply`)".into());
                 }
                 if is_stale(None) {
-                    return (Some(false), format!("stale ({}); run `everett trunk schedule --apply`", self.path().display()));
+                    return (Some(false), format!("stale ({}); run `everett memory trunk schedule --apply`", self.path().display()));
                 }
                 (Some(true), format!("configured launchd plist ({})", self.path().display()))
             }

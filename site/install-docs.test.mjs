@@ -54,7 +54,7 @@ test("the demo does not send binary users to cargo", async () => {
   assert.doesNotMatch(section(await read("README.md"), "## Demo"), /cargo install/);
 });
 
-// `everett onboard` installs hooks for every detected harness, Devin included
+// `everett setup` installs hooks for every detected harness, Devin included
 // (everett-rs/tests/onboard_schedule.rs), so these sections must not ask for a manual step.
 test("onboarding docs do not ask for a hook install that onboarding already does", async () => {
   for (const [file, heading] of [
@@ -62,7 +62,7 @@ test("onboarding docs do not ask for a hook install that onboarding already does
     ["docs/auth.md", "## Register local agents without an account"],
   ]) {
     const text = section(await read(file), heading);
-    assert.doesNotMatch(text, /install-hooks --[a-z]+ --apply/, `${file}: ${heading}`);
+    assert.doesNotMatch(text, /(?:install-hooks|setup hooks) --[a-z]+ --apply/, `${file}: ${heading}`);
     assert.match(text, /Devin/, `${file}: ${heading}`);
   }
 });

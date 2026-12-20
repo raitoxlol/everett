@@ -223,14 +223,14 @@ pub(super) fn status() -> (Option<bool>, String) {
     if !timer_path().exists() && !service_path().exists() {
         return (
             None,
-            "not scheduled (optional, systemd user timer; `everett trunk schedule --apply`)".into(),
+            "not scheduled (optional, systemd user timer; `everett memory trunk schedule --apply`)".into(),
         );
     }
     if !timer_path().is_file() || !service_path().is_file() {
         return (
             Some(false),
             format!(
-                "incomplete systemd units ({}); run `everett trunk schedule --apply`",
+                "incomplete systemd units ({}); run `everett memory trunk schedule --apply`",
                 unit_dir().display()
             ),
         );
@@ -241,7 +241,7 @@ pub(super) fn status() -> (Option<bool>, String) {
             return (
                 Some(false),
                 format!(
-                    "systemd timer is configured, but its Everett executable {} is missing or not executable; run `everett trunk schedule --apply`",
+                    "systemd timer is configured, but its Everett executable {} is missing or not executable; run `everett memory trunk schedule --apply`",
                     executable.display()
                 ),
             )
@@ -250,7 +250,7 @@ pub(super) fn status() -> (Option<bool>, String) {
             return (
                 Some(false),
                 format!(
-                    "systemd service {} does not record a valid Everett executable; run `everett trunk schedule --apply`",
+                    "systemd service {} does not record a valid Everett executable; run `everett memory trunk schedule --apply`",
                     service_path().display()
                 ),
             )

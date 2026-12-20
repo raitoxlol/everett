@@ -164,7 +164,7 @@ pub fn configure_inbox(
         .any(|record| record.id == session && record.harness == harness)
     {
         return Err(bad(
-            "register this external inbox with everett external add first",
+            "register this external inbox with everett connect external add first",
         ));
     }
     let metadata = fs::symlink_metadata(url_file)
@@ -237,7 +237,7 @@ pub fn trust_account_inbox(session: &str, harness: &str, dry_run: bool) -> Resul
         .iter()
         .any(|record| record.id == session && record.harness == harness)
     {
-        return Err(bad("register this external inbox with everett external add first"));
+        return Err(bad("register this external inbox with everett connect external add first"));
     }
     let root = policy_dir();
     crate::relay::receiver::require_account_policy(&root, &identity.owner, &identity.device_id)?;
@@ -408,7 +408,7 @@ pub fn after_local_queue(
     let Some(identity) = local_identity()? else {
         return Ok(Some(json!({
             "state": "skipped",
-            "reason": "sign in on this computer and copy owner and agent_id from `everett whoami --json`"
+            "reason": "sign in on this computer and copy owner and agent_id from `everett account whoami --json`"
         })));
     };
     let arrival = local_arrival(session_id, harness, message, &identity)?;

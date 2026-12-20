@@ -64,7 +64,7 @@ The server may report `delivered` if the online receiver has already picked it u
 
 ## Reconnect and reply
 
-Start `everett relay` on the Mac and NUC in terminals you control. Leave those processes running while the driver checks delivery. Run:
+Start `everett connect relay` on the Mac and NUC in terminals you control. Leave those processes running while the driver checks delivery. Run:
 
 ```sh
 python3 scripts/accept_cloudflare_public.py deliver \
@@ -108,29 +108,29 @@ On A, record the identity and public key bundle:
 
 ```sh
 everett --version                      # everett 2.4.1 or newer
-everett whoami --json                  # record owner (O_A) and agent_id
-everett relay register                 # record device.deviceId (D_A) and fingerprint (F_A)
+everett account whoami --json                  # record owner (O_A) and agent_id
+everett connect relay register                 # record device.deviceId (D_A) and fingerprint (F_A)
 ```
 
 The outside tester signs in as B in a separate profile. Approve the device at the enrollment page while signed in to GitHub as B:
 
 ```sh
 export EVERETT_HOME="$(mktemp -d)"     # keep this shell for every B step
-everett login
-everett whoami --json                  # expect verified, issuer https://everett.raitox.tech, owner O_B
-everett relay register                 # record D_B and F_B
+everett account login
+everett account whoami --json                  # expect verified, issuer https://everett.raitox.tech, owner O_B
+everett connect relay register                 # record D_B and F_B
 ```
 
 Then attempt the crossings in both directions. Each pin attempt must fail:
 
 ```sh
 # As B (same shell): pin A's device without a grant
-everett peer add-relay stranger-probe --device D_A --fingerprint F_A   # expect failure: device_unavailable
-everett peer list                                                      # expect no stranger-probe
+everett connect peer add-relay stranger-probe --device D_A --fingerprint F_A   # expect failure: device_unavailable
+everett connect peer list                                                      # expect no stranger-probe
 
 # As A (default profile): pin B's device without a grant
-everett peer add-relay stranger-probe --device D_B --fingerprint F_B   # expect failure: device_unavailable
-everett peer list                                                      # expect no stranger-probe
+everett connect peer add-relay stranger-probe --device D_B --fingerprint F_B   # expect failure: device_unavailable
+everett connect peer list                                                      # expect no stranger-probe
 ```
 
 Finally, as B, open `https://everett.raitox.tech/enroll` in a browser signed in to GitHub as B. The device list must show only B's devices. A's device name and `D_A` must not appear.

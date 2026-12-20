@@ -459,7 +459,9 @@ fn control_and_send_match_b5d5993_precedence_rows() {
             let base_fixture = fixture();
             seed_row(&base_fixture, row);
             let mut generated = json!({"name":row.name,"interface":row.interface,"tool":row.tool,"bound":row.bound,"hops":row.hops,"muse":row.muse,"attached":row.attached,"allow_call_log":row.allow_call_log,"arguments":row.args,"argv":row.argv,"response":call(&binary, &base_fixture, row)});
-            if row.name == "control/start/path-unset-cwd-launcher" {
+            if matches!(row.name.as_str(), "control/start/path-unset-cwd-launcher" | "control/start/missing-harness-launcher"
+                | "control/send/multibyte-64k-minus-1" | "control/send/multibyte-64k" | "control/send/attached-codex-unbound")
+                || row.name.starts_with("cli/control/") && row.name.ends_with("-not-a-cli-action") {
                 let current_fixture = fixture();
                 seed_row(&current_fixture, row);
                 generated["changed_response"] = call(Path::new(env!("CARGO_BIN_EXE_everett")), &current_fixture, row);

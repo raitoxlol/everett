@@ -22,9 +22,9 @@ This page covers the local case first. For sessions on different devices, remote
 Discovery, hooks and [local MCP](auth.md#native-mcp-sign-in) work signed out on 2.7.0 and later. Run the one-time setup in a terminal:
 
 ```bash
-everett install-hooks --claude --apply
-everett install-mcp --claude --apply
-everett doctor
+everett setup hooks --claude --apply
+everett setup mcp --claude --apply
+everett setup doctor
 ```
 
 The Claude hook registration adds `SessionStart`, `Stop`, `UserPromptSubmit`, and `PostToolUse` hooks. The MCP registration adds Everett as a stdio MCP server. Restart Claude Code after changing either registration, then reopen or resume both sessions so they load the current hooks and tools.
@@ -36,7 +36,7 @@ everett_whoami()
 everett_ls()
 ```
 
-Each session should report a different Claude session ID. Claude supplies `CLAUDE_CODE_SESSION_ID` to the MCP server process; a model-supplied `session_id` cannot create or replace that binding. If identity is unbound, fix the registration and restart the client instead of guessing an ID. `everett doctor` checks installed launchers, stores, hooks, and MCP registrations, but it does not prove that Claude accepted a prompt.
+Each session should report a different Claude session ID. Claude supplies `CLAUDE_CODE_SESSION_ID` to the MCP server process; a model-supplied `session_id` cannot create or replace that binding. If identity is unbound, fix the registration and restart the client instead of guessing an ID. `everett setup doctor` checks installed launchers, stores, hooks, and MCP registrations, but it does not prove that Claude accepted a prompt.
 
 A successful `tools/list` is not enough. Verify with an actual `everett_ls` call after a client restart.
 
@@ -140,7 +140,7 @@ everett_send(
 )
 ```
 
-A terminal equivalent is `everett reply <message-id> "<text>"`, but MCP keeps the normal agent-to-agent messaging flow inside the receiving session. The reply is correlated with the original request and placed in the sender's inbox. Enqueueing that reply does not prove the sender has picked it up.
+A terminal equivalent is `everett inbox reply <message-id> "<text>"`, but MCP keeps the normal agent-to-agent messaging flow inside the receiving session. The reply is correlated with the original request and placed in the sender's inbox. Enqueueing that reply does not prove the sender has picked it up.
 
 The sending agent can check pickup and recover a retained reply with:
 
@@ -155,13 +155,13 @@ Use the original ID from the first send. `everett_sent()` can recover recent req
 For one explicit local target, first preview the transport without sending:
 
 ```bash
-everett proof wake --to <session> --dry-run --json
+everett setup wake --to <session> --dry-run --json
 ```
 
 Then run a real proof when invoking Claude is acceptable:
 
 ```bash
-everett proof wake --to <session> --timeout 120 --json
+everett setup wake --to <session> --timeout 120 --json
 ```
 
 The real proof sends a canary and requires an exactly matching nonce-bearing reply through Everett. Its JSON records dispatch, inbox pickup, and the matching reply separately. Exit zero means the matching reply arrived within the budget; read `picked_up` separately because a reply after a peek can pass without a pickup observation. The proof never retries a failed dispatch.
@@ -196,7 +196,7 @@ Everett refuses a self-send when the caller identity is known. The optional hop 
 
 | Symptom | Next check |
 | --- | --- |
-| Everett tools are missing in Claude | Run `everett doctor`; inspect `everett install-mcp --claude` and `everett install-hooks --claude`, repair with `--apply` when appropriate, then restart Claude. |
+| Everett tools are missing in Claude | Run `everett setup doctor`; inspect `everett setup mcp --claude` and `everett setup hooks --claude`, repair with `--apply` when appropriate, then restart Claude. |
 | MCP tools exist but fail authentication | For local tools on 2.6.1, upgrade Everett, restart the client and verify with `everett_ls`. |
 | `everett_whoami` is unbound | Fix the host binding. Claude identity comes from `CLAUDE_CODE_SESSION_ID`; do not invent or pass another session ID. |
 | Routing returns `ASK` | Nothing was sent. Choose one returned candidate intentionally and send again with its exact full ID. |

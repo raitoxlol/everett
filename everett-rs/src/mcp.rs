@@ -24,7 +24,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const MAX_TOOL_RESULT: usize = 240 * 1024;
 
 const INSTRUCTIONS: &str =
-    "Local tools work signed out and offline. SSH peers use your SSH access. Cloudflare relay needs `everett login`. \
+    "Local tools work signed out and offline. SSH peers use your SSH access. Cloudflare relay needs `everett account login`. \
      Use everett_ls for an overview and everett_route for a preview. Hand off with everett_send(text=...). \
      Set `to` for a user-named destination or reply with reply_to. Check everett_status before resending. \
      Use everett_learn to save facts, everett_core to manage shared context and everett_recall to search memory. \
@@ -85,7 +85,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_send",
-                "description": "Route a request or send to `to`. A ping can resume an idle session, nudge a live session or queue locally with pinged=false. A nudge does not confirm pickup. Use reply_to for replies and spawn=true to allow NEW. Local and SSH sends need no account. Cloudflare sends and replies require `everett login`.",
+                "description": "Route a request or send to `to`. A ping can resume an idle session, nudge a live session or queue locally with pinged=false. A nudge does not confirm pickup. Use reply_to for replies and spawn=true to allow NEW. Local and SSH sends need no account. Cloudflare sends and replies require `everett account login`.",
                 "inputSchema": {"type": "object", "properties": {
                     "text": s("Self-contained request text."),
                     "to": s("Exact local:HARNESS/SESSION, ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE."),
@@ -242,7 +242,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_agent_relay",
-                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett login`, except local diagnose and unpair.",
+                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett account login`, except local diagnose and unpair.",
                 "inputSchema": {"type":"object","properties":{
                     "action":{"type":"string","enum":["diagnose","identity","register","directory","devices","authors","expose","withdraw","names","pair","unpair","credentials","memberships","revoke-membership","revoke-agent","revoke-credential"]},
                     "id":s("Agent ID, provider subject (revoke-membership), or alias (unpair)."),
@@ -252,7 +252,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name":"everett_agent_send",
-                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett login`. Prefer everett_send.",
+                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett account login`. Prefer everett_send.",
                 "inputSchema":{"type":"object","properties":{
                     "agent":s("Pinned relay alias or agent ID."),"session":s("Exact recipient session ID."),
                     "harness":s("Recipient harness."),"text":{"type":"string","maxLength":65536},
@@ -261,7 +261,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name":"everett_agent_status",
-                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett login`.",
+                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett account login`.",
                 "inputSchema":{"type":"object","properties":{"message_id":s("Outgoing message ID.")},"required":["message_id"],"additionalProperties":false}
             }),
             json!({
@@ -1089,7 +1089,7 @@ fn tool_learn(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
     out.insert(
         "note".into(),
         json!(if ttl_seconds.is_some() { "Stored for local search until expires_at; excluded from merge and injected core." }
-            else { "Stored for search and queued in the inbox; the next `everett trunk merge` updates the shared core." }),
+            else { "Stored for search and queued in the inbox; the next `everett memory trunk merge` updates the shared core." }),
     );
     out.insert(
         "memory".into(),
@@ -1936,8 +1936,8 @@ fn gateway_account() -> crate::error::Result<Option<Value>> {
     }
     match crate::account::state() {
         AccountState::Verified(account) => Ok(Some(account)),
-        AccountState::SignedOut => Err(EverettError::new(1, "Gateway connections require an Everett account. Run `everett login` in this Everett profile, then retry.")),
-        AccountState::Unverified(reason) => Err(EverettError::new(1, format!("{reason} Check with `everett whoami` or sign in again with `everett login`."))),
+        AccountState::SignedOut => Err(EverettError::new(1, "Gateway connections require an Everett account. Run `everett account login` in this Everett profile, then retry.")),
+        AccountState::Unverified(reason) => Err(EverettError::new(1, format!("{reason} Check with `everett account whoami` or sign in again with `everett account login`."))),
     }
 }
 
@@ -1959,7 +1959,7 @@ fn describe_account(identity: &mut Value, state: crate::account::AccountState) {
         }
         AccountState::SignedOut => {
             identity["account"] = account("signed_out");
-            identity["account"]["note"] = json!("Local tools work signed out. Run `everett login` only for Cloudflare relay and cross-device features.");
+            identity["account"]["note"] = json!("Local tools work signed out. Run `everett account login` only for Cloudflare relay and cross-device features.");
         }
         AccountState::Unverified(reason) => {
             identity["account"] = account("unverified");

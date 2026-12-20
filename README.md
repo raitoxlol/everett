@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh |
 
 ## How Everett works
 
-1. **Find a session.** `everett ls` shows what each agent is working on. Use `everett route "your request"` to preview a match.
+1. **Find a session.** `everett ls` shows what each agent is working on. Use `everett ls route "your request"` to preview a match.
 2. **Send a request.** Name the session or let Everett route it. A local ping can resume an idle agent, nudge a live one or leave the request in its inbox.
 3. **Follow the same message.** For queued work, the agent replies with `everett_send(reply_to=...)`. Run `everett status MESSAGE_ID` from the original sender to see whether it picked up the request or replied.
 
@@ -29,13 +29,16 @@ See [supported agents](#supported-agents), [a two-session walkthrough](docs/how-
 
 ## Quickstart
 
+This branch uses nine commands. Existing scripts and agent registrations keep working.
+If your binary still lists the older commands, use the [2.7.0 guide](https://github.com/raitoxlol/everett/blob/v2.7.0/README.md#quickstart).
+
 Install the native binary on macOS, Linux or Windows x64. Have a supported agent CLI on your PATH.
 The packages called `everett` on crates.io, PyPI and npm are unrelated.
 
 **Is Everett free?** Yes. Everett is MIT licensed. Your coding agent may charge for model use.
 
 **Does MCP require sign-in?** Local tools work signed out from 2.7.0 onward. For the
-[Cloudflare relay](#accounts), run `everett login`. [SSH peers](#cross-device-peers-ssh-or-cloudflare)
+[Cloudflare relay](#accounts), run `everett account login`. [SSH peers](#cross-device-peers-ssh-or-cloudflare)
 use SSH credentials. Optional [Jev routing](#routing) sends routing context to Jev.
 
 ### macOS and Linux
@@ -46,8 +49,8 @@ Onboarding then configures local agents without browser sign-in:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-everett onboard --yes --no-backfill
-everett doctor
+everett setup --yes --no-backfill
+everett setup doctor
 everett ls
 ```
 
@@ -66,7 +69,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\everett-install.ps1
 The installer ends by printing the commands to run next, including one that puts `everett` on the
 PATH of the current window. It does not change your saved PATH unless you add `-AddToPath` to the
 second command above, which appends that folder to your user PATH and prints how to undo it.
-Then run `everett onboard --yes --no-backfill` and `everett doctor`. Rerun the installer to update.
+Then run `everett setup --yes --no-backfill` and `everett setup doctor`. Rerun the installer to update.
 To install by hand, download the Windows zip and its SHA-256 checksum from [the latest release](https://github.com/raitoxlol/everett/releases/latest).
 
 For manual Claude Code setup, use `claude mcp add everett -- everett.exe mcp`.
@@ -102,21 +105,21 @@ Ask the receiving agent to call `everett_inbox` and answer with `everett_send(re
 From the sending terminal, run `everett status MESSAGE_ID` with the ID on the receipt.
 Use `everett status MESSAGE_ID --json` for scripts.
 Look for `queued`, then `picked_up`, then `replied`. Read the answer before marking the
-review complete. Lost the ID? Run `everett sent`. See the [Claude Code and Codex walkthrough](https://www.raitox.tech/everett/setup/claude-code-codex).
+review complete. Lost the ID? Run `everett status`. See the [Claude Code and Codex walkthrough](https://www.raitox.tech/everett/setup/claude-code-codex).
 
 ### What onboarding changes
 
-`everett onboard --yes --no-backfill` applies the defaults without review. It backs up settings,
+`everett setup --yes --no-backfill` applies the defaults without review. It backs up settings,
 registers hooks and MCP for detected Claude Code, Codex, OMP, Grok, Devin and Muse Code clients,
 and installs the Pi extension when detected. Devin hooks bind MCP calls to their sessions.
 Codex may ask you to trust its hooks. Setup skips historical cards, sign-in and nightly merges.
-Run `everett onboard` to review the changes interactively.
+Run `everett setup` to review the changes interactively.
 
 For Hermes, follow the [native plugin instructions](plugins/everett-hermes/README.md) printed by
-setup. `everett install-mcp --hermes` also prints a manual stdio alternative. It leaves the config
+setup. `everett setup mcp --hermes` also prints a manual stdio alternative. It leaves the config
 untouched. Use one integration per profile to avoid duplicate tools.
 
-Run `everett doctor` to check registrations. After restarting each client, ask it to call
+Run `everett setup doctor` to check registrations. After restarting each client, ask it to call
 `everett_ls`. An empty list still confirms the tool loaded. For session binding details see
 [MCP caller identity](docs/mcp-identity.md) and [platform support](docs/identity.md).
 
@@ -134,8 +137,8 @@ builds `main`. From a checkout, use `cargo install --locked --path everett-rs`.
 Hooks, MCP entries, extensions and the nightly schedule record the `everett` on your `PATH` when
 it resolves to the binary doing the install, such as a Homebrew link, so they survive upgrades.
 Otherwise they record that binary's exact path and the install says so. If a registration points
-at a removed version, `everett doctor` reports it; run `everett install-hooks --apply`,
-`everett install-mcp --repair --apply`, and `everett trunk schedule --apply` if you use the
+at a removed version, `everett setup doctor` reports it; run `everett setup hooks --apply`,
+`everett setup mcp --repair --apply`, and `everett memory trunk schedule --apply` if you use the
 nightly schedule.
 
 To reproduce a specific release, replace both `vX.Y.Z` placeholders with the same published tag:
@@ -151,15 +154,15 @@ Pinning only `EVERETT_VERSION` still runs the installer from the URL you downloa
 `EVERETT_INSTALL_DIR` changes the install directory. On Windows, pass `-Version vX.Y.Z` to the PowerShell installer.
 
 **Upgrading from the retired Python package (pipx).** Install the binary, then run
-`everett install-hooks --apply` and `everett install-mcp --apply`. They back up each file and replace
+`everett setup hooks --apply` and `everett setup mcp --apply`. They back up each file and replace
 the Python hook commands, `-m everett mcp` launchers (and their `PYTHONPATH`), and the OMP extension with
 the native binary. Then `pipx uninstall everett-sessions`.
 
 ### Uninstall
 
 ```sh
-everett uninstall           # dry run: lists what would be removed and changes nothing
-everett uninstall --apply   # back up each file, then remove Everett's registrations
+everett setup uninstall           # dry run: lists what would be removed and changes nothing
+everett setup uninstall --apply   # back up each file, then remove Everett's registrations
 ```
 
 Run it before you delete the binary. It removes only what Everett writes:
@@ -195,7 +198,7 @@ list that only held Everett, and keeps Muse's required `schema_version`.
 
 ### Setup options
 
-The first interactive `everett` opens the wizard. Use `everett onboard` to run it again.
+The first interactive `everett` opens the wizard. Use `everett setup` to run it again.
 If you cancel or applying changes fails, first-run setup stays pending. Explicit commands and
 noninteractive runs skip the wizard.
 
@@ -222,12 +225,12 @@ For a disposable demo, build the debug binary and run `sh scripts/demo-onboardin
 `--yes` explicitly applies defaults without prompting:
 
 ```bash
-everett onboard --yes                       # apply every default, non-interactively
-everett onboard --yes --span-days 7         # backfill cards for the last 7 days (default 3, 1-30)
-everett onboard --yes --no-backfill         # skip card backfill
-everett onboard --yes --no-mcp              # skip MCP registration
-everett onboard --yes --jev-key-env MY_KEY  # save a Jev key from an env var (validated first)
-everett onboard --yes --schedule-merge      # also schedule nightly `everett trunk merge`
+everett setup --yes                       # apply every default, non-interactively
+everett setup --yes --span-days 7         # backfill cards for the last 7 days (default 3, 1-30)
+everett setup --yes --no-backfill         # skip card backfill
+everett setup --yes --no-mcp              # skip MCP registration
+everett setup --yes --jev-key-env MY_KEY  # save a Jev key from an env var (validated first)
+everett setup --yes --schedule-merge      # also schedule nightly `everett memory trunk merge`
 ```
 
 **Optional Jev routing.** Routing runs locally by default and makes no network calls.
@@ -248,8 +251,8 @@ Muse Code's `~/.local/share/muse/session-index.db` (honors `XDG_DATA_HOME`),
 and T3 Code's `~/.t3/userdata/statev2.sqlite` (legacy `state.sqlite` fallback). Every database is opened read-only.
 Set `CODEX_HOME` to select which Codex directory Everett reads and where it registers hooks and MCP.
 The MCP registration records the resolved Codex directory so it keeps using that profile if a directory symlink is retargeted.
-Run `everett install-mcp --codex --repair --apply` to update an existing registration.
-If `config.toml` itself is a symlink, run `everett install-mcp --codex` to print the settings and apply them to the target file manually.
+Run `everett setup mcp --codex --repair --apply` to update an existing registration.
+If `config.toml` itself is a symlink, run `everett setup mcp --codex` to print the settings and apply them to the target file manually.
 
 #### Relocated Claude Code config (`CLAUDE_CONFIG_DIR`)
 
@@ -264,9 +267,9 @@ use that directory. In a relocated directory, MCP servers are registered in
 `<dir>/.claude.json`; the default stays `~/.claude.json`.
 
 Other agents, schedules and services start Everett without the variable. Run
-`everett onboard`, `everett install-hooks --claude --apply` or
-`everett install-mcp --claude --apply` with the variable set and Everett saves the directory as
-`claude_config_dir`. `everett doctor` shows the selected directory and warns when it is not saved.
+`everett setup`, `everett setup hooks --claude --apply` or
+`everett setup mcp --claude --apply` with the variable set and Everett saves the directory as
+`claude_config_dir`. `everett setup doctor` shows the selected directory and warns when it is not saved.
 
 Profiles are never merged. With several Claude profiles, Everett processes without the variable
 see only the saved one, including processes started by a session in `~/.claude`. To return to
@@ -274,8 +277,8 @@ see only the saved one, including processes started by a session in `~/.claude`.
 
 On Windows, automatic updates to existing Codex settings and regular Grok MCP configs require
 local Transactional NTFS (TxF) support. For a network share (including an SMB-backed `CODEX_HOME`)
-or a volume without TxF, run `everett install-hooks --codex` or `everett install-mcp --codex`
-for Codex, or `everett install-mcp --grok` for Grok. Back up the settings file yourself, then
+or a volume without TxF, run `everett setup hooks --codex` or `everett setup mcp --codex`
+for Codex, or `everett setup mcp --grok` for Grok. Back up the settings file yourself, then
 merge the printed entries into it. Everett detects these volumes before staging an update or
 its backup.
 
@@ -287,8 +290,8 @@ provider transcripts or API-model substitutes. See [OpenAI dots setup](docs/open
 [Grok Bot registration, polling, and webhook wake](docs/grok-bot.md), and [gateway permissions](docs/gateway.md).
 Owner-side connector setup is required; queued messages do not prove pickup. A matching owner
 webhook is the supported Grok Bot wake path: [Wake a Grok Bot](#wake-a-grok-bot).
-Manage local bindings with `everett external add`, `list`, and `remove`.
-Keep an OpenAI tunnel client forwarding with `everett tunnel watch`; a ready
+Manage local bindings with `everett connect external add`, `list`, and `remove`.
+Keep an OpenAI tunnel client forwarding with `everett connect tunnel watch`; a ready
 health check does not show a stuck control-plane poll. See the dots doc.
 
 ## Supported agents
@@ -308,7 +311,7 @@ Everett lists your agent sessions, routes a task to the session that already has
 The dashboard is part of the `everett` binary, so the [quickstart](#quickstart) install is all it needs.
 
 ```bash
-everett dashboard
+everett ls dashboard
 everett --hours 168 dashboard --port 7347 --no-open
 ```
 
@@ -342,75 +345,23 @@ when listing and sending to older sessions.
 
 ## Commands
 
-| Command | What it does |
+Use `everett <command> --help` for the actions and options in each group.
+
+| Command | What to do next |
 |---|---|
-| `everett control read --session ID [--messages N]` | Reads recent messages from a local session by ID or unambiguous prefix. Uses its T3 thread when mapped, otherwise its supported harness transcript. |
-| `everett gateway --config FILE [--transport stdio\|http] [--port 8788]` | Runs the owner-bound gateway; see [gateway setup](docs/gateway.md). |
-| `everett gateway-permissions --file FILE [--all\|--allow TOOL,...\|--deny-all]` | Inspects or updates an owner connection's tool grant. |
-| `everett external add / list / remove` | Manages registered external inboxes; see [gateway setup](docs/gateway.md). |
-| `everett tunnel watch --env-file FILE` | Maintains the configured Secure MCP Tunnel; see [ChatGPT setup](docs/chatgpt.md). |
-| `everett identity diagnose [--json]` | Explains account and session identity provenance with read-only account verification. |
-| `everett relay diagnose` | Prints redacted local relay diagnostics without online account verification. |
-| `everett control read THREAD [--messages N]` | Reads recent T3 thread messages as JSON for an owner-local caller. Defaults to 10 messages and clamps the count to 1–50. |
-| `everett control threads [--project P]` | Lists T3 Code threads as JSON through the local T3 CLI. Accepts an optional project filter and requires an owner-local caller. |
-| `everett ls [--json] [--all] [--harness H]` | List recent sessions and their exact `--to` addresses. Use `--json` for full records. |
-| `everett ls --peer <name> [--json]` | Sessions on one paired SSH device, with `peer/harness/session-id` IDs. |
-| `everett devices [--json]` | List active Cloudflare device bundles. |
-| `everett peer add <name> --ssh user@host [--port N] --binary /absolute/everett --host-key SHA256:... --device-key SHA256:...` | Pair at an explicit SSH address; require both confirmed fingerprints. |
-| `everett peer serve --client ID` | Restricted sshd endpoint; no hosted address publication. |
-| `everett peer status <name> <message-id>` | SSH polls/imports replies; relay queries queued/delivered/claimed/replied/expired state from signed observations (not task completion). |
-| `everett relay` | Receive encrypted messages through Cloudflare push notifications and authenticated HTTPS inbox reads. Claude session wake and external webhook posts follow the local owner policy. |
-| `everett relay register / devices / whoami` | Register this agent's keys and display name, list active key bundles (maximum 256), or verify account/agent authorization. |
-| `everett relay devices --names` | Hosted Cloudflare enrollment labels beside device IDs and fingerprints. Advisory only; the default JSON bundle list is unchanged. |
-| `everett relay expose SESSION [--harness H] [--remove]` | Opt in to sharing this exact local session's card, or withdraw it. The backend derives its authenticated author and agent. |
-| `everett relay authors` | List exposed authenticated author/session cards across the account, without device pairing. |
-| `everett relay rename NAME` | Update this Cloudflare device's hosted label. Device ID, keys, and pins stay the same. |
-| `everett relay revoke-agent ID / revoke-member SUBJECT / rotate` | Revoke this or an admin-selected agent, remove org membership (admin), or rotate this agent's relay keys using its old signing key. |
-| `everett relay register-inbox / grant-inbox / revoke-inbox-grant / resolve-inbox` | Claim a private `LOCAL@SCOPE` inbox bound to one device and exact session; grant one sender owner/device, revoke that grant by ID, or resolve the address when authorized. See [cross-account inboxes](docs/agent-relay.md#cross-account-addressed-inboxes). |
-| `everett thread create / show / send / read` | CLI-first encrypted shared text history for exactly two addressed inboxes in distinct owners; see [shared threads](docs/shared-threads.md). |
-| `everett access [show \| set \| allow \| deny \| remove \| reset]` | Inspect or edit local cross-org policy in `~/.everett/access.json` (`mode`, `external-send`, `max-hops`, sender allow/block lists); this is an additional local gate, and `allow --sync` can also create the recipient-side relay grant. Alias: `everett permissions`. |
-| `everett peer add-relay <name> --device ID --fingerprint HEX [--grant GRANT_ID]` | Pin a device on the selected relay after out-of-band bundle confirmation; fingerprint is raw 64-character lowercase hex, not the SSH `SHA256:` format. |
-| `everett peer identity / list / remove <name> / revoke <client-id>` | Inspect device keys/peers; remove a remote authorization or revoke a local tagged client key. |
-| `everett dashboard [--port 7347] [--no-open]` | Native Rust binary only: read-only local browser dashboard with session cards, filters, activity state, and copyable CLI actions. |
-| `everett route "<text>" [--router local\|jev] [--json]` | Picks the session a request continues: `SESSION`, `NEW`, or `ASK`, with a confidence and the resume command. It never sends. |
-| `everett send "<text>" [--to local:HARNESS/SESSION] [--dry-run]` | Name an exact destination or let Everett route. Preview the transport with `--dry-run`. |
-| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` may resume, nudge or queue locally. Use `inbox` for pickup without a provider resume and for all remote sends. `--wait` waits for a local inbox reply. |
-| `everett status MESSAGE_ID [--json]` | Check a local request you sent. The original message ID shows pickup and any reply, even after the inbox has been read. |
-| `everett sent [--to ID] [--json]` | Recover up to 50 recent local request receipts for the current sender, newest first. `--to` filters by exact recipient session ID. |
-| `everett retry MESSAGE_ID [--json]` | Nudge the original T3 thread for a still-queued ping you sent. Reuses the inbox request and message ID. Check pickup with `everett status MESSAGE_ID`. |
-| `everett send --to <full-Claude-session-UUID> --wake [--wait S] "<request>"` | Queues the request, then explicitly wakes an existing local Claude Code background session through a PTY and waits for a reply linked to that inbox message. Requires an interactive local terminal and Claude Code 2.1.285 or newer. The sender cannot request this native wake through `auto`, MCP, gateway, remote, or T3 Code sends. A separately enabled receiver policy can wake Claude after a relay import. |
-| `everett reply <message-id> "<text>"` | Answers an Everett message; the reply goes to the sender's inbox. |
-| `everett proof wake --to <session> [--timeout S] [--json] [--dry-run]` | Checks one local ping path with a random nonce canary and a correlated inbox reply. Default timeout is 120 seconds. Dry-run resolves the target and transport without sending. See [wake proofs](docs/message-delivery.md#wake-proofs). |
-| `everett inbox [--session S] [--peek] [--message ID] [--reply-to ID] [--json]` | Read and mark matching inbox messages. Use `--message` for an inbox item's own ID or `--reply-to` for replies to the original request ID. |
-| `everett inbox --session S --rebind ID` | Bind one pending legacy row to its independently discovered session. Use a direct local terminal and confirm the intended recipient before rebinding. |
-| `everett event done\|blocked\|needs-input\|info "<msg>" [--project P]` | Records what this session is doing (see [Events](#events)). |
-| `everett events [--since 24h] [--session S] [--json] [--check]` | Recent events across sessions. `--check` also runs the blocked-too-long escalation. |
-| `everett subscribe <session\|project> [--as S] [--remove]` | Delivers another session's (or a project's) events to your inbox. |
-| `everett send --to <id-prefix\|name> "<text>"` | Skips routing and delivers to one session. The target is an exact session ID or T3 thread ID, a unique session ID prefix, an exact title (case-insensitive), the card's name (`Atlas: …` → `atlas`), or the project name (repository name for T3/Claude worktrees, otherwise the working folder's name). A lone card named only after its project does not hide other sessions in that project. If none of those selectors match, a case-insensitive Hermes profile name (such as `Max`) can select one non-automated local session. This fallback is CLI-only. If more than one session matches at a lookup step, Everett lists them and sends nothing. See [Message delivery policy](docs/message-delivery.md). |
-| `everett send --spawn [--dir D] [--harness H] "<text>"` | When routing says `NEW` with confidence ≥ 0.6, starts a new headless session and prints its reply and new session id. The directory defaults to the folder of the best-matching session, else the current one. |
-| `everett cards [--regenerate-auto] [--dry-run] [--hours N]` | Card coverage per harness; optionally refresh existing automatic cards. |
-| `everett skills [QUERY] [--match TASK] [--get NAME] [--source S] [--shortlist] [--json]` | The skill hub over every harness's `SKILL.md` playbooks. `--match` prints the one skill that fits a task (exit 1 when none does); `--get` prints a named skill from the best source that has it; `--shortlist` shows what sessions in this project are told up front; a bare query lists. |
-| `everett onboard [--yes] [--span-days N] [--no-backfill] [--no-mcp]` | Choose agents, review settings and press `a` to apply. Hermes and remote connections include manual steps. `--yes` applies defaults without review. |
-| `everett install-hooks [--claude] [--codex] [--omp] [--grok] [--pi] [--devin] [--muse] [--apply]` | Prints the hook registrations. `--apply` backs up the file, then merges idempotently. |
-| `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). See [Accounts](#accounts) for relay access. |
-| `everett install-mcp [--claude] [--codex] [--omp] [--grok] [--devin] [--pi] [--hermes] [--muse] [--repair] [--apply]` | Prints or registers MCP. Pi uses its extension; `--hermes` prints native-plugin install/enable guidance plus a manual stdio fallback, but does not edit Hermes config or support `--apply`. Use one setup path. `--repair --apply` refreshes stale registrations. |
-| `everett uninstall [--apply]` | Lists (default) or, with `--apply`, backs up and removes the hooks, MCP servers and extensions Everett writes. Keeps your entries, `~/.everett` and the binary. See [Uninstall](#uninstall). |
-| `everett doctor` | Installed CLIs, stores, hooks (including Pi's extension and Devin's), a real stdio MCP tool call per registration, cards, router, and account diagnostics; when Hermes is present, also checks the active profile's native plugin and duplicate manual MCP entry. SSH revocation remains explicit. |
-| `everett learn "<fact>" [--project P] [--scope global\|project] [--key K]` | Queues a fact for shared core and tries to save a copy in `memory.db` (see [Shared core](#shared-core-one-mind-many-sessions)). Add `--ttl-seconds N` (1 to 31536000) to keep it only in local memory search until expiry. `--key` names a fact that changes, such as `user.editor`, so a new value replaces the old one in memory search. Secrets are rejected. |
-| `everett recall "<query>" [--project P] [--scope global\|project] [--limit N] [--json] [--explain]` | Searches every learned fact in `memory.db` with word, stem, and typo-tolerant matching. Defaults to the current or named project plus global, five results (`--limit` 1 to 50). `--explain` shows each score. |
-| `everett trunk merge [--llm claude\|codex\|none] [--dry-run]` | Distills the inbox into the shared core. |
-| `everett core [show\|edit-path\|history] [--project P]` | Shows the core a new session in this folder receives, the file to edit, or past merges. |
-| `everett core search "<query>" [--project P] [--json]` | Prints up to five matching learned facts from global memory and the current or named project. Includes unexpired temporary facts. Use `--json` for fact scope and expiry. |
-| `everett trunk [view] [--dry-run]` | Writes the session list as a Markdown note into your notes vault (optional). |
-| `everett trunk schedule [--at HH:MM] [--remove] [--llm claude\|codex\|none] [--apply]` | Prints (default) or, with `--apply`, installs/removes a macOS LaunchAgent, Linux systemd user timer, or Windows scheduled task that runs `everett trunk merge` nightly (default 04:00, `--llm claude`). See [Nightly auto-merge](#nightly-auto-merge). |
-| `everett login [--device NAME] [--open] [--force] [--json]` | Native Rust binary only: signs this device in to an Everett account with Cloudflare native device approval (see [Accounts](#accounts)). |
-| `everett whoami [--json]` | Verifies the saved Cloudflare credential online. |
-| `everett logout [--revoke-device] [--json]` | Deletes the local Cloudflare credential; optionally confirms hosted device revocation first. |
-| `everett devices revoke <device-id>` | Permanently revokes self or a same-owner device as admin, and removes matching local peer configuration and pins. SSH authorizations must be revoked separately. |
+| `everett setup` | Configure agents. Run `everett setup doctor` to check them. |
+| `everett ls` | Copy a session address. Use `everett ls route "your request"` to preview a match. |
+| `everett send "your request" --to SESSION` | Add `--dry-run` to preview or `--mode inbox` to queue without starting an agent turn. |
+| `everett status` | List recent requests. Add a message ID to read the reply, or `--retry ID` to nudge T3 again. |
+| `everett inbox` | Read waiting messages. Use `--peek` to leave them unread or `everett inbox reply ID "answer"` to reply. |
+| `everett events` | Read [activity](#events), post an update or subscribe. |
+| `everett memory` | [Learn and recall facts](#shared-core-one-mind-many-sessions), inspect the core or schedule a merge. |
+| `everett account` | [Sign in](#accounts), check identity or manage devices. |
+| `everett connect` | Run MCP, the [gateway](docs/gateway.md) or a [relay](#cloudflare-native-relay), and manage [peers](#cross-device-peers-ssh-or-cloudflare). |
 
 Global option: `--hours N` sets the look-back window (default 72).
-It also applies to `control read --session`; increase it for older sessions.
-Preview automatic-card regeneration for the last week with `everett cards --regenerate-auto --dry-run --hours 168`; omit `--dry-run` to write updates. Regeneration updates only existing AUTO-marked cards for supported Claude Code, Codex, Grok CLI, and Muse Code sessions, not agent-written or missing cards.
+It also applies to `ls read --session`; increase it for older sessions.
+Preview automatic-card regeneration for the last week with `everett ls cards --regenerate-auto --dry-run --hours 168`; omit `--dry-run` to write updates. Regeneration updates only existing AUTO-marked cards for supported Claude Code, Codex, Grok CLI, and Muse Code sessions, not agent-written or missing cards.
 MCP `everett_control` resolves session IDs within a fixed 168-hour window.
 Transcript reads stream JSONL histories and return a bounded tail. Devin ATIF JSON
 transcripts support recent user/assistant reads; Devin SQLite sessions and Muse Code sessions do not yet support reads.
@@ -471,18 +422,18 @@ The same file can name `openai-dot`.
 
 On the computer that holds the inbox:
 
-1. Sign in and register the inbox with `everett external add --id ext-grok-acceptance --harness grok-bot --title 'Grok Bot inbox'`.
+1. Sign in and register the inbox with `everett connect external add --id ext-grok-acceptance --harness grok-bot --title 'Grok Bot inbox'`.
 2. Create a Grok Bot webhook routine and store its URL and Sender key in separate private files with mode `0600`.
-3. Run `everett relay webhook ext-grok-acceptance --harness grok-bot --url-file /absolute/webhook.url --bearer-file /absolute/webhook.key`. Everett derives the owner and binds the rule to this device's inbox.
-4. Bind the routine's MCP to that inbox through a reachable Remote HTTPS [`everett gateway`](docs/gateway.md). Tell it to call `everett_inbox`, then `everett_send` with `reply_to`.
+3. Run `everett connect relay webhook ext-grok-acceptance --harness grok-bot --url-file /absolute/webhook.url --bearer-file /absolute/webhook.key`. Everett derives the owner and binds the rule to this device's inbox.
+4. Bind the routine's MCP to that inbox through a reachable Remote HTTPS [`everett connect gateway`](docs/gateway.md). Tell it to call `everett_inbox`, then `everett_send` with `reply_to`.
 5. Send `everett send 'check inbox' --to ext-grok-acceptance --mode inbox --json`. Expect `"wake":false` and webhook `"state":"accepted"` with HTTP 200, then verify the routine calls `everett_inbox`.
 
 ## Cloudflare native relay
 
 With `[auth] provider = "cloudflare"`, native account approval and encrypted relay use
 the same separately approved device identity. Register both computers and run
-`everett relay` on both. Devices on the same owner account trust active signed bundles
-automatically. Use `everett relay devices --names`, then send to a unique name such as
+`everett connect relay` on both. Devices on the same owner account trust active signed bundles
+automatically. Use `everett account devices --names`, then send to a unique name such as
 `--to 'Max NUC/codex/SESSION_ID'`. No fingerprint exchange or `peer add-relay` is required
 for same-owner Cloudflare messaging.
 Those remote sends now require explicit `--mode inbox`; there is no synchronous remote
@@ -512,16 +463,16 @@ The receiving account's inbox device (or an account admin) registers the private
 
 ```sh
 # Receiving account
-everett relay register-inbox review@team --harness claude --session SESSION_ID
+everett connect relay register-inbox review@team --harness claude --session SESSION_ID
 ```
 
-The sender account can provide its exact identity values with `everett relay whoami`; the
+The sender account can provide its exact identity values with `everett connect relay whoami`; the
 output fields are named `owner` and `deviceId`. The receiving account's inbox device or admin
 uses those values to grant that sender:
 
 ```sh
 # Receiving account
-everett relay grant-inbox review@team --sender-owner SENDER_OWNER --sender-device SENDER_DEVICE
+everett connect relay grant-inbox review@team --sender-owner SENDER_OWNER --sender-device SENDER_DEVICE
 ```
 
 The sender account starts a new hop-1 root request to the addressed inbox:
@@ -535,7 +486,7 @@ To reply in correlation with that request and grant, the recipient uses its mess
 
 ```sh
 # Receiving account
-everett reply MESSAGE_ID "This review looks good"
+everett inbox reply MESSAGE_ID "This review looks good"
 ```
 
 An active address is bound to one device and exact harness/session. The first account to claim a
@@ -546,17 +497,17 @@ inbox owner can revoke one grant by ID:
 
 ```sh
 # Receiving account
-everett relay revoke-inbox-grant GRANT_ID
+everett connect relay revoke-inbox-grant GRANT_ID
 ```
 
 Removing the address revokes all its active grants:
 
 ```sh
 # Receiving account
-everett relay register-inbox review@team --harness claude --session SESSION_ID --remove
+everett connect relay register-inbox review@team --harness claude --session SESSION_ID --remove
 ```
 
-The sender's local `everett access` policy can independently block outbound traffic, and the
+The sender's local `everett connect access` policy can independently block outbound traffic, and the
 receiver's local policy can reject inbound messages. General `everett_send` MCP calls can target a
 known address with `mode: "inbox"`; the `everett_agent_send` tool remains same-owner only. See the
 [relay threat model](docs/relay-threat-model.md) for metadata visibility and the limits of encryption
@@ -569,15 +520,15 @@ semantics. This first slice is CLI-only; it does not add UI, MCP, or gateway too
 
 Local harnesses that launch Everett with the same `HOME` and `EVERETT_HOME` use that
 home's account configuration and device credential. They do not each need a separate
-GitHub sign-in. `everett doctor` reports the selected provider's stored account without
-verifying it online. With Cloudflare selected, `everett whoami --json` checks the account
+GitHub sign-in. `everett setup doctor` reports the selected provider's stored account without
+verifying it online. With Cloudflare selected, `everett account whoami --json` checks the account
 with the provider.
 
 ## Human-readable relay device names
 
-On the hosted Cloudflare provider, `everett relay devices --names` prints enrollment
-labels beside device IDs and verified fingerprints. `everett relay devices` and
-`everett relay devices --json` keep the signed JSON bundle array.
+On the hosted Cloudflare provider, `everett account devices --names` prints enrollment
+labels beside device IDs and verified fingerprints. `everett account devices` and
+`everett account devices --json` keep the signed JSON bundle array.
 
 Labels come from the hosted account metadata already written during browser
 approval. They are **not covered by the relay bundle signature** and do not
@@ -588,18 +539,18 @@ its signed bundle. Duplicate or incomplete name directories fail closed. Use
 Revocation and explicit pairing continue to use IDs. Different owners still require
 explicit bilateral grants and fingerprint confirmation. No label lookup writes a pin.
 
-`everett relay rename 'Office NUC'` updates this device's hosted label. Device
+`everett connect relay rename 'Office NUC'` updates this device's hosted label. Device
 IDs, peer aliases, keys, pins, and signed bundles stay as they are. When the
 backend has no label metadata, `--names` prints `(unnamed)` and says names are
 unavailable.
 
 ## Cross-device peers (SSH or Cloudflare)
 
-Cloudflare is the only hosted relay. Sign in on each device, run `everett relay`,
+Cloudflare is the only hosted relay. Sign in on each device, run `everett connect relay`,
 then send to an exact authenticated target. Same-account device bundles are pinned
 on first use and key changes fail closed. Messages use X25519 + HKDF-SHA256 +
 ChaCha20Poly1305 encryption and Ed25519 signatures; opted-in session cards are
-available through `everett relay authors`. See [Cloudflare setup](docs/cloudflare-native.md)
+available through `everett connect relay authors`. See [Cloudflare setup](docs/cloudflare-native.md)
 and the [metadata and crypto limits](docs/relay-threat-model.md).
 
 For **SSH**, pair once using the receiving machine's host/device fingerprints and absolute Everett path.
@@ -609,7 +560,7 @@ only run Everett RPC: no shell, PTY, or forwarding. Host-key changes fail closed
 ```sh
 everett ls --peer linux-box --json
 everett send --to linux-box/claude/<full-session-id> --mode inbox --idempotency-key task-42 --json 'Check the failing test'
-everett peer status linux-box <returned-message-id>
+everett connect peer status linux-box <returned-message-id>
 ```
 
 SSH delivery is inbox-only; it never resumes/spawns a harness or silently queues on your
@@ -631,12 +582,12 @@ Start with the receipt. A session can pick up a message without finishing the wo
 | A reply from a resumed agent | Read the answer in the send result. |
 | `PINGED` or `PENDING` with a message ID | The request is recorded. Check `everett status MESSAGE_ID` for pickup and a reply. |
 | `QUEUED, NOT PINGED` | The local inbox already has the request. Have the agent call `everett_inbox`. Reuse the ID to check progress. |
-| A remote inbox receipt | Follow its `everett peer status` command. Remote delivery requires explicit `--mode inbox`. |
+| A remote inbox receipt | Follow its `everett connect peer status` command. Remote delivery requires explicit `--mode inbox`. |
 
 The default `ping` can run an idle agent, nudge the current session or [queue locally](docs/message-delivery.md#inbox-fallback).
 A verified T3 dispatch or an [OMP watcher](docs/message-delivery.md#attached-omp-sessions) accepting a request
 does not confirm pickup. To skip the live ping, choose `--mode inbox`. A local sender can add `--wait 120`
-to wait up to two minutes for a reply. Answer with `everett reply MESSAGE_ID "result"` or
+to wait up to two minutes for a reply. Answer with `everett inbox reply MESSAGE_ID "result"` or
 `everett_send(reply_to="MESSAGE_ID", text="result")`.
 
 For a verified Claude background session, the local interactive CLI also supports
@@ -673,14 +624,14 @@ Claude Code has its own cross-session messages (`<cross-session-message>` over s
 
 Everett knows what each session is doing, not just what it was about.
 
-- **Kinds.** `done`, `blocked`, `needs-input`, `info`. An agent reports one with `everett_event(kind, message)`, or anyone with `everett event blocked "waiting on staging key"`. Events are appended to `~/.everett/events.jsonl` and set the session's state in `~/.everett/state/<session-id>.json`, with `since` (when that state began). Messages are capped at 300 characters and secret-filtered.
+- **Kinds.** `done`, `blocked`, `needs-input`, `info`. An agent reports one with `everett_event(kind, message)`, or anyone with `everett events post blocked "waiting on staging key"`. Events are appended to `~/.everett/events.jsonl` and set the session's state in `~/.everett/state/<session-id>.json`, with `since` (when that state began). Messages are capped at 300 characters and secret-filtered.
 - **Automatic.** The Stop hooks (Claude Code, Codex, Grok, Muse Code) read the turn's last assistant message (from the hook input, else the transcript) and classify it deterministically, with no LLM:
   - `blocked`: a closing line states "blocked", "stuck", "waiting on" / "waiting for", "can't proceed" / "cannot continue", or "unable to proceed". Negated ("not blocked", "no longer blocked", "unblocked") and questioned ("is it blocked?") mentions do not count.
   - `needs-input`: a closing line ends with a question mark, or asks the user to act ("need you to", "please confirm", "should I", "do you want", "would you like", "let me know if" …).
   - `done`: anything else, a clean finish.
   Only the last four prose lines count; code blocks, quotes, and tables are ignored. An automatic event that repeats the session's current state within 10 minutes, or with the same text, is dropped, so a chatty session does not spam.
 - **Seeing them.** `everett ls` prefixes sessions that are blocked or need input (`⚠ blocked 32h: waiting on staging key · <card>`). `everett_ls` returns `state` and `state_kind` for every session. `everett events --since 24h` lists them.
-- **Subscriptions.** `everett subscribe <session|project>` (or `everett_subscribe`) puts another session's or a whole project's events into your inbox, so they are injected at your next turn. Stored in `~/.everett/subscriptions.json`. A session never receives its own events.
+- **Subscriptions.** `everett events subscribe <session|project>` (or `everett_subscribe`) puts another session's or a whole project's events into your inbox, so they are injected at your next turn. Stored in `~/.everett/subscriptions.json`. A session never receives its own events.
 - **The human.** `blocked` and `needs-input` also go to you. By default that is a macOS notification (`osascript`). Set `notify_command` to run your own command as well, for example one that pushes a message to your phone. It runs under `sh -c` with the one-line summary as `$1` and `EVERETT_EVENT_KIND`, `EVERETT_EVENT_TEXT`, `EVERETT_EVENT_SESSION`, `EVERETT_EVENT_PROJECT`, `EVERETT_EVENT_REASON`, and `EVERETT_EVENT_JSON` in its environment. Like every other child, it gets Everett's allowlisted environment (`PATH`, `HOME`, locale, `TMPDIR`, `XDG_*`, `EVERETT_*`, …), not the caller's: provider keys such as `OPENAI_API_KEY` or `TYPESAFE_API_KEY` never reach it. There is no config key for extra variables; set them in the command itself, for example `MY_TOKEN=… /path/notify "$1"`. Notifiers run detached, so hooks never wait on them.
 - **Escalation.** A session still `blocked` or `needs-input` after `escalate_minutes` (default 30) triggers one more notification ("blocked for 45 min: …"). The check runs at most once a minute from any session's hooks, and on demand with `everett events --check` (for example from cron).
 
@@ -762,8 +713,8 @@ Hooks stay silent for `everett send` resumes (`EVERETT_SEND=1`) and for scripted
 ### Installing the hooks
 
 ```bash
-everett install-hooks            # print the snippets for all harnesses
-everett install-hooks --apply    # back up, then merge into the real config files
+everett setup hooks            # print the snippets for all harnesses
+everett setup hooks --apply    # back up, then merge into the real config files
 ```
 
 - **Claude Code**: adds `SessionStart`, `Stop`, `UserPromptSubmit`, and `PostToolUse` entries to `~/.claude/settings.json`. The last two deliver [live messages](#live-delivery); `Stop` also records [events](#events).
@@ -781,9 +732,9 @@ Parallel sessions each build their own context and drift apart. The shared core 
 
 Keep decisions that teammates need to review in a versioned project file. For a quick local handoff, see [how Claude Code and Codex share project decisions](#how-do-claude-code-and-codex-share-project-decisions).
 
-1. **Push.** Any session (or you) runs `everett learn "Atlas deploys from main; staging is auto"`. The fact is checked by a secret filter (key and token patterns plus an entropy check), capped at 500 characters, and appended to `~/.everett/core/inbox.jsonl` with the time, session id, harness, folder, and project.
-2. **Merge (slow path).** `everett trunk merge` distills the inbox into `~/.everett/core/core.md` (global) and `~/.everett/core/projects/<project>.md`, at most 300 words each. With `--llm claude` or `--llm codex`, a headless harness run is prompted to deduplicate and resolve contradictions; invalid or secret-bearing output changes nothing. `--llm none` appends and removes normalized duplicates with no LLM. Previous core files and the processed inbox are archived under `~/.everett/core/history/<time>/`. Facts learned during a merge stay pending for the next one; a second simultaneous merge is refused. A configured vault gets a generated `Core.md` mirror.
-3. **Pull.** The SessionStart hooks (Claude Code, Codex, OMP, Muse Code) add the global core plus the current project's core (at most 350 words in total) to each new session's context, with one line telling the agent to run `everett learn` when it finds something other sessions should know. The hooks read local files only, take about 40 ms, and stay silent on any error.
+1. **Push.** Any session (or you) runs `everett memory learn "Atlas deploys from main; staging is auto"`. The fact is checked by a secret filter (key and token patterns plus an entropy check), capped at 500 characters, and appended to `~/.everett/core/inbox.jsonl` with the time, session id, harness, folder, and project.
+2. **Merge (slow path).** `everett memory trunk merge` distills the inbox into `~/.everett/core/core.md` (global) and `~/.everett/core/projects/<project>.md`, at most 300 words each. With `--llm claude` or `--llm codex`, a headless harness run is prompted to deduplicate and resolve contradictions; invalid or secret-bearing output changes nothing. `--llm none` appends and removes normalized duplicates with no LLM. Previous core files and the processed inbox are archived under `~/.everett/core/history/<time>/`. Facts learned during a merge stay pending for the next one; a second simultaneous merge is refused. A configured vault gets a generated `Core.md` mirror.
+3. **Pull.** The SessionStart hooks (Claude Code, Codex, OMP, Muse Code) add the global core plus the current project's core (at most 350 words in total) to each new session's context, with one line telling the agent to run `everett memory learn` when it finds something other sessions should know. The hooks read local files only, take about 40 ms, and stay silent on any error.
 
 During an active session, call `everett_core` again to pull the latest merged facts. Every call reads the local files. Pending learnings still need a merge.
 
@@ -804,20 +755,20 @@ Changes default to global scope. Pass `project="atlas"` for project scope, or `s
 On the same machine and profile, save a fact from one terminal and look it up from the other.
 
 ```bash
-everett learn "Atlas deploys from main" --project atlas
-everett recall "deploys" --project atlas
+everett memory learn "Atlas deploys from main" --project atlas
+everett memory recall "deploys" --project atlas
 ```
 
-By default, Everett also tries to save the fact in `memory.db`, the SQLite database that Teresis clients can use when pointed at the same file. Recall searches this copy immediately, before a core merge. For the next session's startup context, run `everett trunk merge --llm none` and start a session with the project's hooks enabled. The merge processes all pending facts in this profile.
+By default, Everett also tries to save the fact in `memory.db`, the SQLite database that Teresis clients can use when pointed at the same file. Recall searches this copy immediately, before a core merge. For the next session's startup context, run `everett memory trunk merge --llm none` and start a session with the project's hooks enabled. The merge processes all pending facts in this profile.
 
-The database lives at `EVERETT_MEMORY_DB`, else `$EVERETT_HOME/.local/share/teresis/memory.db`, else `$TERESIS_DB`, else `$XDG_DATA_HOME/teresis/memory.db`, else `~/.local/share/teresis/memory.db`; `EVERETT_MEMORY_DB=off` disables it. `everett learn --key user.editor` names a fact that changes, so a new value replaces the old one in memory search while `everett recall` still returns only the latest. Forget and correct through `everett_core` update memory.db too. Everett uses word and fuzzy matching only; it does not write vectors or rerank.
+The database lives at `EVERETT_MEMORY_DB`, else `$EVERETT_HOME/.local/share/teresis/memory.db`, else `$TERESIS_DB`, else `$XDG_DATA_HOME/teresis/memory.db`, else `~/.local/share/teresis/memory.db`; `EVERETT_MEMORY_DB=off` disables it. `everett memory learn --key user.editor` names a fact that changes, so a new value replaces the old one in memory search while `everett memory recall` still returns only the latest. Forget and correct through `everett_core` update memory.db too. Everett uses word and fuzzy matching only; it does not write vectors or rerank.
 
 Before taking a shared-core lock, Everett prepares private `~/.everett/` and
 `~/.everett/core/` directories. On Windows it can tighten inherited permissions
 on eligible existing memory directories. This does not change permissions on the
 separately configured Teresis database.
 
-Facts are stored in memory.db under scope `global` or `project/<project>`. Recall searches the current or named project plus `global` by default; `--scope project` searches only the project and `--scope global` only global. Outside a project, recall searches global. Writing to memory.db is best effort: a missing, locked, or broken file never fails `everett learn`, which prints a warning instead, and secrets are scrubbed before the copy is written. Gateway connections do not get `everett_recall`.
+Facts are stored in memory.db under scope `global` or `project/<project>`. Recall searches the current or named project plus `global` by default; `--scope project` searches only the project and `--scope global` only global. Outside a project, recall searches global. Writing to memory.db is best effort: a missing, locked, or broken file never fails `everett memory learn`, which prints a warning instead, and secrets are scrubbed before the copy is written. Gateway connections do not get `everett_recall`.
 
 The project is the enclosing git repository's folder name, else the folder name. Your home folder is not a project. Default merge engine: `merge_llm` in the config, else `claude`.
 
@@ -825,13 +776,13 @@ For storage boundaries, mid-session reads, and the relationship to Power Proxy a
 
 ### Nightly auto-merge
 
-`everett trunk schedule` previews a native nightly schedule. Apply it explicitly to run the shared-core merge each day (default 04:00 in the host's local time, `--llm claude`):
+`everett memory trunk schedule` previews a native nightly schedule. Apply it explicitly to run the shared-core merge each day (default 04:00 in the host's local time, `--llm claude`):
 
 ```bash
-everett trunk schedule                       # print the files and activation commands; change nothing
-everett trunk schedule --apply               # write and activate this user's schedule
-everett trunk schedule --at 02:30 --llm codex --apply
-everett trunk schedule --remove --apply      # disable and remove only Everett's schedule
+everett memory trunk schedule                       # print the files and activation commands; change nothing
+everett memory trunk schedule --apply               # write and activate this user's schedule
+everett memory trunk schedule --at 02:30 --llm codex --apply
+everett memory trunk schedule --remove --apply      # disable and remove only Everett's schedule
 ```
 
 | Platform | Files and activation | Inspect runs |
@@ -840,11 +791,11 @@ everett trunk schedule --remove --apply      # disable and remove only Everett's
 | Linux | `$XDG_CONFIG_HOME/systemd/user/dev.everett.core-merge.service` and `.timer` (default `~/.config/systemd/user/`); `systemctl --user daemon-reload`, then `systemctl --user enable --now dev.everett.core-merge.timer` | `journalctl --user -u dev.everett.core-merge.service` |
 | Windows | Task Scheduler registers a daily task for the current user and Everett profile. The task runs while that user is signed in. | `%USERPROFILE%\.everett\logs\merge.log` or the corresponding log under `EVERETT_HOME` |
 
-The job uses the current Everett executable, selected `EVERETT_HOME`, and absolute entries from `PATH`. It runs `everett trunk merge --llm <x>` and skips cleanly when the inbox is empty. `--llm none` needs no harness CLI. Linux units contain only `HOME`, `EVERETT_HOME`, and `PATH` from the installation environment; they do not copy API keys. A configured harness can still read its own account files or environment supplied by the user manager.
+The job uses the current Everett executable, selected `EVERETT_HOME`, and absolute entries from `PATH`. It runs `everett memory trunk merge --llm <x>` and skips cleanly when the inbox is empty. `--llm none` needs no harness CLI. Linux units contain only `HOME`, `EVERETT_HOME`, and `PATH` from the installation environment; they do not copy API keys. A configured harness can still read its own account files or environment supplied by the user manager.
 
 Linux requires systemd and a reachable user manager. If activation fails, Everett exits nonzero with the failed command and leaves the unit files for inspection/retry. The timer uses [`Persistent=true`](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html) to catch a missed run when the user manager starts again. Running while logged out depends on the host's existing user-manager/linger configuration; Everett does not change it.
 
-`everett doctor` checks that the Linux timer is enabled and active; this confirms scheduling, not a completed merge. Check the journal for the actual run result. On macOS it checks the plist and saved executable path. `everett onboard` offers the same "merge shared memory nightly" toggle, or use `--schedule-merge` for an unattended opt-in. Preview and removal do not alter the core or its pending facts.
+`everett setup doctor` checks that the Linux timer is enabled and active; this confirms scheduling, not a completed merge. Check the journal for the actual run result. On macOS it checks the plist and saved executable path. `everett setup` offers the same "merge shared memory nightly" toggle, or use `--schedule-merge` for an unattended opt-in. Preview and removal do not alter the core or its pending facts.
 
 <a id="for-agents-mcp"></a>
 ## Everett MCP tools for coding agents
@@ -925,22 +876,22 @@ Matching runs locally on names and descriptions; no model is called. Only folder
 Register it:
 
 ```bash
-everett install-mcp            # print the registration for Claude Code, Codex, OMP, and Grok
-everett install-mcp --apply    # back up, then register (idempotent)
+everett setup mcp            # print the registration for Claude Code, Codex, OMP, and Grok
+everett setup mcp --apply    # back up, then register (idempotent)
 ```
 
 - **Claude Code**: `claude mcp add --scope user everett -- <everett> mcp`, or `--apply` adds `mcpServers.everett` to `~/.claude.json`.
 - **Codex**: an `[mcp_servers.everett]` block in `~/.codex/config.toml`.
 - **OMP**: `mcpServers.everett` in `~/.omp/agent/mcp.json`. OMP also imports Claude Code's servers.
 - **Grok CLI**: `grok mcp add everett <everett> -- mcp`, or `--apply` appends an `[mcp_servers.everett]` block to `~/.grok/config.toml`. Grok also imports Claude Code's servers by default. Included by default when `~/.grok` exists.
-- **Devin CLI (v3000.3+)**: `everett install-mcp --devin --apply` merges `mcpServers.everett` (launched as `everett mcp --harness devin`) into `~/.config/devin/mcp_config.json` (Windows: `%APPDATA%/devin/mcp_config.json`). This is separate from the session store configured by `DEVIN_HOME`. Existing servers and unrelated environment values are preserved; use `--repair --apply` to back up and refresh a stale registration. `everett install-hooks --devin --apply` adds `SessionStart`/`UserPromptSubmit` hooks to `~/.config/devin/config.json` that record which session the Devin process holds, so MCP calls bind to it.
-- **Muse Code**: `everett install-mcp --muse --apply` merges `mcp_servers.everett` (`transport: "stdio"`, launched as `everett mcp`) into `~/.config/muse/settings.json`, adding `schema_version: 1` when it is missing and preserving existing settings; `--repair --apply` refreshes a stale entry.
+- **Devin CLI (v3000.3+)**: `everett setup mcp --devin --apply` merges `mcpServers.everett` (launched as `everett mcp --harness devin`) into `~/.config/devin/mcp_config.json` (Windows: `%APPDATA%/devin/mcp_config.json`). This is separate from the session store configured by `DEVIN_HOME`. Existing servers and unrelated environment values are preserved; use `--repair --apply` to back up and refresh a stale registration. `everett setup hooks --devin --apply` adds `SessionStart`/`UserPromptSubmit` hooks to `~/.config/devin/config.json` that record which session the Devin process holds, so MCP calls bind to it.
+- **Muse Code**: `everett setup mcp --muse --apply` merges `mcp_servers.everett` (`transport: "stdio"`, launched as `everett mcp`) into `~/.config/muse/settings.json`, adding `schema_version: 1` when it is missing and preserving existing settings; `--repair --apply` refreshes a stale entry.
 
 The registration launches the executable you ran it from with `["mcp"]`. A launcher left by the
 retired Python package (`["-m", "everett", "mcp"]`) is reported stale and replaced by `--apply`.
 For another MCP client, copy the launcher printed by a dry run. Restart clients after changing their registration.
 
-**Caller identity.** Claude Code supplies `CLAUDE_CODE_SESSION_ID` when it starts a stdio MCP server; Grok CLI 1.0.4+ supplies `GROK_SESSION_ID`; Muse Code supplies `MUSE_SESSION_ID`; Codex supplies the current thread on every call as `_meta.threadId` (Unreleased; on `main` after 1.6.0); and `everett gateway` supplies an immutable `EVERETT_SESSION_ID`. Pi, OMP, Devin, and Hermes use session-specific binding (Unreleased): Pi's extension starts its MCP bridge with the session id; the OMP extension and Devin hooks record which session their host processes hold; OMP and Devin MCP servers use `--harness <name>` to bind to their host process. The native Hermes plugin starts a per-session MCP bridge with `EVERETT_SESSION_ID` set. Manual `everett mcp --harness hermes` accepts an explicit `EVERETT_SESSION_ID` or `HERMES_SESSION_ID`; without one, process detection can bind only one unambiguous interactive Hermes CLI session. The printed `install-mcp --hermes` entry omits an explicit ID, and a static ID does not provide the native plugin's per-session gateway binding. The portable Agent Plugins v1 manifest only registers that MCP server; it does not provide the native session bridge or Hermes hooks. When binding is ambiguous or missing, identity-requiring tools return a readable tool error (`isError: true`) that says how to fix it; Everett never guesses. T3 Code threads still need `EVERETT_SESSION_ID` in their MCP launch environment. A model-supplied `session_id` cannot establish or replace a binding; the argument is deprecated, no longer advertised in tool schemas, and a conflicting value is a tool error. Details per harness: [docs/mcp-identity.md](docs/mcp-identity.md).
+**Caller identity.** Claude Code supplies `CLAUDE_CODE_SESSION_ID` when it starts a stdio MCP server; Grok CLI 1.0.4+ supplies `GROK_SESSION_ID`; Muse Code supplies `MUSE_SESSION_ID`; Codex supplies the current thread on every call as `_meta.threadId` (Unreleased; on `main` after 1.6.0); and `everett connect gateway` supplies an immutable `EVERETT_SESSION_ID`. Pi, OMP, Devin, and Hermes use session-specific binding (Unreleased): Pi's extension starts its MCP bridge with the session id; the OMP extension and Devin hooks record which session their host processes hold; OMP and Devin MCP servers use `--harness <name>` to bind to their host process. The native Hermes plugin starts a per-session MCP bridge with `EVERETT_SESSION_ID` set. Manual `everett mcp --harness hermes` accepts an explicit `EVERETT_SESSION_ID` or `HERMES_SESSION_ID`; without one, process detection can bind only one unambiguous interactive Hermes CLI session. The printed `install-mcp --hermes` entry omits an explicit ID, and a static ID does not provide the native plugin's per-session gateway binding. The portable Agent Plugins v1 manifest only registers that MCP server; it does not provide the native session bridge or Hermes hooks. When binding is ambiguous or missing, identity-requiring tools return a readable tool error (`isError: true`) that says how to fix it; Everett never guesses. T3 Code threads still need `EVERETT_SESSION_ID` in their MCP launch environment. A model-supplied `session_id` cannot establish or replace a binding; the argument is deprecated, no longer advertised in tool schemas, and a conflicting value is a tool error. Details per harness: [docs/mcp-identity.md](docs/mcp-identity.md).
 
 **Safety.**
 - The server refuses self-send. If `everett_whoami` cannot identify you, have the owner bind the MCP launch environment before sending. Do not guess another session's identity from its folder or recency.
@@ -956,7 +907,7 @@ Tool failures come back as `isError: true` with a message written for the agent.
 Everything is optional. `~/.everett/config.toml`:
 
 ```toml
-vault = "~/Notes"             # enables `everett trunk`
+vault = "~/Notes"             # enables `everett memory trunk`
 vault_dir = "Everett"         # folder inside the vault (default "Everett")
 default_harness = "claude"    # NEW suggestions: claude | codex | omp | pi | hermes | grok
 # claude_config_dir = "~/.config/claude"  # relocated Claude Code config; CLAUDE_CONFIG_DIR wins
@@ -986,7 +937,7 @@ Local CLI commands, hooks, inbox delivery and SSH peers work signed out.
 Since 2.7.0, local stdio MCP calls also work offline. Upgrade older clients and restart them.
 Each harness session keeps its own binding and inbox.
 
-Run `everett login` once per Everett profile for Cloudflare relay devices and
+Run `everett account login` once per Everett profile for Cloudflare relay devices and
 pairing, addressed inboxes, grants, relay sends, replies to relayed messages and relay status.
 Everett verifies the saved credential online before each of these, so sign-out and revocation
 take effect on the next call. Signed out, they fail with `account_required`; when the check
@@ -1001,7 +952,7 @@ The optional [private mesh console](web-mesh/README.md) is separate from the loc
 dashboard. It is read-only, disabled by default, and needs an owner-approved, expiring
 Cloudflare read grant; GitHub console sign-in alone does not approve access.
 
-`everett login` uses Cloudflare's native
+`everett account login` uses Cloudflare's native
 device approval protocol (not RFC 8628). Approve the named device at the printed
 browser link. Credentials live in `~/.everett/cloudflare-auth.json` (0600), and
 `whoami` verifies them online. `logout` removes the local credential;
@@ -1039,13 +990,13 @@ see [troubleshoot message delivery](docs/messaging-troubleshooting.md).
 | Symptom | Next step |
 | --- | --- |
 | `everett: command not found` | Add the install directory (default `~/.local/bin`; `~/.cargo/bin` for cargo; on Windows rerun the installer with `-AddToPath`) to `PATH`, open a new terminal, then `everett --version`. |
-| `No module named everett` / hooks call `python3` | A registration still points at the retired Python package. Run `everett install-hooks --apply` and `everett install-mcp --apply`. |
-| MCP client shows zero tools | Run `everett doctor`. Check that it reports `tools/call passed` for the server. For a stale/disabled launcher, run `everett install-mcp --claude --repair --apply` (replace `--claude` with `--codex`, `--omp`, `--grok` or `--devin`), then restart/enable the server in the client. Fix malformed config before repair. |
-| OMP or Devin has an old `everett mcp` registration | Run `everett install-mcp --omp --devin --repair --apply` to back up and restore the harness-specific arguments. Restart the affected MCP clients, then run `everett doctor`. |
-| Hermes points to a missing Everett binary | Put `everett` on the PATH visible to Hermes or set `plugins.entries.everett-hermes.settings.binary` in the active profile's `config.yaml` (the default profile uses `~/.hermes/config.yaml`), then restart Hermes. `everett install-mcp --hermes` prints native-plugin install/enable guidance and a separate manual fallback snippet; it does not edit Hermes configuration. |
+| `No module named everett` / hooks call `python3` | A registration still points at the retired Python package. Run `everett setup hooks --apply` and `everett setup mcp --apply`. |
+| MCP client shows zero tools | Run `everett setup doctor`. Check that it reports `tools/call passed` for the server. For a stale/disabled launcher, run `everett setup mcp --claude --repair --apply` (replace `--claude` with `--codex`, `--omp`, `--grok` or `--devin`), then restart/enable the server in the client. Fix malformed config before repair. |
+| OMP or Devin has an old `everett mcp` registration | Run `everett setup mcp --omp --devin --repair --apply` to back up and restore the harness-specific arguments. Restart the affected MCP clients, then run `everett setup doctor`. |
+| Hermes points to a missing Everett binary | Put `everett` on the PATH visible to Hermes or set `plugins.entries.everett-hermes.settings.binary` in the active profile's `config.yaml` (the default profile uses `~/.hermes/config.yaml`), then restart Hermes. `everett setup mcp --hermes` prints native-plugin install/enable guidance and a separate manual fallback snippet; it does not edit Hermes configuration. |
 | Session not found / no live reply | Start a harness session or run `everett --hours 168 ls` for older ones; send to its exact id or title. In MCP, pass `hours: 168` to listing and sending. Hooks need to be enabled; the native Hermes plugin surfaces message-ID notices at hook events, so call `everett_inbox` to read contents. Opt-in local `live_wake` also sends ID-only nudges, while manual/portable MCP setups poll `everett_inbox`. A queued message is not a read receipt. |
 | Codex reports `Interrupted system call (os error 4)` | Delivery is unconfirmed. Check the target session before retrying; for an open session with Everett hooks, use `--mode inbox` (MCP: `mode: "inbox"`). Failed resumes are not retried automatically. |
-| Shared fact missing / scheduling unavailable | Run `everett trunk merge --llm none`, then `everett core`. Run `everett doctor` to inspect the macOS LaunchAgent or Linux systemd user timer. On Linux, inspect `systemctl --user status dev.everett.core-merge.timer` and the service journal; a missing user manager prevents automatic scheduling. |
+| Shared fact missing / scheduling unavailable | Run `everett memory trunk merge --llm none`, then `everett memory core`. Run `everett setup doctor` to inspect the macOS LaunchAgent or Linux systemd user timer. On Linux, inspect `systemctl --user status dev.everett.core-merge.timer` and the service journal; a missing user manager prevents automatic scheduling. |
 
 ## Development
 

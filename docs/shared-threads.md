@@ -11,17 +11,17 @@ An authenticated member (not only an owner admin) can create the thread using th
 first inbox:
 
 ```sh
-everett thread create --from alice@zone-a --to bob@zone-b --idempotency-key create-2026-01
+everett connect thread create --from alice@zone-a --to bob@zone-b --idempotency-key create-2026-01
 ```
 
 The JSON result includes `threadRef.creatorOwner` and `threadRef.threadId`. Copy both values into
 subsequent commands:
 
 ```sh
-everett thread show --creator-owner '["https://issuer.example/","org","org-a"]' --thread-id UUID
-everett thread send --creator-owner '["https://issuer.example/","org","org-a"]' --thread-id UUID \
+everett connect thread show --creator-owner '["https://issuer.example/","org","org-a"]' --thread-id UUID
+everett connect thread send --creator-owner '["https://issuer.example/","org","org-a"]' --thread-id UUID \
   'A text message' --idempotency-key message-1
-everett thread read --creator-owner '["https://issuer.example/","org","org-a"]' --thread-id UUID \
+everett connect thread read --creator-owner '["https://issuer.example/","org","org-a"]' --thread-id UUID \
   --after-seq 0 --limit 20
 ```
 

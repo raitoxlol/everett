@@ -170,7 +170,7 @@ fn unbound_callers_get_readable_tool_errors_not_protocol_errors() {
     ]);
     let who = tool_json(&out[0]["result"]);
     assert_eq!(who["session_id"], "");
-    assert!(who["note"].as_str().unwrap().contains("install-hooks --omp"), "{who}");
+    assert!(who["note"].as_str().unwrap().contains("setup hooks --omp"), "{who}");
     for resp in &out[1..] {
         assert!(resp.get("error").is_none(), "identity failure must not be a JSON-RPC error: {resp}");
         assert_eq!(resp["result"]["isError"], true, "{resp}");

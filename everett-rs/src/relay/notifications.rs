@@ -146,7 +146,7 @@ async fn listen(credential: Credential, sender: watch::Sender<State>) {
             return;
         }
         let jitter = rand::random::<u64>() % (delay / 4 + 1);
-        eprintln!("everett relay: notification connection unavailable; reconnecting with backoff; no inbox polling fallback");
+        eprintln!("everett connect relay: notification connection unavailable; reconnecting with backoff; no inbox polling fallback");
         tokio::time::sleep(Duration::from_secs(delay + jitter)).await;
         delay = (delay * 2).min(300);
     }

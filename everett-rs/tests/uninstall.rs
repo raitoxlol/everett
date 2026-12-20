@@ -1,4 +1,4 @@
-//! `everett uninstall`: dry run by default, removes only what Everett wrote,
+//! `everett setup uninstall`: dry run by default, removes only what Everett wrote,
 //! and leaves everything else (including the binary and `~/.everett`) alone.
 #![cfg(unix)]
 
@@ -164,7 +164,7 @@ fn dry_run_reports_what_would_go_and_changes_nothing() {
         assert!(report.contains(&f.home().join(path).display().to_string()), "{path} missing: {report}");
     }
     assert!(report.contains("would remove"), "{report}");
-    assert!(report.contains("everett uninstall --apply"), "{report}");
+    assert!(report.contains("everett setup uninstall --apply"), "{report}");
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn only_exact_everett_hooks_are_removed() {
         "EVERETT_NOTIFY=none everett hook claude_stop",
         "everett hook claude_stop || true",
         "/usr/bin/everett hook claude_stop --extra",
-        "/usr/bin/everett doctor",
+        "/usr/bin/everett setup doctor",
         "/usr/bin/everett hook my_own_script",
         "/home/me/everett-extras/log_then_claude_stop.sh",
         "my-wrapper /usr/bin/python3 /opt/everett/hooks/claude_stop.py",
@@ -479,10 +479,10 @@ fn other_registrations_are_listed_for_the_user() {
 
     assert_eq!(tree(&f.home()), before, "{report}");
     for step in [
-        "everett trunk schedule --remove --apply",
+        "everett memory trunk schedule --remove --apply",
         "hermes plugins remove everett-hermes",
         "mcp_servers.everett",
-        "everett peer revoke laptop",
+        "everett connect peer revoke laptop",
         "codex plugin remove everett-direct@everett-direct-local",
         "codex plugin marketplace remove everett-direct-local",
     ] {
@@ -493,9 +493,9 @@ fn other_registrations_are_listed_for_the_user() {
 #[test]
 fn help_describes_the_dry_run_default() {
     let f = fixture();
-    let top = ok(&f, &["--help"]);
+    let top = ok(&f, &["setup", "--help"]);
     assert!(top.lines().any(|line| line.trim_start().starts_with("uninstall ")), "{top}");
-    let help = ok(&f, &["uninstall", "--help"]);
+    let help = ok(&f, &["setup", "uninstall", "--help"]);
     assert!(help.contains("--apply"), "{help}");
     assert!(help.contains("dry run"), "{help}");
     assert!(help.contains("~/.everett"), "{help}");

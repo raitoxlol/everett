@@ -102,7 +102,7 @@ def _status(
                     device = data.get("device_name") or ""
                     account = f"{owner} ({device})" if device else str(owner)
                 elif data.get("signed_in") is False:
-                    account = "signed out (local tools work; `everett login` adds Cloudflare relay features)"
+                    account = "signed out (local tools work; `everett account login` adds Cloudflare relay features)"
         except json.JSONDecodeError:
             pass
 

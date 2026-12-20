@@ -310,7 +310,7 @@ fn session_start_hooks_inject_bounded_core() {
         assert!(started.elapsed().as_secs_f64() < 5.0, "{stem}");
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
         let ctx = parsed["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-        for needle in [".everett/cards/abc.md", "Atlas uses pnpm", "global fact 0", "everett learn"] {
+        for needle in [".everett/cards/abc.md", "Atlas uses pnpm", "global fact 0", "everett memory learn"] {
             assert!(ctx.contains(needle), "{stem}: {needle}");
         }
         let shared = ctx.split_once("Everett shared core").unwrap().1;

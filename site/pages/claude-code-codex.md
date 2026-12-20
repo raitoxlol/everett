@@ -49,18 +49,18 @@ everett --version
 The fastest path registers hooks and MCP for every agent Everett detects:
 
 ```sh
-everett onboard --yes --no-backfill
-everett doctor
+everett setup --yes --no-backfill
+everett setup doctor
 ```
 
 `--no-backfill` skips generating cards for old sessions; drop it if you want history
 summarized. To configure one agent at a time instead:
 
 ```sh
-everett install-hooks --claude --apply
-everett install-mcp --claude --apply
-everett install-hooks --codex --apply
-everett install-mcp --codex --apply
+everett setup hooks --claude --apply
+everett setup mcp --claude --apply
+everett setup hooks --codex --apply
+everett setup mcp --codex --apply
 ```
 
 Each `--apply` backs up the harness config before merging. Then **quit and reopen** Claude Code
@@ -94,7 +94,7 @@ everett ls --harness codex --hours 72 --json
 If you are unsure which session has the context, preview routing without sending.
 
 ```sh
-everett route "cap upload retries at 5 and add a test"
+everett ls route "cap upload retries at 5 and add a test"
 ```
 
 Routing answers `SESSION` (one clear match — `send` would deliver there), `NEW` (no match), or
@@ -137,7 +137,7 @@ the sending session or terminal:
 ```sh
 everett inbox --peek
 everett status MESSAGE_ID --json
-everett sent
+everett status
 ```
 
 Replace `MESSAGE_ID` with the original `message_id`. In the same sender's output,
@@ -153,12 +153,12 @@ that a session is running. See [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor` and restart the client. If
+- **Tools missing in the agent** — run `everett setup doctor` and restart the client. If
   `everett_ls` asks for an account on 2.6.1, upgrade and restart the client.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
-- **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either
+- **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett ls route` and either
   pick a candidate with `--to`, or pass `--spawn` to start a new session deliberately.
 - **Message queued but never picked up** — the target has no injection hook or polling yet.
   Check [Troubleshoot delivery](/messaging-troubleshooting/) for the failed step.
-- **Nothing works** — `everett doctor` prints the exact next command for each launcher.
+- **Nothing works** — `everett setup doctor` prints the exact next command for each launcher.

@@ -321,12 +321,12 @@ pub fn identify(want: Option<&str>) -> std::result::Result<Option<Map<String, Va
 /// One actionable sentence on how to bind a harness's MCP server to its session.
 pub fn setup_hint(harness: &str) -> String {
     match harness {
-        "pi" => "Run `everett install-hooks --pi --apply`; the Everett Pi extension exposes tools through Pi's registerTool API and binds each MCP bridge to the session. Then restart pi.".into(),
-        "omp" => "Run `everett install-hooks --omp --apply` and `everett install-mcp --omp --repair --apply`, then restart omp.".into(),
-        "devin" => "Run `everett install-hooks --devin --apply` and `everett install-mcp --devin --repair --apply`, then restart devin.".into(),
+        "pi" => "Run `everett setup hooks --pi --apply`; the Everett Pi extension exposes tools through Pi's registerTool API and binds each MCP bridge to the session. Then restart pi.".into(),
+        "omp" => "Run `everett setup hooks --omp --apply` and `everett setup mcp --omp --repair --apply`, then restart omp.".into(),
+        "devin" => "Run `everett setup hooks --devin --apply` and `everett setup mcp --devin --repair --apply`, then restart devin.".into(),
         "hermes" => "Install and enable the native everett-hermes plugin (`hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes`) and restart Hermes so each session binds its own Everett identity.".into(),
-        "claude" | "codex" | "grok" | "muse" => format!("{} binds automatically; rerun `everett install-mcp --{} --repair --apply` and restart it.", harness, harness),
-        _ => "Register Everett with `everett install-mcp --<harness> --apply` (it writes the right launcher), or set EVERETT_SESSION_ID in this MCP server's launch environment; see docs/mcp-identity.md.".into(),
+        "claude" | "codex" | "grok" | "muse" => format!("{} binds automatically; rerun `everett setup mcp --{} --repair --apply` and restart it.", harness, harness),
+        _ => "Register Everett with `everett setup mcp --<harness> --apply` (it writes the right launcher), or set EVERETT_SESSION_ID in this MCP server's launch environment; see docs/mcp-identity.md.".into(),
     }
 }
 

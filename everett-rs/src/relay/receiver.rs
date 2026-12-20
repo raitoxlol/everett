@@ -94,7 +94,7 @@ impl Lease {
         if let Err(error) = crate::storage::save(&status, &bytes) {
             discard_status(&status);
             eprintln!(
-                "everett relay: receiver status could not be written; delivery continues: {}",
+                "everett connect relay: receiver status could not be written; delivery continues: {}",
                 error.message
             );
         }

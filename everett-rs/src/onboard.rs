@@ -238,7 +238,7 @@ fn jev_skip_line(prefix: &str) -> String {
         format!("jev: {}; using local matching", prefix)
     } else {
         format!(
-            "jev: {}; a key is still set ({}) and routing will use it (`everett doctor` tests it)",
+            "jev: {}; a key is still set ({}) and routing will use it (`everett setup doctor` tests it)",
             prefix,
             key_source_label(source)
         )
@@ -379,7 +379,7 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
         let mut l = if result.errors.is_empty() {
             vec![format!("Everett onboarding finished with {} warning(s):", warnings.len())]
         } else {
-            vec!["Everett setup needs attention. Run everett doctor.".to_string()]
+            vec!["Everett setup needs attention. Run everett setup doctor.".to_string()]
         };
         l.extend(warnings.iter().map(|w| format!("  WARNING: {}", w)));
         l
@@ -411,15 +411,15 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
     }
     if mcp_selected && result.errors.is_empty() {
         lines.extend([
-            "Verify: `everett doctor` checks configuration and the MCP launcher.".to_string(),
+            "Verify: `everett setup doctor` checks configuration and the MCP launcher.".to_string(),
             "It does not prove a client loaded Everett tools.".to_string(),
             "Restart each selected MCP client; ask it to list available Everett tools.".to_string(),
             "Call `everett_ls`; a returned session list, even empty, verifies the tool.".to_string(),
-            "Local tools need no sign-in; `everett login` only adds Cloudflare relay.".to_string(),
+            "`everett account login` only adds Cloudflare relay.".to_string(),
             "Saved settings alone are not proof.".to_string(),
         ]);
     } else if mcp_selected {
-        lines.push("`everett doctor` checks configuration and the MCP launcher; it does not prove a client loaded Everett tools.".to_string());
+        lines.push("`everett setup doctor` checks configuration and the MCP launcher; it does not prove a client loaded Everett tools.".to_string());
     }
     lines.extend([
         String::new(),
@@ -467,7 +467,7 @@ pub fn setup_warnings(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> 
     let mcp_on = cfg.mcp.iter().any(|(_, on)| *on);
     if cfg.detected.is_empty() {
         warnings.push(format!(
-            "No supported harness was found ({}). Nothing was configured; install one and rerun `everett onboard --yes`.",
+            "No supported harness was found ({}). Nothing was configured; install one and rerun `everett setup --yes`.",
             crate::harness::NATIVE.join(", ")
         ));
     } else if !hooks_on && !mcp_on && cfg.detected.iter().all(|h| h == "hermes") {
@@ -475,7 +475,7 @@ pub fn setup_warnings(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> 
     } else if !hooks_on && !mcp_on {
         warnings.push(
             "No hooks or MCP registrations were selected, so no agent can reach Everett yet. \
-             Rerun without --no-mcp, or run `everett install-mcp --apply`."
+             Rerun without --no-mcp, or run `everett setup mcp --apply`."
                 .to_string(),
         );
     }
@@ -704,11 +704,11 @@ fn run_plain(args: &Options) -> Result<i32, QuitOnboarding> {
 
 pub fn run(args: &Options) -> i32 {
     if args.schedule_merge && crate::trunk_schedule::Scheduler::current().is_none() {
-        eprintln!("everett onboard: --schedule-merge requires macOS launchd or Linux systemd; use `everett trunk merge --llm none`.");
+        eprintln!("everett setup: --schedule-merge requires macOS launchd or Linux systemd; use `everett memory trunk merge --llm none`.");
         return 2;
     }
     if !(1..=30).contains(&args.span_days) {
-        eprintln!("everett onboard: --span-days must be between 1 and 30.");
+        eprintln!("everett setup: --span-days must be between 1 and 30.");
         return 2;
     }
     if args.yes {

@@ -85,7 +85,7 @@ fn running_stdio_server_rechecks_saved_credential() {
     assert_eq!(account(&request(7, "tools/call", args))["status"], "signed_out");
     let denied = request(8, "tools/call", relay);
     assert_eq!(denied["structuredContent"]["code"], "account_required", "{denied}");
-    assert!(denied.to_string().contains("everett login"));
+    assert!(denied.to_string().contains("everett account login"));
     drop(input);
     assert!(child.wait().unwrap().success());
 }
@@ -127,7 +127,7 @@ fn gateway_worker_rejects_public_mcp_and_unscoped_operations() {
     let output = fixture.run_stdin(&["mcp"], &format!("{call}\n"), &binding);
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["result"]["isError"], true);
-    assert!(response.to_string().contains("everett login"));
+    assert!(response.to_string().contains("everett account login"));
 
     let scoped_call = json!({
         "jsonrpc":"2.0", "id":2, "method":"everett/gateway/call",
@@ -146,5 +146,5 @@ fn gateway_worker_rejects_public_mcp_and_unscoped_operations() {
     let output = fixture.run_stdin(&["mcp"], &format!("{call}\n"), &worker_binding);
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["result"]["isError"], true);
-    assert!(response.to_string().contains("everett login"));
+    assert!(response.to_string().contains("everett account login"));
 }

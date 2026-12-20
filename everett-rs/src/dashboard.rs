@@ -204,7 +204,7 @@ fn dispatch(request: &Request, hours: f64, port: u16) -> (u16, &'static str, Str
                     Err(error) => (Vec::new(), format!("Authenticated directory unavailable: {}", error.message)),
                 }
             } else {
-                (Vec::new(), "Sign in and run everett relay expose SESSION to share an author/session card. Local sessions below are not authenticated peer advertisements.".into())
+                (Vec::new(), "Sign in and run everett connect relay expose SESSION to share an author/session card. Local sessions below are not authenticated peer advertisements.".into())
             };
             // Copied commands use the default send window and its full candidate set.
             let send_sessions = if authors
@@ -407,7 +407,7 @@ pub fn render_with_authors(
       <div class="attention"><strong>{attention}</strong><span>need attention</span></div>
       <div><strong>{cards}</strong><span>with Everett cards</span></div>
     </section>
-    <section class="workspace" id="authors" aria-label="Authenticated authors"><div class="workspace-head"><div><h2>Exposed author cards</h2><p>Authenticated account peers · no manual pairing · <code>everett relay authors</code></p></div></div><p class="directory-note">{directory_note}</p><div class="author-cards">{authored}</div></section>
+    <section class="workspace" id="authors" aria-label="Authenticated authors"><div class="workspace-head"><div><h2>Exposed author cards</h2><p>Authenticated account peers · no manual pairing · <code>everett connect relay authors</code></p></div></div><p class="directory-note">{directory_note}</p><div class="author-cards">{authored}</div></section>
     <section class="workspace" id="sessions">
       <div class="workspace-head">
         <div><h2>Session manifest</h2><p id="visible-count" aria-live="polite">{} shown</p></div>
@@ -423,8 +423,8 @@ pub fn render_with_authors(
     </section>
     <section class="lower-grid">
       <article class="coverage" aria-labelledby="coverage-title"><div><h2 id="coverage-title">Harness coverage</h2><p>Detected in this {}</p></div><ul>{coverage}</ul></article>
-      <article class="runbook" id="core"><h2>Shared core</h2><p>Project knowledge shared through Everett's hooks and MCP.</p><code>everett core</code><button type="button" data-copy="everett core">Copy command</button></article>
-      <article class="runbook" id="setup"><h2>Setup check</h2><p>Inspect stores, hooks, cards, and router health from the CLI.</p><code>everett doctor</code><button type="button" data-copy="everett doctor">Copy command</button></article>
+      <article class="runbook" id="core"><h2>Shared core</h2><p>Project knowledge shared through Everett's hooks and MCP.</p><code>everett memory core</code><button type="button" data-copy="everett memory core">Copy command</button></article>
+      <article class="runbook" id="setup"><h2>Setup check</h2><p>Inspect stores, hooks, cards, and router health from the CLI.</p><code>everett setup doctor</code><button type="button" data-copy="everett setup doctor">Copy command</button></article>
     </section>
     <footer><span>Read-only local dashboard</span><span>Provider stores remain untouched</span></footer>
   </main>
@@ -455,7 +455,7 @@ fn session_row(session: &Session, index: usize, at: f64, hours: f64) -> String {
     let send_label = if session.remote_registration { "Copy preview command" } else { "Copy send command" };
     let commands = [
         (send_label, send.as_deref()),
-        ("Copy route command", Some("everett route \"Your task\" --router local")),
+        ("Copy route command", Some("everett ls route \"Your task\" --router local")),
         ("Copy events command", Some(events.as_str())),
     ].into_iter().filter_map(|(label, command)| {
         let command = command?;
@@ -529,7 +529,7 @@ fn session_row(session: &Session, index: usize, at: f64, hours: f64) -> String {
 }
 
 fn empty_state() -> String {
-    r#"<div class="empty-state"><span class="empty-mark" aria-hidden="true"></span><div><h3>No recent sessions yet</h3><p>Start a supported coding agent, then refresh. If one should be here, run <code>everett doctor</code>.</p></div></div>"#.to_string()
+    r#"<div class="empty-state"><span class="empty-mark" aria-hidden="true"></span><div><h3>No recent sessions yet</h3><p>Start a supported coding agent, then refresh. If one should be here, run <code>everett setup doctor</code>.</p></div></div>"#.to_string()
 }
 
 fn harness_options() -> String {
@@ -650,7 +650,7 @@ mod tests {
     fn empty_dashboard_teaches_recovery() {
         let page = render(&[], 72.0, 0.0);
         assert!(page.contains("No recent sessions yet"));
-        assert!(page.contains("everett doctor"));
+        assert!(page.contains("everett setup doctor"));
     }
 
     fn roundtrip(port: u16, request: &str) -> String {
@@ -752,7 +752,7 @@ mod tests {
         assert!(page.contains("no usable send address"));
         assert!(page.contains("Copy route command"));
         assert!(page.contains("Copy events command"));
-        assert!(page.contains("everett route &quot;Your task&quot; --router local"));
+        assert!(page.contains("everett ls route &quot;Your task&quot; --router local"));
         assert!(page.contains("everett events --session"));
         assert!(!page.contains("<id>"));
         assert!(page.contains("Route and events commands are read-only."));

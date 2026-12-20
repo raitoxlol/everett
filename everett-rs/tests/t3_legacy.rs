@@ -132,7 +132,7 @@ fn doctor_shows_grok_and_t3code_stores() {
     let text = fx.stdout(&fx.run(&["doctor", "--hours", "72"]));
     let grok_root = fx.home().join(".grok/sessions");
     for want in [format!("{} (found)", grok_root.display()), format!("{} (found); 4 thread(s) with a harness session id", db.display()),
-                 "run `everett install-hooks --grok --apply`".to_string()] {
+                 "run `everett setup hooks --grok --apply`".to_string()] {
         assert!(text.contains(&want), "missing {want:?} in\n{text}");
     }
 }
