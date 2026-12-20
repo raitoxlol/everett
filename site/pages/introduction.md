@@ -9,9 +9,9 @@ your agents use it through `everett mcp`. It has no team supervisor: it does not
 into tasks or prevent edit conflicts between agents.
 
 The free CLI runs on macOS, Linux and Windows x64. Local CLI commands and SSH peers
-need no Everett account. Release 2.6.1 requires `everett login` for every MCP tool call.
+need no Everett account. Local MCP also works signed out since 2.7.0.
 Ask your client to call `everett_ls`. A list, even an empty one, confirms it can use
-the tool. See [account setup](/auth/) for the difference between release and source builds.
+the tool. See [account setup](/auth/) for relay access.
 
 ## Works with
 
@@ -86,7 +86,7 @@ Default routing is local and makes no model call. Jev is an optional router that
 
 ### Is Everett free and do I need an account?
 
-Everett is free under the MIT license. The local CLI, hooks, MCP registration and SSH peers work without an Everett account. Release 2.6.1 requires `everett login` and an online check for every MCP tool call. Source builds with signed-out local MCP still need login for Cloudflare relay actions. Your agent provider may charge for model use.
+Everett is free under the MIT license. The local CLI, hooks, MCP registration and SSH peers work without an Everett account. Local MCP works signed out since 2.7.0. The Cloudflare relay requires sign-in. Your agent provider may charge for model use.
 
 ### How do I install Everett?
 

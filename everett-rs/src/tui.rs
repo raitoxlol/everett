@@ -19,14 +19,14 @@ use ratatui::{Frame, Terminal};
 
 use crate::onboard::{self, OnboardConfig};
 
-const STEP_TITLES: &[&str] = &[
-    "Welcome",
-    "Account",
-    "Agents",
-    "Setup",
-    "Review",
-    "Instructions",
-];
+#[derive(Clone, Copy)]
+enum Step {
+    Connect = 1,
+    Agents,
+    Review,
+    Instructions,
+}
+
 const MIN_COLS: u16 = 54;
 const MIN_ROWS: u16 = 14;
 // Last SIGWINCH size. crossterm::terminal::size() can lag a Resize event
@@ -146,7 +146,7 @@ fn put(f: &mut Frame, y: u16, x: u16, text: &str, style: Style) {
     );
 }
 
-fn draw_frame(f: &mut Frame, p: &Palette, step: usize, title: &str) -> Option<u16> {
+fn draw_frame(f: &mut Frame, p: &Palette, step: Step, title: &str) -> Option<u16> {
     let area = f.area();
     if area.height < MIN_ROWS || area.width < MIN_COLS {
         if area.height == 0 || area.width == 0 {
@@ -161,7 +161,7 @@ fn draw_frame(f: &mut Frame, p: &Palette, step: usize, title: &str) -> Option<u1
         return None;
     }
     put(f, 0, 2, "everett / setup", p.accent);
-    let indicator = format!("{} / {}", step, STEP_TITLES.len());
+    let indicator = format!("{} / {}", step as usize, Step::Instructions as usize);
     put(
         f,
         0,
@@ -185,12 +185,13 @@ fn footer(f: &mut Frame, p: &Palette, hint: &str) {
 }
 
 fn primary_action(f: &mut Frame, p: &Palette, area: Rect, label: &str) {
+    action(f, p, area, if p.ascii { " Enter " } else { " Enter ↵ " }, label);
+}
+
+fn action(f: &mut Frame, p: &Palette, area: Rect, key: &str, label: &str) {
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(
-                if p.ascii { " Enter " } else { " Enter ↵ " },
-                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            ),
+            Span::styled(key, Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)),
             Span::raw("  "),
             Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(if p.ascii { " ->" } else { " →" }, p.accent),
@@ -351,21 +352,31 @@ fn is_quit(k: &KeyCode) -> bool {
     matches!(k, KeyCode::Char('q') | KeyCode::Esc)
 }
 
+fn scroll_paragraph(f: &mut Frame, area: Rect, paragraph: Paragraph<'_>, scroll: &mut u16) -> u16 {
+    let paragraph = paragraph.wrap(Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(area.width)
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    *scroll = (*scroll).min(max_scroll);
+    f.render_widget(paragraph.scroll((*scroll, 0)), area);
+    max_scroll
+}
+
 fn pause(
     t: &mut Terminal<CrosstermBackend<io::Stdout>>,
     p: &Palette,
-    step: usize,
+    step: Step,
     title: &str,
     lines: &[String],
     allow_back: bool,
     hint: Option<&str>,
 ) -> TResult<Dir> {
-    let hint = hint.map(str::to_string).unwrap_or_else(|| {
-        if allow_back {
-            "enter continue   b back   q quit".into()
-        } else {
-            "enter continue   q quit".into()
-        }
+    let body = lines.join("\n");
+    let hint = hint.unwrap_or(if allow_back {
+        "enter continue   b back   q quit"
+    } else {
+        "enter continue   q quit"
     });
     let mut scroll = 0u16;
     let mut max_scroll = 0u16;
@@ -373,31 +384,13 @@ fn pause(
         t.draw(|f| {
             if let Some(y) = draw_frame(f, p, step, title) {
                 let area = f.area();
-                let mut wrapped = Vec::new();
-                for line in lines {
-                    let mut row = String::new();
-                    for character in line.chars() {
-                        let mut next = row.clone();
-                        next.push(character);
-                        if Line::from(next.as_str()).width() > (area.width - 4) as usize {
-                            wrapped.push(Line::from(std::mem::take(&mut row)));
-                        }
-                        row.push(character);
-                    }
-                    wrapped.push(Line::from(row));
-                }
-                let height = area.height - y - 2;
-                max_scroll = wrapped
-                    .len()
-                    .saturating_sub(height as usize)
-                    .min(u16::MAX as usize) as u16;
-                let paragraph = Paragraph::new(wrapped);
-                scroll = scroll.min(max_scroll);
-                f.render_widget(
-                    paragraph.scroll((scroll, 0)),
-                    Rect::new(2, y, area.width - 4, height),
+                max_scroll = scroll_paragraph(
+                    f,
+                    Rect::new(2, y, area.width - 4, area.height - y - 2),
+                    Paragraph::new(body.as_str()),
+                    &mut scroll,
                 );
-                footer(f, p, &hint);
+                footer(f, p, hint);
             }
         })
         .map_err(|_| Quit)?;
@@ -405,7 +398,7 @@ fn pause(
             k if is_quit(&k) => return Err(Quit),
             KeyCode::Enter => return Ok(Dir::Forward),
             KeyCode::Char('b') if allow_back => return Ok(Dir::Back),
-            KeyCode::Down | KeyCode::Char('j') => scroll = (scroll + 1).min(max_scroll),
+            KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1).min(max_scroll),
             KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
             KeyCode::PageDown => scroll = scroll.saturating_add(5).min(max_scroll),
             KeyCode::PageUp => scroll = scroll.saturating_sub(5),
@@ -417,136 +410,67 @@ fn pause(
 }
 
 fn screen_welcome(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palette) -> TResult<Dir> {
+    let configured = crate::cloudflare_auth::onboarding_issuer().is_some();
     let motion = Motion::new();
+    let mut status = if configured {
+        "Sign in for Cloudflare relay.".to_string()
+    } else {
+        "Cloudflare sign-in unavailable.".to_string()
+    };
     loop {
         t.draw(|f| {
-            let Some(y) = draw_frame(f, p, 1, "Welcome to Everett") else {
+            let Some(y) = draw_frame(f, p, Step::Connect, "Welcome to Everett") else {
                 return;
             };
             let area = f.area();
-            if area.width >= 76 && area.height >= 22 {
+            let (x, top, button) = if area.width >= 76 && area.height >= 22 {
                 let top = y + (area.height - 20) / 2;
                 draw_balloon(f, p, Rect::new(3, top, 29, 11), motion.elapsed());
-                put(f, top + 1, 36, "Your agents, connected.", p.cyan);
-                put(
-                    f,
-                    top + 3,
-                    36,
-                    "Local setup needs no Everett account.",
-                    Style::default(),
-                );
-                put(f, top + 4, 36, "Local MCP tools work signed out.", p.violet);
-                primary_action(
-                    f,
-                    p,
-                    Rect::new(36, top + 7, area.width - 38, 3),
-                    "Choose setup path",
-                );
-                put(f, area.height - 4, 4, "Choose. Review. Connect.", p.dim);
+                (36, top + 1, top + 7)
             } else {
-                put(f, y, 2, "Local setup needs no Everett account.", p.cyan);
-                put(f, y + 2, 2, "Local MCP tools work signed out.", p.violet);
-                put(f, y + 5, 2, "Review every change first.", p.dim);
                 if area.width >= 60 {
                     draw_balloon(f, p, Rect::new(area.width - 18, y, 16, 6), motion.elapsed());
                 }
-                primary_action(
-                    f,
-                    p,
-                    Rect::new(2, area.height - 4, area.width - 4, 3),
-                    "Choose setup path",
-                );
-            }
-            footer(f, p, "d explore Everett   q quit");
+                (2, y, area.height - 4)
+            };
+            let width = if x == 2 && area.width >= 60 { area.width - 21 } else { area.width - x - 2 };
+            put(f, top, x, "Send work between agent sessions.", p.cyan);
+            put(f, top + 2, x, "Local setup and MCP need no account.", Style::default());
+            f.render_widget(
+                Paragraph::new(status.as_str()).style(p.amber).wrap(Wrap { trim: false }),
+                Rect::new(x, top + 3, width, button - top - 3),
+            );
+            primary_action(f, p, Rect::new(x, button, area.width - x - 2, 3), "Continue on this computer");
+            footer(f, p, if configured {
+                "d explore   g sign in with GitHub   q quit"
+            } else {
+                "d explore   q quit"
+            });
         })
         .map_err(|_| Quit)?;
         match motion.read(6.0)? {
             k if is_quit(&k) => return Err(Quit),
-            KeyCode::Enter => return Ok(Dir::Forward),
-            KeyCode::Char('d') => {
-                screen_explanation(t, p)?;
-            }
-            _ => {}
+            KeyCode::Enter | KeyCode::Char('l') => return Ok(Dir::Forward),
+            KeyCode::Char('d') => match screen_explanation(t, p)? {
+                Dir::Forward => return Ok(Dir::Forward),
+                _ => continue,
+            },
+            KeyCode::Char('g') if configured => {}
+            _ => continue,
         }
-    }
-}
-
-fn screen_account(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palette) -> TResult<Dir> {
-    let configured = crate::cloudflare_auth::onboarding_issuer().is_some();
-    let mut attempt = false;
-    let mut verified = false;
-    let mut status = if configured {
-        "Local agents and MCP tools work without an account.\nSign in only to add Cloudflare relay across devices.\nBrowser sign-in only opens after you confirm.".to_string()
-    } else {
-        "Sign-in is not available in this build.\nLocal setup and MCP tools work without it;\nonly Cloudflare relay needs sign-in.".to_string()
-    };
-    loop {
-        t.draw(|f| {
-            if let Some(y) = draw_frame(f, p, 2, "Choose how to connect") {
-                let area = f.area();
-                f.render_widget(
-                    Paragraph::new(status.as_str())
-                        .style(if verified { p.green } else { p.amber })
-                        .wrap(Wrap { trim: false }),
-                    Rect::new(2, y, area.width - 4, area.height - y - 6),
-                );
-                primary_action(
-                    f,
-                    p,
-                    Rect::new(2, area.height - 4, area.width - 4, 3),
-                    if verified {
-                        "Choose your agents"
-                    } else if configured {
-                        "Sign in with GitHub"
-                    } else {
-                        "Continue on this computer"
-                    },
-                );
-                footer(
-                    f,
-                    p,
-                    if verified {
-                        "enter continue   b back   q quit"
-                    } else if configured {
-                        "enter sign in   l continue locally   b back   q quit"
-                    } else {
-                        "enter or l continue locally   b back   q quit"
-                    },
-                );
-            }
-        })
-        .map_err(|_| Quit)?;
-        if attempt {
-            attempt = false;
-            disable_raw_mode().map_err(|_| Quit)?;
-            execute!(t.backend_mut(), LeaveAlternateScreen, cursor::Show).map_err(|_| Quit)?;
-            let result = crate::cloudflare_auth::onboard_sign_in(
-                std::env::var_os("SSH_CONNECTION").is_none()
-                    && std::env::var_os("SSH_TTY").is_none(),
-            );
-            enable_raw_mode().map_err(|_| Quit)?;
-            execute!(t.backend_mut(), EnterAlternateScreen, cursor::Hide).map_err(|_| Quit)?;
-            t.clear().map_err(|_| Quit)?;
-            status = match result {
-                Ok(identity) => {
-                    verified = identity["verified"] == true;
-                    if verified { return Ok(Dir::Forward); }
-                    format!("Signed in. Identity verified for {}.\nBrowser approval complete; you can close that page.", identity["device_name"].as_str().unwrap_or("this computer"))
-                }
-                Err(error) => format!("Sign-in did not complete: {error}"),
-            };
-            continue;
-        }
-        match read_key()? {
-            k if is_quit(&k) => return Err(Quit),
-            KeyCode::Char('b') => return Ok(Dir::Back),
-            KeyCode::Char('l') if !verified => return Ok(Dir::Forward),
-            KeyCode::Enter if verified || !configured => return Ok(Dir::Forward),
-            KeyCode::Enter => {
-                attempt = true;
-            }
-            _ => {}
-        }
+        disable_raw_mode().map_err(|_| Quit)?;
+        execute!(t.backend_mut(), LeaveAlternateScreen, cursor::Show).map_err(|_| Quit)?;
+        let result = crate::cloudflare_auth::onboard_sign_in(
+            std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none(),
+        );
+        enable_raw_mode().map_err(|_| Quit)?;
+        execute!(t.backend_mut(), EnterAlternateScreen, cursor::Hide).map_err(|_| Quit)?;
+        t.clear().map_err(|_| Quit)?;
+        status = match result {
+            Ok(identity) if identity["verified"] == true => return Ok(Dir::Forward),
+            Ok(_) => "Sign-in is unverified. Retry or continue locally.".to_string(),
+            Err(error) => format!("Sign-in did not complete: {error}"),
+        };
     }
 }
 
@@ -666,7 +590,7 @@ fn screen_explanation(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palett
     let mut max_scroll = 0usize;
     loop {
         t.draw(|f| {
-            let Some(y) = draw_frame(f, p, 2, "What can Everett do?") else {
+            let Some(y) = draw_frame(f, p, Step::Connect, "What can Everett do?") else {
                 return;
             };
             let area = f.area();
@@ -751,7 +675,7 @@ fn screen_explanation(t: &mut Terminal<CrosstermBackend<io::Stdout>>, p: &Palett
                 topic = (topic + EXPLANATION_TOPICS.len() - 1) % EXPLANATION_TOPICS.len();
                 scroll = 0;
             }
-            KeyCode::Down | KeyCode::Char('j') => scroll = (scroll + 1).min(max_scroll),
+            KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1).min(max_scroll),
             KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
             KeyCode::PageDown => scroll = (scroll + page_height).min(max_scroll),
             KeyCode::PageUp => scroll = scroll.saturating_sub(page_height),
@@ -892,8 +816,7 @@ fn connection_tabs(f: &mut Frame, p: &Palette, tab: usize) {
 
 struct AgentChoice {
     harness: String,
-    sessions: usize,
-    events: Vec<String>,
+    hook_count: usize,
     mcp: bool,
 }
 
@@ -901,20 +824,14 @@ impl AgentChoice {
     fn choices(cfg: &OnboardConfig, allow_mcp: bool) -> Vec<Self> {
         cfg.detected
             .iter()
-            .map(|(harness, sessions)| {
-                let mut events: Vec<_> = cfg
+            .map(|harness| Self {
+                harness: harness.clone(),
+                hook_count: cfg
                     .hooks
                     .iter()
                     .find(|(h, _)| h == harness)
-                    .map(|(_, events)| events.keys().cloned().collect())
-                    .unwrap_or_default();
-                events.sort();
-                Self {
-                    harness: harness.clone(),
-                    sessions: *sessions,
-                    events,
-                    mcp: allow_mcp && cfg.mcp.iter().any(|(h, _)| h == harness),
-                }
+                    .map_or(0, |(_, events)| events.len()),
+                mcp: allow_mcp && cfg.mcp.iter().any(|(h, _)| h == harness),
             })
             .collect()
     }
@@ -932,18 +849,23 @@ impl AgentChoice {
         }
     }
 
-    fn selected(&self, cfg: &OnboardConfig) -> usize {
+    fn enabled(&self, cfg: &OnboardConfig) -> (usize, bool) {
         let hooks = cfg
             .hooks
             .iter()
             .find(|(h, _)| *h == self.harness)
             .map(|(_, events)| events.values().filter(|on| **on).count())
             .unwrap_or(0);
-        hooks + usize::from(self.mcp && cfg.mcp.iter().any(|(h, on)| *h == self.harness && *on))
+        (hooks, self.mcp && cfg.mcp.iter().any(|(h, on)| *h == self.harness && *on))
+    }
+
+    fn selected(&self, cfg: &OnboardConfig) -> usize {
+        let (hooks, tools) = self.enabled(cfg);
+        hooks + usize::from(tools)
     }
 
     fn total(&self) -> usize {
-        self.events.len() + usize::from(self.mcp)
+        self.hook_count + usize::from(self.mcp)
     }
 
     fn toggle(&self, cfg: &mut OnboardConfig) {
@@ -989,9 +911,14 @@ fn screen_agents(
                 draw_agents(f, p, cfg, &agents, &mut state, &motion);
                 if f.area().width >= MIN_COLS && f.area().height >= MIN_ROWS {
                     connection_tabs(f, p, tab);
-                    footer(f, p, "1-3 tabs  space select  d details  b back  q quit");
+                    let keys = if agents.is_empty() {
+                        "1-3 tabs   enter continue   b back   q quit"
+                    } else {
+                        "1-3 tabs j/k move space pick  d info b back q quit"
+                    };
+                    footer(f, p, keys);
                 }
-            } else if draw_frame(f, p, 3, "Choose your agents").is_some() {
+            } else if draw_frame(f, p, Step::Agents, "Choose your agents").is_some() {
                 let area = f.area();
                 connection_tabs(f, p, tab);
                 let items = options
@@ -1031,7 +958,7 @@ fn screen_agents(
                     Rect::new(2, area.height - 4, area.width - 4, 3),
                     "Review connection setup",
                 );
-                footer(f, p, "1-3 tabs  space select  d details  b back  q quit");
+                footer(f, p, "1-3 tabs j/k move space pick  d info b back q quit");
             }
         })
         .map_err(|_| Quit)?;
@@ -1108,7 +1035,7 @@ fn connection_guide(
     pause(
         t,
         p,
-        4,
+        Step::Agents,
         &format!("{} / {}", choice.name(), choice.status()),
         &choice.guide(),
         true,
@@ -1116,53 +1043,10 @@ fn connection_guide(
     )
 }
 
-fn screen_connections(
-    t: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    p: &Palette,
-    cfg: &OnboardConfig,
-    remote: &[RemoteConnection],
-    index: &mut usize,
-) -> TResult<Dir> {
+// Automatic changes are already listed in the review. Only manual connections need a guide.
+fn connection_guides(cfg: &OnboardConfig, remote: &[RemoteConnection]) -> Vec<(String, Vec<String>)> {
     let mut guides = Vec::new();
-    for agent in AgentChoice::choices(cfg, true)
-        .iter()
-        .filter(|a| a.selected(cfg) > 0)
-    {
-        let mut lines = vec![
-            format!("Set up {} on this computer", agent.name()),
-            String::new(),
-            "1. Keep your existing agent account/provider sign-in.".into(),
-            "2. Review the selected hooks and Everett tools next.".into(),
-            "   Applying will back up and update only selected settings.".into(),
-        ];
-        if agent.mcp && cfg.mcp.iter().any(|(h, on)| *h == agent.harness && *on) {
-            lines.push(format!(
-                "   Tools file: {}",
-                crate::install::mcp_path(&agent.harness).display()
-            ));
-        }
-        if agent.events.iter().any(|event| {
-            cfg.hooks
-                .iter()
-                .any(|(h, events)| *h == agent.harness && events.get(event) == Some(&true))
-        }) {
-            lines.push(format!(
-                "   Hooks file: {}",
-                crate::install::settings_path(&agent.harness).display()
-            ));
-        }
-        lines.extend([
-            String::new(),
-            "3. After applying, restart this agent so it loads Everett.".into(),
-            "4. Ask it to list Everett tools and verify a real result.".into(),
-            "5. Copy the final prompt to review an instruction-file addition.".into(),
-            String::new(),
-            "Nothing on this page signs into the agent's provider.".into(),
-            "Instruction Markdown is never edited by this wizard.".into(),
-        ]);
-        guides.push((format!("{} / setup guide", agent.name()), lines));
-    }
-    if cfg.detected.iter().any(|(h, _)| h == "hermes") {
+    if cfg.detected.iter().any(|h| h == "hermes") {
         let lines = onboard::HERMES_PLUGIN_GUIDE.iter().map(|line| line.to_string()).collect();
         guides.push(("Hermes Agent / setup guide".to_string(), lines));
     }
@@ -1172,27 +1056,12 @@ fn screen_connections(
             choice.guide(),
         )
     }));
-    if guides.is_empty() {
-        return Ok(Dir::Forward);
-    }
-    *index = (*index).min(guides.len() - 1);
-    loop {
-        let (title, lines) = &guides[*index];
-        match pause(
-            t,
-            p,
-            4,
-            title,
-            lines,
-            true,
-            Some("j/k scroll   enter continue   b back   q quit"),
-        )? {
-            Dir::Back if *index == 0 => return Ok(Dir::Back),
-            Dir::Back => *index -= 1,
-            _ if *index + 1 == guides.len() => return Ok(Dir::Forward),
-            _ => *index += 1,
-        }
-    }
+    guides
+}
+
+// Ratatui keeps the old scroll offset on resize, even if every row now fits.
+fn fit_rows(state: &mut ListState, count: usize, height: u16) {
+    *state.offset_mut() = state.offset().min(count.saturating_sub(height as usize));
 }
 
 fn draw_agents(
@@ -1203,7 +1072,7 @@ fn draw_agents(
     state: &mut ListState,
     motion: &Motion,
 ) {
-    let Some(y) = draw_frame(f, p, 3, "Choose your agents") else {
+    let Some(y) = draw_frame(f, p, Step::Agents, "Choose your agents") else {
         return;
     };
     let area = f.area();
@@ -1236,22 +1105,11 @@ fn draw_agents(
             Rect::new(2, area.height - 4, area.width - 4, 3),
             "Continue with current choices",
         );
-        footer(f, p, "enter continue   b back   q quit");
         return;
     }
-    put(
-        f,
-        y + 1,
-        2,
-        "Space selects an agent; d reviews its settings.",
-        Style::default(),
-    );
     let split = area.width >= 76 && area.height >= 20;
-    let list_area = if split {
-        Rect::new(2, y + 2, area.width / 2 - 3, area.height - y - 7)
-    } else {
-        Rect::new(2, y + 2, area.width - 4, area.height - y - 9)
-    };
+    let width = if split { area.width / 2 - 3 } else { area.width - 4 };
+    let list_area = Rect::new(2, y + 1, width, area.height - y - 6);
     let items: Vec<_> = agents
         .iter()
         .map(|agent| {
@@ -1262,52 +1120,18 @@ fn draw_agents(
                 (n, total) if n == total => ("[x]", p.green),
                 _ => ("[-]", p.amber),
             };
-            let plural = if agent.sessions == 1 { "" } else { "s" };
-            let line = if split {
-                Line::from(vec![
-                    Span::styled(format!("{} ", mark), style),
-                    Span::raw(agent.name()),
-                ])
+            let hint = if agent.harness == "hermes" {
+                " / plugin (d)"
+            } else if agent.total() == 0 {
+                " / discovery only"
             } else {
-                Line::from(vec![
-                    Span::styled(format!("{} ", mark), style),
-                    Span::raw(format!(
-                        "{:<12} {:>4} session{}{}",
-                        agent.name(),
-                        agent.sessions,
-                        plural,
-                        if agent.harness == "hermes" {
-                            " / plugin (d)"
-                        } else if agent.total() == 0 {
-                            " / discovery only"
-                        } else {
-                            ""
-                        }
-                    )),
-                ])
+                ""
             };
-            if split {
-                ListItem::new(vec![
-                    line,
-                    Line::from(Span::styled(
-                        format!(
-                            "    {} session{}{}",
-                            agent.sessions,
-                            plural,
-                            if agent.harness == "hermes" {
-                                " / plugin (d)"
-                            } else if agent.total() == 0 {
-                                " / discovery only"
-                            } else {
-                                ""
-                            }
-                        ),
-                        p.dim,
-                    )),
-                ])
-            } else {
-                ListItem::new(line)
-            }
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{} ", mark), style),
+                Span::raw(agent.name()),
+                Span::styled(hint, p.dim),
+            ]))
         })
         .collect();
     let mut list = List::new(items)
@@ -1322,6 +1146,7 @@ fn draw_agents(
                 .title(Span::styled(" On this machine ", p.dim)),
         );
     }
+    fit_rows(state, agents.len(), list_area.height - if split { 2 } else { 0 });
     f.render_stateful_widget(list, list_area, state);
     let agent = &agents[state.selected().unwrap_or(0)];
     let selected = agent.selected(cfg);
@@ -1338,7 +1163,7 @@ fn draw_agents(
     if split {
         let panel = Rect::new(
             area.width / 2 + 1,
-            y + 2,
+            list_area.y,
             area.width - area.width / 2 - 3,
             list_area.height,
         );
@@ -1420,17 +1245,8 @@ fn draw_agents(
                 p.accent,
             );
         }
-        put(f, area.height - 5, 2, status, status_style);
-    } else {
-        put(f, area.height - 6, 2, status, status_style);
-        let purpose = match (!agent.events.is_empty(), agent.mcp) {
-            (true, true) => "Adds Everett tools and automatic session updates.",
-            (true, false) => "Adds automatic session updates. Tool setup is off.",
-            (false, true) => "Adds Everett tools to this agent.",
-            _ => "Sessions stay discoverable; configure tools manually.",
-        };
-        put(f, area.height - 5, 2, purpose, p.violet);
     }
+    put(f, area.height - 5, 2, status, status_style);
     let selected_agents = agents
         .iter()
         .filter(|agent| agent.selected(cfg) > 0)
@@ -1450,16 +1266,28 @@ fn draw_agents(
         Rect::new(2, area.height - 4, area.width - 4, 3),
         &next,
     );
-    footer(f, p, "up/down move   b back   q quit");
 }
 
-type BoolSetter = Box<dyn Fn(&mut OnboardConfig, bool)>;
+fn display_path(path: std::path::PathBuf) -> String {
+    // EVERETT_HOME and individual client roots can point outside the user's home.
+    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(relative) => std::path::Path::new("~").join(relative).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
 
-struct CheckItem {
-    label: String,
-    path: String,
-    get: Box<dyn Fn(&OnboardConfig) -> bool>,
-    set: BoolSetter,
+fn hook_path(harness: &str) -> String {
+    display_path(if harness == "omp" {
+        crate::install::omp_extension_path()
+    } else {
+        crate::install::settings_path(harness)
+    })
+}
+
+struct CheckItem<'a> {
+    label: &'a str,
+    path: &'a str,
+    enabled: &'a mut bool,
 }
 
 fn screen_agent_details(
@@ -1470,20 +1298,16 @@ fn screen_agent_details(
 ) -> TResult<()> {
     if agent.harness == "hermes" {
         let lines = onboard::HERMES_PLUGIN_GUIDE.iter().map(|line| line.to_string()).collect::<Vec<_>>();
-        pause(t, p, 3, "Hermes Agent plugin", &lines, true, None)?;
+        pause(t, p, Step::Agents, "Hermes Agent plugin", &lines, true, None)?;
         return Ok(());
     }
     let mut items = Vec::new();
-    let path = if agent.harness == "omp" {
-        crate::install::omp_extension_path()
-    } else {
-        crate::install::settings_path(&agent.harness)
-    };
-    for event in &agent.events {
-        let (h_get, h_set) = (agent.harness.clone(), agent.harness.clone());
-        let (e_get, e_set) = (event.clone(), event.clone());
-        items.push(CheckItem {
-            label: match event.as_str() {
+    let path = hook_path(&agent.harness);
+    if let Some((_, events)) = cfg.hooks.iter_mut().find(|(h, _)| *h == agent.harness) {
+        let mut events: Vec<_> = events.iter_mut().collect();
+        events.sort_unstable_by_key(|(event, _)| *event);
+        for (event, enabled) in events {
+            let label = match event.as_str() {
                 _ if agent.harness == "devin" => onboard::devin_hook_label(event),
                 "SessionStart" => "Share context when a session starts",
                 "Stop" => "Save a session card when a task stops",
@@ -1491,44 +1315,20 @@ fn screen_agent_details(
                 "PostToolUse" => "Receive messages after tool calls",
                 "extension" => "Session context and live message delivery",
                 other => other,
-            }
-            .to_string(),
-            path: path.display().to_string(),
-            get: Box::new(move |c| {
-                c.hooks
-                    .iter()
-                    .find(|(h, _)| *h == h_get)
-                    .and_then(|(_, events)| events.get(&e_get))
-                    .copied()
-                    .unwrap_or(false)
-            }),
-            set: Box::new(move |c, on| {
-                if let Some((_, events)) = c.hooks.iter_mut().find(|(h, _)| *h == h_set) {
-                    events.insert(e_set.clone(), on);
-                }
-            }),
-        });
+            };
+            items.push(CheckItem { label, path: &path, enabled });
+        }
     }
-    if agent.mcp {
-        let (h_get, h_set) = (agent.harness.clone(), agent.harness.clone());
-        items.push(CheckItem {
-            label: "Everett tools (MCP server)".to_string(),
-            path: crate::install::mcp_path(&agent.harness)
-                .display()
-                .to_string(),
-            get: Box::new(move |c| c.mcp.iter().any(|(h, on)| *h == h_get && *on)),
-            set: Box::new(move |c, on| {
-                if let Some((_, value)) = c.mcp.iter_mut().find(|(h, _)| *h == h_set) {
-                    *value = on;
-                }
-            }),
-        });
+    let mcp_path;
+    if let Some((_, enabled)) = cfg.mcp.iter_mut().find(|(h, _)| agent.mcp && *h == agent.harness) {
+        mcp_path = display_path(crate::install::mcp_path(&agent.harness));
+        items.push(CheckItem { label: "Everett tools (MCP server)", path: &mcp_path, enabled });
     }
     let mut state =
         ListState::default().with_selected(if items.is_empty() { None } else { Some(0) });
     loop {
         t.draw(|f| {
-            let Some(y) = draw_frame(f, p, 3, &format!("{} / setup details", agent.name())) else {
+            let Some(y) = draw_frame(f, p, Step::Agents, &format!("{} / setup details", agent.name())) else {
                 return;
             };
             let area = f.area();
@@ -1553,16 +1353,18 @@ fn screen_agent_details(
                     .map(|item| {
                         ListItem::new(format!(
                             "{} {}",
-                            glyph((item.get)(cfg), p.ascii),
+                            glyph(*item.enabled, p.ascii),
                             item.label
                         ))
                     })
                     .collect();
+                let list_area = Rect::new(2, y + 2, area.width - 4, area.height - y - 9);
+                fit_rows(&mut state, rows.len(), list_area.height);
                 f.render_stateful_widget(
                     List::new(rows)
                         .highlight_symbol("> ")
                         .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
-                    Rect::new(2, y + 2, area.width - 4, area.height - y - 9),
+                    list_area,
                     &mut state,
                 );
                 let item = &items[state.selected().unwrap_or(0)];
@@ -1586,8 +1388,8 @@ fn screen_agent_details(
                 state.select(Some((idx + 1) % items.len()))
             }
             KeyCode::Char(' ') if !items.is_empty() => {
-                let on = (items[idx].get)(cfg);
-                (items[idx].set)(cfg, !on);
+                let enabled = &mut *items[idx].enabled;
+                *enabled = !*enabled;
             }
             KeyCode::Enter | KeyCode::Char('b') => return Ok(()),
             _ => {}
@@ -1599,7 +1401,7 @@ fn screen_agent_details(
 fn text_entry(
     t: &mut Terminal<CrosstermBackend<io::Stdout>>,
     p: &Palette,
-    step: usize,
+    step: Step,
     title: &str,
     intro: &[&str],
 ) -> TResult<String> {
@@ -1646,7 +1448,7 @@ fn screen_jev(
     }
     loop {
         t.draw(|f| {
-            if let Some(y) = draw_frame(f, p, 5, "Smarter routing / optional") {
+            if let Some(y) = draw_frame(f, p, Step::Review, "Smarter routing / optional") {
                 put(
                     f,
                     y,
@@ -1708,7 +1510,7 @@ fn screen_jev(
                 let entered = text_entry(
                     t,
                     p,
-                    4,
+                    Step::Review,
                     "Smarter routing (optional)",
                     &["Paste the Jev key (typesafe.ai)."],
                 )?;
@@ -1719,7 +1521,7 @@ fn screen_jev(
                     continue;
                 }
                 t.draw(|f| {
-                    if let Some(y) = draw_frame(f, p, 4, "Smarter routing (optional)") {
+                    if let Some(y) = draw_frame(f, p, Step::Review, "Smarter routing (optional)") {
                         put(f, y, 2, "validating…", p.dim);
                     }
                 })
@@ -1731,7 +1533,7 @@ fn screen_jev(
                     pause(
                         t,
                         p,
-                        4,
+                        Step::Review,
                         "Smarter routing (optional)",
                         &["ok ✓ -- the key works.".to_string()],
                         false,
@@ -1740,7 +1542,7 @@ fn screen_jev(
                 } else {
                     let keep = loop {
                         t.draw(|f| {
-                            if let Some(y) = draw_frame(f, p, 4, "Smarter routing (optional)") {
+                            if let Some(y) = draw_frame(f, p, Step::Review, "Smarter routing (optional)") {
                                 put(
                                     f,
                                     y,
@@ -1784,14 +1586,17 @@ fn screen_backfill(
     p: &Palette,
     cfg: &mut OnboardConfig,
 ) -> TResult<Dir> {
+    let mut counts = std::collections::HashMap::new();
     loop {
-        let preview_len = if cfg.backfill_enabled {
-            onboard::missing_card_sessions(cfg.span_days).len()
+        let preview = if cfg.backfill_enabled {
+            let count = counts.entry(cfg.span_days)
+                .or_insert_with(|| onboard::missing_card_sessions(cfg.span_days).len());
+            format!("{count} session(s) without a card")
         } else {
-            0
+            "Enable to count older sessions.".into()
         };
         t.draw(|f| {
-            if let Some(y) = draw_frame(f, p, 5, "Backfill cards / optional") {
+            if let Some(y) = draw_frame(f, p, Step::Review, "Backfill cards / optional") {
                 put(f, y, 2, "Summarize older sessions into local cards.", p.dim);
                 put(
                     f,
@@ -1807,13 +1612,7 @@ fn screen_backfill(
                     &format!("Span: {}", stepper_text(cfg.span_days, "day")),
                     p.accent,
                 );
-                put(
-                    f,
-                    y + 4,
-                    2,
-                    &format!("{} session(s) without a card", preview_len),
-                    p.dim,
-                );
+                put(f, y + 4, 2, &preview, p.dim);
                 put(f, y + 5, 2, "Deterministic cards. No model calls.", p.dim);
                 footer(f, p, "space toggle  h/l days  enter/b back  q quit");
             }
@@ -1833,16 +1632,16 @@ fn screen_backfill(
 
 fn confirm_lines(cfg: &OnboardConfig) -> Vec<String> {
     let mut lines = vec![
-        "Nothing is written until you apply.".to_string(),
+        "Applying backs up selected settings first.".to_string(),
         String::new(),
         "Hooks:".to_string(),
     ];
-    for (harness, path, selected) in hook_change_lines(cfg) {
+    for (harness, events) in &cfg.hooks {
         lines.push(format!(
             "  {:<7} {:<7} {}",
-            if selected { "install" } else { "skip" },
+            if events.values().any(|on| *on) { "install" } else { "skip" },
             harness,
-            path
+            hook_path(harness)
         ));
     }
     lines.push("MCP:".to_string());
@@ -1851,7 +1650,7 @@ fn confirm_lines(cfg: &OnboardConfig) -> Vec<String> {
             "  {:<8} {:<7} {}",
             if *on { "register" } else { "skip" },
             harness,
-            crate::install::mcp_path(harness).display()
+            display_path(crate::install::mcp_path(harness))
         ));
     }
     lines.push("Smarter routing (Jev):".to_string());
@@ -1887,24 +1686,6 @@ fn confirm_lines(cfg: &OnboardConfig) -> Vec<String> {
     lines
 }
 
-fn hook_change_lines(cfg: &OnboardConfig) -> Vec<(String, String, bool)> {
-    cfg.hooks
-        .iter()
-        .map(|(harness, events)| {
-            let path = if harness == "omp" {
-                crate::install::omp_extension_path()
-            } else {
-                crate::install::settings_path(harness)
-            };
-            (
-                harness.clone(),
-                path.display().to_string(),
-                events.values().any(|v| *v),
-            )
-        })
-        .collect()
-}
-
 fn screen_advanced(
     t: &mut Terminal<CrosstermBackend<io::Stdout>>,
     p: &Palette,
@@ -1912,7 +1693,7 @@ fn screen_advanced(
 ) -> TResult<()> {
     loop {
         t.draw(|f| {
-            if let Some(y) = draw_frame(f, p, 5, "Advanced / optional") {
+            if let Some(y) = draw_frame(f, p, Step::Review, "Advanced / optional") {
                 put(f, y, 2, "1  Routing key and nightly memory merge", p.violet);
                 put(f, y + 2, 2, "2  Cards for older sessions", p.cyan);
                 put(
@@ -1954,33 +1735,23 @@ fn screen_confirm(
 ) -> TResult<Dir> {
     let mut scroll = 0u16;
     let mut max_scroll = 0u16;
+    let agents = AgentChoice::choices(cfg, true);
     loop {
         t.draw(|f| {
-            if let Some(y) = draw_frame(f, p, 5, "Review your setup") {
+            if let Some(y) = draw_frame(f, p, Step::Review, "Review your setup") {
                 let area = f.area();
-                let mut lines = vec![Line::from(Span::styled("Local changes on apply", p.cyan))];
-                let agents = AgentChoice::choices(cfg, true);
-                let mut count = 0;
+                let mut lines = Vec::new();
                 for agent in &agents {
-                    if agent.selected(cfg) > 0 {
-                        count += 1;
-                        let hooks = agent.events.iter().any(|event| {
-                            cfg.hooks.iter().any(|(h, events)| {
-                                *h == agent.harness && events.get(event) == Some(&true)
-                            })
-                        });
-                        let tools =
-                            agent.mcp && cfg.mcp.iter().any(|(h, on)| *h == agent.harness && *on);
-                        let changes = match (hooks, tools) {
-                            (true, true) => "hooks + tools",
-                            (true, false) => "hooks",
-                            _ => "tools",
-                        };
-                        lines.push(Line::from(format!("  {} / {}", agent.name(), changes)));
-                    }
+                    let changes = match agent.enabled(cfg) {
+                        (0, false) => continue,
+                        (0, true) => "tools",
+                        (_, false) => "hooks",
+                        (_, true) => "hooks + tools",
+                    };
+                    lines.push(Line::styled(format!("{} / {}", agent.name(), changes), p.cyan));
                 }
-                if count == 0 {
-                    lines.push(Line::from("  No local integrations selected."));
+                if lines.is_empty() {
+                    lines.push(Line::from("No local integrations selected."));
                 }
                 for choice in remote {
                     lines.push(Line::from(Span::styled(
@@ -1988,7 +1759,6 @@ fn screen_confirm(
                         p.amber,
                     )));
                 }
-                lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     format!(
                         "Older cards: {} / nightly merge: {}",
@@ -2010,7 +1780,7 @@ fn screen_confirm(
                     p.dim,
                 )));
                 lines.push(Line::from(Span::styled(
-                    "d file details / v advanced",
+                    "Instruction files stay unchanged.",
                     p.dim,
                 )));
                 let height = area.height - y - 5;
@@ -2030,10 +1800,11 @@ fn screen_confirm(
                         p.dim,
                     );
                 }
-                primary_action(
+                action(
                     f,
                     p,
                     Rect::new(2, area.height - 4, area.width - 4, 3),
+                    " a ",
                     "Apply local changes",
                 );
                 footer(f, p, "d details   v advanced   b back   q quit");
@@ -2042,13 +1813,13 @@ fn screen_confirm(
         .map_err(|_| Quit)?;
         match read_key()? {
             key if is_quit(&key) => return Err(Quit),
-            KeyCode::Enter | KeyCode::Char('a') => return Ok(Dir::Apply),
+            KeyCode::Char('a') => return Ok(Dir::Apply),
             KeyCode::Char('b') => return Ok(Dir::Back),
             KeyCode::Char('d') => {
                 pause(
                     t,
                     p,
-                    5,
+                    Step::Review,
                     "Files and optional changes",
                     &confirm_lines(cfg),
                     true,
@@ -2058,7 +1829,7 @@ fn screen_confirm(
             KeyCode::Char('v') => {
                 screen_advanced(t, p, cfg)?;
             }
-            KeyCode::Down | KeyCode::Char('j') => scroll = (scroll + 1).min(max_scroll),
+            KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1).min(max_scroll),
             KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
             KeyCode::End => scroll = max_scroll,
             KeyCode::Home => scroll = 0,
@@ -2073,7 +1844,7 @@ fn screen_apply(
     cfg: &OnboardConfig,
 ) -> TResult<onboard::ApplyResult> {
     t.draw(|f| {
-        if let Some(y) = draw_frame(f, p, 5, "Applying local changes") {
+        if let Some(y) = draw_frame(f, p, Step::Review, "Applying local changes") {
             put(f, y, 2, "Writing the settings you reviewed...", p.cyan);
         }
     })
@@ -2081,7 +1852,7 @@ fn screen_apply(
     let term = std::cell::RefCell::new(t);
     let progress = |done: usize, total: usize| {
         let _ = term.borrow_mut().draw(|f| {
-            if let Some(y) = draw_frame(f, p, 5, "Applying local changes") {
+            if let Some(y) = draw_frame(f, p, Step::Review, "Applying local changes") {
                 put(
                     f,
                     y,
@@ -2110,63 +1881,50 @@ fn screen_summary(
         || cfg.backfill_enabled
         || cfg.trunk_schedule_enabled
         || cfg.jev_choice == "paste";
-    let tools = AgentChoice::choices(cfg, true)
+    let clients: Vec<_> = AgentChoice::choices(cfg, true)
         .into_iter()
-        .find(|agent| agent.mcp && cfg.mcp.iter().any(|(h, on)| *h == agent.harness && *on));
+        .filter(|agent| agent.enabled(cfg).1)
+        .collect();
+    let (title, detail, style) = if !result.errors.is_empty() {
+        ("Setup needs attention", "Some settings failed. Press d for exact errors.", p.amber)
+    } else if local_changes {
+        let detail = if clients.is_empty() {
+            "Settings saved."
+        } else {
+            "Settings saved. Agent tools are not verified yet."
+        };
+        ("Local setup applied", detail, p.green)
+    } else if !remote.is_empty() {
+        ("Remote setup pending", "No cloud client or VM connection was added.", p.amber)
+    } else {
+        ("No local changes selected", "Existing settings are unchanged.", p.dim)
+    };
+    let next = if !result.errors.is_empty() {
+        "Run: everett doctor\nCheck the settings and the MCP launcher.".to_string()
+    } else if !clients.is_empty() {
+        let (names, who) = match clients.as_slice() {
+            [one] => (one.name().to_string(), "it"),
+            [one, two] => (format!("{} and {}", one.name(), two.name()), "each"),
+            _ => (format!("all {} configured agents", clients.len()), "each"),
+        };
+        format!("Restart {names}.\nAsk {who} to call `everett_ls`.\nLocal tools need no sign-in.")
+    } else if let Some(choice) = remote.first() {
+        format!("Press d for {} setup steps.", choice.name())
+    } else if cfg.detected.iter().any(|h| h == "hermes") {
+        "Enable the Hermes plugin and restart Hermes.\nAsk it to call `everett_ls`.\nPress d for setup commands.".to_string()
+    } else {
+        "Run: everett ls".to_string()
+    };
     loop {
         t.draw(|f| {
-            let title = if !result.errors.is_empty() {
-                "Setup needs attention"
-            } else if local_changes {
-                "Local setup applied"
-            } else if !remote.is_empty() {
-                "Remote setup pending"
-            } else {
-                "No local changes selected"
-            };
-            if let Some(y) = draw_frame(f, p, 5, title) {
+            if let Some(y) = draw_frame(f, p, Step::Review, title) {
                 let area = f.area();
-                put(
-                    f,
-                    y,
-                    2,
-                    if !result.errors.is_empty() {
-                        "Some settings failed. Press d for exact errors."
-                    } else if local_changes {
-                        "Settings saved. Agent tools are not verified yet."
-                    } else {
-                        "No cloud client or VM connection was added."
-                    },
-                    if result.errors.is_empty() {
-                        p.green
-                    } else {
-                        p.amber
-                    },
-                );
-                put(
-                    f,
-                    y + 1,
-                    2,
-                    &format!("Remote setup pending: {}", remote.len()),
-                    p.dim,
-                );
-                let next = if !result.errors.is_empty() {
-                    if area.height <= 14 {
-                        "Run: everett doctor (configuration/MCP launcher check).".to_string()
-                    } else {
-                        "Run: everett doctor to check configuration and the MCP launcher; it does not prove a client loaded tools.".to_string()
-                    }
-                } else if let Some(agent) = &tools {
-                    format!("Restart {}.\nAsk it to call `everett_ls`.\nLocal tools need no sign-in.", agent.name())
-                } else if let Some(choice) = remote.first() {
-                    format!("Press d for {} setup steps.", choice.name())
-                } else if cfg.detected.iter().any(|(h, _)| h == "hermes") {
-                    "Enable the Hermes plugin, restart Hermes, and ask it to call everett_ls. Press d for setup commands.".to_string()
-                } else {
-                    "Run: everett ls".to_string()
-                };
+                put(f, y, 2, detail, style);
+                if local_changes && !remote.is_empty() {
+                    put(f, y + 1, 2, &format!("Remote setup pending: {}", remote.len()), p.amber);
+                }
                 f.render_widget(
-                    Paragraph::new(next)
+                    Paragraph::new(next.as_str())
                         .style(p.cyan)
                         .wrap(Wrap { trim: false }),
                     Rect::new(2, y + 3, area.width - 4, area.height - y - 7),
@@ -2202,7 +1960,7 @@ fn screen_summary(
                 if pause(
                     t,
                     p,
-                    5,
+                    Step::Review,
                     "Setup results",
                     &lines,
                     true,
@@ -2229,7 +1987,7 @@ fn screen_instructions(
     let mut max_scroll = 0u16;
     loop {
         t.draw(|f| {
-            if let Some(y) = draw_frame(f, p, 6, "Teach your agents about Everett") {
+            if let Some(y) = draw_frame(f, p, Step::Instructions, "Teach your agents about Everett") {
                 let area = f.area();
                 put(
                     f,
@@ -2238,37 +1996,26 @@ fn screen_instructions(
                     "Copy this prompt into each selected agent.",
                     p.cyan,
                 );
-                let width = area.width.saturating_sub(6).max(1) as usize;
-                let chars: Vec<char> = prompt.chars().collect();
-                let rows: Vec<Line> = chars
-                    .chunks(width)
-                    .map(|part| Line::from(part.iter().collect::<String>()))
-                    .collect();
-                max_scroll = rows
-                    .len()
-                    .saturating_sub(area.height.saturating_sub(y + 8) as usize)
-                    as u16;
-                scroll = scroll.min(max_scroll);
-                f.render_widget(
-                    Paragraph::new(rows).scroll((scroll, 0)).block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(" Prompt / review before applying "),
-                    ),
-                    Rect::new(2, y + 2, area.width - 4, area.height - y - 6),
-                );
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Prompt / review before applying ");
+                let panel = Rect::new(2, y + 2, area.width - 4, area.height - y - 6);
+                let inner = block.inner(panel);
+                f.render_widget(block, panel);
+                max_scroll = scroll_paragraph(f, inner, Paragraph::new(prompt), &mut scroll);
                 primary_action(
                     f,
                     p,
                     Rect::new(2, area.height - 4, area.width - 4, 3),
                     "Print prompt and finish",
                 );
-                footer(f, p, "j/k scroll   enter/q finish");
+                footer(f, p, "j/k scroll   enter print   q exit");
             }
         })
         .map_err(|_| Quit)?;
         match read_key()? {
-            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
+            KeyCode::Enter => return Ok(()),
+            key if is_quit(&key) => return Err(Quit),
             KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1).min(max_scroll),
             KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
             KeyCode::Home => scroll = 0,
@@ -2323,19 +2070,28 @@ pub fn run(
     cfg.backfill_enabled = false;
     cfg.trunk_schedule_enabled = args.schedule_merge;
     let mut remote = Vec::new();
-    let mut connection_index = 0usize;
+    let mut guides: Vec<(String, Vec<String>)> = Vec::new();
     if args.no_mcp {
         cfg.mcp = cfg.mcp.iter().map(|(h, _)| (h.clone(), false)).collect();
     }
 
     let mut i = 0usize;
-    while i < 5 {
+    loop {
         let dir = match i {
             0 => screen_welcome(&mut term, &p),
-            1 => screen_account(&mut term, &p),
-            2 => screen_agents(&mut term, &p, &mut cfg, !args.no_mcp, &mut remote),
-            3 => screen_connections(&mut term, &p, &cfg, &remote, &mut connection_index),
-            _ => screen_confirm(&mut term, &p, &mut cfg, &remote),
+            1 => screen_agents(&mut term, &p, &mut cfg, !args.no_mcp, &mut remote),
+            _ => match guides.get(i - 2) {
+                Some((title, lines)) => pause(
+                    &mut term,
+                    &p,
+                    Step::Agents,
+                    title,
+                    lines,
+                    true,
+                    Some("j/k scroll   enter continue   b back   q quit"),
+                ),
+                None => screen_confirm(&mut term, &p, &mut cfg, &remote),
+            },
         };
         match dir {
             Err(Quit) => return Ok(None),
@@ -2347,28 +2103,27 @@ pub fn run(
                 Ok(mut result) => {
                     let show_prompt =
                         screen_summary(&mut term, &p, &cfg, &result, &remote).unwrap_or(false);
-                    if result.errors.is_empty() {
+                    if show_prompt && result.errors.is_empty() {
                         let mut agents: Vec<String> = AgentChoice::choices(&cfg, true)
                             .iter()
                             .filter(|agent| agent.selected(&cfg) > 0)
                             .map(|agent| agent.name().to_string())
                             .collect();
                         agents.extend(remote.iter().map(|choice| choice.name().to_string()));
-                        result.instruction_prompt = onboard::instruction_prompt(&agents);
-                        if show_prompt {
-                            let _ = screen_instructions(&mut term, &p, &result.instruction_prompt);
+                        let prompt = onboard::instruction_prompt(&agents);
+                        if screen_instructions(&mut term, &p, &prompt).is_ok() {
+                            result.instruction_prompt = prompt;
                         }
                     }
                     return Ok(Some(result));
                 }
             },
             Ok(Dir::Forward) => {
-                if i == 2 {
-                    connection_index = 0;
+                if i == 1 {
+                    guides = connection_guides(&cfg, &remote);
                 }
                 i += 1;
             }
         }
     }
-    Ok(None)
 }

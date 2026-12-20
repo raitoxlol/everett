@@ -731,7 +731,7 @@ fn failed_remote_revoke_and_failed_verification_keep_private_credential() {
 
 #[cfg(unix)]
 #[test]
-fn browser_approval_resumes_onboarding_then_guides_and_prints_review_prompt() {
+fn browser_approval_resumes_onboarding_then_prints_review_prompt() {
     for (cols, rows) in [(80, 24), (54, 14)] {
         let f = fixture();
         let fake = Fake::new();
@@ -792,9 +792,8 @@ fn browser_approval_resumes_onboarding_then_guides_and_prints_review_prompt() {
             }
         }
         see(&mut session, &mut vt, "Welcome to Everett");
-        session.send("\r").unwrap();
-        see(&mut session, &mut vt, "Sign in with GitHub");
-        session.send("\r").unwrap();
+        see(&mut session, &mut vt, "g sign in with GitHub");
+        session.send("g").unwrap();
         see(&mut session, &mut vt, "Choose your agents");
         let expected_url = format!("{}/enroll?code=ABCDEF123456", fake.issuer);
         let opener_deadline = Instant::now() + Duration::from_secs(5);
@@ -820,15 +819,8 @@ fn browser_approval_resumes_onboarding_then_guides_and_prints_review_prompt() {
         repeat.expect(expectrl::Eof).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&f.run(&["whoami", "--json"]).stdout).unwrap()["verified"], true);
         session.send("\r").unwrap();
-        see(&mut session, &mut vt, "Claude Code / setup guide");
-        session.send("\x1b[F").unwrap();
-        see(
-            &mut session,
-            &mut vt,
-            "Instruction Markdown is never edited",
-        );
-        session.send("\r").unwrap();
         see(&mut session, &mut vt, "Review your setup");
+        see(&mut session, &mut vt, "Claude Code / hooks + tools");
         session.send("a").unwrap();
         see(&mut session, &mut vt, "Local setup applied");
         session.send("\r").unwrap();

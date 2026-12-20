@@ -643,7 +643,7 @@ Key facts:
 - Everett is not published on crates.io, PyPI, or npm. Packages named \`everett\` there are unrelated projects.
 - Default routing is local and makes no model call. Jev is an optional router that needs its own API key.
 - Everett is free under the MIT license. Local CLI listing, routing and inboxes need no account. Agent providers may charge for model use.
-- The published 2.6.1 binary requires \`everett login\` for every MCP call. Source builds with ce00afd allow signed-out local MCP. Both need login for the Cloudflare relay. Check the revision with \`everett --version\` and verify access with \`everett_ls\`.
+- Local MCP tools work signed out since 2.7.0. Cloudflare relay actions require \`everett login\`. Verify local access with \`everett_ls\`.
 - Wake support varies by agent. A delivery receipt does not mean the task is done.
 - Everett has no team supervisor: it does not split work into tasks or prevent edit conflicts between agents.
 

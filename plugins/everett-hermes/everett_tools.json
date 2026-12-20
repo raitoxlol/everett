@@ -68,7 +68,7 @@
   },
   {
     "name": "everett_send",
-    "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). With no live path, a local ping can queue in the inbox and report pinged=false. Use mode=inbox for remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
+    "description": "Route a request or send to `to`. A ping can resume an idle session, nudge a live session or queue locally with pinged=false. A nudge does not confirm pickup. Use reply_to for replies and spawn=true to allow NEW. Local and SSH sends need no account. Cloudflare sends and replies require `everett login`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -78,7 +78,7 @@
         },
         "to": {
           "type": "string",
-          "description": "Session ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE (remote requires mode=inbox)."
+          "description": "Exact local:HARNESS/SESSION, ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE."
         },
         "idempotency_key": {
           "type": "string",
@@ -126,13 +126,13 @@
             "resume",
             "inbox"
           ],
-          "description": "ping (default), inbox (legacy queue), auto, or resume."
+          "description": "Default ping. Use mode=inbox for queue-only delivery and all remote sends."
         },
         "wait": {
           "type": "number",
           "minimum": 0,
           "maximum": 1800,
-          "description": "Inbox mode reply wait seconds (default 0)."
+          "description": "Local inbox reply wait in seconds (default 0)."
         },
         "reply_to": {
           "type": "string",

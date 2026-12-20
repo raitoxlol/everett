@@ -9,7 +9,7 @@ use wait_timeout::ChildExt;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::{claude_wake, inbox, registry, send};
+use crate::{claude_wake, inbox, send};
 use crate::error::{EverettError, Result};
 use crate::session::Session;
 
@@ -245,8 +245,7 @@ pub fn run(to: &str, hours: f64, timeout: f64, dry_run: bool) -> Report {
     if crate::peer::target(to).is_ok() {
         return report.finish(started, "refused", 2, "Wake proofs require a local target.");
     }
-    let sessions = registry::scan(hours, true, None, "");
-    let target = match registry::find(to, &sessions) {
+    let target = match crate::control::resolve_session(to, hours) {
         Ok(target) => target,
         Err(error) => return report.finish(started, "invalid", 2, error.message),
     };

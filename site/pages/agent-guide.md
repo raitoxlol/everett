@@ -4,8 +4,7 @@ instructions for one. It condenses the rules from the [MCP tools reference](/mcp
 
 ## Before you act
 
-Release 2.6.1 requires `everett login` for every MCP tool call. Source builds with
-[signed-out local MCP](/auth/) still need login for Cloudflare relay actions.
+Local MCP works signed out since 2.7.0. Cloudflare relay actions require [sign-in](/auth/).
 Call `everett_ls` to verify access. An empty list is valid. If the tool requests login
 or returns `account_required` or `account_unverified`, stop and tell the owner which
 profile needs sign-in. Never change delivery paths to work around that error.
@@ -31,17 +30,17 @@ confidence, so you can tell the user, for example, "jev picked [claude] ~/src/ap
 { "tool": "everett_send", "arguments": { "text": "Cap upload retries at 5 and add a test" } }
 ```
 
-- Pass `to` only when the user named a specific session or you are replying.
+- If the user named a session, use its full ID or `local:HARNESS/SESSION` in `to`. For a reply use `reply_to` with the original message ID.
 - On `ASK`, nothing was sent. The response carries `candidates`; ask the user or pick from them,
   then send again with `to`.
 - On `NEW`, nothing was sent. Pass `spawn: true` only when starting a new session is clearly intended.
 - `everett_ls` is an overview of what sessions are doing. It is not for choosing a send target.
 - Sessions older than 72 hours need the same larger `hours` value on listing, routing, and sending.
 
-**Pick the right mode.** The default `ping` is immediate and fails rather than silently queueing.
-Owner-local `ping` and `auto` nudge T3 Code threads through the T3 CLI.
-Use `mode: "inbox"` to queue for pickup. For T3 Code this skips the T3 CLI nudge.
-For registered external agents, a matching owner webhook can start a routine after enqueue.
+**Pick the right mode.** A local `ping` can resume an idle session, nudge a live one or
+fall back to its inbox. If the receipt says `fallback: "inbox"`, follow the message ID.
+Use `mode: "inbox"` for queue-only delivery and all remote sends. This skips the T3 CLI
+nudge. An owner-configured webhook can start a registered external agent after enqueue.
 
 **Read receipts honestly.** `pinged: true` means dispatch, not that the target read or finished
 anything. `queued`, `picked_up`, and `replied` are separate observations; none proves the task
@@ -53,7 +52,7 @@ succeeded. Never tell the user a task is done because a message was delivered.
 | --- | --- |
 | Recover request IDs you sent recently | `everett_sent` (optionally `to`) |
 | Pickup state and any retained reply | `everett_status` with the original `message_id` |
-| Wait for the reply inline | `everett_send` with `wait` (seconds) |
+| Wait for a local inbox reply | `everett_send` with `mode: "inbox"` and `wait` (seconds) |
 | Nudge a still-queued T3 ping | `everett_retry` with the original `message_id` |
 
 If a send fails after the inbox write, the error names the retained message. It may already have

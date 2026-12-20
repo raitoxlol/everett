@@ -523,6 +523,11 @@ fn queued_delivered_replied_and_deduplicated() {
     let first = p.send("request-1");
     let mid = first["message_id"].as_str().unwrap();
     assert_eq!(first["state"], "queued");
+    let repeated = p.run(&[
+        "send", "--mode", "inbox", "--to", "linux/openai-dot/worker", "--idempotency-key", "request-1", MESSAGE,
+    ]);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains(&format!("everett peer status -- linux {mid}")));
     let concurrent: Vec<_> = (0..2)
         .map(|_| {
             p.command(false)
@@ -805,8 +810,18 @@ fn bound_external_send_returns_relay_transport() {
     assert_eq!(sent["peer"], "linux");
     assert_eq!(sent["relay_state"], "queued");
     assert_eq!(sent["idempotency_key"], "bound-relay-1");
+    let note = sent["pickup_note"].as_str().unwrap();
+    assert!(note.contains("everett peer status") && !note.contains("relay listener"), "{note}");
     let message_id = sent["message_id"].as_str().expect("relay message id");
     assert!(!message_id.is_empty());
+    let repeated = p.run(&[
+        "send", "Report status", "--to", "ext-worker", "--mode", "inbox",
+        "--idempotency-key", "bound-relay-1",
+    ]);
+    assert!(repeated.status.success(), "{repeated:?}");
+    let human = String::from_utf8(repeated.stdout).unwrap();
+    assert!(human.contains(&format!("everett peer status -- linux {message_id}")), "{human}");
+    assert!(!human.contains("no openai-dot inbox hook"), "{human}");
     assert!(!p
         .local
         .path()
@@ -861,6 +876,7 @@ fn bound_external_send_returns_relay_transport() {
     assert_eq!(mcp_sent["transport"], "relay");
     assert_eq!(mcp_sent["queued"], true);
     assert_eq!(mcp_sent["idempotency_key"], "bound-relay-mcp");
+    assert_eq!(mcp_sent["note"], sent["pickup_note"]);
     assert!(!mcp_sent["message_id"].as_str().unwrap().is_empty());
     assert_ne!(mcp_sent["message_id"], message_id);
     assert!(!p

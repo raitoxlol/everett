@@ -5,10 +5,14 @@ wake its provider, or prove that it read the request.
 
 See [agent support and wake](agent-support.md) for the per-agent capability table.
 
-When local routing returns `ASK`, each candidate string starts with `id=SESSION`.
-After choosing a row, pass that full ID to `everett send --to` or the MCP
-`everett_send` tool's `to` argument. An ID shared by multiple visible sessions
-cannot identify a unique recipient.
+To name a session, copy `--to local:HARNESS/SESSION` from `everett ls`. Local MCP accepts
+the same address in `to`. The harness and full session ID must match. A qualified address
+cannot bypass an inbox ownership conflict. For sessions outside the default 72-hour window,
+use the same `--hours` value when listing and sending. Through 2.7.0 use `everett ls --json`
+to get full IDs and pass the plain session ID in MCP.
+
+When routing returns `ASK`, nothing was sent. Each local candidate starts with `id=SESSION`.
+Choose a destination and pass that full ID. A shared ID alone cannot select a unique session.
 
 The human `everett ls` output shows Hermes profiles as `hermes (<profile>)`.
 For local `everett send --to`, a profile name is a case-insensitive, CLI-only
@@ -43,8 +47,12 @@ Idle headless delivery reports `transport: "resume"` with the provider command.
 The preview leaves `pinged`, `queued`, and `delivered` false. It does not prove
 that a provider will accept a nudge or return a reply.
 
-For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
-`transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
+Remote sends, including registered agents on another device, require explicit `--mode inbox`
+or MCP `mode="inbox"`. Remote `ping` and `auto` leave the queue untouched. Use
+`--mode inbox --dry-run --json` to see the destination and `transport` (`cloudflare` or `ssh`)
+from local configuration. When a local name points to another device, `everett ls` and
+the dashboard include `--dry-run`. Check the destination, then remove that flag to send.
+Remote sends do not support `--wait`. Use `everett peer status PEER MESSAGE_ID` to check for a reply.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
 thread.
@@ -257,6 +265,9 @@ Headless ping and resume resolve relative `PATH` entries against the session's
 working directory. The dry run shows the executable Everett will launch.
 
 ## Local send receipts
+
+If Everett cannot read the pickup or reply file, `everett status` returns an error. The delivery
+state is unknown. Restore access and check the same message ID before sending anything else.
 
 Recover a lost local request ID with `everett sent [--to EXACT_RECIPIENT_ID] [--json]`
 or `everett_sent(to=...)`: both return up to 50 recent requests for the current sender,

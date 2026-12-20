@@ -8,8 +8,7 @@ no reply. Keep the message ID from the first attempt until its outcome is known.
 Run `everett relay diagnose` for an offline JSON snapshot. The terminal command
 works while signed out and with the receiver stopped. Native MCP clients can get
 the same snapshot with `everett_agent_relay(action="diagnose")`. The snapshot is
-local. Release 2.6.1 still checks [MCP sign-in](auth.md#native-mcp-sign-in) online
-before running the tool.
+local. Since 2.7.0 the diagnostic tool works [signed out](auth.md#native-mcp-sign-in).
 
 The snapshot reports the receiver's held local leases, cached credential and
 key-file presence, external registration counts, webhook configuration and retry
@@ -50,7 +49,9 @@ contact the selected peer or service, so they are not offline diagnostics.
 
 | Observation | Meaning and next action |
 | --- | --- |
-| Default ping refuses with nothing queued | Check the target's supported transport. Choose explicit inbox delivery only if delayed pickup is acceptable. |
+| `fallback: "inbox"` or `QUEUED, NOT PINGED` | The request is already in the local inbox. Follow the original message ID with `everett status`. |
+| Remote send refused with nothing queued | Check the destination, then explicitly select `--mode inbox`. |
+| `status` cannot read an inbox or its acknowledgements | Restore file access and check the same ID. A read failure leaves pickup or reply unknown. |
 | Dry-run has `command: null` | T3, OMP extension, and Claude background pings use a nudge. Check `transport`; do not substitute a provider resume command. |
 | `queued: true`, `delivered: false` locally | The inbox has accepted the request. Check enabled hooks or have the target read its inbox. |
 | `pinged: true` | Dispatch was accepted. Check pickup and a correlated reply separately. |

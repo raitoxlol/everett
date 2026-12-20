@@ -7,9 +7,8 @@ Account identity stays `https://everett.raitox.tech`. Existing custom issuer
 configuration is preserved and still used as the connect URL when `base_url` is unset.
 The public service accepts GitHub accounts into separate relay namespaces. For local
 registration without an account, use [local setup](auth.md#register-local-agents-without-an-account).
-The local CLI and SSH peers work signed out. On release 2.6.1, MCP tool calls
-require `everett login` even for local actions. See [native MCP sign-in](auth.md#native-mcp-sign-in)
-for source builds. Cloudflare relay operations require login and online account verification.
+The local CLI, SSH peers and [local MCP](auth.md#native-mcp-sign-in) work signed out.
+Cloudflare relay operations require login and online account verification.
 
 The [2.1.0 release notes](https://github.com/raitoxlol/everett/releases/tag/v2.1.0)
 record physical public Mac/NUC delivery, real idle Claude wake/reply, second-account
