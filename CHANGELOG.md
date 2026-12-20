@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.8.0 (2026-12-20)
+
 - Start with nine top-level commands instead of 39. Setup, session tools, inbox replies, events, memory, accounts and connections each have one place in help. Existing 2.x command lines still work.
 - Run `everett status` to see delivery states for recent sends, `everett status ID` to read a reply or `everett status --retry ID` to nudge a queued T3 request. Use `everett account devices` for device IDs or add `--names` for labels.
 - Use `everett ls --peer NAME` to copy a remote preview and `everett status --peer NAME ID` to check the reply. Older peer commands still work.
