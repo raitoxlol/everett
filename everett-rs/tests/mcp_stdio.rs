@@ -285,7 +285,8 @@ fn round_trip_over_pipes() {
     let mut s = Server::start(&fx, &[]);
     assert_eq!(s.request("ping", None)["result"], json!({}));
     let tools = s.request("tools/list", None)["result"]["tools"].clone();
-    let mut names: Vec<String> = tools
+    let full = common::mcp_exchange(&fx, &["--all-tools"], &[], &[("tools/list".into(), json!({}))]);
+    let mut names: Vec<String> = full[0]["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -1496,13 +1497,55 @@ fn explicit_remote_dispatch_is_bounded_and_gateway_cannot_gain_remote_power() {
 }
 
 #[test]
+fn gateway_grants_cannot_expand_through_local_shortcuts() {
+    let fx = fixture();
+    for key in ["EVERETT_GATEWAY_EXACT_IDS", "EVERETT_GATEWAY_OWNER_AGENT", "EVERETT_GATEWAY_WORKER"] {
+        let replies = common::mcp_exchange(&fx, &[], &[(key, "1")], &[
+            ("tools/list".into(), json!({})),
+            ("tools/call".into(), json!({"name":"everett_ls","arguments":{"query":"secret"}})),
+            ("tools/call".into(), json!({"name":"everett_status","arguments":{}})),
+        ]);
+        assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 24);
+        for result in &replies[1..] {
+            assert_eq!(result["error"]["code"], -32602, "{key}: {result}");
+        }
+    }
+}
+
+#[test]
+fn everyday_lookups_share_validation_and_results_with_existing_calls() {
+    let fx = home_with_claude_session();
+    let mut server = Server::start(&fx, &[("EVERETT_SESSION_ID", "caller")]);
+    for (tool, original, args) in [
+        ("everett_ls", "everett_search", json!({"query":"login","limit":1})),
+        ("everett_status", "everett_sent", json!({})),
+        ("everett_status", "everett_sent", json!({"to":"c-1"})),
+    ] {
+        let result = server.call(tool, args.clone());
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result, server.call(original, args));
+    }
+    for (name, args) in [
+        ("everett_ls", json!({"limit":2})),
+        ("everett_ls", json!({"query":"login", "limit":51})),
+        ("everett_ls", json!({"query":false})),
+        ("everett_status", json!({"to":"c-1","message_id":"m1"})),
+        ("everett_status", json!({"retry":true})),
+    ] {
+        let response = server.request("tools/call", Some(json!({"name":name,"arguments":args})));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    server.close();
+}
+
+#[test]
 fn mcp_schema_and_tool_results_stay_compact() {
     let fx = fixture();
     let mut server = Server::start(&fx, &[("EVERETT_SESSION_ID", "compact-check")]);
     let listed = server.request("tools/list", Some(json!({})));
     let tools_bytes = serde_json::to_vec(&listed["result"]["tools"]).unwrap().len();
     assert!(
-        tools_bytes <= 16_000,
+        tools_bytes <= 6_500,
         "tools/list schema regressed to {tools_bytes} bytes"
     );
     let result = server.call("everett_ls", json!({}));

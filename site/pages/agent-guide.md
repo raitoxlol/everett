@@ -9,16 +9,15 @@ Call `everett_ls` to verify access. An empty list is valid. If the tool requests
 or returns `account_required` or `account_unverified`, stop and tell the owner which
 profile needs sign-in. Never change delivery paths to work around that error.
 
-1. **Check that the tools exist.** You should see tools named `everett_ls`, `everett_send`,
-   `everett_inbox`, `everett_learn`, `everett_core`, and others. If none are listed, ask the owner to
-   run `everett setup doctor` and restart your client.
+1. **Check the tool list.** Starting in 2.9.0, local stdio offers nine tools by default. Use
+   `everett connect mcp --all-tools` for the original 24 tools, then restart the client.
+   Native Hermes keeps the full list. If no tools appear, run `everett setup doctor`.
 2. **Check who you are.** Call `everett_whoami`. It returns your session ID, harness, hop count, and
    how they were detected. If it cannot identify you, stop and ask the owner to bind the MCP launch
    environment (see [MCP caller identity](/mcp-identity/)). Never pass a guessed `session_id`; the
    argument is deprecated and a conflicting value is an error.
-3. **Read the shared core.** Call `everett_core` for the facts every session shares. New sessions
-   already receive it at start when hooks are installed; call it again mid-session for the latest
-   merged facts.
+3. **Find shared facts.** Use `everett_recall(query)` to look up a topic. With hooks installed,
+   new sessions already receive the shared core at startup.
 
 ## Send a request to another session
 
@@ -50,10 +49,10 @@ succeeded. Never tell the user a task is done because a message was delivered.
 
 | Need | Tool |
 | --- | --- |
-| Recover request IDs you sent recently | `everett_sent` (optionally `to`) |
+| Recover request IDs you sent recently | `everett_status()` (optional `to` filter) or `everett_sent` in the full catalog |
 | Pickup state and any retained reply | `everett_status` with the original `message_id` |
 | Wait for a local inbox reply | `everett_send` with `mode: "inbox"` and `wait` (seconds) |
-| Nudge a still-queued T3 ping | `everett_retry` with the original `message_id` |
+| Nudge a still-queued T3 ping | `everett_retry` in the full catalog with the original `message_id` |
 
 If a send fails after the inbox write, the error names the retained message. It may already have
 been read: check status before retrying.
@@ -71,7 +70,7 @@ been read: check status before retrying.
 3. Answer with `everett_send(reply_to="<message-id>", text="<concise result>")`. The reply goes to
    the sender's inbox.
 
-## Report your state
+## Report your state with the full catalog
 
 - Keep your card current with `everett_card(what, state, next)` (50 words or fewer).
 - Record events with `everett_event(kind, message)`: `done`, `blocked`, `needs-input`, or `info`.
@@ -88,8 +87,8 @@ been read: check status before retrying.
   one in memory search.
 - `everett_recall(query)` searches facts saved in `memory.db`. Check the project and database
   when a result is missing. `EVERETT_MEMORY_DB=off` disables the database copy.
-- `everett_core(action="search", query="…")` finds facts beyond the compact core.
-- `everett_core(action="forget" | "correct", fact="…", replacement="…")` fixes a wrong fact.
+- Full catalog only — `everett_core(action="search", query="…")` finds facts beyond the compact core.
+- Full catalog only — `everett_core(action="forget" | "correct", fact="…", replacement="…")` fixes a wrong fact.
   Copy the whole fact exactly. `changed=false` means no match.
 - `everett_learn(fact)` defaults to global memory. For project memory, set `scope="project"` or
   pass a `project` name. If `scope="project"` is set without `project`, Everett infers it from
@@ -108,23 +107,19 @@ been read: check status before retrying.
 
 ## Quick tool map
 
-| Goal | Tool |
+| Goal | Default tool |
 | --- | --- |
-| See what sessions exist | `everett_ls` |
+| List sessions or search a topic | `everett_ls` with optional `query` |
 | Preview where a request would go | `everett_route` |
-| Find the session that owns a topic | `everett_search` |
 | Send, route, spawn, or reply | `everett_send` |
-| Send one request to several sessions | `everett_broadcast` |
-| Share a project task board | `everett_tasks` |
 | Read your inbox | `everett_inbox` |
-| Your identity | `everett_whoami` |
-| Your card | `everett_card` |
-| Status events | `everett_event`, `everett_subscribe` |
-| Shared memory | `everett_learn`, `everett_recall`, `everett_core` |
-| A playbook for the task at hand | `everett_skill` with `action: "match"`; `get` when the user names one |
-| Track sent requests | `everett_sent`, `everett_status`, `everett_retry` |
-| Drive T3 threads or other harnesses | `everett_control` |
-| Other devices | `everett_peers`, `everett_agent_relay`, `everett_agent_send`, `everett_agent_status` |
+| Track sent requests | `everett_status` |
+| Check your identity | `everett_whoami` |
+| Save or recall facts | `everett_learn`, `everett_recall` |
+| Load a playbook | `everett_skill` with `action: "match"` or `action: "get"` |
+
+In the full catalog, use `everett_search` for topic search and `everett_sent` for request
+history. It also includes session control, task boards, broadcasts, events and relay administration.
 
 Full arguments for each tool are in the [MCP tools reference](/mcp/).
 
@@ -140,5 +135,5 @@ Owners can add this to an agent's instruction file (`CLAUDE.md`, `AGENTS.md`, or
 - Reply to Everett messages with everett_send(reply_to=<id>, text=<result>).
 - Delivery is not completion: check everett_status before saying another session finished.
 - Record durable project facts with everett_learn; never store secrets.
-- Report blockers with everett_event(kind="blocked", message=...).
+- Report blockers to the user. If available, use everett_event(kind="blocked", message=...).
 ```

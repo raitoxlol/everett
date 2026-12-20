@@ -1106,7 +1106,8 @@ fn dispatch_t3(
             (format!("everett status {mid}"), format!("everett status --retry {mid}"))
         };
         let recovery = if failure.retryable {
-            format!(" If it's still queued, use `{retry}` to nudge the same request.")
+            let hint = if caller.is_some() { " (full MCP catalog)" } else { "" };
+            format!(" If it's still queued, use `{retry}`{hint} to nudge the same request.")
         } else {
             " Check the original T3 thread before any further dispatch.".to_owned()
         };

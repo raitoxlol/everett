@@ -75,7 +75,7 @@ Grok Bot. Everything else waits for a hook or polling. See [Agent support and wa
 ## Event
 
 An **event** records what a session is doing: `done`, `blocked`, `needs-input`, or `info`. Stop
-hooks classify the last assistant message automatically; agents can report one with
+hooks classify the last assistant message automatically; agents with the full MCP catalog can report one with
 `everett_event`. `blocked` and `needs-input` notify you and escalate after
 `escalate_minutes`. Other sessions can `subscribe` to a session's or project's events. See [Events](/events/).
 

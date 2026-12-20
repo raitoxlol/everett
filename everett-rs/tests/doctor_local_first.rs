@@ -56,6 +56,20 @@ fn signed_out_doctor_proves_a_real_tool_call() {
 }
 
 #[test]
+fn doctor_respects_an_explicit_full_catalog() {
+    let home = tempfile::tempdir().unwrap();
+    mkdir(home.path(), ".claude/projects");
+    everett(home.path(), &["install-mcp", "--claude", "--apply"]);
+    let config = home.path().join(".claude.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    data["mcpServers"]["everett"]["args"] = serde_json::json!(["connect", "mcp", "--all-tools"]);
+    std::fs::write(config, data.to_string()).unwrap();
+    let (code, report) = doctor(home.path());
+    assert_eq!(code, 0, "{report}");
+    assert!(report.contains("server: 9 tools") && report.contains("claude  24 tools"), "{report}");
+}
+
+#[test]
 fn a_server_that_lists_tools_but_cannot_call_them_is_a_problem() {
     let home = tempfile::tempdir().unwrap();
     mkdir(home.path(), ".claude/projects");

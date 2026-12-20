@@ -1,5 +1,8 @@
 # Agent-facing encrypted relay MCP
 
+For the relay administration tools in this guide, start `everett connect mcp --all-tools`.
+The default catalog supports remote inbox delivery through `everett_send`.
+
 The three agent tools share the same hardened v2 protocol, credentials, key pins and
 delivery observations as the CLI. There is one backend and one receiver, not separate
 account and agent transports. SSH remains independently paired.

@@ -766,8 +766,15 @@ fn mcp_launch_matches(command: &str, args: &[String], harness: &str, windows: bo
         _ => args,
     };
     let name = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    (name == "everett" || (windows && name.eq_ignore_ascii_case("everett.exe")))
-        && args == mcp_args(harness)
+    if !(name == "everett" || (windows && name.eq_ignore_ascii_case("everett.exe"))) {
+        return false;
+    }
+    let expected = mcp_args(harness);
+    match args {
+        [command, flag, rest @ ..] if command == "mcp" && flag == "--all-tools" => rest == &expected[1..],
+        [rest @ .., flag] if flag == "--all-tools" => rest == expected,
+        _ => args == expected,
+    }
 }
 
 pub fn mcp_status(harness: &str) -> (String, String) {
@@ -1624,6 +1631,14 @@ mod mcp_tests {
         assert!(mcp_launch_matches("everett", &args, "omp", false));
         assert!(!mcp_launch_matches("everett", &args, "devin", false));
         assert!(!mcp_launch_matches("everett", &args[..1], "codex", false));
+        for args in [
+            ["mcp", "--all-tools", "--harness", "omp"],
+            ["mcp", "--harness", "omp", "--all-tools"],
+        ] {
+            let args = args.map(str::to_owned);
+            assert!(mcp_launch_matches("everett", &args, "omp", false));
+            assert!(!mcp_launch_matches("everett", &args, "devin", false));
+        }
     }
 
     #[test]

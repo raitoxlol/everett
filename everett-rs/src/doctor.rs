@@ -9,6 +9,13 @@ use crate::adapters::devin as devin_adapter;
 /// because a server can list tools it then refuses to run.
 fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<String, String>)>) -> (bool, String) {
     let (command, args, env) = launch.unwrap_or_else(crate::install::mcp_launch);
+    let catalog = if args.iter().any(|arg| arg == "--all-tools" || arg == "hermes")
+        || crate::mcp::gateway_bound(|key| env.contains_key(key))
+    {
+        crate::mcp::tools().as_slice()
+    } else {
+        crate::mcp::everyday_tools()
+    };
     let requests = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {},
@@ -17,7 +24,7 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         // Local and read-only: needs no account, session binding or network.
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "everett_core", "arguments": {}}}),
+            "params": {"name": "everett_ls", "arguments": {"hours": 0}}}),
     ];
     let input: String = requests
         .iter()
@@ -61,11 +68,11 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
     let expected: std::collections::HashSet<&str> =
-        crate::mcp::tools().iter().filter_map(|t| t["name"].as_str()).collect();
-    if result.code != 0 || names != expected || tools.len() != crate::mcp::tools().len() {
+        catalog.iter().filter_map(|t| t["name"].as_str()).collect();
+    if result.code != 0 || names != expected || tools.len() != catalog.len() {
         return (false, format!(
             "MCP probe failed: expected {} tools, received {}; run `everett connect mcp`",
-            crate::mcp::tools().len(),
+            catalog.len(),
             tools.len()
         ));
     }

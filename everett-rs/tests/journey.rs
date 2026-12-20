@@ -1411,24 +1411,10 @@ fn mcp_stdio_roundtrip() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 24, "{names:?}");
-    for want in [
-        "everett_ls",
-        "everett_send",
-        "everett_route",
-        "everett_inbox",
-        "everett_sent",
-        "everett_status",
-        "everett_retry",
-        "everett_learn",
-        "everett_directory",
-        "everett_search",
-        "everett_peers",
-        "everett_broadcast",
-        "everett_tasks",
-    ] {
-        assert!(names.contains(&want), "{names:?}");
-    }
+    assert_eq!(names, [
+        "everett_ls", "everett_route", "everett_send", "everett_inbox", "everett_status",
+        "everett_whoami", "everett_learn", "everett_recall", "everett_skill",
+    ]);
     let call = replies.iter().find(|r| r["id"] == 3).unwrap();
     assert_eq!(call["result"]["isError"], false);
     assert_eq!(call["result"]["structuredContent"]["sessions"], json!([]));
@@ -1545,24 +1531,6 @@ impl TuiProc {
             assert!(
                 std::time::Instant::now() < deadline,
                 "never saw {needle:?} on screen:\n{screen}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
-    fn see_line_ending(&mut self, suffix: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let screen = self.screen();
-            if screen
-                .lines()
-                .any(|line| line.trim_end().ends_with(suffix))
-            {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "never saw a line ending {suffix:?} on screen:\n{screen}"
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -2251,8 +2219,7 @@ fn onboard_tui_cloud_vm_choices_remain_pending_and_cancel_without_writes() {
     // The 54-col wrap is the redraw signal. "Muse / setup needed"
     // was already on the 80x26 screen, so see() would return too early
     // and Enter could be dropped before the resize settled.
-    p.see_line_ending("--harness");
-    p.see("muse-agent");
+    p.see("everett connect external add --id muse\n  --harness muse-agent");
     p.send("\r");
     p.see("Review your setup");
     p.see("OpenAI Dots / pending, not added");

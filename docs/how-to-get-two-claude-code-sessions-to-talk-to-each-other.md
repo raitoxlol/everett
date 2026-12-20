@@ -148,7 +148,7 @@ The sending agent can check pickup and recover a retained reply with:
 everett_status(message_id="<original-message-id>")
 ```
 
-Use the original ID from the first send. `everett_sent()` can recover recent request IDs for the current sender if the receipt was lost. For deliberate inbox delivery, `picked_up` and `reply.text` are separate observations: pickup is not task completion, and a reply still has to be read for the actual result.
+Use the original ID from the first send. `everett_status()` (or `everett_sent()` in the full catalog) can recover recent request IDs for the current sender if the receipt was lost. For deliberate inbox delivery, `picked_up` and `reply.text` are separate observations: pickup is not task completion, and a reply still has to be read for the actual result.
 
 ## Verify a live Claude wake path
 
