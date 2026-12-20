@@ -31,7 +31,7 @@ pub const WELCOME_LINES: &[&str] = &[
     "Everett lists recent Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code sessions on this machine.",
     "Local setup needs no Everett account. Local MCP tools work signed out; sign in only for Cloudflare relay.",
     "It lets those sessions hand work to each other instead of you copy-pasting between them.",
-    "It shares merged memory through supported hooks, or agents can read it with everett_core.",
+    "Supported hooks share merged memory. Agents can search saved facts with everett_recall.",
 ];
 
 pub const HERMES_PLUGIN_GUIDE: &[&str] = &[

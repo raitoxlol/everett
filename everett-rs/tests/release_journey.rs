@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+const EVERYDAY: &[&str] = &[
+    "everett_ls", "everett_route", "everett_send", "everett_inbox", "everett_status",
+    "everett_whoami", "everett_learn", "everett_recall", "everett_skill",
+];
 const TOOLS: &[&str] = &[ "everett_agent_relay", "everett_agent_send", "everett_agent_status",
     "everett_broadcast", "everett_card", "everett_control", "everett_core", "everett_directory", "everett_event", "everett_inbox", "everett_learn",
     "everett_ls", "everett_peers", "everett_recall", "everett_retry", "everett_route", "everett_search", "everett_send", "everett_sent", "everett_skill", "everett_status", "everett_subscribe", "everett_tasks", "everett_whoami"];
@@ -107,7 +111,8 @@ impl Wire {
         wire.line(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         let names: BTreeSet<String> = wire.request("tools/list", None)["tools"].as_array().unwrap()
             .iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names, TOOLS.iter().map(|t| t.to_string()).collect());
+        let expected = if args.contains(&"--all-tools") { TOOLS } else { EVERYDAY };
+        assert_eq!(names, expected.iter().map(|t| t.to_string()).collect());
         wire
     }
 
@@ -160,7 +165,7 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     let home = Home::new();
     let root = home.path().to_path_buf();
     assert!(home.run(&["--version"], "").starts_with("everett "));
-    assert!(home.run(&["doctor"], "").contains(&format!("{} tools over stdio", TOOLS.len())));
+    assert!(home.run(&["doctor"], "").contains(&format!("{} tools over stdio", EVERYDAY.len())));
     home.run(&["onboard", "--yes", "--no-backfill"], "");
     assert!(root.join(".claude.json").is_file(), "onboarding missed the CLI without a session store");
     assert!(!home.run(&["doctor"], "").contains("setup needs attention"));
@@ -176,6 +181,9 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     assert_eq!((routed["decision"].clone(), routed["session"]["id"].clone()), (json!("SESSION"), json!("verify-worker")));
 
     let mut wire = Wire::start(&home, "verify-sender");
+    let mut full = Wire::launch(&home, &["connect", "mcp", "--all-tools"], "EVERETT_SESSION_ID", "verify-sender", "claude");
+    assert_eq!(ids(&full.call("everett_ls", json!({}))["sessions"]), ids(&wire.call("everett_ls", json!({}))["sessions"]));
+    full.close();
     let mut worker_wire = Wire::start(&home, "verify-worker");
     let identity = wire.call("everett_whoami", json!({}));
     assert_eq!(identity["session_id"], "verify-sender");
@@ -204,7 +212,8 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     home.run(&["reply", sent["message_id"].as_str().unwrap(), "Upload tests pass"], "verify-worker");
     let replies = wire.call("everett_inbox", json!({}))["messages"].clone();
     assert_eq!((replies[0]["text"].clone(), replies[0]["reply_to"].clone()), (json!("Upload tests pass"), sent["message_id"].clone()));
-    let recent = wire.call("everett_sent", json!({}));
+    let recent = wire.call("everett_status", json!({}));
+    assert_eq!(recent, wire.call("everett_sent", json!({})));
     assert_eq!(recent["requests"][0]["message_id"], sent["message_id"]);
     let observed = wire.call("everett_status", json!({"message_id": recent["requests"][0]["message_id"]}));
     assert_eq!(observed["state"], "replied");
@@ -249,7 +258,9 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     assert!(core.contains(fact) && core.contains("Retry caps are five") && shared["pending_learnings"] == 0, "{shared}");
     assert!(root.join(".everett/core/core.md").is_file() && root.join(".everett/core/projects/verification.md").is_file());
 
-    let found = wire.call("everett_search", json!({"query": "upload retries"}));
+    let found = wire.call("everett_ls", json!({"query": "upload retries"}));
+    let old = wire.call("everett_search", json!({"query":"upload retries"}));
+    assert_eq!(ids(&found["results"]), ids(&old["results"]));
     assert!(found["results"].as_array().unwrap().iter().any(|r| r["id"] == "verify-worker"), "{found}");
     wire.call("everett_peers", json!({"action": "list"}));
     std::fs::create_dir(root.join(".git")).unwrap();

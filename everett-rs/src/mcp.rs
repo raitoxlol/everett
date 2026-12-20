@@ -23,6 +23,11 @@ const INTERNAL_ERROR: i64 = -32603;
 /// dropped after delivery, so batch under it instead of consuming the inbox.
 const MAX_TOOL_RESULT: usize = 240 * 1024;
 
+const EVERYDAY_INSTRUCTIONS: &str =
+    "Local tools work signed out. Cloudflare needs `everett account login`. \
+     Preview with everett_route, hand off with everett_send(text), or reply with reply_to. \
+     Check everett_status before resending. For advanced tools, add --all-tools to the server arguments.";
+
 const INSTRUCTIONS: &str =
     "Local tools work signed out and offline. SSH peers use your SSH access. Cloudflare relay needs `everett account login`. \
      Use everett_ls for an overview and everett_route for a preview. Hand off with everett_send(text=...). \
@@ -59,6 +64,34 @@ fn s(desc: &str) -> Value {
 
 fn hours_prop() -> Value {
     json!({"type": "number", "description": "Look-back hours (default 72).", "minimum": 0})
+}
+
+// Discovery is not authorization. Existing callers can still invoke the original
+// names, and the gateway keeps its own per-tool grants over the full catalog.
+pub(crate) fn everyday_tools() -> &'static [Value] {
+    static EVERYDAY: OnceLock<Vec<Value>> = OnceLock::new();
+    EVERYDAY.get_or_init(|| {
+        let tool = |name: &str| tools().iter().find(|t| t["name"] == name).expect("known MCP tool");
+        let mut ls = tool("everett_ls").clone();
+        ls["description"] = json!("List recent local sessions, or search titles, requests and cards with query. Search returns ranked results.");
+        let search = &tool("everett_search")["inputSchema"]["properties"];
+        let props = &mut ls["inputSchema"]["properties"];
+        props["query"] = search["query"].clone();
+        props["limit"] = search["limit"].clone();
+        props["limit"].as_object_mut().unwrap().remove("default");
+        props["limit"]["description"] = json!("Only with query. Defaults to 10.");
+
+        let mut status = tool("everett_status").clone();
+        status["description"] = json!("List recent local requests. Filter by to, or pass message_id alone to check pickup and read a reply.");
+        status["inputSchema"].as_object_mut().unwrap().remove("required");
+        status["inputSchema"]["properties"]["to"] = tool("everett_sent")["inputSchema"]["properties"]["to"].clone();
+
+        vec![
+            ls, tool("everett_route").clone(), tool("everett_send").clone(),
+            tool("everett_inbox").clone(), status, tool("everett_whoami").clone(),
+            tool("everett_learn").clone(), tool("everett_recall").clone(), tool("everett_skill").clone(),
+        ]
+    })
 }
 
 pub fn tools() -> &'static Vec<Value> {
@@ -1236,11 +1269,12 @@ pub(crate) fn tool_card(
 }
 
 /// The fixed guidance plus the few skills worth naming in this project.
-fn instructions() -> String {
+fn instructions(all_tools: bool) -> String {
+    let base = if all_tools { INSTRUCTIONS } else { EVERYDAY_INSTRUCTIONS };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     match crate::skill_match::shortlist_text(&cwd) {
-        shortlist if shortlist.is_empty() => INSTRUCTIONS.to_string(),
-        shortlist => format!("{INSTRUCTIONS}\n\n{shortlist}"),
+        shortlist if shortlist.is_empty() => base.to_string(),
+        shortlist => format!("{base}\n\n{shortlist}"),
     }
 }
 
@@ -1924,14 +1958,22 @@ fn call_handler(
     }
 }
 
+pub(crate) fn gateway_bound(has: impl Fn(&str) -> bool) -> bool {
+    ["EVERETT_GATEWAY_WORKER", "EVERETT_GATEWAY_EXACT_IDS", "EVERETT_GATEWAY_OWNER_AGENT"]
+        .into_iter().any(has)
+}
+
+// Hermes registers a fixed snapshot. Its approval hooks and the gateway must
+// see exactly the schemas associated with their permission keys.
+fn requires_full_catalog(launch: Option<&str>) -> bool {
+    launch == Some("hermes") || gateway_bound(|key| std::env::var_os(key).is_some())
+}
+
 /// A server that carries a gateway connection keeps requiring a verified account
 /// on every request. The local stdio server does not: see `crate::account`.
 fn gateway_account() -> crate::error::Result<Option<Value>> {
     use crate::account::AccountState;
-    let gateway_bound = ["EVERETT_GATEWAY_WORKER", "EVERETT_GATEWAY_EXACT_IDS", "EVERETT_GATEWAY_OWNER_AGENT"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some());
-    if !gateway_bound {
+    if !gateway_bound(|key| std::env::var_os(key).is_some()) {
         return Ok(None);
     }
     match crate::account::state() {
@@ -1975,7 +2017,7 @@ fn error_data(message: &str) -> Map<String, Value> {
     }
 }
 
-fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::Result<Map<String, Value>, Value> {
+fn call_tool(params: &Map<String, Value>, launch: Option<&str>, all_tools: bool) -> std::result::Result<Map<String, Value>, Value> {
     let gateway_account = match gateway_account() {
         Ok(account) => account,
         Err(error) => return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true)),
@@ -1984,10 +2026,6 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
     if std::env::var("EVERETT_MCP_PANIC_TEST").as_deref() == Ok("1") && name == "everett_ls" {
         panic!("injected test panic"); // tests: a panicking tool must not kill the server
     }
-    let Some(tool) = tools().iter().find(|tool| tool["name"] == name) else {
-        let label = if name.is_empty() { "null" } else { name };
-        return Err(json!({"code": INVALID_PARAMS, "message": format!("unknown tool: {label}")}));
-    };
     let empty = Map::new();
     let args = match params.get("arguments") {
         None | Some(Value::Null) => &empty,
@@ -1997,6 +2035,21 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
                 json!({"code": INVALID_PARAMS, "message": "\"arguments\" must be an object"}),
             )
         }
+    };
+    // Select the existing handler before validation so its required fields,
+    // limits, identity checks and error handling apply to both spellings.
+    let name = match (all_tools, name) {
+        (false, "everett_ls") if args.contains_key("query") => "everett_search",
+        (false, "everett_ls") if args.contains_key("limit") =>
+            return Err(json!({"code": INVALID_PARAMS, "message": "limit requires a search query"})),
+        (false, "everett_status") if !args.contains_key("message_id") => "everett_sent",
+        (false, "everett_status") if args.contains_key("to") =>
+            return Err(json!({"code": INVALID_PARAMS, "message": "Use to for recent requests or message_id for one request."})),
+        _ => name,
+    };
+    let Some(tool) = tools().iter().find(|tool| tool["name"] == name) else {
+        let label = if name.is_empty() { "null" } else { name };
+        return Err(json!({"code": INVALID_PARAMS, "message": format!("unknown tool: {label}")}));
     };
     let schema = &tool["inputSchema"];
     for key in schema["required"].as_array().into_iter().flatten() {
@@ -2260,6 +2313,10 @@ fn result(msg_id: &Value, result: Value) -> Value {
 
 /// One JSON-RPC message in, one response out (None for notifications).
 pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
+    handle_request(message, launch, requires_full_catalog(launch))
+}
+
+fn handle_request(message: &Value, launch: Option<&str>, all_tools: bool) -> Option<Value> {
     let Some(map) = message.as_object() else {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         return Some(error(&id, INVALID_REQUEST, "Invalid Request"));
@@ -2330,7 +2387,7 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
                     "protocolVersion": version,
                     "capabilities": capabilities,
                     "serverInfo": {"name": "everett", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": instructions(),
+                    "instructions": instructions(all_tools),
                 }),
             ))
         }
@@ -2347,7 +2404,10 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
             },
             Err(e) => Some(error(&msg_id, INTERNAL_ERROR, &e.message)),
         },
-        "tools/list" => Some(result(&msg_id, json!({"tools": tools()}))),
+        "tools/list" => {
+            let listed = if all_tools { tools().as_slice() } else { everyday_tools() };
+            Some(result(&msg_id, json!({"tools": listed})))
+        }
         crate::gateway::WORKER_METHOD if crate::gateway::scoped_worker_enabled() => {
             match crate::gateway::call_scoped_worker(params) {
                 Ok(data) => Some(result(&msg_id, json!({"everettGatewayResult": data}))),
@@ -2362,7 +2422,7 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
                 .unwrap_or("")
                 .to_string();
             let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(params, launch)));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(params, launch, all_tools)));
             match outcome {
                 Ok(Ok(out)) => Some(result(&msg_id, Value::Object(out))),
                 Ok(Err(e)) => Some(error(
@@ -2386,7 +2446,8 @@ pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
     }
 }
 
-pub fn serve(launch: Option<&str>) -> i32 {
+pub fn serve(launch: Option<&str>, all_tools: bool) -> i32 {
+    let all_tools = all_tools || requires_full_catalog(launch);
     let mut f = Map::new();
     f.insert("pid".into(), json!(std::process::id()));
     f.insert(
@@ -2435,14 +2496,14 @@ pub fn serve(launch: Option<&str>) -> i32 {
                 let _ = out.flush();
                 continue;
             }
-            let responses: Vec<Value> = batch.iter().filter_map(|message| handle(message, launch)).collect();
+            let responses: Vec<Value> = batch.iter().filter_map(|message| handle_request(message, launch, all_tools)).collect();
             if !responses.is_empty() {
                 let _ = writeln!(out, "{}", serde_json::to_string(&responses).unwrap());
                 let _ = out.flush();
             }
             continue;
         }
-        if let Some(response) = handle(&message, launch) {
+        if let Some(response) = handle_request(&message, launch, all_tools) {
             let _ = writeln!(out, "{}", serde_json::to_string(&response).unwrap());
             let _ = out.flush();
         }

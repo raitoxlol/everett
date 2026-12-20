@@ -362,7 +362,7 @@ Use `everett <command> --help` for the actions and options in each group.
 Global option: `--hours N` sets the look-back window (default 72).
 It also applies to `ls read --session`; increase it for older sessions.
 Preview automatic-card regeneration for the last week with `everett ls cards --regenerate-auto --dry-run --hours 168`; omit `--dry-run` to write updates. Regeneration updates only existing AUTO-marked cards for supported Claude Code, Codex, Grok CLI, and Muse Code sessions, not agent-written or missing cards.
-MCP `everett_control` resolves session IDs within a fixed 168-hour window.
+Full-catalog MCP tool `everett_control` resolves session IDs within a fixed 168-hour window.
 Transcript reads stream JSONL histories and return a bounded tail. Devin ATIF JSON
 transcripts support recent user/assistant reads; Devin SQLite sessions and Muse Code sessions do not yet support reads.
 
@@ -739,7 +739,7 @@ Keep decisions that teammates need to review in a versioned project file. For a 
 2. **Merge (slow path).** `everett memory trunk merge` distills the inbox into `~/.everett/core/core.md` (global) and `~/.everett/core/projects/<project>.md`, at most 300 words each. With `--llm claude` or `--llm codex`, a headless harness run is prompted to deduplicate and resolve contradictions; invalid or secret-bearing output changes nothing. `--llm none` appends and removes normalized duplicates with no LLM. Previous core files and the processed inbox are archived under `~/.everett/core/history/<time>/`. Facts learned during a merge stay pending for the next one; a second simultaneous merge is refused. A configured vault gets a generated `Core.md` mirror.
 3. **Pull.** The SessionStart hooks (Claude Code, Codex, OMP, Muse Code) add the global core plus the current project's core (at most 350 words in total) to each new session's context, with one line telling the agent to run `everett memory learn` when it finds something other sessions should know. The hooks read local files only, take about 40 ms, and stay silent on any error.
 
-During an active session, call `everett_core` again to pull the latest merged facts. Every call reads the local files. Pending learnings still need a merge.
+With `--all-tools`, call `everett_core` again to pull the latest merged facts. Every call reads the local files. Pending learnings still need a merge.
 
 For facts beyond the compact core, call `everett_core(action="search", query="compiler cache", project="atlas")`. Local BM25 search ranks original learnings in `~/.everett/core/facts.sqlite3`. The store keeps accepted facts beyond the 300-word injection cap, with a durable ID, timestamp, scope, project, and source session/harness/folder. Search defaults to global plus current/named project. Use `scope="global"` or `scope="project"` to narrow it. Queries accept up to 500 characters and use at most 32 literal words. Results default to five, with `limit` from 1 to 20. Search does not execute FTS operators supplied in the query.
 
@@ -820,9 +820,29 @@ on hosts that support final-tool authorization. Older hosts still check earlier,
 hook. Check that your running Hermes host supports this feature before relying on approval of
 the final arguments. See the [plugin's approval policy](plugins/everett-hermes/README.md#security-model).
 
-Everett is mostly used by agents. `everett mcp` is a native Rust stdio MCP server (JSON-RPC 2.0, protocol versions 2025-06-18, 2025-03-26, and 2024-11-05), so MCP-capable harnesses get Everett as native tools.
+### Nine tools for everyday work
 
-After 2.6.1, the stdio server uses shorter initialization instructions and tool descriptions. Tool names, argument schemas (apart from descriptions), and annotations are unchanged. Results carry the same data in `structuredContent` where present. When `content[0].text` contains JSON, it is now compact, including for errors returned as JSON. Parse that JSON rather than relying on its whitespace. Plain-text error messages remain plain text.
+In this source build, `everett connect mcp` (also `everett mcp`) advertises nine tools over stdio. Released 2.8.0 advertises the full list below.
+
+| Goal | Default MCP call |
+|---|---|
+| Find sessions | `everett_ls()` lists sessions. Add `query` to search and optionally `limit` to cap the ranked results. |
+| Preview routing | `everett_route(text)` |
+| Send or reply | `everett_send(text)` or `everett_send(text, reply_to=...)` |
+| Read messages | `everett_inbox()` or `everett_inbox(peek=true)` |
+| Track delivery | `everett_status()` lists recent requests. Pass `to` to filter, or `message_id` alone to check a reply. |
+| Check your session | `everett_whoami()` |
+| Save a fact | `everett_learn(fact)` |
+| Find a fact | `everett_recall(query)` |
+| Load a skill | `everett_skill(action="get", name=...)` |
+
+### Full MCP catalog
+
+For session control, task boards, events, shared core edits, broadcasts or relay administration, append `--all-tools` to the server arguments and restart the client. For example, use `["connect", "mcp", "--all-tools"]`. Keep any existing `--harness` arguments.
+
+This restores all 24 original schemas. In that catalog, use `everett_search(query=...)` for ranked results and `everett_sent()` for request history. Existing direct calls keep working in both modes. The shorter list changes discovery only. The gateway still enforces its grants, and native Hermes uses the full catalog for its approval hooks.
+
+Stdio supports JSON-RPC 2.0 with MCP versions 2025-06-18, 2025-03-26 and 2024-11-05. Use `structuredContent` when available. JSON in `content[0].text` is compact, and plain-text errors stay plain text.
 
 **Let Everett route.** Call `everett_send` with just `text`; do not call `everett_ls` and hand-pick a target session. Without `to`, Everett routes the request itself (Jev when a key is configured, else the local matcher) before delivering it, and the response reports the decision -- router, chosen session, confidence -- so you can tell the user e.g. "jev picked \[claude\] ~/src/api". Pass `to` only when the user named a specific session or you are replying to one; it skips routing. On an ambiguous `ASK` decision nothing is sent -- the response carries `candidates` (close sessions) to disambiguate, then send again with `to`. `everett_ls` is for a quick overview of what sessions are doing, not for picking a send target.
 

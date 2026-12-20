@@ -170,7 +170,7 @@ fn control_schema_exposes_capabilities_effort_muse_and_legacy_stop() {
     let fx = fixture();
     let responses = mcp_exchange(
         &fx,
-        &[],
+        &["--all-tools"],
         &[("EVERETT_SESSION_ID", "caller")],
         &[("tools/list".to_string(), json!({}))],
     );
@@ -666,7 +666,7 @@ fn broadcast_confirmed_successes_do_not_count_retained_inbox_ids_as_failures() {
 #[test]
 fn broadcast_description_documents_sequential_partial_delivery() {
     let fx = fixture();
-    let responses = mcp_exchange(&fx, &[], &[], &[("tools/list".to_string(), json!({}))]);
+    let responses = mcp_exchange(&fx, &["--all-tools"], &[], &[("tools/list".to_string(), json!({}))]);
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
     let broadcast = tools
         .iter()

@@ -6,7 +6,7 @@ no reply. Keep the message ID from the first attempt until its outcome is known.
 ## Diagnose the failed step
 
 Run `everett connect relay diagnose` for an offline JSON snapshot. The terminal command
-works while signed out and with the receiver stopped. Native MCP clients can get
+works while signed out and with the receiver stopped. MCP clients using `--all-tools` can get
 the same snapshot with `everett_agent_relay(action="diagnose")`. The snapshot is
 local. Since 2.7.0 the diagnostic tool works [signed out](auth.md#native-mcp-sign-in).
 

@@ -14,7 +14,7 @@ Power Proxy exposes `search`, `describe`, and `call` for configured upstream MCP
 
 ## Pull the current core during a session
 
-Call `everett_core` again when you need the current global and project core. Each call reads the files again, including changes merged by another session after the MCP connection started. The read does not run a merge or consume the pending learning inbox.
+With `everett connect mcp --all-tools`, call `everett_core` when you need the current global and project core. Each call reads the files again, including changes merged by another session after the MCP connection started. The read does not run a merge or consume the pending learning inbox.
 
 From the CLI, run `everett memory core`. To include pending facts first, run `everett memory trunk merge --llm none`, then read the core. The deterministic merge stays local. An explicitly selected `--llm claude` or `--llm codex` merge invokes that harness and may contact its provider.
 

@@ -270,14 +270,15 @@ If Everett cannot read the pickup or reply file, `everett status` returns an err
 state is unknown. Restore access and check the same message ID before sending anything else.
 
 Recover a lost local request ID with `everett status [--to EXACT_RECIPIENT_ID] [--json]`
-or `everett_sent(to=...)`: both return up to 50 recent requests for the current sender,
+or `everett_status(to=...)` in default MCP. In the full catalog use `everett_sent(to=...)`.
+Each returns up to 50 recent requests for the current sender,
 newest first. Use `everett status MESSAGE_ID` / `everett_status` before retrying.
 If T3 dispatch or Claude attachment fails after Everett writes the inbox request,
 JSON CLI output and MCP tool errors include the retained `message_id` for recovery.
 Recovery receipts report transport uncertainty as `dispatch_state: "dispatch_unconfirmed"`;
 `state` remains the evidence-backed run state (`queued` for a retained inbox request).
 Migrate readers that treated `state` as transport uncertainty.
-For a still-queued T3 request, `everett status --retry MESSAGE_ID` / `everett_retry` reuses that
+For a still-queued T3 request, `everett status --retry MESSAGE_ID` (or `everett_retry` with `--all-tools`) reuses that
 request rather than creating another inbox item. Everett reuses confirmed dispatch receipts.
 If dispatch is unconfirmed, follow the error's recovery instructions. Some failures direct you
 to check the original thread first. For retryable failures, retry the same request if it is

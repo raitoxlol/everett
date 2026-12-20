@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Local MCP now advertises nine tools by default. Search with `everett_ls(query=...)` and recover sent requests with `everett_status()`. Existing calls still work. To show the original 24 schemas, start `everett connect mcp --all-tools` and refresh the client. Native Hermes and gateway grants stay unchanged.
+
 ## 2.8.0 (2026-12-20)
 
 - Start with nine top-level commands instead of 39. Setup, session tools, inbox replies, events, memory, accounts and connections each have one place in help. Existing 2.x command lines still work.

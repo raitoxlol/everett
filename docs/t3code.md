@@ -175,7 +175,7 @@ session's MCP launch environment with its exact `EVERETT_SESSION_ID` before
 delivery or replies. Rebind or restart the MCP process after switching provider
 sessions.
 
-Once Everett's MCP tools are available, `everett_core(project=<workspace>)` reads the
+With `everett connect mcp --all-tools`, `everett_core(project=<workspace>)` reads the
 shared core and `everett_learn(fact=..., project=<workspace>)` queues a learning.
 Queued learnings enter the shared core after the normal Everett merge workflow;
 enqueue alone does not immediately update every agent's injected context.

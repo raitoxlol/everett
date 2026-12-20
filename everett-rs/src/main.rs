@@ -436,8 +436,11 @@ enum AccountCmd {
 
 #[derive(Subcommand)]
 enum ConnectCmd {
-    /// serve MCP over stdio for a coding agent
+    /// serve nine everyday MCP tools over stdio
     Mcp {
+        /// advertise the full catalog, including control, relay, events and task tools
+        #[arg(long)]
+        all_tools: bool,
         /// bind callers to sessions of this host harness (pi, omp, devin, hermes)
         #[arg(long, value_parser = ["pi", "omp", "devin", "hermes"])]
         harness: Option<String>,
@@ -1073,7 +1076,7 @@ fn main() {
         },
         Cmd::Setup { action: Some(SetupCmd::Hooks(options)), .. } => cli::cmd_install(&options, cli::Install::Hooks),
         Cmd::GatewayWorker => everett::gateway::run_internal_worker(),
-        Cmd::Connect(ConnectCmd::Mcp { harness }) => everett::mcp::serve(harness.as_deref()),
+        Cmd::Connect(ConnectCmd::Mcp { harness, all_tools }) => everett::mcp::serve(harness.as_deref(), all_tools),
         Cmd::Connect(ConnectCmd::Tunnel { action }) => match action {
             TunnelCmd::Watch {
                 profile,
