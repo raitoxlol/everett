@@ -265,7 +265,7 @@ struct RelayAccount {
 fn native_credential() -> Result<crate::cloudflare_auth::Credential> {
     crate::cloudflare_auth::require_provider()?;
     let stored = crate::cloudflare_auth::load()?
-        .ok_or_else(|| bad("run everett login --provider cloudflare first"))?;
+        .ok_or_else(|| bad("run everett account login --provider cloudflare first"))?;
     stored.relay_origin()?;
     Ok(stored)
 }
@@ -531,7 +531,7 @@ pub fn list() -> Result<Value> {
 pub(crate) fn remove_locked(name: &str) -> Result<Value> {
     fs::remove_file(peer_path(name)?).map_err(bad)?;
     Ok(
-        json!({"removed":name,"transport":"cloudflare","note":"Local trust removed; permanent backend revocation is everett relay revoke-agent AGENT_ID."}),
+        json!({"removed":name,"transport":"cloudflare","note":"Local trust removed; permanent backend revocation is everett connect relay revoke-agent AGENT_ID."}),
     )
 }
 
@@ -1078,7 +1078,7 @@ pub fn send_address_as(
     if hops != 1 {
         return Err(EverettError::new(
             7,
-            "cross-org address sends must be new root requests (hop 1); answer remote senders with everett reply",
+            "cross-org address sends must be new root requests (hop 1); answer remote senders with everett inbox reply",
         ));
     }
     // An external client (a Dot or bot behind a gateway) is untrusted wherever it lands.
@@ -1798,7 +1798,7 @@ pub fn status(name: &str, mid: &str) -> Result<Value> {
         State::Queued if !outgoing.posted && outgoing.envelope.expires_at <= milliseconds() => {
             Some(("expired", "The local retry window expired without confirmed relay queueing. Earlier pickup or reply is not ruled out."))
         }
-        State::Queued if !outgoing.posted => Some(("unconfirmed", "A local retry record exists; relay queueing has not been confirmed. Run everett relay to retry before expiry.")),
+        State::Queued if !outgoing.posted => Some(("unconfirmed", "A local retry record exists; relay queueing has not been confirmed. Run everett connect relay to retry before expiry.")),
         _ => None,
     };
     if let Some((state, note)) = local {
@@ -2849,7 +2849,7 @@ fn receiver_inbox_pending(job: &crate::receiver_wake::Job) -> Result<ReceiverInb
     tests::observe_receiver_inbox_read(job);
     let snapshot = snapshot?;
     if let Some(error) = snapshot.corrupt_row {
-        eprintln!("everett relay: receiver wake skipped an inbox row: {}", error.message);
+        eprintln!("everett connect relay: receiver wake skipped an inbox row: {}", error.message);
     }
     if snapshot.acknowledged.contains(&imported.local_id) {
         return Ok(NotPending);
@@ -3069,7 +3069,7 @@ async fn reconcile(
             let now = milliseconds();
             let id = format!("local-outgoing:{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
             if rejected.insert(id, now.saturating_add(60_000), now) {
-                eprintln!("everett relay: local outgoing record is unreadable; retained and skipped until repaired");
+                eprintln!("everett connect relay: local outgoing record is unreadable; retained and skipped until repaired");
             }
             continue;
         };
@@ -3271,7 +3271,7 @@ fn stage_refusal(result: Result<()>) -> StageOutcome {
     match result {
         Ok(()) => StageOutcome::Refused,
         Err(error) => {
-            eprintln!("everett relay: staged row deferred: {}", error.message);
+            eprintln!("everett connect relay: staged row deferred: {}", error.message);
             StageOutcome::Deferred
         }
     }
@@ -3301,7 +3301,7 @@ async fn publish_staged(
         Ok(ImportCheck::Ready(_)) => {}
         Ok(ImportCheck::Dormant(reason)) => return Ok(StageOutcome::Dormant(reason)),
         Err(error) => {
-            eprintln!("everett relay: staged row not published: {}", error.message);
+            eprintln!("everett connect relay: staged row not published: {}", error.message);
             if !matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
                 return Ok(stage_refusal(crate::storage::retire(path)));
             }
@@ -3327,7 +3327,7 @@ async fn publish_staged(
     }
     match finish_staged(keys, path, staged) {
         Err(error) => {
-            eprintln!("everett relay: staged row deferred: {}", error.message);
+            eprintln!("everett connect relay: staged row deferred: {}", error.message);
             Ok(StageOutcome::Deferred)
         }
         Ok(result) => Ok(result),
@@ -3377,7 +3377,7 @@ struct PendingDormantEnvelope {
 
 impl DormantIngress {
     fn park(&mut self, path: PathBuf, reason: DormantHermes, pending: Option<&Envelope>) {
-        eprintln!("everett relay: dormant Hermes ingress: {}", reason.message());
+        eprintln!("everett connect relay: dormant Hermes ingress: {}", reason.message());
         let pending = pending.map(|envelope| PendingDormantEnvelope {
             signature: envelope.signature.clone(),
             expires_at: envelope.expires_at,
@@ -3464,7 +3464,7 @@ async fn receive(
                         Err(error) => {
                             *retry = true;
                             eprintln!(
-                                "everett relay: cannot read staged row; retry deferred: {}",
+                                "everett connect relay: cannot read staged row; retry deferred: {}",
                                 error.message
                             );
                             continue;
@@ -3476,7 +3476,7 @@ async fn receive(
                         match staged.relay_origin.as_deref() {
                             // An unbound or foreign stage cannot recover with this client.
                             None => {
-                                eprintln!("everett relay: retained legacy stage without a verified relay origin");
+                                eprintln!("everett connect relay: retained legacy stage without a verified relay origin");
                                 continue;
                             }
                             Some(origin) if origin != client.origin() => continue,
@@ -3500,7 +3500,7 @@ async fn receive(
             }
             Err(error) => {
                 *retry = true;
-                eprintln!("everett relay: cannot list staged rows; retry deferred: {error}");
+                eprintln!("everett connect relay: cannot list staged rows; retry deferred: {error}");
             }
         }
     }
@@ -3537,7 +3537,7 @@ async fn receive(
                 }
                 Err(error) => {
                     *retry = true;
-                    eprintln!("everett relay: cannot check staged row; retry deferred: {error}");
+                    eprintln!("everett connect relay: cannot check staged row; retry deferred: {error}");
                     continue;
                 }
             }
@@ -3555,9 +3555,9 @@ async fn receive(
                     // Temporary inbox and network failures can recover without a new hint.
                     if matches!(error.code, INBOX_UNAVAILABLE | 5 | 6) {
                         *retry = true;
-                        eprintln!("everett relay: inbox row deferred: {}", error.message);
+                        eprintln!("everett connect relay: inbox row deferred: {}", error.message);
                     } else if rejected.insert(local_message_id(&envelope), envelope.expires_at, page.server_now) {
-                        eprintln!("everett relay: refusing inbox row: {}", error.message);
+                        eprintln!("everett connect relay: refusing inbox row: {}", error.message);
                     }
                     continue;
                 }
@@ -3568,7 +3568,7 @@ async fn receive(
             if let Err(error) = write(&path, &staged) {
                 *retry = true;
                 eprintln!(
-                    "everett relay: cannot save staged row; retry deferred: {}",
+                    "everett connect relay: cannot save staged row; retry deferred: {}",
                     error.message
                 );
                 continue;
@@ -3631,11 +3631,11 @@ fn note_receiver_webhook(outcome: Result<crate::receiver_webhook::Outcome>) {
     match outcome {
         Ok(outcome) => {
             for line in outcome.logs {
-                eprintln!("everett relay: {line}");
+                eprintln!("everett connect relay: {line}");
             }
         }
         Err(error) => {
-            eprintln!("everett relay: receiver webhook not posted: {}", error.message);
+            eprintln!("everett connect relay: receiver webhook not posted: {}", error.message);
         }
     }
 }
@@ -3664,7 +3664,7 @@ async fn run_native(
     if !matches!(mode.as_str(), "push" | "poll") { return Err(bad("relay.transport must be push or explicit legacy poll")); }
     let push = mode == "push";
     eprintln!(
-        "everett relay: Cloudflare {}; receiver wake and webhook follow the local owner policy",
+        "everett connect relay: Cloudflare {}; receiver wake and webhook follow the local owner policy",
         if push { "push notifications; no idle inbox polling" } else { "explicit legacy polling; recurring request cost" }
     );
     let mut rejected = RejectedCache::new();
@@ -3723,7 +3723,7 @@ async fn run_native(
                 if error.code == 130 {
                     return Err(error);
                 }
-                eprintln!("everett relay: receiver wake deferred: {}", error.message);
+                eprintln!("everett connect relay: receiver wake deferred: {}", error.message);
             }
             poll_receiver_webhook(&mut client, keys).await?;
             Ok(())
@@ -3738,7 +3738,7 @@ async fn run_native(
                 polling = PollSchedule::new(tokio::time::Instant::now());
                 consumed = 0;
                 eprintln!(
-                    "everett relay: {}; retrying in {delay}s; encrypted staging kept",
+                    "everett connect relay: {}; retrying in {delay}s; encrypted staging kept",
                     error.message
                 );
                 tokio::time::sleep(Duration::from_secs(delay)).await;

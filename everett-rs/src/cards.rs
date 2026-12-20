@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 pub mod auto;
 
@@ -78,10 +79,10 @@ fn read_card_full(path: &PathBuf) -> Option<(String, f64, CardSource)> {
     } else {
         (text.as_str(), CardSource::Agent)
     };
-    let frontmatter = Regex::new(r"(?s)\A---\n.*?\n---\n").unwrap();
-    let text = frontmatter.replace(text, "");
-    let headings = Regex::new(r"(?m)^#+\s*").unwrap();
-    let text = headings.replace_all(&text, "");
+    static FRONTMATTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)\A---\n.*?\n---\n").unwrap());
+    static HEADINGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^#+\s*").unwrap());
+    let text = FRONTMATTER.replace(text, "");
+    let text = HEADINGS.replace_all(&text, "");
     let body = text.trim().to_string();
     if body.is_empty() { None } else { Some((body, mtime, source)) }
 }
@@ -158,8 +159,18 @@ fn indexed_card(body: &str, source: CardSource, harness: &str) -> IndexedText {
     IndexedText::new_with_excerpt(body, DISPLAY_LIMIT, span, incomplete)
 }
 
-/// Prefer the session's own card over extracted text, unless the card went stale.
+#[derive(Clone, Copy)]
+pub(crate) enum View {
+    Brief,
+    Full,
+}
+
 pub fn apply(sessions: &mut [Session]) {
+    apply_view(sessions, View::Brief);
+}
+
+/// All views use the same freshness check. Only the dashboard needs the original line breaks.
+pub(crate) fn apply_view(sessions: &mut [Session], view: View) {
     let now = crate::session::now();
     for s in sessions.iter_mut() {
         let Some(path) = card_path(&s.id) else { continue };
@@ -169,7 +180,10 @@ pub fn apply(sessions: &mut [Session]) {
         if now - mtime >= STALE_AFTER {
             continue;
         }
-        s.set_card(indexed_card(&body, source, &s.harness));
+        match view {
+            View::Brief => s.set_card(indexed_card(&body, source, &s.harness)),
+            View::Full => s.set_card(IndexedText::from_display(body)),
+        }
         s.card_source = Some(source.label().to_owned());
     }
 }

@@ -151,7 +151,7 @@ fn assert_local_surface(fx: &Fixture) {
     assert!(history.to_string().contains(&id), "{history}");
     // Retry stays a local operation; it fails on its own terms, never on sign-in.
     let retry = asker.call("everett_retry", json!({"message_id":id}));
-    assert!(!text(&retry).contains("everett login"), "{retry}");
+    assert!(!text(&retry).contains("everett account login"), "{retry}");
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn signed_out_prompts_work_and_guidance_does_not_demand_sign_in() {
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(!instructions.contains("to enable tools"), "{instructions}");
     assert!(instructions.contains("work signed out"), "{instructions}");
-    assert!(instructions.contains("everett login"), "{instructions}");
+    assert!(instructions.contains("everett account login"), "{instructions}");
     let prompts = server.request("prompts/list", json!({}));
     assert!(prompts["result"]["prompts"].as_array().is_some_and(|p| p.iter().any(|p| p["name"] == "offline-demo")), "{prompts}");
     let prompt = server.request("prompts/get", json!({"name":"offline-demo"}));
@@ -261,7 +261,7 @@ fn assert_cloudflare_gated(fx: &Fixture, code: &str, needle: &str) {
         assert_eq!(result["isError"], true, "{tool} {arguments}: {result}");
         assert_eq!(result["structuredContent"]["code"], code, "{tool} {arguments}: {result}");
         assert_eq!(result["structuredContent"]["action"], action, "{tool} {arguments}: {result}");
-        for part in [needle, action, "everett login"] {
+        for part in [needle, action, "everett account login"] {
             assert!(text(&result).contains(part), "{tool} {arguments} lacks {part:?}: {result}");
         }
     }
@@ -336,7 +336,7 @@ fn an_unknown_ssh_peer_name_points_at_peer_list() {
     );
     assert_eq!(result["isError"], true, "{result}");
     assert_eq!(result["structuredContent"]["code"], "account_required", "{result}");
-    assert!(text(&result).contains("everett peer list"), "{result}");
+    assert!(text(&result).contains("everett connect peer list"), "{result}");
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn configured_ssh_peers_need_no_account() {
         // The fixture host cannot be reached; the failure must come from SSH, not sign-in.
         let result = server.call(tool, arguments);
         assert_eq!(result["isError"], true, "{result}");
-        assert!(!text(&result).contains("everett login"), "{result}");
+        assert!(!text(&result).contains("everett account login"), "{result}");
         assert_eq!(result["structuredContent"]["code"], Value::Null, "{result}");
     }
 }
@@ -368,7 +368,7 @@ fn gateway_bound_servers_keep_requiring_a_verified_account() {
         let mut server = Server::start(&fx, "sender-a", &[(binding, "1")]);
         let result = server.call("everett_ls", json!({}));
         assert_eq!(result["isError"], true, "{binding}: {result}");
-        assert!(text(&result).contains("everett login"), "{binding}: {result}");
+        assert!(text(&result).contains("everett account login"), "{binding}: {result}");
         let prompts = server.request("prompts/list", json!({}));
         assert!(prompts.get("error").is_some(), "{binding}: {prompts}");
     }
@@ -385,14 +385,56 @@ fn cli(home: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn top_level_help_lists_control_and_access() {
+fn advanced_actions_are_reachable_from_their_groups() {
     let home = tempfile::tempdir().unwrap();
-    let help = cli(home.path(), &["--help"]);
-    for name in ["control", "access"] {
-        assert!(
-            help.lines().any(|line| line.starts_with(&format!("  {name} "))),
-            "{name} missing from help:\n{help}"
-        );
+    for (group, action) in [
+        ("setup", "doctor"), ("ls", "read"), ("inbox", "reply"),
+        ("events", "post"), ("memory", "recall"), ("account", "devices"),
+        ("connect", "access"),
+    ] {
+        let help = cli(home.path(), &[group, "--help"]);
+        assert!(help.lines().any(|l| l.split_whitespace().next() == Some(action)), "{help}");
+        let usage = cli(home.path(), &[group, action, "--help"]);
+        assert!(usage.contains(&format!("Usage: everett {group} {action}")), "{usage}");
+    }
+}
+
+#[test]
+fn legacy_commands_resolve_to_the_same_help_as_their_replacements() {
+    let home = tempfile::tempdir().unwrap();
+    for (old, new) in [
+        ("onboard", "setup"), ("install-hooks", "setup hooks"), ("install-mcp", "setup mcp"),
+        ("control read", "ls read"), ("route", "ls route"), ("event", "events post"),
+        ("sent", "status"), ("retry", "status"), ("reply", "inbox reply"),
+        ("learn", "memory learn"), ("identity diagnose", "account diagnose"),
+        ("relay devices", "account devices"), ("proof wake", "setup wake"),
+        ("mcp", "connect mcp"), ("peer serve", "connect peer serve"),
+    ] {
+        let help = |path: &str| {
+            let mut args: Vec<_> = path.split_whitespace().collect();
+            args.push("--help");
+            cli(home.path(), &args)
+        };
+        assert_eq!(help(old), help(new), "{old}");
+    }
+}
+
+#[test]
+fn invalid_action_combinations_fail_before_dispatch() {
+    let fx = fixture();
+    for args in [
+        &["status", "--peer", "remote"][..],
+        &["status", "--peer", "remote", "id", "--retry"],
+        &["status", "--peer", "remote", "--to", "other", "id"],
+        &["status", "--retry"], &["status", "id", "--to", "dest"],
+        &["inbox", "--peek", "reply", "id", "answer"], &["setup", "--yes", "uninstall"],
+        &["sent", "--retry", "id"], &["relay", "devices", "revoke", "id"],
+        &["account", "devices", "--names", "revoke", "id"],
+        &["onboard", "uninstall", "--apply"],
+    ] {
+        let output = fx.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
     }
 }
 
@@ -401,7 +443,7 @@ fn an_empty_listing_says_what_to_do_next() {
     let home = tempfile::tempdir().unwrap();
     let listing = cli(home.path(), &["ls"]);
     assert!(listing.starts_with("no sessions\n"), "{listing}");
-    assert!(listing.contains("`everett doctor`"), "{listing}");
+    assert!(listing.contains("`everett setup doctor`"), "{listing}");
     assert!(listing.contains("`everett ls --hours 168`"), "{listing}");
     assert!(listing.lines().count() <= 2, "{listing}");
     // The suggested command must parse, and machine output stays unchanged.

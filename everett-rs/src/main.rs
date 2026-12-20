@@ -1,58 +1,57 @@
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
-use everett::cli::{self, Args};
+use everett::cli;
 
-const SPAWNABLE: &[&str] = everett::harness::SPAWNABLE;
-const ROUTERS: &[&str] = &["local", "jev"];
 const EVENT_KINDS: &[&str] = &["done", "blocked", "needs-input", "info"];
 const SCOPES: &[&str] = &["global", "project"];
-const MODES: &[&str] = everett::send::MODES;
-const LLMS: &[&str] = &["claude", "codex", "none"];
 const HARNESSES: &[&str] = everett::harness::ALL;
 
-/// Top-level help lists commands by what a newcomer needs first, not by declaration order.
-const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Start here", &["onboard", "dashboard", "ls", "doctor"]),
-    (
-        "Work across sessions",
-        &["send", "route", "inbox", "reply", "sent", "status", "retry", "proof", "event", "events", "subscribe"],
-    ),
-    ("Cross-org shared threads", &["thread", "access"]),
-    ("Shared memory", &["learn", "recall", "core", "trunk", "cards", "skills"]),
-    (
-        "Setup and account",
-        &["install-hooks", "install-mcp", "uninstall", "mcp", "login", "whoami", "identity", "logout"],
-    ),
-    (
-        "Advanced: devices and external agents",
-        &["relay", "peer", "devices", "gateway", "gateway-permissions", "external", "tunnel", "control"],
-    ),
-];
+const HELP: &str = r#"Usage: everett [OPTIONS] [COMMAND]
 
-fn command() -> clap::Command {
-    let cmd = Cli::command();
-    let mut groups = String::new();
-    for (heading, names) in HELP_GROUPS {
-        groups.push_str(&format!("{heading}:\n"));
-        for name in *names {
-            let about = cmd
-                .find_subcommand(name)
-                .and_then(|s| s.get_about())
-                .map(|a| a.to_string())
-                .unwrap_or_default();
-            groups.push_str(&format!("  {name:<14} {about}\n"));
-        }
-        groups.push('\n');
+  everett setup                 Configure agents or check setup
+  everett ls                    Find a session and copy its address
+  everett send "Review this" --to SESSION --mode inbox --dry-run
+  everett status [MESSAGE_ID]   See delivery states or read a reply
+  everett inbox                 Read messages or reply
+
+Remove --dry-run to queue. Omit --mode inbox to allow a live agent turn.
+
+  events    View or post updates and subscribe
+  memory    Learn, recall and manage shared knowledge
+  account   Sign in or manage devices
+  connect   Run MCP or manage remote connections
+
+Run everett <command> --help for actions and options.
+{options}
+"#;
+
+#[test]
+fn public_commands() {
+    let command = Cli::command();
+    let names: Vec<_> = command.get_subcommands().filter(|c| !c.is_hide_set()).map(|c| c.get_name()).collect();
+    assert_eq!(names, ["setup", "ls", "send", "status", "inbox", "events", "memory", "account", "connect"]);
+    for name in names {
+        assert!(HELP.split_whitespace().any(|word| word == name));
     }
-    cmd.help_template(format!(
-        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}Options:\n{{options}}\n\nRun `everett <command> --help` for details.\n"
-    ))
+}
+
+#[test]
+fn device_options_before_revoke_still_parse() {
+    for options in [&["--json"][..], &["--hours", "3"]] {
+        let mut args = vec!["everett".into(), "devices".into()];
+        args.extend(options.iter().chain(&["revoke", "example"]).map(std::ffi::OsString::from));
+        migrate(&mut args);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Account(AccountCmd::Devices {
+            action: Some(Devices::Revoke { device_id }), ..
+        })) if device_id == "example"));
+    }
 }
 
 #[derive(Parser)]
-#[command(name = "everett", version = env!("CARGO_PKG_VERSION"), long_version = concat!(env!("CARGO_PKG_VERSION"), "\nrevision: ", env!("EVERETT_BUILD_REVISION"), "\ndirty: ", env!("EVERETT_BUILD_DIRTY")), about = "See and reach parallel coding-agent sessions.")]
+#[command(name = "everett", help_template = HELP, version = env!("CARGO_PKG_VERSION"), long_version = concat!(env!("CARGO_PKG_VERSION"), "\nrevision: ", env!("EVERETT_BUILD_REVISION"), "\ndirty: ", env!("EVERETT_BUILD_DIRTY")), about = "See and reach parallel coding-agent sessions.")]
 struct Cli {
-    /// look-back window (default 72)
+    /// session look-back window in hours
     #[arg(long, global = true, default_value_t = everett::registry::DEFAULT_HOURS)]
     hours: f64,
     #[command(subcommand)]
@@ -61,83 +60,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    #[command(hide = true)]
-    GatewayWorker,
-    /// check an explicitly selected local wake path end to end
-    Proof {
+    /// configure local agents or check an installation
+    #[command(args_conflicts_with_subcommands = true)]
+    Setup {
         #[command(subcommand)]
-        action: ProofCmd,
-    },
-    /// list this account's registered device metadata, or manage one device
-    Devices {
-        #[command(subcommand)]
-        action: Option<Devices>,
+        action: Option<SetupCmd>,
+        /// apply validated choices from a website setup guide
+        #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
+        handoff: Option<String>,
+        /// inspect a handoff without writing files (requires --handoff)
         #[arg(long)]
-        json: bool,
-    },
-    /// encrypted Cloudflare receiver; inbox delivery with optional owner wake policies
-    Relay {
-        #[command(subcommand)]
-        action: Option<RelayCmd>,
-    },
-    /// CLI-first encrypted shared text threads between two inboxes
-    Thread {
-        #[command(subcommand)]
-        action: ThreadCmd,
-    },
-    /// pair devices and make restricted SSH inbox requests
-    Peer {
-        #[command(subcommand)]
-        action: PeerCmd,
-    },
-    /// keep an OpenAI tunnel-client forwarding
-    Tunnel {
-        #[command(subcommand)]
-        action: TunnelCmd,
-    },
-    /// serve restricted owner-bound MCP for external agents
-    Gateway {
+        handoff_preview: bool,
+        /// non-interactive: apply the defaults without prompting
         #[arg(long)]
-        config: std::path::PathBuf,
-        #[arg(long, default_value = "stdio", value_parser = ["stdio", "http"])]
-        transport: String,
-        #[arg(long, default_value_t = 8788)]
-        port: u16,
-    },
-    /// inspect or edit local cross-org access and permission settings
-    #[command(alias = "permissions")]
-    Access {
-        /// custom access policy path (defaults to ~/.everett/access.json)
-        #[arg(long, global = true)]
-        config: Option<std::path::PathBuf>,
-        #[arg(long, global = true)]
-        json: bool,
-        #[command(subcommand)]
-        action: Option<AccessCmd>,
-    },
-    /// inspect or edit the tool grant for an owner MCP connection
-    GatewayPermissions {
+        yes: bool,
+        /// backfill span in days, 1-30 (default 3)
         #[arg(long)]
-        file: std::path::PathBuf,
-        #[arg(long, conflicts_with_all = ["allow", "deny_all"])]
-        all: bool,
-        #[arg(long, value_delimiter = ',', conflicts_with = "deny_all")]
-        allow: Vec<String>,
+        span_days: Option<i64>,
+        /// skip generating backfill cards
         #[arg(long)]
-        deny_all: bool,
+        no_backfill: bool,
+        /// skip registering the MCP server
+        #[arg(long)]
+        no_mcp: bool,
+        /// --yes mode: read a Jev key from this env var and save it
+        #[arg(long)]
+        jev_key_env: Option<String>,
+        /// --yes mode: also schedule nightly `everett memory trunk merge` via launchd
+        #[arg(long)]
+        schedule_merge: bool,
     },
-    /// register and manage owner-authorized external inboxes
-    External {
-        #[command(subcommand)]
-        action: ExternalCmd,
-    },
-    /// Inspect owner-local T3 Code threads
-    Control {
-        #[command(subcommand)]
-        action: ControlCmd,
-    },
-    /// list recent sessions
+    /// list recent sessions with exact --to addresses for everett send
+    #[command(args_conflicts_with_subcommands = true)]
     Ls {
+        #[command(subcommand)]
+        action: Option<LsCmd>,
         /// list only this paired device (local listing is unchanged by default)
         #[arg(long)]
         peer: Option<String>,
@@ -148,6 +105,153 @@ enum Cmd {
         all: bool,
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(HARNESSES.to_vec()))]
         harness: Option<String>,
+    },
+    /// send a request and print its receipt or reply
+    Send(cli::SendArgs),
+    /// list sent requests, or show pickup and replies for one message
+    Status {
+        message_id: Option<String>,
+        /// check a remote message and import any SSH reply
+        #[arg(long, requires = "message_id", conflicts_with_all = ["retry", "to"])]
+        peer: Option<String>,
+        /// filter the list by exact recipient session ID
+        #[arg(long, conflicts_with = "message_id")]
+        to: Option<String>,
+        /// nudge T3 again for this queued request
+        #[arg(long, requires = "message_id")]
+        retry: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// read waiting messages or reply to one
+    #[command(args_conflicts_with_subcommands = true)]
+    Inbox {
+        #[command(subcommand)]
+        action: Option<InboxCmd>,
+        #[command(flatten)]
+        options: cli::InboxArgs,
+    },
+    /// recent events across sessions
+    #[command(args_conflicts_with_subcommands = true)]
+    Events {
+        #[command(subcommand)]
+        action: Option<EventsCmd>,
+        /// window like 30m, 24h, 7d (default 24h)
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// only this session (id prefix)
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// also run the blocked-too-long escalation now
+        #[arg(long)]
+        check: bool,
+    },
+    /// learn, recall and manage shared knowledge
+    #[command(subcommand)]
+    Memory(MemoryCmd),
+    /// sign in or manage devices
+    #[command(subcommand)]
+    Account(AccountCmd),
+    /// run MCP or manage remote connections
+    #[command(subcommand)]
+    Connect(ConnectCmd),
+    #[command(hide = true)]
+    GatewayWorker,
+    /// internal: harness hook entry points (installed by `everett setup hooks`)
+    #[command(hide = true)]
+    Hook {
+        stem: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetupCmd {
+    /// check stores, hooks, cards, and router
+    Doctor,
+    /// print (or --apply) the harness hook registrations
+    Hooks(cli::InstallArgs),
+    /// print (or --apply) the MCP server registration
+    Mcp {
+        #[command(flatten)]
+        options: cli::InstallArgs,
+        /// print the ~/.hermes/config.yaml entry (not applied automatically)
+        #[arg(long)]
+        hermes: bool,
+        /// with --apply: refresh a stale or disabled Everett registration
+        #[arg(long)]
+        repair: bool,
+    },
+    /// remove Everett from your agents' settings (dry run unless --apply)
+    ///
+    /// The default is a dry run that changes nothing. With --apply, each file is
+    /// backed up and only the hooks, MCP servers and extensions Everett writes are
+    /// removed. Your own entries, ~/.everett and the everett binary are kept.
+    /// Anything that cannot be edited safely is listed for you to do by hand.
+    Uninstall {
+        /// back up, then remove Everett's registrations
+        #[arg(long)]
+        apply: bool,
+    },
+    /// test a local wake by sending a ping and checking for a reply
+    Wake {
+        #[arg(long, value_name = "SESSION")]
+        to: String,
+        #[arg(long, default_value_t = 120.0)]
+        timeout: f64,
+        #[arg(long)]
+        json: bool,
+        /// resolve the target and transport without sending anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LsCmd {
+    /// pick the session a request belongs to (prints, never sends)
+    Route {
+        text: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_parser = cli::ROUTERS)]
+        router: Option<String>,
+    },
+    /// open a read-only local dashboard in your browser
+    Dashboard {
+        /// loopback port
+        #[arg(long, default_value_t = 7347)]
+        port: u16,
+        /// print the URL without opening a browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Read recent T3 thread or local session messages as JSON
+    Read {
+        #[arg(required_unless_present = "session", conflicts_with = "session")]
+        thread: Option<String>,
+        /// Local Everett session ID or unambiguous prefix
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        messages: usize,
+    },
+    /// List T3 threads as JSON, optionally filtered by project
+    Threads {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Print the control capability matrix as JSON or Markdown
+    Capabilities {
+        /// Restrict output to one harness
+        #[arg(long)]
+        harness: Option<String>,
+        /// Render the committed Markdown document
+        #[arg(long)]
+        markdown: bool,
     },
     /// show card coverage across recent sessions
     Cards {
@@ -161,7 +265,7 @@ enum Cmd {
         #[arg(long)]
         hours: Option<f64>,
     },
-    /// list or print skills from every harness's skill directories (the MCP skill hub)
+    /// find skills across agents
     Skills {
         /// print this skill's instructions instead of listing
         #[arg(long)]
@@ -180,63 +284,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// open a read-only local dashboard in your browser
-    Dashboard {
-        /// loopback port
-        #[arg(long, default_value_t = 7347)]
-        port: u16,
-        /// print the URL without opening a browser
-        #[arg(long)]
-        no_open: bool,
-    },
-    /// pick the session a request belongs to (prints, never sends)
-    Route {
-        text: String,
-        #[arg(long)]
-        json: bool,
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ROUTERS.to_vec()))]
-        router: Option<String>,
-    },
-    /// deliver a request to the right session (or --to one) and print its reply
-    Send {
-        text: String,
-        /// retry a remote inbox send without posting it twice
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        #[arg(long)]
-        json: bool,
-        /// preview the transport or resume command without sending or queueing
-        #[arg(long)]
-        dry_run: bool,
-        /// maximum wait for the session reply in seconds
-        #[arg(long, default_value_t = 120.0)]
-        timeout: f64,
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ROUTERS.to_vec()))]
-        router: Option<String>,
-        /// skip routing: local:HARNESS/SESSION for an exact local match, session ID prefix, exact T3 thread ID, card name, project folder, or unique local Hermes profile
-        #[arg(long, value_name = "SESSION")]
-        to: Option<String>,
-        /// when routing says NEW, start a new headless session
-        #[arg(long)]
-        spawn: bool,
-        /// directory for --spawn
-        #[arg(long)]
-        dir: Option<String>,
-        /// harness for --spawn (default: config default_harness, else claude)
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(SPAWNABLE.to_vec()))]
-        harness: Option<String>,
-        /// ping (default): immediate delivery or an explicit error; inbox is legacy queue-only delivery
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(MODES.to_vec()), default_value = "ping")]
-        mode: String,
-        /// inbox mode: wait up to S seconds for the reply
-        #[arg(long, value_name = "S", default_value_t = 0.0)]
-        wait: f64,
-        /// also wake one exact local Claude background session after queueing
-        #[arg(long)]
-        wake: bool,
-    },
+}
+
+#[derive(Subcommand)]
+enum InboxCmd {
+    /// answer an Everett inbox message (goes to the sender's inbox)
+    Reply { id: String, text: String },
+}
+
+#[derive(Subcommand)]
+enum EventsCmd {
     /// record what this session is doing: done, blocked, needs-input, info
-    Event {
+    Post {
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(EVENT_KINDS.to_vec()))]
         kind: String,
         message: String,
@@ -245,20 +304,6 @@ enum Cmd {
         /// default: the calling session
         #[arg(long)]
         session: Option<String>,
-    },
-    /// recent events across sessions
-    Events {
-        /// window like 30m, 24h, 7d (default 24h)
-        #[arg(long, default_value = "24h")]
-        since: String,
-        /// only this session (id prefix)
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-        /// also run the blocked-too-long escalation now
-        #[arg(long)]
-        check: bool,
     },
     /// get events from a session or project in your inbox
     Subscribe {
@@ -271,78 +316,11 @@ enum Cmd {
         #[arg(long)]
         remove: bool,
     },
-    /// answer an Everett inbox message (goes to the sender's inbox)
-    Reply { id: String, text: String },
-    /// list up to 50 recent local requests you sent
-    Sent {
-        /// list requests sent to this exact recipient session ID
-        #[arg(long)]
-        to: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// show pickup and any reply for a local request you sent
-    Status {
-        message_id: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// nudge T3 again for a queued request you sent
-    Retry {
-        message_id: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// show (and mark delivered) the messages waiting for a session
-    Inbox {
-        /// default: the calling session, else the human inbox
-        #[arg(long)]
-        session: Option<String>,
-        /// do not mark them delivered
-        #[arg(long)]
-        peek: bool,
-        /// only show and mark delivered this message id
-        #[arg(long)]
-        message: Option<String>,
-        /// only show replies to this original message id
-        #[arg(long)]
-        reply_to: Option<String>,
-        #[arg(long)]
-        json: bool,
-        #[arg(long, hide = true, requires_all = ["peek", "json"], conflicts_with_all = ["message", "reply_to"])]
-        snapshot: Option<std::path::PathBuf>,
-        /// rebind one pending legacy message to the independently verified --session
-        #[arg(long, requires = "session", conflicts_with_all = ["peek", "message", "reply_to", "snapshot", "recipient_installation"])]
-        rebind: Option<String>,
-        #[arg(long, hide = true, conflicts_with_all = ["peek", "message", "reply_to", "snapshot"])]
-        recipient_installation: bool,
-        #[arg(long, hide = true, requires = "recipient_installation")]
-        profile_generation: bool,
-        /// revoke this Hermes database's existing Everett delivery generation
-        #[arg(long, requires = "session", conflicts_with_all = ["rebind", "peek", "message", "reply_to", "snapshot", "recipient_installation"])]
-        rotate_installation: bool,
-    },
-    /// view: write the session list to your vault; merge: distill learnings into the core; schedule: nightly auto-merge via launchd
-    Trunk {
-        #[arg(value_parser = ["view", "merge", "schedule"], default_value = "view")]
-        action: String,
-        /// print instead of writing
-        #[arg(long)]
-        dry_run: bool,
-        /// merge engine (default: config merge_llm, else claude)
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(LLMS.to_vec()))]
-        llm: Option<String>,
-        /// schedule: time of day HH:MM (default 04:00)
-        #[arg(long, default_value = "04:00")]
-        at: String,
-        /// schedule: write and activate a launchd job or systemd user timer
-        #[arg(long)]
-        apply: bool,
-        /// schedule: uninstall the native user schedule
-        #[arg(long)]
-        remove: bool,
-    },
-    /// push a fact to the shared core inbox (secrets are rejected)
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// save a fact for future sessions
     Learn {
         fact: String,
         /// Keep the fact searchable locally for this many seconds (1 to 31536000).
@@ -356,7 +334,7 @@ enum Cmd {
         #[arg(long)]
         key: Option<String>,
     },
-    /// search every learned fact in the shared memory.db (word, stem, and typo-tolerant)
+    /// find learned facts
     Recall {
         query: String,
         #[arg(long)]
@@ -380,74 +358,12 @@ enum Cmd {
         #[arg(long, global = true)]
         project: Option<String>,
     },
-    /// print (or --apply) the harness hook registrations
-    InstallHooks {
-        #[arg(long)]
-        claude: bool,
-        #[arg(long)]
-        codex: bool,
-        #[arg(long)]
-        omp: bool,
-        #[arg(long)]
-        grok: bool,
-        /// Pi extension: exposes Everett tools through Pi's registerTool API per session
-        #[arg(long)]
-        pi: bool,
-        /// Devin CLI hooks that bind `everett mcp --harness devin` to the session
-        #[arg(long)]
-        devin: bool,
-        /// Muse Code hooks (SessionStart/Stop/UserPromptSubmit/PostToolUse in ~/.config/muse/settings.json)
-        #[arg(long)]
-        muse: bool,
-        /// back up, then merge into the harness config
-        #[arg(long)]
-        apply: bool,
-    },
-    /// run the stdio MCP server (for harnesses; see install-mcp)
-    Mcp {
-        /// bind callers to sessions of this host harness (pi, omp, devin, hermes)
-        #[arg(long, value_parser = ["pi", "omp", "devin", "hermes"])]
-        harness: Option<String>,
-    },
-    /// print (or --apply) the MCP server registration
-    InstallMcp {
-        #[arg(long)]
-        claude: bool,
-        #[arg(long)]
-        codex: bool,
-        #[arg(long)]
-        omp: bool,
-        #[arg(long)]
-        grok: bool,
-        #[arg(long)]
-        devin: bool,
-        /// via the Pi extension (same as install-hooks --pi)
-        #[arg(long)]
-        pi: bool,
-        /// print the ~/.hermes/config.yaml entry (not applied automatically)
-        #[arg(long)]
-        hermes: bool,
-        /// Muse Code: mcp_servers.everett in ~/.config/muse/settings.json
-        #[arg(long)]
-        muse: bool,
-        /// back up, then register
-        #[arg(long)]
-        apply: bool,
-        /// with --apply: refresh a stale or disabled Everett registration
-        #[arg(long)]
-        repair: bool,
-    },
-    /// remove Everett from your agents' settings (dry run unless --apply)
-    ///
-    /// The default is a dry run that changes nothing. With --apply, each file is
-    /// backed up and only the hooks, MCP servers and extensions Everett writes are
-    /// removed. Your own entries, ~/.everett and the everett binary are kept.
-    /// Anything that cannot be edited safely is listed for you to do by hand.
-    Uninstall {
-        /// back up, then remove Everett's registrations
-        #[arg(long)]
-        apply: bool,
-    },
+    /// export sessions, merge learned facts or schedule a nightly merge
+    Trunk(cli::TrunkArgs),
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
     /// sign in to your Everett account (Cloudflare device approval)
     Login {
         /// Cloudflare enrollment (config: auth.provider)
@@ -478,11 +394,6 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// diagnose identity mapping with read-only account verification
-    Identity {
-        #[command(subcommand)]
-        action: IdentityCmd,
-    },
     /// print the signed-in account
     Whoami {
         #[arg(long, value_parser = ["cloudflare"])]
@@ -500,41 +411,92 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// check stores, hooks, cards, and router
-    Doctor,
-    /// friendly first-time setup; handoff choices require terminal confirmation
-    Onboard {
-        /// apply validated choices from a website setup guide
-        #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
-        handoff: Option<String>,
-        /// inspect a handoff without writing files (requires --handoff)
+    /// list or revoke devices
+    Devices {
+        #[command(subcommand)]
+        action: Option<Devices>,
+        /// show device names beside their IDs and fingerprints
+        #[arg(long, conflicts_with = "json")]
+        names: bool,
         #[arg(long)]
-        handoff_preview: bool,
-        /// non-interactive: apply the defaults without prompting
-        #[arg(long)]
-        yes: bool,
-        /// backfill span in days, 1-30 (default 3)
-        #[arg(long)]
-        span_days: Option<i64>,
-        /// skip generating backfill cards
-        #[arg(long)]
-        no_backfill: bool,
-        /// skip registering the MCP server
-        #[arg(long)]
-        no_mcp: bool,
-        /// --yes mode: read a Jev key from this env var and save it
-        #[arg(long)]
-        jev_key_env: Option<String>,
-        /// --yes mode: also schedule nightly `everett trunk merge` via launchd
-        #[arg(long)]
-        schedule_merge: bool,
+        json: bool,
     },
-    /// internal: harness hook entry points (installed by `everett install-hooks`)
-    #[command(hide = true)]
-    Hook {
-        stem: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+    /// check credentials and explain identity mapping
+    Diagnose {
+        /// existing gateway config; otherwise diagnose the native account
+        #[arg(long, requires = "credentials_stdin")]
+        gateway_config: Option<std::path::PathBuf>,
+        /// read access_token and identity_handle JSON from stdin, never command arguments
+        #[arg(long, requires = "gateway_config")]
+        credentials_stdin: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectCmd {
+    /// serve MCP over stdio for a coding agent
+    Mcp {
+        /// bind callers to sessions of this host harness (pi, omp, devin, hermes)
+        #[arg(long, value_parser = ["pi", "omp", "devin", "hermes"])]
+        harness: Option<String>,
+    },
+    /// receive encrypted messages through Cloudflare
+    Relay {
+        #[command(subcommand)]
+        action: Option<RelayCmd>,
+    },
+    /// share encrypted threads between two inboxes
+    Thread {
+        #[command(subcommand)]
+        action: ThreadCmd,
+    },
+    /// pair and manage devices (use ls or status with --peer)
+    Peer {
+        #[command(subcommand)]
+        action: PeerCmd,
+    },
+    /// keep an OpenAI tunnel-client forwarding
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCmd,
+    },
+    /// serve restricted owner-bound MCP for external agents
+    Gateway {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[arg(long, default_value = "stdio", value_parser = ["stdio", "http"])]
+        transport: String,
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+    },
+    /// set local access rules for other organizations
+    #[command(alias = "permissions")]
+    Access {
+        /// custom access policy path (defaults to ~/.everett/access.json)
+        #[arg(long, global = true)]
+        config: Option<std::path::PathBuf>,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<AccessCmd>,
+    },
+    /// inspect or edit the tool grant for an owner MCP connection
+    GatewayPermissions {
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[arg(long, conflicts_with_all = ["allow", "deny_all"])]
+        all: bool,
+        #[arg(long, value_delimiter = ',', conflicts_with = "deny_all")]
+        allow: Vec<String>,
+        #[arg(long)]
+        deny_all: bool,
+    },
+    /// register and manage owner-authorized external inboxes
+    External {
+        #[command(subcommand)]
+        action: ExternalCmd,
     },
 }
 
@@ -542,34 +504,6 @@ enum Cmd {
 enum Devices {
     /// permanently revoke a device and remove its local peer bindings
     Revoke { device_id: String },
-}
-
-#[derive(Subcommand)]
-enum ControlCmd {
-    /// Read recent T3 thread or local session messages as JSON
-    Read {
-        #[arg(required_unless_present = "session", conflicts_with = "session")]
-        thread: Option<String>,
-        /// Local Everett session ID or unambiguous prefix
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long, default_value_t = 10)]
-        messages: usize,
-    },
-    /// List T3 threads as JSON, optionally filtered by project
-    Threads {
-        #[arg(long)]
-        project: Option<String>,
-    },
-    /// Print the control capability matrix as JSON or Markdown
-    Capabilities {
-        /// Restrict output to one harness
-        #[arg(long)]
-        harness: Option<String>,
-        /// Render the committed Markdown document
-        #[arg(long)]
-        markdown: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -626,7 +560,8 @@ enum PeerCmd {
     },
     /// remove a client's tagged key from this machine's authorized_keys
     Revoke { client: String },
-    /// list sessions on a peer
+    // Older clients use positional peer names. Both paths share the ls and status handlers.
+    #[command(hide = true)]
     Ls {
         name: String,
         #[arg(long)]
@@ -638,7 +573,7 @@ enum PeerCmd {
     },
     /// fetch one remote session card
     Card { target: String },
-    /// poll observed delivery state and import any reply into the original sender's inbox
+    #[command(hide = true)]
     Status { name: String, message_id: String },
     /// serve one bounded stdin/stdout RPC (invoked by sshd's forced command)
     Serve {
@@ -650,16 +585,7 @@ enum PeerCmd {
 }
 
 fn peer_output(result: everett::error::Result<serde_json::Value>) -> i32 {
-    match result {
-        Ok(value) => {
-            println!("{}", serde_json::to_string_pretty(&value).unwrap());
-            0
-        }
-        Err(e) => {
-            eprintln!("everett: {e}");
-            e.code
-        }
-    }
+    cli::report(result, |value| println!("{value:#}"))
 }
 
 #[derive(Subcommand)]
@@ -678,16 +604,6 @@ enum RelayCmd {
     },
     /// register this device and print its public bundle and fingerprint
     Register,
-    /// list signed bundles; use --names for advisory hosted device labels
-    #[command(aliases = ["credentials", "directory"])]
-    Devices {
-        /// readable labels with IDs/fingerprints; never changes pairing selectors
-        #[arg(long, conflicts_with = "json")]
-        names: bool,
-        /// original JSON bundle array (also the default)
-        #[arg(long)]
-        json: bool,
-    },
     /// rename this Cloudflare device's advisory hosted label, not its ID or pins
     Rename { name: String },
     /// configure a same-owner webhook wake for one registered local inbox
@@ -835,21 +751,6 @@ enum AccessCmd {
 }
 
 #[derive(Subcommand)]
-enum IdentityCmd {
-    /// verify existing auth and explain mapping; never register, grant, send or wake
-    Diagnose {
-        /// existing gateway config; otherwise diagnose the native account
-        #[arg(long, requires = "credentials_stdin")]
-        gateway_config: Option<std::path::PathBuf>,
-        /// read access_token and identity_handle JSON from stdin, never command arguments
-        #[arg(long, requires = "gateway_config")]
-        credentials_stdin: bool,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
 enum TunnelCmd {
     /// run tunnel-client and restart it when polls stop recovering
     Watch {
@@ -912,42 +813,81 @@ enum ExternalCmd {
     },
 }
 
-#[derive(Subcommand)]
-enum ProofCmd {
-    /// send a nonce canary through ping and wait for its correlated inbox reply
-    Wake {
-        #[arg(long, value_name = "SESSION")]
-        to: String,
-        #[arg(long, default_value_t = 120.0)]
-        timeout: f64,
-        #[arg(long)]
-        json: bool,
-        /// resolve the target and transport without sending anything
-        #[arg(long)]
-        dry_run: bool,
-    },
+// Only the command path is eligible for 2.x compatibility. Preserve every
+// message, opaque hook argument and non-UTF-8 path verbatim.
+fn migrate(args: &mut Vec<std::ffi::OsString>) {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--hours") => i += 2,
+            Some(s) if s.starts_with("--hours=") => i += 1,
+            _ => break,
+        }
+    }
+    let help = args.get(i).is_some_and(|arg| arg == "help");
+    i += usize::from(help);
+    let Some(cmd) = args.get(i).and_then(|s| s.to_str()) else { return };
+    // clap disallows mixing a parent's options with its actions. Keep
+    // the global look-back option valid between the two words as well.
+    if matches!(cmd, "setup" | "ls" | "inbox" | "events" | "control" | "proof" | "identity" | "relay") {
+        let n = match args.get(i + 1).and_then(|s| s.to_str()) {
+            Some("--hours") if args.len() > i + 2 => 2,
+            Some(s) if s.starts_with("--hours=") => 1,
+            _ => 0,
+        };
+        args[i..=i + n].rotate_left(1);
+        i += n;
+    }
+    let Some(cmd) = args[i].to_str() else { return };
+    let next = args.get(i + 1).and_then(|s| s.to_str());
+    let wants_help = help || matches!(next, Some("--help" | "-h"));
+    let (take, path): (usize, &[&str]) = match cmd {
+        "onboard" if next.is_none_or(|arg| arg.starts_with('-')) => (1, &["setup"]),
+        "doctor" | "uninstall" => (0, &["setup"]),
+        "install-hooks" => (1, &["setup", "hooks"]),
+        "install-mcp" => (1, &["setup", "mcp"]),
+        "proof" if next == Some("wake") => (1, &["setup"]),
+        "proof" if wants_help => (1, &["setup", "wake"]),
+        "control" if !wants_help && next.is_none_or(|arg| arg.starts_with('-') || matches!(arg, "cards" | "dashboard" | "skills" | "route")) => return,
+        "control" => (1, &["ls"]),
+        "route" | "dashboard" | "cards" | "skills" => (0, &["ls"]),
+        "reply" => (0, &["inbox"]),
+        "sent" if !args[i + 1..].iter().any(|a| a == "--retry" || a == "--peer" || a.as_encoded_bytes().starts_with(b"--peer=")) => (1, &["status"]),
+        "retry" if help => (1, &["status"]),
+        "retry" => (1, &["status", "--retry"]),
+        "event" => (1, &["events", "post"]),
+        "subscribe" => (0, &["events"]),
+        "learn" | "recall" | "core" | "trunk" => (0, &["memory"]),
+        "login" | "logout" | "whoami" | "devices" => (0, &["account"]),
+        "identity" if next == Some("diagnose") => (1, &["account"]),
+        "identity" if wants_help => (1, &["account", "diagnose"]),
+        "relay" if matches!(next, Some("devices" | "credentials" | "directory"))
+            && !args[i + 2..].iter().any(|a| a == "revoke") => (2, &["account", "devices"]),
+        "mcp" | "peer" | "relay" | "gateway" | "gateway-permissions" | "access"
+        | "permissions" | "thread" | "tunnel" | "external" => (0, &["connect"]),
+        _ => return,
+    };
+    args.splice(i..i + take, path.iter().map(std::ffi::OsString::from));
 }
 
 fn main() {
-    let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
-    let mut a = Args {
-        hours: cli.hours,
-        ..Default::default()
-    };
+    let mut args = std::env::args_os().collect();
+    migrate(&mut args);
+    let cli = Cli::parse_from(args);
     let cmd = match cli.cmd {
         Some(cmd) => cmd,
         None => {
             use std::io::IsTerminal;
-            if everett::onboard::first_run_needed()
-                && std::io::stdin().is_terminal()
+            if std::io::stdin().is_terminal()
                 && std::io::stdout().is_terminal()
+                && everett::onboard::first_run_needed()
             {
                 std::process::exit(everett::onboard::run(&everett::onboard::Options {
                     span_days: 3,
                     ..Default::default()
                 }));
             }
-            command().print_long_help().unwrap_or_else(|e| {
+            Cli::command().print_help().unwrap_or_else(|e| {
                 eprintln!("everett: {e}");
                 std::process::exit(1);
             });
@@ -956,35 +896,23 @@ fn main() {
         }
     };
     let code = match cmd {
-        Cmd::Proof { action: ProofCmd::Wake { to, timeout, json, dry_run } } => {
-            a.to = Some(to);
-            a.timeout = timeout;
-            a.json = json;
-            a.dry_run = dry_run;
-            cli::cmd_proof_wake(&a)
+        Cmd::Setup { action: Some(SetupCmd::Wake { to, timeout, json, dry_run }), .. } =>
+            cli::cmd_proof_wake(&to, cli.hours, timeout, dry_run, json),
+        Cmd::Account(AccountCmd::Devices { action: Some(_), names: true, .. }) => {
+            eprintln!("everett account devices: --names is only for listing devices");
+            2
         }
-        Cmd::Devices {
-            action: Some(Devices::Revoke { device_id }),
-            ..
-        } => peer_output(everett::relay::revoke_device(&device_id)),
-        Cmd::Devices { action: None, .. } => peer_output(everett::relay::devices()),
-        Cmd::Relay { action } => match action {
+        Cmd::Account(AccountCmd::Devices { action: Some(Devices::Revoke { device_id }), .. }) =>
+            peer_output(everett::relay::revoke_device(&device_id)),
+        Cmd::Account(AccountCmd::Devices { names: true, .. }) =>
+            cli::report(everett::relay::device_names(), |text| print!("{text}")),
+        Cmd::Account(AccountCmd::Devices { .. }) => peer_output(everett::relay::devices()),
+        Cmd::Connect(ConnectCmd::Relay { action }) => match action {
             Some(RelayCmd::Diagnose) => peer_output(Ok(everett::relay::diagnostics())),
             Some(RelayCmd::Authors) => peer_output(everett::messaging::authors().map(|sessions| serde_json::json!({"sessions":sessions}))),
             Some(RelayCmd::Expose { session, harness, remove }) => peer_output(everett::messaging::expose_id(&session, harness.as_deref(), remove)),
             None => peer_output(everett::relay::run()),
             Some(RelayCmd::Register) => peer_output(everett::relay::register()),
-            Some(RelayCmd::Devices { names: true, .. }) => match everett::relay::device_names() {
-                Ok(text) => {
-                    print!("{text}");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("everett: {e}");
-                    e.code
-                }
-            },
-            Some(RelayCmd::Devices { .. }) => peer_output(everett::relay::devices()),
             Some(RelayCmd::Rename { name }) => peer_output(everett::relay::rename_device(&name)),
             Some(RelayCmd::Webhook { session, harness, url_file, bearer_file, cooldown_seconds }) => peer_output(
                 everett::receiver_webhook::configure_inbox(&session, &harness, &url_file, &bearer_file, cooldown_seconds)
@@ -1021,7 +949,7 @@ fn main() {
                 everett::relay::resolve_inbox(&address)
             ),
         },
-        Cmd::Thread { action } => match action {
+        Cmd::Connect(ConnectCmd::Thread { action }) => match action {
             ThreadCmd::Create { from_address, to_address, idempotency_key } => peer_output(
                 everett::relay::thread_create(&from_address, &to_address, idempotency_key.as_deref())
             ),
@@ -1035,7 +963,7 @@ fn main() {
                 everett::relay::thread_read(&creator_owner, &thread_id, after_seq, limit)
             ),
         },
-        Cmd::Peer { action } => match action {
+        Cmd::Connect(ConnectCmd::Peer { action }) => match action {
             PeerCmd::AddRelay {
                 name,
                 device,
@@ -1066,27 +994,15 @@ fn main() {
             }
             PeerCmd::Revoke { client } => peer_output(everett::peer::revoke(&client)),
             PeerCmd::Card { target } => peer_output(everett::peer::card(&target)),
-            PeerCmd::Status { name, message_id } => {
-                peer_output(everett::peer::status(&name, &message_id))
-            }
+            PeerCmd::Status { name, message_id } => cli::cmd_status(&message_id, Some(&name), true),
             PeerCmd::Serve { client } => {
                 everett::peer::serve(client.as_deref(), false)
             }
             PeerCmd::Install => everett::peer::serve(None, true),
-            PeerCmd::Ls {
-                name,
-                all,
-                harness,
-                json,
-            } => {
-                a.peer = Some(name);
-                a.all = all;
-                a.harness = harness;
-                a.json = json;
-                cli::cmd_ls(&a)
-            }
+            PeerCmd::Ls { name, all, harness, json } =>
+                cli::cmd_ls(cli.hours, Some(&name), harness.as_deref(), all, json),
         },
-        Cmd::External { action } => match action {
+        Cmd::Connect(ConnectCmd::External { action }) => match action {
             ExternalCmd::Add {
                 id,
                 harness,
@@ -1098,179 +1014,50 @@ fn main() {
             ExternalCmd::List => cli::cmd_external_list(),
             ExternalCmd::Remove { id } => cli::cmd_external_remove(&id),
         },
-        Cmd::Control { action: ControlCmd::Read { thread, session, messages } } => {
+        Cmd::Ls { action: Some(LsCmd::Read { thread, session, messages }), .. } => {
             cli::cmd_control_read(
                 thread.as_deref().unwrap_or_default(),
                 session.as_deref(),
                 messages,
-                a.hours,
+                cli.hours,
             )
         }
-        Cmd::Control { action: ControlCmd::Threads { project } } => {
+        Cmd::Ls { action: Some(LsCmd::Threads { project }), .. } => {
             cli::cmd_control_threads(project.as_deref().unwrap_or_default())
         }
-        Cmd::Control { action: ControlCmd::Capabilities { harness, markdown } } => {
+        Cmd::Ls { action: Some(LsCmd::Capabilities { harness, markdown }), .. } => {
             cli::cmd_control_capabilities(harness.as_deref().unwrap_or_default(), markdown)
         }
-        Cmd::Ls {
-            json,
-            all,
-            harness,
-            peer,
-        } => {
-            a.peer = peer;
-            a.json = json;
-            a.all = all;
-            a.harness = harness;
-            cli::cmd_ls(&a)
-        }
-        Cmd::Cards {
-            regenerate_auto,
-            dry_run,
-            hours,
-        } => {
-            a.regenerate_auto = regenerate_auto;
-            a.dry_run = dry_run;
-            a.regen_hours = hours;
-            cli::cmd_cards(&a)
-        }
-        Cmd::Skills { task: Some(task), json, .. } => cli::cmd_skill_match(&task, json),
-        Cmd::Skills { shortlist: true, json, .. } => cli::cmd_skill_shortlist(json),
-        Cmd::Skills { query, get, source, json, .. } => cli::cmd_skills(query.as_deref(), get.as_deref(), source.as_deref(), json),
-        Cmd::Dashboard { port, no_open } => everett::dashboard::serve(a.hours, port, no_open),
-        Cmd::Route { text, json, router } => {
-            a.text = Some(text);
-            a.json = json;
-            a.router = router;
-            cli::cmd_route(&a)
-        }
-        Cmd::Send {
-            text,
-            json,
-            dry_run,
-            timeout,
-            router,
-            to,
-            spawn,
-            dir,
-            harness,
-            mode,
-            wait,
-            wake,
-            idempotency_key,
-        } => {
-            a.idempotency_key = idempotency_key;
-            a.text = Some(text);
-            a.json = json;
-            a.dry_run = dry_run;
-            a.timeout = timeout;
-            a.router = router;
-            a.to = to;
-            a.spawn = spawn;
-            a.dir = dir;
-            a.spawn_harness = harness;
-            a.mode = mode;
-            a.wait = wait;
-            a.wake = wake;
-            cli::cmd_send(&a)
-        }
-        Cmd::Event {
-            kind,
-            message,
-            project,
-            session,
-        } => {
-            a.kind = Some(kind);
-            a.message = Some(message);
-            a.project = project;
-            a.session = session;
-            cli::cmd_event(&a)
-        }
-        Cmd::Events {
-            since,
-            session,
-            json,
-            check,
-        } => {
-            a.since = since;
-            a.session = session;
-            a.json = json;
-            a.check = check;
-            cli::cmd_events(&a)
-        }
-        Cmd::Subscribe {
-            target,
-            as_,
-            remove,
-        } => {
-            a.target = Some(target);
-            a.as_ = as_;
-            a.remove = remove;
-            cli::cmd_subscribe(&a)
-        }
-        Cmd::Reply { id, text } => {
-            a.id = Some(id);
-            a.text = Some(text);
-            cli::cmd_reply(&a)
-        }
-        Cmd::Sent { to, json } => cli::cmd_sent(to.as_deref(), json),
-        Cmd::Status { message_id, json } => cli::cmd_status(&message_id, json),
-        Cmd::Retry { message_id, json } => cli::cmd_retry(&message_id, json),
-        Cmd::Inbox {
-            session,
-            peek,
-            message,
-            reply_to,
-            json,
-            snapshot,
-            rebind,
-            recipient_installation,
-            profile_generation,
-            rotate_installation,
-        } => {
-            a.session = session;
-            a.peek = peek;
-            a.message = message;
-            a.reply_to = reply_to;
-            a.json = json;
-            cli::cmd_inbox(&a, snapshot.as_deref(), rebind.as_deref(), recipient_installation, profile_generation, rotate_installation)
-        }
-        Cmd::Trunk {
-            action,
-            dry_run,
-            llm,
-            at,
-            apply,
-            remove,
-        } => {
-            a.action = Some(action);
-            a.dry_run = dry_run;
-            a.llm = llm;
-            a.at = at;
-            a.apply = apply;
-            a.remove = remove;
-            cli::cmd_trunk(&a)
-        }
-        Cmd::Learn {
-            ttl_seconds,
-            fact,
-            project,
-            scope,
-            key,
-        } => {
-            a.fact = Some(fact);
-            a.project = project;
-            a.scope = scope;
-            cli::cmd_learn(&a, ttl_seconds, key.as_deref())
-        }
-        Cmd::Recall {
+        Cmd::Ls { action: None, json, all, harness, peer } =>
+            cli::cmd_ls(cli.hours, peer.as_deref(), harness.as_deref(), all, json),
+        Cmd::Ls { action: Some(LsCmd::Cards { regenerate_auto, dry_run, hours }), .. } =>
+            cli::cmd_cards(hours.unwrap_or(cli.hours), regenerate_auto, dry_run),
+        Cmd::Ls { action: Some(LsCmd::Skills { task: Some(task), json, .. }), .. } => cli::cmd_skill_match(&task, json),
+        Cmd::Ls { action: Some(LsCmd::Skills { shortlist: true, json, .. }), .. } => cli::cmd_skill_shortlist(json),
+        Cmd::Ls { action: Some(LsCmd::Skills { query, get, source, json, .. }), .. } => cli::cmd_skills(query.as_deref(), get.as_deref(), source.as_deref(), json),
+        Cmd::Ls { action: Some(LsCmd::Dashboard { port, no_open }), .. } => everett::dashboard::serve(cli.hours, port, no_open),
+        Cmd::Ls { action: Some(LsCmd::Route { text, json, router }), .. } => cli::cmd_route(cli.hours, &text, router.as_deref(), json),
+        Cmd::Send(args) => cli::cmd_send(&args, cli.hours),
+        Cmd::Events { action: Some(EventsCmd::Post { kind, message, project, session }), .. } =>
+            cli::cmd_event(&kind, &message, session.as_deref(), project.as_deref()),
+        Cmd::Events { action: None, since, session, json, check } => cli::cmd_events(&since, session.as_deref(), json, check),
+        Cmd::Events { action: Some(EventsCmd::Subscribe { target, as_, remove }), .. } => cli::cmd_subscribe(&target, as_.as_deref(), remove),
+        Cmd::Inbox { action: Some(InboxCmd::Reply { id, text }), .. } => cli::cmd_reply(&id, &text),
+        Cmd::Status { message_id: None, to, json, .. } => cli::cmd_sent(to.as_deref(), json),
+        Cmd::Status { message_id: Some(id), retry: true, json, .. } => cli::cmd_retry(&id, json),
+        Cmd::Status { message_id: Some(id), peer, json, .. } => cli::cmd_status(&id, peer.as_deref(), json),
+        Cmd::Inbox { action: None, options } => cli::cmd_inbox(&options),
+        Cmd::Memory(MemoryCmd::Trunk(args)) => cli::cmd_trunk(&args, cli.hours),
+        Cmd::Memory(MemoryCmd::Learn { ttl_seconds, fact, project, scope, key }) =>
+            cli::cmd_learn(&fact, project.as_deref(), scope.as_deref(), ttl_seconds, key.as_deref()),
+        Cmd::Memory(MemoryCmd::Recall {
             query,
             project,
             scope,
             limit,
             json,
             explain,
-        } => cli::cmd_recall(
+        }) => cli::cmd_recall(
             &query,
             project.as_deref(),
             scope.as_deref(),
@@ -1278,42 +1065,16 @@ fn main() {
             json,
             explain,
         ),
-        Cmd::Core { action, project } => {
-            if let Some(CoreCmd::Search { query, json }) = action {
-                cli::cmd_core_search(&query, project.as_deref(), json)
-            } else {
-                a.action = match action {
-                Some(CoreCmd::EditPath) => Some("edit-path".into()),
-                Some(CoreCmd::History) => Some("history".into()),
-                _ => None,
-                };
-                a.project = project;
-                cli::cmd_core(&a)
-            }
-        }
-        Cmd::InstallHooks {
-            claude,
-            codex,
-            omp,
-            grok,
-            pi,
-            devin,
-            muse,
-            apply,
-        } => {
-            a.claude = claude;
-            a.codex = codex;
-            a.omp = omp;
-            a.grok = grok;
-            a.pi = pi;
-            a.devin = devin;
-            a.muse = muse;
-            a.apply = apply;
-            cli::cmd_install_hooks(&a)
-        }
+        Cmd::Memory(MemoryCmd::Core { action, project }) => match action {
+            Some(CoreCmd::Search { query, json }) => cli::cmd_core_search(&query, project.as_deref(), json),
+            Some(CoreCmd::EditPath) => cli::cmd_core("edit-path", project.as_deref()),
+            Some(CoreCmd::History) => cli::cmd_core("history", project.as_deref()),
+            Some(CoreCmd::Show) | None => cli::cmd_core("show", project.as_deref()),
+        },
+        Cmd::Setup { action: Some(SetupCmd::Hooks(options)), .. } => cli::cmd_install(&options, cli::Install::Hooks),
         Cmd::GatewayWorker => everett::gateway::run_internal_worker(),
-        Cmd::Mcp { harness } => everett::mcp::serve(harness.as_deref()),
-        Cmd::Tunnel { action } => match action {
+        Cmd::Connect(ConnectCmd::Mcp { harness }) => everett::mcp::serve(harness.as_deref()),
+        Cmd::Connect(ConnectCmd::Tunnel { action }) => match action {
             TunnelCmd::Watch {
                 profile,
                 tunnel_client,
@@ -1337,12 +1098,12 @@ fn main() {
             }),
         },
 
-        Cmd::Gateway {
+        Cmd::Connect(ConnectCmd::Gateway {
             config,
             transport,
             port,
-        } => everett::gateway::run(&config, &transport, port),
-        Cmd::Access { config, json, action } => {
+        }) => everett::gateway::run(&config, &transport, port),
+        Cmd::Connect(ConnectCmd::Access { config, json, action }) => {
             let outcome = match action.unwrap_or(AccessCmd::Show) {
                 AccessCmd::Show => everett::access::show(config.as_deref()).map(|(p, pol)| (p, pol, None)),
                 AccessCmd::Set { mode, external_send, max_hops } => {
@@ -1371,62 +1132,33 @@ fn main() {
                 }
                 AccessCmd::Reset => everett::access::reset(config.as_deref()).map(|(p, pol)| (p, pol, None)),
             };
-            match outcome {
-                Ok((path, policy, grant)) => {
-                    println!("{}", everett::access::format_output(&path, &policy, grant.as_ref(), json));
-                    0
-                }
-                Err(error) => {
-                    eprintln!("everett: {error}");
-                    error.code
-                }
-            }
+            cli::report(outcome, |(path, policy, grant)| {
+                println!("{}", everett::access::format_output(&path, &policy, grant.as_ref(), json));
+            })
         }
-        Cmd::GatewayPermissions { file, all, allow, deny_all } =>
+        Cmd::Connect(ConnectCmd::GatewayPermissions { file, all, allow, deny_all }) =>
             everett::gateway::permissions::run(&file, all, allow, deny_all),
-        Cmd::InstallMcp {
-            claude,
-            codex,
-            omp,
-            grok,
-            devin,
-            pi,
-            hermes,
-            muse,
-            apply,
-            repair,
-        } => {
-            a.claude = claude;
-            a.codex = codex;
-            a.omp = omp;
-            a.grok = grok;
-            a.devin = devin;
-            a.pi = pi;
-            a.hermes = hermes;
-            a.muse = muse;
-            a.apply = apply;
-            a.repair = repair;
-            cli::cmd_install_mcp(&a)
-        }
-        Cmd::Uninstall { apply } => everett::install::uninstall::run(apply),
-        Cmd::Login {
+        Cmd::Setup { action: Some(SetupCmd::Mcp { options, hermes, repair }), .. } => cli::cmd_install(&options, cli::Install::Mcp { hermes, repair }),
+        Cmd::Setup { action: Some(SetupCmd::Uninstall { apply }), .. } => everett::install::uninstall::run(apply),
+        Cmd::Account(AccountCmd::Login {
             provider, issuer, base_url, cancel, no_wait,
             device,
             open,
             force,
             json,
-        } => cli::cmd_login(
+        }) => cli::cmd_login(
             provider.as_deref(),
             &everett::cloudflare_auth::LoginOptions { issuer, base_url, cancel, no_wait, device, open, force },
             json,
         ),
-        Cmd::Identity { action: IdentityCmd::Diagnose { gateway_config, credentials_stdin: _, json } } => {
+        Cmd::Account(AccountCmd::Diagnose { gateway_config, credentials_stdin: _, json }) => {
             everett::gateway::diagnostics::run(gateway_config.as_deref(), json)
         }
-        Cmd::Whoami { json, provider } => cli::cmd_whoami(provider.as_deref(), json),
-        Cmd::Logout { provider, json, revoke_device } => cli::cmd_logout(provider.as_deref(), revoke_device, json),
-        Cmd::Doctor => everett::doctor::run(a.hours),
-        Cmd::Onboard {
+        Cmd::Account(AccountCmd::Whoami { json, provider }) => cli::cmd_whoami(provider.as_deref(), json),
+        Cmd::Account(AccountCmd::Logout { provider, json, revoke_device }) => cli::cmd_logout(provider.as_deref(), revoke_device, json),
+        Cmd::Setup { action: Some(SetupCmd::Doctor), .. } => everett::doctor::run(cli.hours),
+        Cmd::Setup {
+            action: None,
             handoff,
             handoff_preview,
             yes,

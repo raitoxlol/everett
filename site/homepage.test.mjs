@@ -57,19 +57,19 @@ test("introduction FAQPage JSON-LD matches the visible questions and answers", a
   }
 });
 
-test("published install paths distinguish MCP calls from signed-out CLI use", async () => {
+test("install guides explain signed-out local MCP since 2.7.0", async () => {
   for (const name of ["quickstart.md", "auth.md", "agent-guide.md", "introduction.md", "claude-code-codex.md", "llms.txt"]) {
     const text = (await readFile(path.join(SITE_DIR, "dist", name), "utf8")).replace(/\s+/g, " ");
-    assert.match(text, /2\.6\.1.{0,110}everett login/i, name);
+    assert.match(text, /(?:local (?:MCP|tools).{0,70}(?:signed out|without an account).{0,40}2\.7\.0|2\.7\.0.{0,70}local MCP.{0,40}signed out)/i, name);
     assert.match(text, /everett_ls/, name);
-    assert.doesNotMatch(text, /releases after 2\.6\.1/i, name);
+    assert.doesNotMatch(text, /published (?:\*\*)?2\.6\.1|source builds with (?:ce00afd|signed-out local MCP)/i, name);
   }
 });
 
 test("memory guides distinguish immediate recall from startup context", async () => {
   for (const page of ["shared-core", "agent-guide", "memory", "concepts"]) {
     const text = await readFile(path.join(SITE_DIR, "dist", page + ".md"), "utf8");
-    assert.match(text, /everett[ _]recall/, page);
+    assert.match(text, /everett(?: memory |_)recall/, page);
     assert.match(text, /memory\.db/, page);
     assert.match(text, /EVERETT_MEMORY_DB.{0,80}off/, page);
     assert.doesNotMatch(text, /every learned fact is\s+also saved/i, page);

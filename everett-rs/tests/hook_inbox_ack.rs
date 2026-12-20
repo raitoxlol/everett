@@ -18,19 +18,24 @@ fn assert_hook_retries_failed_acknowledgment(args: &[&str], stdin: &str) {
         assert!(out.status.success(), "{out:?}");
         fx.stdout(&out)
     };
+    let read_status = || fx.run_stdin(&["status", "request", "--json"], "", &[("EVERETT_SESSION_ID", "caller")]);
     let status = || {
-        let out = fx.run_stdin(&["status", "request", "--json"], "", &[("EVERETT_SESSION_ID", "caller")]);
+        let out = read_status();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
 
     let blocked = hook();
+    assert!(blocked.is_empty(), "hook returned unacknowledged work: {blocked}");
+    let unreadable = read_status();
+    assert_eq!(unreadable.status.code(), Some(2));
+    assert!(unreadable.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unreadable.stderr).contains("cannot read inbox acknowledgements"));
+
+    fs::remove_dir(&done).unwrap();
     let queued = status();
     assert_eq!(queued["state"], "queued", "{queued}");
     assert_eq!(queued["picked_up"], false, "{queued}");
-    assert!(blocked.is_empty(), "hook returned unacknowledged work: {blocked}");
-
-    fs::remove_dir(&done).unwrap();
     let delivered = hook();
     assert_eq!(delivered.matches("Check the build").count(), 1, "{delivered}");
     let picked_up = status();

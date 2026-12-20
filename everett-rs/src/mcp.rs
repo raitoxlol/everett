@@ -24,12 +24,12 @@ const INTERNAL_ERROR: i64 = -32603;
 const MAX_TOOL_RESULT: usize = 240 * 1024;
 
 const INSTRUCTIONS: &str =
-    "Everett coordinates coding-agent sessions on this machine. Local tools work signed out and offline; only Cloudflare relay and cross-device actions need `everett login`. \
-     Hand off work with everett_send(text=...) and let Everett route it; pass `to` only for a user-named session or reply. \
-     Use everett_ls for overview (not picking a target), everett_route to preview routing, and everett_send(reply_to=...) to reply. \
-     Shared memory: everett_learn (save facts), everett_core (read/search/edit core), everett_recall (search memory.db). \
-     Update your card with everett_card; report status with everett_event. \
-     Skills: call everett_skill(action=\"get\", name=...) for named skills, or action=\"match\" with the task.";
+    "Local tools work signed out and offline. SSH peers use your SSH access. Cloudflare relay needs `everett account login`. \
+     Use everett_ls for an overview and everett_route for a preview. Hand off with everett_send(text=...). \
+     Set `to` for a user-named destination or reply with reply_to. Check everett_status before resending. \
+     Use everett_learn to save facts, everett_core to manage shared context and everett_recall to search memory. \
+     Update your card with everett_card and report progress with everett_event. \
+     Use everett_skill(action=\"get\", name=...) for named skills or action=\"match\" with the task.";
 
 pub(crate) const EXACT_DESTINATION_IDS: &str = "everettExactDestinationIds";
 pub(crate) const RECIPIENT_BOUND_INBOX: &str = "everettVerifiedRecipientInbox";
@@ -85,18 +85,18 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_send",
-                "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). With no live path, a local ping can queue in the inbox and report pinged=false. Use mode=inbox for remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
+                "description": "Route a request or send to `to`. A ping can resume an idle session, nudge a live session or queue locally with pinged=false. A nudge does not confirm pickup. Use reply_to for replies and spawn=true to allow NEW. Local and SSH sends need no account. Cloudflare sends and replies require `everett account login`.",
                 "inputSchema": {"type": "object", "properties": {
                     "text": s("Self-contained request text."),
-                    "to": s("Session ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE (remote requires mode=inbox)."),
+                    "to": s("Exact local:HARNESS/SESSION, ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE."),
                     "idempotency_key": s("Stable key for explicit remote sends."),
                     "hours": hours_prop(),
                     "spawn": {"type": "boolean", "description": "Allow spawning NEW session.", "default": false},
                     "dir": s("Working directory for spawned session."),
                     "harness": {"type": "string", "enum": crate::harness::SPAWNABLE, "description": "Harness for spawned session."},
                     "timeout": {"type": "number", "description": "Reply wait seconds (default 300).", "minimum": 1, "maximum": 1800},
-                    "mode": {"type": "string", "enum": crate::send::MODES, "description": "ping (default), inbox (legacy queue), auto, or resume."},
-                    "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Inbox mode reply wait seconds (default 0)."},
+                    "mode": {"type": "string", "enum": crate::send::MODES, "description": "Default ping. Use mode=inbox for queue-only delivery and all remote sends."},
+                    "wait": {"type": "number", "minimum": 0, "maximum": 1800, "description": "Local inbox reply wait in seconds (default 0)."},
                     "reply_to": s("Message ID to reply to."),
                 }, "required": ["text"], "additionalProperties": false},
             }),
@@ -242,7 +242,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name": "everett_agent_relay",
-                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett login`, except local diagnose and unpair.",
+                "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett account login`, except local diagnose and unpair.",
                 "inputSchema": {"type":"object","properties":{
                     "action":{"type":"string","enum":["diagnose","identity","register","directory","devices","authors","expose","withdraw","names","pair","unpair","credentials","memberships","revoke-membership","revoke-agent","revoke-credential"]},
                     "id":s("Agent ID, provider subject (revoke-membership), or alias (unpair)."),
@@ -252,7 +252,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name":"everett_agent_send",
-                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett login`. Prefer everett_send.",
+                "description":"Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett account login`. Prefer everett_send.",
                 "inputSchema":{"type":"object","properties":{
                     "agent":s("Pinned relay alias or agent ID."),"session":s("Exact recipient session ID."),
                     "harness":s("Recipient harness."),"text":{"type":"string","maxLength":65536},
@@ -261,7 +261,7 @@ pub fn tools() -> &'static Vec<Value> {
             }),
             json!({
                 "name":"everett_agent_status",
-                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett login`.",
+                "description":"Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett account login`.",
                 "inputSchema":{"type":"object","properties":{"message_id":s("Outgoing message ID.")},"required":["message_id"],"additionalProperties":false}
             }),
             json!({
@@ -311,13 +311,6 @@ pub fn tools() -> &'static Vec<Value> {
             }),
         ]
     })
-}
-
-fn tool_names() -> Vec<&'static str> {
-    tools()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect()
 }
 
 pub(crate) enum ToolFailure {
@@ -427,23 +420,16 @@ fn str_arg(
     string_arg(args, key, required).map_err(ToolFailure::Params)
 }
 
+fn bool_arg(args: &Map<String, Value>, key: &str) -> std::result::Result<bool, ToolFailure> {
+    args.get(key).map_or(Some(false), Value::as_bool)
+        .ok_or_else(|| ToolFailure::Params(format!("\"{key}\" must be a boolean")))
+}
+
 fn hours_arg(args: &Map<String, Value>) -> std::result::Result<f64, ToolFailure> {
     match args.get("hours") {
-        None | Some(Value::Null) => Ok(72.0),
-        Some(v) => {
-            let ok = v
-                .as_f64()
-                .map(|h| h.is_finite() && h >= 0.0)
-                .unwrap_or(false)
-                && !v.is_boolean();
-            if ok {
-                Ok(v.as_f64().unwrap())
-            } else {
-                Err(ToolFailure::Params(
-                    "\"hours\" must be a finite non-negative number".to_string(),
-                ))
-            }
-        }
+        None | Some(Value::Null) => Ok(crate::registry::DEFAULT_HOURS),
+        Some(value) => value.as_f64().filter(|h| h.is_finite() && *h >= 0.0)
+            .ok_or_else(|| ToolFailure::Params("\"hours\" must be a finite non-negative number".into())),
     }
 }
 
@@ -577,21 +563,12 @@ fn tool_route(
     let router = str_arg(args, "router", false)?;
     let (caller, _) = caller_session(args, identity)?;
     let sessions = crate::registry::scan(hours_arg(args)?, false, Some(crate::registry::CAP), "");
-    let r = crate::route::route(
+    let crate::route::RouteSelection { response: r, session } = crate::route::route_selection(
         &text,
         &sessions,
-        if router.is_empty() {
-            None
-        } else {
-            Some(&router)
-        },
-        if caller.is_empty() {
-            None
-        } else {
-            Some(&caller)
-        },
-    )
-    .map_err(ToolFailure::Tool)?;
+        (!router.is_empty()).then_some(router.as_str()),
+        (!caller.is_empty()).then_some(caller.as_str()),
+    )?;
     let mut out = Map::new();
     for k in [
         "decision",
@@ -609,11 +586,8 @@ fn tool_route(
             }
         }
     }
-    if let Some(sess) = r.get("session").and_then(|v| v.as_object()) {
-        out.insert(
-            "session".into(),
-            Value::Object(session_brief(&Session::from_dict(sess))),
-        );
+    if let Some(session) = session {
+        out.insert("session".into(), Value::Object(session_brief(&session)));
     }
     Ok(out)
 }
@@ -752,29 +726,10 @@ pub(crate) fn tool_send(
     let text = str_arg(args, "text", true)?;
     let to = str_arg(args, "to", false)?;
     let hours = hours_arg(args)?;
-    let spawn_ok = args
-        .get("spawn")
-        .map(|v| v.as_bool())
-        .unwrap_or(Some(false))
-        .unwrap_or(false);
-    if args.get("spawn").map(|v| !v.is_boolean()).unwrap_or(false) {
-        return Err(ToolFailure::Params(
-            "\"spawn\" must be a boolean".to_string(),
-        ));
-    }
-    let timeout = args
-        .get("timeout")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(300.0);
-    if args
-        .get("timeout")
-        .map(|v| v.is_boolean() || v.as_f64().map(|t| t <= 0.0).unwrap_or(true))
-        .unwrap_or(false)
-    {
-        return Err(ToolFailure::Params(
-            "\"timeout\" must be a positive number".to_string(),
-        ));
-    }
+    let spawn_ok = bool_arg(args, "spawn")?;
+    let timeout = args.get("timeout").map_or(Some(300.0), Value::as_f64)
+        .filter(|t| *t > 0.0)
+        .ok_or_else(|| ToolFailure::Params("\"timeout\" must be a positive number".into()))?;
     // The stdio server answers one request at a time; an unbounded wait would
     // stall every later call, so cap at the same bound everett_control uses.
     let timeout = timeout.min(crate::control::MAX_WAIT);
@@ -798,17 +753,10 @@ pub(crate) fn tool_send(
             "Caller identity is not host-detected; spawn and resume are unavailable.",
         ));
     }
-    let wait = args.get("wait").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    if args
-        .get("wait")
-        .map(|v| v.is_boolean() || v.as_f64().map(|w| w < 0.0).unwrap_or(true))
-        .unwrap_or(false)
-    {
-        return Err(ToolFailure::Params(
-            "\"wait\" must be a non-negative number".to_string(),
-        ));
-    }
-    let wait = wait.min(crate::control::MAX_WAIT);
+    let wait = args.get("wait").map_or(Some(0.0), Value::as_f64)
+        .filter(|w| *w >= 0.0)
+        .ok_or_else(|| ToolFailure::Params("\"wait\" must be a non-negative number".into()))?
+        .min(crate::control::MAX_WAIT);
     let reply_to = str_arg(args, "reply_to", false)?;
     if exact_ids && (spawn_ok || mode != "inbox" || (to.is_empty() && reply_to.is_empty())) {
         return Err(err2(
@@ -823,20 +771,9 @@ pub(crate) fn tool_send(
                 "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
             ));
         }
-        if crate::send::reply_uses_relay(&reply_to, Some(&caller), caller_harness)? {
-            crate::account::require(crate::account::CloudflareAction::Reply)?;
-        }
-        let result = crate::send::reply_as(
-            &reply_to,
-            &text,
-            if caller.is_empty() {
-                None
-            } else {
-                Some(&caller)
-            },
-            caller_harness,
-        )
-        .map_err(ToolFailure::Tool)?;
+        let result = crate::send::reply_checked(&reply_to, &text, Some(&caller), caller_harness, || {
+            crate::account::require(crate::account::CloudflareAction::Reply)
+        })?;
         let mut out = Map::new();
         out.insert("delivered".into(), json!(false));
         out.insert("queued".into(), json!(true));
@@ -857,15 +794,7 @@ pub(crate) fn tool_send(
         if exact_ids {
             return Err(err2(2, "Gateway remote destinations are not allowed; use an authorized exact local session id."));
         }
-        if spawn_ok || mode == "resume" || wait != 0.0 {
-            return Err(err2(
-                2,
-                "Remote sends are inbox-only; no spawn, resume, or wait. Poll everett peer status.",
-            ));
-        }
-        if mode == "ping" {
-            return Err(err2(4, "No immediate remote ping transport. Nothing was queued. Use mode=\"inbox\" only for legacy relay/hooks/polling."));
-        }
+        crate::send::validate_remote_send(&mode, spawn_ok, wait)?;
         crate::account::require_if_relay_destination(&to, crate::account::CloudflareAction::Send)?;
         let value = crate::peer::send_as(
             &to,
@@ -875,11 +804,7 @@ pub(crate) fn tool_send(
             } else {
                 Some(&idempotency_key)
             },
-            if caller.is_empty() {
-                None
-            } else {
-                Some(&caller)
-            },
+            Some(&caller),
             caller_harness,
         )
         .map_err(ToolFailure::Tool)?;
@@ -911,8 +836,8 @@ pub(crate) fn tool_send(
                 "\"to\" and \"spawn\" are exclusive".to_string(),
             ));
         }
-        let sessions = crate::registry::scan(hours, true, None, "");
         let found = if exact_ids {
+            let sessions = crate::registry::scan(hours, true, None, "");
             let mut matches = sessions
                 .iter()
                 .filter(|s| s.id == to || s.t3_thread_id.as_deref() == Some(to.as_str()));
@@ -943,7 +868,7 @@ pub(crate) fn tool_send(
                 _ => Err(crate::error::EverettError::new(2, "Gateway destination must match one exact session or T3 thread id.")),
             }
         } else {
-            crate::registry::find(&to, &sessions)
+            crate::control::resolve_session(&to, hours)
         }.map_err(|e| {
             err2(2, if exact_ids {
                 format!("{} Call everett_directory for the authorized destination IDs and their session, T3 thread or conversation labels.", e.message)
@@ -1041,16 +966,18 @@ pub(crate) fn tool_send(
         session = selected;
     }
     refuse_self(&session, caller).map_err(ToolFailure::Tool)?;
-    let delivery = crate::send::delivery_for(&session, &mode, None, caller_recipient)?;
+    let delivery = crate::send::plan_send(&session, &mode, caller_recipient, &text, timeout)?;
     if !caller_bound {
         return Err(err2(
             2,
             "Cannot authenticate the calling session for delivery; use a host-bound MCP session.",
         ));
     }
-    if let crate::send::Delivery::Ping { binding, .. } = &delivery {
+    if matches!(delivery, crate::send::Delivery::Ping { .. }) {
         let mut out = decision;
-        out.extend(crate::send::ping_with_binding(&session, &text, timeout, caller, caller_harness, binding.as_ref()).map_err(ToolFailure::Ping)?);
+        let outcome = crate::send::ping_execute(&session, &text, timeout, caller, caller_harness, &delivery, None)
+            .map_err(ToolFailure::Ping)?;
+        out.extend(outcome.receipt);
         out.insert("session".into(), Value::Object(session_brief(&session)));
         return Ok(out);
     }
@@ -1061,6 +988,7 @@ pub(crate) fn tool_send(
             .then(|| crate::adapters::external::device_target(&session.id))
             .flatten();
         if let Some(device) = device.filter(|_| !exact_ids) {
+            crate::send::validate_remote_send(&mode, spawn_ok, wait)?;
             crate::account::require_if_relay_destination(&device, crate::account::CloudflareAction::Send)?;
         }
         let result = send_inbox_with_options(
@@ -1073,16 +1001,15 @@ pub(crate) fn tool_send(
                 poll: 1.0,
                 key: (!exact_ids && !idempotency_key.is_empty()).then_some(idempotency_key.as_str()),
                 t3_binding: None,
-                local_only: exact_ids || mode == "ping",
+                local_only: exact_ids || mode == "ping" || spawn_ok,
                 dispatch_local_webhook: !(queue_only_inbox && mode == "inbox"),
                 // Explicit inbox sends never wake; a ping that fell back may be woken later.
                 ping_wake: mode == "ping",
             },
         )
         .map_err(ToolFailure::Tool)?;
-        let note = if result.get("transport").and_then(Value::as_str) == Some("relay") {
-            "Queued on the encrypted relay for the remote device; no wake-up or consumption is confirmed. Poll everett peer status or read replies with everett_inbox."
-                .to_string()
+        let note = if let Some(note) = result.get("pickup_note").and_then(Value::as_str) {
+            note.to_owned()
         } else if result.get("delivered").and_then(Value::as_bool) == Some(true) {
             "Inbox pickup was observed. No ping or wake was sent. Read replies with everett_inbox."
                 .to_string()
@@ -1093,17 +1020,13 @@ pub(crate) fn tool_send(
                 None => "Queued for the external agent to poll through MCP. No provider wake-up or consumption is confirmed. Read replies with everett_inbox.".to_string(),
             }
         } else {
-            result.get("pickup_note").and_then(Value::as_str).map(str::to_string).unwrap_or_else(||
-                "Explicit inbox send. Hooks or everett_inbox must pick it up; no ping or wake was sent. \
-                 The delivered field reports observed inbox pickup. Read replies with everett_inbox."
-                    .to_string()
-            )
+            "Explicit inbox send. Hooks or everett_inbox must pick it up; no ping or wake was sent. \
+             The delivered field reports observed inbox pickup. Read replies with everett_inbox."
+                .to_string()
         };
-        let mut out = decision.clone();
+        let mut out = decision;
         out.insert("session".into(), Value::Object(session_brief(&session)));
-        for (k, v) in &result {
-            out.insert(k.clone(), v.clone());
-        }
+        out.extend(result);
         out.insert("note".into(), json!(note));
         if mode == "ping" {
             crate::send::mark_ping_fallback(&mut out, &session);
@@ -1166,7 +1089,7 @@ fn tool_learn(args: &Map<String, Value>) -> std::result::Result<Map<String, Valu
     out.insert(
         "note".into(),
         json!(if ttl_seconds.is_some() { "Stored for local search until expires_at; excluded from merge and injected core." }
-            else { "Stored for search and queued in the inbox; the next `everett trunk merge` updates the shared core." }),
+            else { "Stored for search and queued in the inbox; the next `everett memory trunk merge` updates the shared core." }),
     );
     out.insert(
         "memory".into(),
@@ -1375,16 +1298,7 @@ pub(crate) fn tool_inbox(
             "\"session_id\" is not a valid session id".to_string(),
         ));
     }
-    let peek = args
-        .get("peek")
-        .map(|v| v.as_bool())
-        .unwrap_or(Some(false))
-        .unwrap_or(false);
-    if args.get("peek").map(|v| !v.is_boolean()).unwrap_or(false) {
-        return Err(ToolFailure::Params(
-            "\"peek\" must be a boolean".to_string(),
-        ));
-    }
+    let peek = bool_arg(args, "peek")?;
     let message_id = str_arg(args, "message_id", false)?;
     let reply_to = str_arg(args, "reply_to", false)?;
     let home = crate::session::home();
@@ -1481,21 +1395,8 @@ pub(crate) fn tool_inbox(
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str))
         .collect();
-    let claimed = selection.reveal(&ids, peek)?;
-    if !peek {
-        if let Some(hops) = items
-            .iter()
-            .filter(|m| {
-                m.get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| claimed.contains(id))
-            })
-            .filter_map(|m| m.get("hops").and_then(Value::as_i64))
-            .max()
-        {
-            crate::inbox::record_hops_for(selection.recipient(), hops);
-        }
-    }
+    use crate::inbox::Pickup;
+    selection.reveal(&ids, if peek { Pickup::Peek } else { Pickup::Agent })?;
     Ok(inbox_result(&sid, &messages))
 }
 
@@ -1532,7 +1433,7 @@ fn tool_sent(
     }
     let recipient = args.get("to").and_then(Value::as_str);
     let sender = crate::inbox::Recipient::caller(identity);
-    let requests = crate::inbox::recent_sent_requests(sender, recipient)?;
+    let requests = crate::inbox::recent_sent_requests(sender, recipient, false)?;
     Ok(Map::from_iter([("requests".into(), json!(requests))]))
 }
 
@@ -1615,20 +1516,7 @@ fn tool_subscribe(
     identity: &Map<String, Value>,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     let (sid, _) = caller_session(args, identity)?;
-    let remove = args
-        .get("unsubscribe")
-        .map(|v| v.as_bool())
-        .unwrap_or(Some(false))
-        .unwrap_or(false);
-    if args
-        .get("unsubscribe")
-        .map(|v| !v.is_boolean())
-        .unwrap_or(false)
-    {
-        return Err(ToolFailure::Params(
-            "\"unsubscribe\" must be a boolean".to_string(),
-        ));
-    }
+    let remove = bool_arg(args, "unsubscribe")?;
     let target = crate::events::resolve_target(&str_arg(args, "target", true)?);
     let recipient = crate::inbox::Recipient::new(&sid, identity.get("harness").and_then(Value::as_str).unwrap_or(""));
     let current = crate::events::subscribe_for(recipient, &target, remove).map_err(ToolFailure::Tool)?;
@@ -2048,8 +1936,8 @@ fn gateway_account() -> crate::error::Result<Option<Value>> {
     }
     match crate::account::state() {
         AccountState::Verified(account) => Ok(Some(account)),
-        AccountState::SignedOut => Err(EverettError::new(1, "Gateway connections require an Everett account. Run `everett login` in this Everett profile, then retry.")),
-        AccountState::Unverified(reason) => Err(EverettError::new(1, format!("{reason} Check with `everett whoami` or sign in again with `everett login`."))),
+        AccountState::SignedOut => Err(EverettError::new(1, "Gateway connections require an Everett account. Run `everett account login` in this Everett profile, then retry.")),
+        AccountState::Unverified(reason) => Err(EverettError::new(1, format!("{reason} Check with `everett account whoami` or sign in again with `everett account login`."))),
     }
 }
 
@@ -2071,7 +1959,7 @@ fn describe_account(identity: &mut Value, state: crate::account::AccountState) {
         }
         AccountState::SignedOut => {
             identity["account"] = account("signed_out");
-            identity["account"]["note"] = json!("Local tools work signed out. Run `everett login` only for Cloudflare relay and cross-device features.");
+            identity["account"]["note"] = json!("Local tools work signed out. Run `everett account login` only for Cloudflare relay and cross-device features.");
         }
         AccountState::Unverified(reason) => {
             identity["account"] = account("unverified");
@@ -2096,32 +1984,22 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
     if std::env::var("EVERETT_MCP_PANIC_TEST").as_deref() == Ok("1") && name == "everett_ls" {
         panic!("injected test panic"); // tests: a panicking tool must not kill the server
     }
-    if name.is_empty() || !tool_names().contains(&name) {
-        return Err(
-            json!({"code": INVALID_PARAMS, "message": format!("unknown tool: {}", if name.is_empty() { Value::Null.to_string() } else { name.to_string() })}),
-        );
-    }
+    let Some(tool) = tools().iter().find(|tool| tool["name"] == name) else {
+        let label = if name.is_empty() { "null" } else { name };
+        return Err(json!({"code": INVALID_PARAMS, "message": format!("unknown tool: {label}")}));
+    };
+    let empty = Map::new();
     let args = match params.get("arguments") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(a)) => a.clone(),
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(args)) => args,
         _ => {
             return Err(
                 json!({"code": INVALID_PARAMS, "message": "\"arguments\" must be an object"}),
             )
         }
     };
-    let schema = tools()
-        .iter()
-        .find(|t| t["name"].as_str() == Some(name))
-        .and_then(|t| t["inputSchema"].as_object())
-        .cloned()
-        .unwrap_or_default();
-    for key in schema
-        .get("required")
-        .and_then(|r| r.as_array())
-        .cloned()
-        .unwrap_or_default()
-    {
+    let schema = &tool["inputSchema"];
+    for key in schema["required"].as_array().into_iter().flatten() {
         if let Some(k) = key.as_str() {
             if !args.contains_key(k) {
                 return Err(
@@ -2130,13 +2008,9 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
             }
         }
     }
-    let properties = schema
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .cloned()
-        .unwrap_or_default();
-    for (key, value) in &args {
-        if key == "session_id" && !properties.contains_key(key) {
+    let properties = &schema["properties"];
+    for (key, value) in args {
+        if key == "session_id" && properties.get(key).is_none() {
             // Deprecated: identity comes from the host. Still accepted when it matches the binding.
             if !value.is_string() {
                 return Err(json!({"code": INVALID_PARAMS, "message": "\"session_id\" must be a string"}));
@@ -2225,7 +2099,7 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
     }
     let hermes = launch == Some("hermes") || caller.harness == "hermes";
     let pin = std::env::var_os(crate::adapters::hermes::INSTALLATION_ENV);
-    if hermes && (requires_hermes_installation(name, &args) || pin.is_some()) {
+    if hermes && (requires_hermes_installation(name, args) || pin.is_some()) {
         let installation = pin.as_ref().and_then(|value| value.to_str())
             .and_then(crate::adapters::hermes::Installation::parse);
         let Some(installation) = installation else {
@@ -2256,7 +2130,7 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
             .unwrap_or("")),
     );
     let authorized = if name == "everett_control" {
-        match control_pipeline(&args, &identity) {
+        match control_pipeline(args, &identity) {
             Ok(authorized) => Some(authorized),
             Err(ControlPreflightError::Tool(error)) => return Ok(tool_result(error_data(&error.message), true)),
             Err(ControlPreflightError::Params(message)) => {
@@ -2270,7 +2144,7 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>) -> std::result::
     let outcome = if name == "everett_control" {
         tool_control(authorized.as_ref().expect("control pipeline authorized"))
     } else {
-        call_handler(name, &args, &identity, hermes_queue_only_inbox(launch))
+        call_handler(name, args, &identity, hermes_queue_only_inbox(launch))
     };
     let (data, is_error) = match outcome {
         Ok(mut data) => {

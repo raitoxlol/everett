@@ -87,7 +87,7 @@ fn doctor_reports_missing_expired_and_invalid_cloudflare_credentials() {
 
     cloudflare(&f, 1);
     let text = doctor(&f, "cloudflare");
-    assert!(text.contains("account: Cloudflare credential expired; run `everett login`"), "{text}");
+    assert!(text.contains("account: Cloudflare credential expired; run `everett account login`"), "{text}");
 
     f.write(".everett/cloudflare-auth.json", "invalid do-not-print");
     let text = doctor(&f, "cloudflare");

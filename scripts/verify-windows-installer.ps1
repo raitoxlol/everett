@@ -87,7 +87,7 @@ try {
         if ((Get-UserPath) -cne $once) { throw "$($case.Name): a second -AddToPath changed PATH" }
         if (!($again -match 'already on your user PATH')) { throw "$($case.Name): expected a no-change notice: $again" }
 
-        $setup = [array]::IndexOf($added, '  everett doctor')
+        $setup = [array]::IndexOf($added, '  everett setup doctor')
         $undoAt = [array]::IndexOf($added, 'To undo the PATH change later, run these lines in PowerShell:')
         if ($setup -lt 0 -or $undoAt -lt $setup) { throw "$($case.Name): rollback is not after setup: $added" }
         $expectValue = $case.Value

@@ -23,9 +23,26 @@ fn terminal(home: &std::path::Path, args: &[&str]) -> expectrl::Session {
 }
 
 #[test]
+fn no_backfill_detects_agents_without_scanning_session_history() {
+    let fx = fixture();
+    fx.write(".claude/projects/test/history.jsonl", "not a transcript");
+    fx.write(".codex/sessions/2026/01/01/rollout-example.jsonl", "");
+    fx.write(".t3/userdata/statev2.sqlite", "not a database");
+    // A positive control ensures that opening the session registry would be visible.
+    let listed = fx.run(&["ls", "--json"]);
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("statev2.sqlite"));
+    let out = fx.run(&["setup", "--yes", "--no-backfill"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("statev2.sqlite"), "{out:?}");
+    assert!(fx.home().join(".claude/settings.json").is_file());
+    assert!(fx.home().join(".codex/config.toml").is_file());
+    assert!(!fx.home().join(".everett/cards").exists());
+}
+
+#[test]
 fn plain_onboarding_welcome_says_sign_in_is_only_for_cloudflare() {
     let fx = fixture();
-    let out = fx.run_stdin(&["onboard"], "q\n", &[]);
+    let out = fx.run_stdin(&["setup"], "q\n", &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Local setup needs no Everett account."), "{text}");
@@ -52,7 +69,7 @@ fn first_terminal_run_onboards_and_cancellation_keeps_it_pending() {
 #[test]
 fn completed_setup_stops_auto_onboarding_but_explicit_onboard_runs_again() {
     let fx = fixture();
-    let out = command(&fx.home(), &["onboard", "--yes", "--no-backfill"])
+    let out = command(&fx.home(), &["setup", "--yes", "--no-backfill"])
         .output()
         .unwrap();
     assert!(
@@ -66,7 +83,7 @@ fn completed_setup_stops_auto_onboarding_but_explicit_onboard_runs_again() {
     session.expect("Usage: everett").unwrap();
     session.expect(expectrl::Eof).unwrap();
 
-    let mut session = terminal(&fx.home(), &["onboard"]);
+    let mut session = terminal(&fx.home(), &["setup"]);
     session.expect("Everett -- first-time setup").unwrap();
     session.expect("paste a Jev key now?").unwrap();
     session.send_line("q").unwrap();
@@ -108,4 +125,17 @@ fn explicit_commands_and_noninteractive_bare_runs_do_not_start_setup() {
     session.expect("paste a Jev key now?").unwrap();
     session.send_line("q").unwrap();
     session.expect(expectrl::Eof).unwrap();
+}
+
+#[test]
+fn root_help_fits_one_screen_and_shows_a_safe_first_send() {
+    let fx = fixture();
+    let help = fx.stdout(&fx.run(&["--help"]));
+    assert!(help.lines().count() <= 24 && help.lines().all(|l| l.len() <= 80), "{help}");
+    for example in ["everett setup", "everett ls", "everett send", "--dry-run", "everett status"] {
+        assert!(help.contains(example), "{help}");
+    }
+    for args in [&[][..], &["-h"], &["help"]] {
+        assert_eq!(fx.stdout(&fx.run(args)).trim(), help.trim());
+    }
 }

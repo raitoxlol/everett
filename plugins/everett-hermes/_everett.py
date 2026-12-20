@@ -182,12 +182,12 @@ def missing_binary_message(configured: str = "") -> str:
         return (
             f"Everett executable was not found. The configured binary setting ({raw}) does not point to "
             "an executable file; fix or clear the configured binary setting to use PATH or the default "
-            f"install locations. Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin). `everett login` is optional: only Cloudflare relay features need it."
+            f"install locations. Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin). `everett account login` is optional: only Cloudflare relay features need it."
         )
     checked = ", ".join(checked_binary_locations(configured))
     return (
         f"Everett executable was not found. Checked: {checked}. "
-        f"Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin). `everett login` is optional: only Cloudflare relay features need it."
+        f"Install it with: {INSTALL_COMMAND} (installs to ~/.local/bin). `everett account login` is optional: only Cloudflare relay features need it."
     )
 
 
@@ -256,7 +256,7 @@ def binary_version_error(binary: str) -> str | None:
         f"Everett at {binary} is version {version}, older than the minimum {MIN_EVERETT} "
         f"this plugin needs. Upgrade it with: {INSTALL_COMMAND} "
         "(or `cargo install --git https://github.com/raitoxlol/everett everett`), "
-        "then restart Hermes. `everett login` is only needed for Cloudflare relay features."
+        "then restart Hermes. `everett account login` is only needed for Cloudflare relay features."
     )
 
 
@@ -944,7 +944,7 @@ class McpPool:
             )
             detail = f"{last_error}{hint}".strip()
             return json.dumps({
-                "error": f"Everett unavailable: install or repair Everett, then restart Hermes before retrying (`everett login` is only for Cloudflare relay features). Details: {detail}",
+                "error": f"Everett unavailable: install or repair Everett, then restart Hermes before retrying (`everett account login` is only for Cloudflare relay features). Details: {detail}",
                 "isError": True,
             })
         finally:
@@ -1141,7 +1141,7 @@ def release_live_session(binary: str | None, session_id: str, *, cwd: str | None
 
 
 # Hermes reaches Everett through native tools, so its prompt names tools rather than the
-# file-write card note and `everett learn` shell line that hook-only harnesses get.
+# file-write card note and `everett memory learn` shell line that hook-only harnesses get.
 HERMES_GUIDE = """Everett is connected: it lists the other coding-agent sessions on this machine (Claude Code, Codex, T3 Code, Hermes and more) and delivers work between them.
 - To hand off a task, call everett_send(text=<a self-contained task>). Ping is the default. Use everett_route to preview routing or everett_search to find who owns a topic. Report an unavailable ping. Use mode="inbox" only when asked to queue.
 - Read the result: `reply` is the other session's answer. pinged=true without a reply means it was dispatched, not finished; check later with everett_status(message_id). decision ASK or NEW sends nothing: for ASK pick one of the candidates and send again with `to`; for NEW send again with spawn=true.

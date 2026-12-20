@@ -233,8 +233,8 @@ fn plain_titles_resolve_and_duplicates_require_an_id() {
 }
 
 // ---------------------------------------------------------------------------
-// Teresis memory.db wiring: `everett learn` also lands in the shared store and
-// `everett recall` searches it.
+// Teresis memory.db wiring: `everett memory learn` also lands in the shared store and
+// `everett memory recall` searches it.
 // ---------------------------------------------------------------------------
 
 fn db_path(home: &Path) -> std::path::PathBuf {

@@ -32,7 +32,7 @@ export const groups = [
         readWhen: 'You are installing or upgrading Everett on a Mac or Linux machine.' },
       { slug: 'onboarding', title: 'Onboarding wizard', file: 'README.md', sections: ['Setup options'],
         summary: 'The interactive setup flow, its keys, non-interactive flags, and optional Jev routing.',
-        readWhen: 'You are running `everett onboard` or scripting setup with `--yes`.' },
+        readWhen: 'You are running `everett setup` or scripting setup with `--yes`.' },
       { slug: 'concepts', title: 'Core concepts', authored: true,
         summary: 'Sessions, cards, routing, delivery modes, inboxes, events, shared core, and transports in one place.',
         readWhen: 'You want the vocabulary used by every other page.' },

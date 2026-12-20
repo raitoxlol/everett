@@ -29,8 +29,8 @@ Everett routes requests, messages, skills, and shared memory across supported
 coding-agent sessions from a CLI or MCP client.
 
 Run `./everett --version` to verify the binary starts. Put the executable on
-your PATH, then run `everett onboard --yes --no-backfill` to apply local setup
-and `everett doctor` to check it. Local MCP tools need no account; `everett login`
+your PATH, then run `everett setup --yes --no-backfill` to apply local setup
+and `everett setup doctor` to check it. Local MCP tools need no account; `everett account login`
 is only for the Cloudflare relay.
 
 See the [Quickstart](https://github.com/raitoxlol/everett#quickstart) and

@@ -83,6 +83,14 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(pasted.returncode, 0, pasted.stderr)
         self.assertEqual(pasted.stdout, 'ran onboard --yes --no-backfill\nran doctor\n', output)
 
+    def test_next_steps_follow_the_installed_command_set(self):
+        self.release('if [ "$1" = --help ]; then echo "  everett setup    Configure agents"; exit 0; fi\n' + FAKE_EVERETT)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pasted = self.paste(result.stdout)
+        self.assertEqual(pasted.returncode, 0, pasted.stderr)
+        self.assertEqual(pasted.stdout, 'ran setup --yes --no-backfill\nran setup doctor\n')
+
     def test_next_steps_when_install_dir_is_not_on_path(self):
         self.release(FAKE_EVERETT)
         result = self.install()

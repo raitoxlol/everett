@@ -40,7 +40,7 @@ confirms the hook session. This API resolves the original only in the host-bound
 session's inbox and rejects conflicting session arguments. It requires a separately
 configured `everett mcp` connection with the correct host identity. When that API
 is unavailable or bound to another session, report replies unavailable. The plugin
-does not suggest the CLI's globally searching `everett reply` command.
+does not suggest the CLI's globally searching `everett inbox reply` command.
 
 The Stop hook returns nothing when `stop_hook_active` is true. It also returns
 nothing on missing tools, invalid input, unsafe file permissions, timeouts, or
@@ -53,8 +53,8 @@ an 850 ms execution deadline after interpreter startup and a two-second host
 timeout. Live measurements are recorded in packet F. A missing `python3` is
 also silent because the hook command redirects errors and exits successfully.
 
-Existing `everett install-hooks` registrations still provide session binding,
-card updates, and prompt/tool-time inbox pickup. `everett install-mcp` still
+Existing `everett setup hooks` registrations still provide session binding,
+card updates, and prompt/tool-time inbox pickup. `everett setup mcp` still
 registers `everett mcp`. This plugin adds Stop-time continuation and does not
 replace either installer. Existing inbox hooks can consume a message before
 the Stop check, in which case there is nothing left to nudge.

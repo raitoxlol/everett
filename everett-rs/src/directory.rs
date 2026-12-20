@@ -112,7 +112,7 @@ fn session_entry(s: &Session) -> Map<String, Value> {
     e
 }
 
-fn resolve_one(id: &str, sessions: &[Session], conversation: bool) -> Value {
+fn resolve_one(id: &str, sessions: &[Session], conversation: bool, thread: Option<&(String, String, String)>) -> Value {
     let mut e = if !crate::gateway::valid_destination(id) {
         let mut e = entry(id);
         e.insert("kind".into(), json!("invalid"));
@@ -143,13 +143,13 @@ fn resolve_one(id: &str, sessions: &[Session], conversation: bool) -> Value {
             e.insert("actions".into(), json!(["send"]));
         }
         e
-    } else if let Some((harness, sid, title)) = t3_thread(id) {
+    } else if let Some((harness, sid, title)) = thread {
         let mut e = entry(id);
         e.insert("kind".into(), json!("t3_thread"));
         e.insert("label".into(), json!(title));
         e.insert("harness".into(), json!(harness));
         e.insert("session_id".into(), json!(sid));
-        match sessions.iter().find(|s| s.id == sid) {
+        match sessions.iter().find(|s| &s.id == sid && &s.harness == harness) {
             Some(s) => {
                 e.insert("project".into(), json!(project_label(&s.cwd)));
                 e.insert(
@@ -212,15 +212,20 @@ pub(crate) fn device_entry(id: &str) -> Option<Value> {
         "state": "remote",
         "label": format!("{harness} inbox on device {device}"),
         "actions": ["send"],
-        "note": "on another of the owner's devices; a send travels through the owner's encrypted device relay and waits in that inbox. Replies arrive in this connection's inbox while both devices run everett relay.",
+        "note": "on another of the owner's devices; a send travels through the owner's encrypted device relay and waits in that inbox. Replies arrive in this connection's inbox while both devices run everett connect relay.",
     }))
 }
 
 /// One labeled entry per authorized ID, preserving the allowlist order.
 pub(crate) fn resolve_all(ids: &[String], conversation: bool) -> Vec<Value> {
-    let sessions = crate::registry::scan(SCAN_HOURS, true, None, "");
+    let mut threads: BTreeMap<_, _> = ids.iter().map(|id| (id.as_str(), None)).collect();
+    let sessions = crate::registry::scan_with(SCAN_HOURS, true, None, "", crate::cards::View::Brief, |id, s| {
+        if let Some(entry) = threads.get_mut(id) {
+            *entry = Some((s.harness.clone(), s.id.clone(), s.title.clone()));
+        }
+    });
     ids.iter()
-        .map(|id| resolve_one(id, &sessions, conversation))
+        .map(|id| resolve_one(id, &sessions, conversation, threads[id.as_str()].as_ref()))
         .collect()
 }
 

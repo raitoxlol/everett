@@ -45,7 +45,7 @@ pub(crate) fn note() -> Option<String> {
     (!on_path).then(|| {
         format!(
             "note: no `everett` on PATH is this binary, so its exact path was recorded: {}. \
-             If an upgrade moves it, run `everett doctor` and repair.",
+             If an upgrade moves it, run `everett setup doctor` and repair.",
             path.display()
         )
     })

@@ -1091,7 +1091,7 @@ fn cloudflare_admin_tools_require_sign_in_and_retired_grants_are_not_exposed() {
     for action in ["credentials", "memberships", "revoke-agent", "revoke-membership"] {
         let result = s.call("everett_agent_relay", json!({"action":action,"id":"device"}));
         assert_eq!(result["isError"], true, "{result}");
-        assert!(text(&result).contains("everett login"), "{result}");
+        assert!(text(&result).contains("everett account login"), "{result}");
     }
     s.close();
 }

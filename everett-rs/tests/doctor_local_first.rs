@@ -1,4 +1,4 @@
-//! `everett doctor` on a signed-out machine: it proves a real MCP tool call,
+//! `everett setup doctor` on a signed-out machine: it proves a real MCP tool call,
 //! and broken hook or extension registrations reach the summary and `Next:`.
 
 mod common;
@@ -75,7 +75,7 @@ fn a_server_that_lists_tools_but_cannot_call_them_is_a_problem() {
     assert!(report.contains("MCP tool call failed"), "{report}");
     assert!(report.contains("setup needs attention"), "{report}");
     assert!(
-        next_steps(&report).contains("everett install-mcp --claude --repair --apply"),
+        next_steps(&report).contains("everett setup mcp --claude --repair --apply"),
         "{report}"
     );
 }
@@ -90,7 +90,7 @@ fn missing_hooks_appear_in_the_next_list() {
     let (_, report) = doctor(home.path());
 
     assert!(
-        next_steps(&report).contains("everett install-hooks --claude --pi --devin --apply"),
+        next_steps(&report).contains("everett setup hooks --claude --pi --devin --apply"),
         "{report}"
     );
     assert!(!report.contains("\nReady.\n"), "{report}");
@@ -124,7 +124,7 @@ fn broken_pi_and_devin_registrations_are_problems_with_a_next_step() {
     assert!(report.contains("[warn]   devin   stale"), "{report}");
     assert!(report.contains("setup needs attention"), "{report}");
     assert!(
-        next_steps(&report).contains("everett install-hooks --pi --devin --apply"),
+        next_steps(&report).contains("everett setup hooks --pi --devin --apply"),
         "{report}"
     );
 }
@@ -149,7 +149,7 @@ fn an_old_pi_extension_with_a_working_binary_is_stale() {
     assert_eq!(code, 1, "{report}");
     assert!(report.contains("[warn]   pi      stale extension"), "{report}");
     assert!(
-        next_steps(&report).contains("everett install-hooks --pi --apply"),
+        next_steps(&report).contains("everett setup hooks --pi --apply"),
         "{report}"
     );
     let mcp = report.split_once("\nmcp:\n").unwrap().1;
@@ -212,5 +212,5 @@ fn installed_pi_and_devin_registrations_are_healthy() {
         mcp.lines().any(|line| line.starts_with("[ok  ]   pi ") && line.contains("tools/call passed")),
         "{report}"
     );
-    assert!(!next_steps(&report).contains("install-hooks"), "{report}");
+    assert!(!next_steps(&report).contains("setup hooks"), "{report}");
 }

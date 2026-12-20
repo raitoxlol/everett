@@ -94,7 +94,7 @@ fn pending_path() -> PathBuf {
 
 pub fn require_provider() -> Result<()> {
     if crate::config::get("auth.provider", Some("EVERETT_AUTH_PROVIDER"), "cloudflare") != "cloudflare" {
-        return Err(fail(2, "auth.provider must be cloudflare; run everett login --provider cloudflare"));
+        return Err(fail(2, "auth.provider must be cloudflare; run everett account login --provider cloudflare"));
     }
     Ok(())
 }
@@ -318,7 +318,7 @@ fn lock() -> Result<File> {
     #[cfg(windows)]
     let file = crate::storage::open_private_lock(&root().join("cloudflare-login.lock"))
         .map_err(|_| fail(6, "could not lock Cloudflare sign-in"))?;
-    file.try_lock_exclusive().map_err(|_| fail(4, "another Cloudflare login is running; cancel it there or use `everett login --provider cloudflare --cancel`"))?;
+    file.try_lock_exclusive().map_err(|_| fail(4, "another Cloudflare login is running; cancel it there or use `everett account login --provider cloudflare --cancel`"))?;
     Ok(file)
 }
 
@@ -910,7 +910,7 @@ pub fn sign_in(options: &LoginOptions) -> Result<Value> {
     }
     eprintln!("Waiting for approval… Ctrl-C cancels. Rerun login to resume after an interruption.");
     let stored = wait(&pending)?;
-    let identity = whoami(&stored).map_err(|e| fail(e.code, &format!("credential saved privately, but identity verification failed: {e}; retry `everett whoami --provider cloudflare`")))?;
+    let identity = whoami(&stored).map_err(|e| fail(e.code, &format!("credential saved privately, but identity verification failed: {e}; retry `everett account whoami --provider cloudflare`")))?;
     Ok(identity)
 }
 

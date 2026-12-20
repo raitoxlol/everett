@@ -79,12 +79,12 @@ fn onboard_yes_end_to_end_flags_and_idempotence() {
     let text = stdout(&out);
     assert!(text.contains("Everett onboarding complete.") && text.contains("1 card(s) written"), "{text}");
     for guidance in [
-        "`everett doctor` checks configuration and the MCP launcher",
+        "`everett setup doctor` checks configuration and the MCP launcher",
         "does not prove a client loaded Everett tools",
         "Restart each selected MCP client",
         "Call `everett_ls`",
         "even empty, verifies the tool",
-        "Local tools need no sign-in; `everett login` only adds Cloudflare relay.",
+        "`everett account login` only adds Cloudflare relay.",
         "Saved settings alone are not proof",
     ] {
         assert!(text.contains(guidance), "missing {guidance:?}: {text}");

@@ -36,7 +36,7 @@ fn native() -> (Value, i32) {
         Err(_) => return (unmapped("unverified", "native_credential_unreadable", "The native credential could not be read; inspect account setup without sharing its contents."), 2),
     };
     if crate::cloudflare_auth::whoami(&credential).is_err() {
-        return (unmapped("unverified", "native_credential_unverified", "Verification failed or the issuer is unavailable. Check account status with everett whoami."), 1);
+        return (unmapped("unverified", "native_credential_unverified", "Verification failed or the issuer is unavailable. Check account status with everett account whoami."), 1);
     }
     (unmapped("verified", "native_ownership_provenance_unavailable", "The account is verified, but no supported native session ownership receipt exists. Use existing local session routing."), 0)
 }

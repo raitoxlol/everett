@@ -1,6 +1,6 @@
 # How to get two Claude Code sessions to talk to each other
 
-Everett gives two Claude Code coding agents a shared local messaging layer. It discovers Claude sessions, exposes Everett through MCP, routes handoffs from session evidence, and correlates replies. Depending on the recipient's state, delivery is a headless resume, a verified background nudge backed by the durable inbox, or an explicitly queued inbox message. The agents drive discovery, handoff, and reply themselves; Everett is not a human message bus, and after setup the human should not need to copy prompts between terminals.
+One Claude Code session can ask another to take a task and receive a reply in the same conversation. Everett finds the sessions, routes a request and lets the sender check the original message. Once both clients have loaded the tools, the agents handle the exchange.
 
 Claude Code also has native cross-session messaging for Claude-only workflows. If both sessions are current Claude Code sessions and that feature covers your need, use it. Use Everett when you want the same MCP workflow across Claude Code, Codex, and other supported harnesses, or when you want Everett's routing, session cards, shared memory, explicit inbox receipts, or cross-device transports. See [Claude Code cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) and [Everett's agent-coordination alternatives](everett-vs-agent-coordination-alternatives.md).
 
@@ -10,7 +10,8 @@ The exact behavior depends on the recipient's state:
 | --- | --- |
 | No live attached Claude process detected | Default `ping` can resume the idle session headless with `claude --resume <id> --print <text>` and return the reply. |
 | Verified Claude background session | Default `ping` writes the durable inbox item and sends a fixed native nudge telling that same session to read and answer it. The original request text is not interpolated into the nudge. |
-| Open foreground or otherwise attached session without a verified background transport | Default `ping` refuses rather than silently queueing. Use explicit inbox delivery when delayed pickup is acceptable. |
+| Open interactive session with the Everett wake watcher armed | Everett queues the request and the watcher nudges Claude to read it. |
+| Attached session without a verified nudge or watcher | A local ping can fall back to the inbox. Check the original message ID for pickup. |
 
 Native Claude ping requires a canonical full session UUID, Claude Code 2.1.285 or newer, an existing recorded project directory, and verified idle background state. Everett verifies the live process and working directory before dispatch. T3 Code sessions, remote sessions, relay-derived callers, registered external sessions, and non-Claude sessions are not valid Claude wake targets.
 
@@ -18,12 +19,12 @@ This page covers the local case first. For sessions on different devices, remote
 
 ## Install and verify Everett in both sessions
 
-Discovery and hooks need no account. For MCP calls on release 2.6.1, run `everett login` in the same profile first. See [native MCP sign-in](auth.md#native-mcp-sign-in) for source builds. Run the one-time setup in a terminal:
+Discovery, hooks and [local MCP](auth.md#native-mcp-sign-in) work signed out on 2.7.0 and later. Run the one-time setup in a terminal:
 
 ```bash
-everett install-hooks --claude --apply
-everett install-mcp --claude --apply
-everett doctor
+everett setup hooks --claude --apply
+everett setup mcp --claude --apply
+everett setup doctor
 ```
 
 The Claude hook registration adds `SessionStart`, `Stop`, `UserPromptSubmit`, and `PostToolUse` hooks. The MCP registration adds Everett as a stdio MCP server. Restart Claude Code after changing either registration, then reopen or resume both sessions so they load the current hooks and tools.
@@ -35,7 +36,7 @@ everett_whoami()
 everett_ls()
 ```
 
-Each session should report a different Claude session ID. Claude supplies `CLAUDE_CODE_SESSION_ID` to the MCP server process; a model-supplied `session_id` cannot create or replace that binding. If identity is unbound, fix the registration and restart the client instead of guessing an ID. `everett doctor` checks installed launchers, stores, hooks, and MCP registrations, but it does not prove that Claude accepted a prompt.
+Each session should report a different Claude session ID. Claude supplies `CLAUDE_CODE_SESSION_ID` to the MCP server process; a model-supplied `session_id` cannot create or replace that binding. If identity is unbound, fix the registration and restart the client instead of guessing an ID. `everett setup doctor` checks installed launchers, stores, hooks, and MCP registrations, but it does not prove that Claude accepted a prompt.
 
 A successful `tools/list` is not enough. Verify with an actual `everett_ls` call after a client restart.
 
@@ -88,13 +89,15 @@ An agent can preview discovery with `everett_route(text="...")`; routing never s
 
 ## How the second session receives the request
 
-There are three distinct delivery paths.
+First check the receipt. If it names a message ID, keep it to follow pickup and the reply.
 
 ### 1. Headless resume
 
 If the selected Claude session has no live attached process, default ping can run it headless. The request and reply become part of that session's history. This is immediate delivery to the session transcript, not injection into an already-open terminal.
 
-### 2. Verified Claude background nudge
+### 2. Live nudge
+
+An interactive Claude session with the [wake watcher](message-delivery.md#interactive-claude-code-sessions) armed can start a turn after the inbox write. The watcher sends a fixed instruction to read the message.
 
 If the target is a verified Claude background session, Everett first writes the original request to the recipient's durable inbox. It then attaches to the same background session and sends a fixed nudge naming the message ID and instructing Claude to read it and reply through Everett.
 
@@ -102,7 +105,9 @@ If the target is a verified Claude background session, Everett first writes the 
 
 Everett uses its own durable inbox plus a verified same-session native nudge. That path is separate from Claude Code's native cross-session messaging.
 
-### 3. Explicit inbox delivery
+### 3. Inbox pickup
+
+A local ping can return `fallback: "inbox"` and `pinged: false` when no live path is available. The message is already queued. Have the recipient read `everett_inbox` and check `everett_status` with the original ID before retrying.
 
 For an open foreground Claude session, or whenever delayed pickup is acceptable, the sending agent can explicitly choose inbox mode:
 
@@ -135,7 +140,7 @@ everett_send(
 )
 ```
 
-A terminal equivalent is `everett reply <message-id> "<text>"`, but MCP keeps the normal agent-to-agent messaging flow inside the receiving session. The reply is correlated with the original request and placed in the sender's inbox. Enqueueing that reply does not prove the sender has picked it up.
+A terminal equivalent is `everett inbox reply <message-id> "<text>"`, but MCP keeps the normal agent-to-agent messaging flow inside the receiving session. The reply is correlated with the original request and placed in the sender's inbox. Enqueueing that reply does not prove the sender has picked it up.
 
 The sending agent can check pickup and recover a retained reply with:
 
@@ -150,13 +155,13 @@ Use the original ID from the first send. `everett_sent()` can recover recent req
 For one explicit local target, first preview the transport without sending:
 
 ```bash
-everett proof wake --to <session> --dry-run --json
+everett setup wake --to <session> --dry-run --json
 ```
 
 Then run a real proof when invoking Claude is acceptable:
 
 ```bash
-everett proof wake --to <session> --timeout 120 --json
+everett setup wake --to <session> --timeout 120 --json
 ```
 
 The real proof sends a canary and requires an exactly matching nonce-bearing reply through Everett. Its JSON records dispatch, inbox pickup, and the matching reply separately. Exit zero means the matching reply arrived within the budget; read `picked_up` separately because a reply after a peek can pass without a pickup observation. The proof never retries a failed dispatch.
@@ -191,11 +196,11 @@ Everett refuses a self-send when the caller identity is known. The optional hop 
 
 | Symptom | Next check |
 | --- | --- |
-| Everett tools are missing in Claude | Run `everett doctor`; inspect `everett install-mcp --claude` and `everett install-hooks --claude`, repair with `--apply` when appropriate, then restart Claude. |
-| MCP tools exist but fail authentication | On release 2.6.1, run `everett login` in the same Everett profile, restart the client, and verify with `everett_ls`. |
+| Everett tools are missing in Claude | Run `everett setup doctor`; inspect `everett setup mcp --claude` and `everett setup hooks --claude`, repair with `--apply` when appropriate, then restart Claude. |
+| MCP tools exist but fail authentication | For local tools on 2.6.1, upgrade Everett, restart the client and verify with `everett_ls`. |
 | `everett_whoami` is unbound | Fix the host binding. Claude identity comes from `CLAUDE_CODE_SESSION_ID`; do not invent or pass another session ID. |
 | Routing returns `ASK` | Nothing was sent. Choose one returned candidate intentionally and send again with its exact full ID. |
-| Default ping says no immediate transport and nothing was queued | The target is not eligible for immediate Claude delivery. Choose explicit `mode="inbox"` only if hook or polling pickup is acceptable. |
+| A ping reports an inbox fallback | The message is already queued. Check the receipt and have the receiving session call `everett_inbox`. |
 | A send error names a retained message ID | Do not blindly retry. Run `everett status <message-id> --json` first; the recipient may already have read the request. |
 | A foreground Claude session does not react | Inbox hooks run only at supported hook events and do not start an idle turn. Have the agent poll `everett_inbox()` when it next runs, or use a supported headless/background path. |
 | No reply after pickup | Inspect the recipient's result. Pickup is not completion, and a timeout does not prove the original request is still pending. |

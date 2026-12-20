@@ -3754,6 +3754,19 @@
           ],
           "isError": true
         }
+      },
+      "changed_response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "`codex` is not on PATH in the session working directory. Install its CLI, then run `everett setup doctor`."
+            }
+          ],
+          "isError": true
+        }
       }
     },
     {
@@ -3780,6 +3793,19 @@
             {
               "type": "text",
               "text": "`codex` is not on PATH in the session working directory. Install its CLI, then run `everett doctor`."
+            }
+          ],
+          "isError": true
+        }
+      },
+      "changed_response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "`codex` is not on PATH in the session working directory. Install its CLI, then run `everett setup doctor`."
             }
           ],
           "isError": true
@@ -3960,6 +3986,19 @@
           ],
           "isError": true
         }
+      },
+      "changed_response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "`claude` is not on PATH. Install its CLI, then run `everett setup doctor`."
+            }
+          ],
+          "isError": true
+        }
       }
     },
     {
@@ -3999,7 +4038,7 @@
           "content": [
             {
               "type": "text",
-              "text": "`claude` is not on PATH. Install its CLI, then run `everett doctor`."
+              "text": "`claude` is not on PATH. Install its CLI, then run `everett setup doctor`."
             }
           ],
           "isError": true
@@ -4309,6 +4348,11 @@
         "exit": 2,
         "stderr": "error: unrecognized subcommand 'start'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
         "stdout": ""
+      },
+      "changed_response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'start'\n\nUsage: everett ls [OPTIONS]\n       everett ls <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
       }
     },
     {
@@ -4328,6 +4372,11 @@
       "response": {
         "exit": 2,
         "stderr": "error: unrecognized subcommand 'send'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
+      },
+      "changed_response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'send'\n\nUsage: everett ls [OPTIONS]\n       everett ls <COMMAND>\n\nFor more information, try '--help'.\n",
         "stdout": ""
       }
     },
@@ -4349,6 +4398,11 @@
         "exit": 2,
         "stderr": "error: unrecognized subcommand 'wake'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
         "stdout": ""
+      },
+      "changed_response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'wake'\n\nUsage: everett ls [OPTIONS]\n       everett ls <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
       }
     },
     {
@@ -4368,6 +4422,11 @@
       "response": {
         "exit": 2,
         "stderr": "error: unrecognized subcommand 'stop'\n\nUsage: everett control [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+        "stdout": ""
+      },
+      "changed_response": {
+        "exit": 2,
+        "stderr": "error: unrecognized subcommand 'stop'\n\nUsage: everett ls [OPTIONS]\n       everett ls <COMMAND>\n\nFor more information, try '--help'.\n",
         "stdout": ""
       }
     }

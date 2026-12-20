@@ -1,29 +1,21 @@
 # Accounts, agents, and relay authorization
 
-**The published 2.6.1 binary requires `everett login` for every MCP tool call.**
-Indexing, local CLI routing, inboxes, hooks, MCP registration and explicit SSH peers
-work without an Everett account. The Cloudflare relay always needs sign-in.
-
-Run `everett --version` and check the revision as well as the version number. Release
-2.6.1 starts with `4e161a7`. A source build containing [ce00afd](https://github.com/raitoxlol/everett/commit/ce00afde23310b6e394b3248c469452076c46b6b)
-can have the same version number and allow local MCP calls signed out. The installer
-on `main` downloads a release binary.
-
-Cloudflare is the only hosted relay. See [two-device setup](cloudflare-native.md)
-and the [relay threat model](relay-threat-model.md).
+Local indexing, inboxes, hooks and local routing work without sign-in.
+SSH peers use SSH credentials. The hosted [Cloudflare relay](cloudflare-native.md)
+checks your Everett account online. Local MCP works signed out starting with 2.7.0. See the [relay threat model](relay-threat-model.md).
 
 ## Register local agents without an account
 
 Install a supported harness CLI, then run:
 
 ```sh
-everett onboard --yes --no-backfill
-everett doctor
+everett setup --yes --no-backfill
+everett setup doctor
 ```
 
 This applies default hooks and MCP registrations for detected agents, with backups.
 It skips browser approval and older session cards. To inspect registration examples, run
-`everett install-hooks` and `everett install-mcp` without `--apply`. These commands do not
+`everett setup hooks` and `everett setup mcp` without `--apply`. These commands do not
 change files, but can show agents that onboarding has not detected.
 
 Default onboarding installs the Pi extension, and registers Devin MCP and its session-binding
@@ -31,31 +23,24 @@ hooks, when those clients are detected. The Pi extension exposes Everett tools t
 `registerTool` API and binds the MCP bridge to each session.
 For Hermes, use the [native plugin](../plugins/everett-hermes/README.md): when Hermes is detected,
 onboarding prints its install and enable commands but does not run them. The separate
-`everett install-mcp --hermes` command prints native-plugin install/enable instructions and a
+`everett setup mcp --hermes` command prints native-plugin install/enable instructions and a
 separate manual stdio fallback; it does not edit Hermes configuration or support `--apply`. The
 fallback entry has no session-ID override, so process detection can bind one unambiguous
 interactive Hermes CLI session in its directory. An explicit `EVERETT_SESSION_ID` or
 `HERMES_SESSION_ID` in the MCP server's environment binds that one session instead; it does not
 provide the native plugin's per-session gateway binding, hooks, or commands. Choose one setup to
 avoid duplicate registrations.
-Restart the configured agents and run `everett ls`. An empty list means no sessions were
-found in the look-back window. On release 2.6.1 run `everett login` in that profile before
-using MCP. Even a “Ready” report from `everett doctor` can precede a login prompt.
-Restart each MCP client and ask it to call `everett_ls`; a returned list, even empty,
-verifies that the tool works. Then use `everett_whoami` to check caller identity.
-A successful registration does not prove that a running agent has loaded the tools. When Hermes is
-detected, `everett doctor` also inspects its active profile for the native plugin's installed and
-enabled status and a duplicate manual `mcp_servers.everett` entry; it still cannot verify that a
-running Hermes client loaded the tools.
-A relay action that reports `account_required` needs `everett login`.
 
-In a source build with signed-out local MCP, setup proceeds as follows.
-The wizard welcomes you with "Local setup needs no Everett account. Local MCP tools work signed
-out; sign in only for Cloudflare relay." Choose "Choose setup path", then "Choose how to
-connect". Press `l` to continue with local registration. When the wizard offers sign-in, Enter
-starts device approval.
+Restart each configured client. Ask it to call `everett_ls`, then `everett_whoami`.
+A returned list, even empty, verifies that the tool works. The second call checks caller
+identity. For Hermes, `everett setup doctor` can detect a disabled plugin or a duplicate
+`mcp_servers.everett` entry. Only a tool call checks what the client loaded.
 
-In these source builds the local stdio server skips the account check for local tools and prompts.
+On 2.7.0 choose the setup path and press `l` for local setup. In this source build, press Enter or `l` on the welcome screen to continue locally.
+When GitHub approval is available, press `g` to start it. Local setup leaves existing credentials
+in place. You can run `everett account login` later to use the Cloudflare relay.
+
+The local stdio server skips the account check for local tools and prompts.
 `everett_whoami` checks it to report `signed_out`, `verified` or `unverified`.
 Cloudflare actions through MCP (`everett_agent_*`, and relay destinations or replies in
 `everett_send`) verify online first. `everett_agent_relay` actions `diagnose` and `unpair` are
@@ -76,10 +61,10 @@ Cloudflare enrollment uses its own native API and credential, separate from clou
 `https://relay.raitox.tech/enroll` with this device's approval code. Continue with GitHub,
 compare and approve the named device, and return to the terminal; verified approval
 automatically opens agent selection. Successful wizard sign-in needs no additional login;
-if you chose local setup or skipped sign-in with `--yes`, run `everett login` before using Cloudflare
-relay features or MCP tools on release 2.6.1.
+if you chose local setup or skipped sign-in with `--yes`, run `everett account login` before using Cloudflare
+relay features.
 Existing explicit account configuration is preserved, and authenticated normal launches
-skip automatic onboarding. Use `everett onboard` to repeat setup. Cancelled approval can
+skip automatic onboarding. Use `everett setup` to repeat setup. Cancelled approval can
 be retried or followed by explicit local setup; headless bare runs print help.
 
 The [2.1.0 release notes](https://github.com/raitoxlol/everett/releases/tag/v2.1.0)
@@ -89,8 +74,8 @@ Production uses `EVERETT_ENROLLMENT=public`; self-hosted deployments can retain 
 For a custom deployment or an explicit repair:
 
 ```sh
-everett login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --device laptop --open
-everett whoami --provider cloudflare --json
+everett account login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --device laptop --open
+everett account whoami --provider cloudflare --json
 ```
 
 The browser compares the full code and device name and approves the request. The CLI
@@ -100,11 +85,11 @@ is a display label. Approval never signs into Claude, Codex or another agent's p
 
 | Action | Command / result |
 | --- | --- |
-| Start without waiting | `everett login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --no-wait` prints a public approval link/code. |
-| Resume | Run `everett login --provider cloudflare` again; pending issuer and request are retained privately. |
-| Cancel | Ctrl-C during waiting, or `everett login --provider cloudflare --cancel`. Approval racing cancellation is never claimed as cancelled. |
+| Start without waiting | `everett account login --provider cloudflare --issuer https://YOUR-EVERETT-ISSUER --base-url https://YOUR-RELAY --no-wait` prints a public approval link/code. |
+| Resume | Run `everett account login --provider cloudflare` again; pending issuer and request are retained privately. |
+| Cancel | Ctrl-C during waiting, or `everett account login --provider cloudflare --cancel`. Approval racing cancellation is never claimed as cancelled. |
 | Retry | Denied, expired and cancelled requests clear pending state; rerun login. `--force` requests a new approval. |
-| Verify / sign out | `everett whoami --provider cloudflare` checks the server. `everett logout --provider cloudflare` removes the local credential only. |
+| Verify / sign out | `everett account whoami --provider cloudflare` checks the server. `everett account logout --provider cloudflare` removes the local credential only. |
 
 For a configured installation, `[auth] provider = "cloudflare"` (environment
 `EVERETT_AUTH_PROVIDER`) and `issuer` (`EVERETT_AUTH_ISSUER`) select identity.
@@ -138,13 +123,12 @@ Hark compatibility remains unverified.
 
 ## Native MCP sign-in
 
-Run `everett login` for MCP on release 2.6.1 and for Cloudflare relay features on either build. Use
+Run `everett account login` for Cloudflare relay features. Use
 the same Everett profile (`EVERETT_HOME` or `HOME`) used by your harnesses. They share the saved
 credential. Everett verifies it with the configured service before each relay operation,
 including in already-running `everett mcp` processes, so signing out, expiry or server
 revocation takes effect on the next relay call. A failed check returns `account_unverified`.
-There is no local fallback for a relay request. Release 2.6.1 performs an online check
-for local MCP calls too.
+There is no local fallback for a relay request. If 2.6.1 asks you to sign in for local tools, upgrade and restart the client.
 
 The harness provides the conversation binding for its inbox. The account and device
 reported by `everett_whoami` describe the sign-in, and each conversation retains its
@@ -157,6 +141,6 @@ transport. See [gateway authentication](gateway.md).
 Protect the local OS account: it holds the native bearer credential and unencrypted
 device keys. Never paste credentials in chat, logs or commands. Local sign-out does
 not revoke previously delivered plaintext or remote credentials. Revoke a device
-through the owner page or `everett devices revoke DEVICE-ID`; use
-`everett peer revoke SSH-DEVICE-ID` separately for SSH authorizations.
+through the owner page or `everett account devices revoke DEVICE-ID`; use
+`everett connect peer revoke SSH-DEVICE-ID` separately for SSH authorizations.
 Cloudflare does not publish SSH addresses or propagate SSH revocations.

@@ -6,9 +6,6 @@ use std::path::PathBuf;
 
 use crate::session::home;
 
-/// "since forever": detection counts every session Everett can see, not just a recent window.
-pub const ALL_HOURS: f64 = 24.0 * 365.0 * 5.0;
-
 pub const MCP_HARNESSES: &[&str] = &["claude", "codex", "omp", "pi", "grok", "devin", "muse"];
 
 pub fn devin_hook_label(event: &str) -> &str {
@@ -107,7 +104,7 @@ pub(crate) fn finish() -> i32 {
 
 #[derive(Default)]
 pub struct OnboardConfig {
-    pub detected: Vec<(String, usize)>,
+    pub detected: Vec<String>,
     pub hooks: Vec<(String, HashMap<String, bool>)>,
     pub mcp: Vec<(String, bool)>,
     pub backfill_enabled: bool,
@@ -133,41 +130,43 @@ pub struct ApplyResult {
 }
 
 pub fn instruction_prompt(agents: &[String]) -> String {
-    format!("Set up your use of Everett for {}. Inspect the Everett tools actually available in this session (or `everett --help` if you have a terminal). Read the instruction Markdown you normally follow. Show me a small proposed addition and the exact target file before applying it. Preserve every existing rule; do not overwrite files or add global rules without approval. Explain how to find agent sessions, share context, send work and check replies. A queued message is not a confirmed reply. Verify the available tools; say what is missing. Do not include credentials.", if agents.is_empty() { "the agents I choose".into() } else { agents.join(", ") })
-}
-
-/// harness -> session count, including CLIs that have not created a session yet.
-pub fn detect_harnesses(hours: f64) -> Vec<(String, usize)> {
-    let detected = crate::install::presence::detected_harnesses();
-    crate::harness::NATIVE
-        .iter()
-        .filter(|h| detected.iter().any(|d| d == *h))
-        .map(|h| (h.to_string(), crate::registry::scan(hours, true, None, h).len()))
-        .collect()
+    let selected = if agents.is_empty() {
+        "the agents I choose".into()
+    } else {
+        agents.join(", ")
+    };
+    format!(
+        "Set up Everett for {selected}.\n\
+         Check which Everett tools you can use, or run `everett --help` in a terminal. Tell me what's missing.\n\
+         Read the instruction Markdown you follow. Show me the exact file and a short proposed addition. \
+         Wait for my approval before editing. Keep existing rules and ask before adding global ones.\n\
+         Explain how to find a session, share context, send work and check for a reply. \
+         Queued work is not a confirmed reply.\n\
+         Do not include credentials."
+    )
 }
 
 pub fn default_config() -> OnboardConfig {
-    let detected = detect_harnesses(ALL_HOURS);
     let mut cfg = OnboardConfig {
-        detected,
+        detected: crate::install::presence::detected_harnesses(),
         backfill_enabled: true,
         span_days: 3,
         jev_choice: "skip".to_string(),
         ..Default::default()
     };
     for harness in crate::install::settings_hook_harnesses() {
-        if cfg.detected.iter().any(|(h, _)| h == harness) {
+        if cfg.detected.iter().any(|h| h == harness) {
             cfg.hooks.push((
                 harness.to_string(),
                 crate::install::hook_events(harness).map(|event| (event.to_string(), true)).collect(),
             ));
         }
     }
-    if cfg.detected.iter().any(|(h, _)| h == "omp") {
+    if cfg.detected.iter().any(|h| h == "omp") {
         cfg.hooks.push(("omp".to_string(), HashMap::from([("extension".to_string(), true)])));
     }
     for harness in MCP_HARNESSES {
-        if cfg.detected.iter().any(|(h, _)| h == harness) {
+        if cfg.detected.iter().any(|h| h == harness) {
             cfg.mcp.push((harness.to_string(), true));
         }
     }
@@ -239,7 +238,7 @@ fn jev_skip_line(prefix: &str) -> String {
         format!("jev: {}; using local matching", prefix)
     } else {
         format!(
-            "jev: {}; a key is still set ({}) and routing will use it (`everett doctor` tests it)",
+            "jev: {}; a key is still set ({}) and routing will use it (`everett setup doctor` tests it)",
             prefix,
             key_source_label(source)
         )
@@ -380,7 +379,7 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
         let mut l = if result.errors.is_empty() {
             vec![format!("Everett onboarding finished with {} warning(s):", warnings.len())]
         } else {
-            vec!["Everett setup needs attention. Run everett doctor.".to_string()]
+            vec!["Everett setup needs attention. Run everett setup doctor.".to_string()]
         };
         l.extend(warnings.iter().map(|w| format!("  WARNING: {}", w)));
         l
@@ -397,7 +396,7 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
     } else {
         lines.extend(result.mcp_lines.iter().map(|l| format!("  {}", l)));
     }
-    if cfg.detected.iter().any(|(h, _)| h == "hermes") {
+    if cfg.detected.iter().any(|h| h == "hermes") {
         lines.extend(HERMES_PLUGIN_GUIDE.iter().map(|line| line.to_string()));
     }
     lines.push(format!("Smarter routing: {}", result.jev_line));
@@ -412,15 +411,15 @@ pub fn summary_lines(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> {
     }
     if mcp_selected && result.errors.is_empty() {
         lines.extend([
-            "Verify: `everett doctor` checks configuration and the MCP launcher.".to_string(),
+            "Verify: `everett setup doctor` checks configuration and the MCP launcher.".to_string(),
             "It does not prove a client loaded Everett tools.".to_string(),
             "Restart each selected MCP client; ask it to list available Everett tools.".to_string(),
             "Call `everett_ls`; a returned session list, even empty, verifies the tool.".to_string(),
-            "Local tools need no sign-in; `everett login` only adds Cloudflare relay.".to_string(),
+            "`everett account login` only adds Cloudflare relay.".to_string(),
             "Saved settings alone are not proof.".to_string(),
         ]);
     } else if mcp_selected {
-        lines.push("`everett doctor` checks configuration and the MCP launcher; it does not prove a client loaded Everett tools.".to_string());
+        lines.push("`everett setup doctor` checks configuration and the MCP launcher; it does not prove a client loaded Everett tools.".to_string());
     }
     lines.extend([
         String::new(),
@@ -468,15 +467,15 @@ pub fn setup_warnings(cfg: &OnboardConfig, result: &ApplyResult) -> Vec<String> 
     let mcp_on = cfg.mcp.iter().any(|(_, on)| *on);
     if cfg.detected.is_empty() {
         warnings.push(format!(
-            "No supported harness was found ({}). Nothing was configured; install one and rerun `everett onboard --yes`.",
+            "No supported harness was found ({}). Nothing was configured; install one and rerun `everett setup --yes`.",
             crate::harness::NATIVE.join(", ")
         ));
-    } else if !hooks_on && !mcp_on && cfg.detected.iter().all(|(h, _)| h == "hermes") {
+    } else if !hooks_on && !mcp_on && cfg.detected.iter().all(|h| h == "hermes") {
         warnings.push("Set up the Hermes plugin with the commands below to enable Everett tools.".to_string());
     } else if !hooks_on && !mcp_on {
         warnings.push(
             "No hooks or MCP registrations were selected, so no agent can reach Everett yet. \
-             Rerun without --no-mcp, or run `everett install-mcp --apply`."
+             Rerun without --no-mcp, or run `everett setup mcp --apply`."
                 .to_string(),
         );
     }
@@ -577,12 +576,9 @@ fn run_plain(args: &Options) -> Result<i32, QuitOnboarding> {
     }
 
     if cfg.detected.is_empty() {
-        println!("No coding-agent sessions or stores were found on this machine.");
+        println!("No coding-agent tools or stores were found on this machine.");
     } else {
-        println!("Found:");
-        for (harness, count) in &cfg.detected {
-            println!("  [x] {}: {} session(s)", harness, count);
-        }
+        println!("Found {}", cfg.detected.join(", "));
     }
     println!();
 
@@ -708,11 +704,11 @@ fn run_plain(args: &Options) -> Result<i32, QuitOnboarding> {
 
 pub fn run(args: &Options) -> i32 {
     if args.schedule_merge && crate::trunk_schedule::Scheduler::current().is_none() {
-        eprintln!("everett onboard: --schedule-merge requires macOS launchd or Linux systemd; use `everett trunk merge --llm none`.");
+        eprintln!("everett setup: --schedule-merge requires macOS launchd or Linux systemd; use `everett memory trunk merge --llm none`.");
         return 2;
     }
     if !(1..=30).contains(&args.span_days) {
-        eprintln!("everett onboard: --span-days must be between 1 and 30.");
+        eprintln!("everett setup: --span-days must be between 1 and 30.");
         return 2;
     }
     if args.yes {

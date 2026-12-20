@@ -5,8 +5,23 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
+use unicode_truncate::{Alignment, UnicodeTruncateStr};
 
 use crate::session::{now, project_label, Session};
+
+/// Keep the exit code and diagnostic identical across text and JSON output.
+pub fn report<T>(result: crate::error::Result<T>, render: impl FnOnce(T)) -> i32 {
+    match result {
+        Ok(value) => {
+            render(value);
+            0
+        }
+        Err(error) => {
+            eprintln!("everett: {error}");
+            error.code
+        }
+    }
+}
 
 pub fn cmd_external_add(id: &str, harness: &str, title: &str, cwd: &str, device: Option<&str>, replace: bool) -> i32 {
     match crate::adapters::external::register(id, harness, title, cwd, device, replace) {
@@ -39,54 +54,120 @@ pub fn cmd_external_remove(id: &str) -> i32 {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Args {
-    pub peer: Option<String>,
-    pub idempotency_key: Option<String>,
-    pub hours: f64,
-    pub json: bool,
-    pub all: bool,
-    pub harness: Option<String>,
-    pub regenerate_auto: bool,
-    pub dry_run: bool,
-    pub regen_hours: Option<f64>,
-    pub text: Option<String>,
-    pub router: Option<String>,
-    pub timeout: f64,
-    pub to: Option<String>,
-    pub spawn: bool,
-    pub dir: Option<String>,
-    pub spawn_harness: Option<String>,
-    pub wake: bool,
-    pub mode: String,
-    pub wait: f64,
-    pub kind: Option<String>,
-    pub message: Option<String>,
-    pub reply_to: Option<String>,
-    pub project: Option<String>,
-    pub session: Option<String>,
-    pub since: String,
-    pub check: bool,
-    pub target: Option<String>,
-    pub as_: Option<String>,
-    pub remove: bool,
-    pub id: Option<String>,
-    pub peek: bool,
-    pub action: Option<String>,
-    pub llm: Option<String>,
-    pub at: String,
-    pub apply: bool,
-    pub fact: Option<String>,
-    pub scope: Option<String>,
-    pub claude: bool,
-    pub codex: bool,
-    pub omp: bool,
-    pub grok: bool,
-    pub devin: bool,
-    pub pi: bool,
-    pub hermes: bool,
-    pub muse: bool,
-    pub repair: bool,
+pub const ROUTERS: [&str; 2] = ["local", "jev"];
+
+#[derive(clap::Args)]
+pub struct SendArgs {
+    text: String,
+    /// retry a remote inbox send without posting it twice
+    #[arg(long)]
+    idempotency_key: Option<String>,
+    #[arg(long)]
+    json: bool,
+    /// preview the transport or resume command without sending or queueing
+    #[arg(long)]
+    dry_run: bool,
+    /// maximum wait for the session reply in seconds
+    #[arg(long, default_value_t = 120.0)]
+    timeout: f64,
+    #[arg(long, value_parser = ROUTERS)]
+    router: Option<String>,
+    /// copy local:HARNESS/SESSION from everett ls, or use an ID prefix, T3 thread ID, card name, project, or unique Hermes profile
+    #[arg(long, value_name = "SESSION")]
+    to: Option<String>,
+    /// when routing says NEW, start a new headless session
+    #[arg(long)]
+    spawn: bool,
+    /// directory for --spawn
+    #[arg(long)]
+    dir: Option<String>,
+    /// harness for --spawn (default: config default_harness, else claude)
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::harness::SPAWNABLE.to_vec()))]
+    harness: Option<String>,
+    /// ping can fall back to the local inbox. Use --mode inbox for queue-only or remote sends
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::send::MODES.to_vec()), default_value = "ping")]
+    mode: String,
+    /// wait up to S seconds for a local inbox reply
+    #[arg(long, value_name = "S", default_value_t = 0.0)]
+    wait: f64,
+    /// also wake one exact local Claude background session after queueing
+    #[arg(long)]
+    wake: bool,
+}
+
+#[derive(clap::Args)]
+pub struct InboxArgs {
+    /// default: the calling session, else the human inbox
+    #[arg(long)]
+    session: Option<String>,
+    /// do not mark them delivered
+    #[arg(long)]
+    peek: bool,
+    /// only show and mark delivered this message id
+    #[arg(long)]
+    message: Option<String>,
+    /// only show replies to this original message id
+    #[arg(long)]
+    reply_to: Option<String>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long, hide = true, requires_all = ["peek", "json"], conflicts_with_all = ["message", "reply_to"])]
+    snapshot: Option<std::path::PathBuf>,
+    /// rebind one pending legacy message to the independently verified --session
+    #[arg(long, requires = "session", conflicts_with_all = ["peek", "message", "reply_to", "snapshot", "recipient_installation"])]
+    rebind: Option<String>,
+    #[arg(long, hide = true, conflicts_with_all = ["peek", "message", "reply_to", "snapshot"])]
+    recipient_installation: bool,
+    #[arg(long, hide = true, requires = "recipient_installation")]
+    profile_generation: bool,
+    /// revoke this Hermes database's existing Everett delivery generation
+    #[arg(long, requires = "session", conflicts_with_all = ["rebind", "peek", "message", "reply_to", "snapshot", "recipient_installation"])]
+    rotate_installation: bool,
+}
+
+#[derive(clap::Args)]
+pub struct TrunkArgs {
+    #[arg(value_parser = ["view", "merge", "schedule"], default_value = "view")]
+    action: String,
+    /// print instead of writing
+    #[arg(long)]
+    dry_run: bool,
+    /// merge engine (default: config merge_llm, else claude)
+    #[arg(long, value_parser = ["claude", "codex", "none"])]
+    llm: Option<String>,
+    /// schedule: time of day HH:MM (default 04:00)
+    #[arg(long, default_value = "04:00")]
+    at: String,
+    /// schedule: write and activate a launchd job or systemd user timer
+    #[arg(long)]
+    apply: bool,
+    /// schedule: uninstall the native user schedule
+    #[arg(long)]
+    remove: bool,
+}
+
+#[derive(clap::Args)]
+pub struct InstallArgs {
+    #[arg(long)]
+    claude: bool,
+    #[arg(long)]
+    codex: bool,
+    #[arg(long)]
+    omp: bool,
+    #[arg(long)]
+    grok: bool,
+    /// Pi extension: exposes Everett tools through Pi's registerTool API per session
+    #[arg(long)]
+    pi: bool,
+    /// Devin CLI
+    #[arg(long)]
+    devin: bool,
+    /// Muse Code
+    #[arg(long)]
+    muse: bool,
+    /// back up and update the agent settings
+    #[arg(long)]
+    apply: bool,
 }
 
 fn ago(ts: f64) -> String {
@@ -99,25 +180,58 @@ fn width() -> usize {
         .unwrap_or(100)
 }
 
-pub fn cmd_ls(args: &Args) -> i32 {
-    if let Some(peer) = &args.peer {
-        return match crate::peer::ls(peer, args.hours, args.all, args.harness.as_deref().unwrap_or("")) {
-            Ok(rows) => {
-                if args.json {
-                    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
-                } else {
-                    for row in rows.as_array().unwrap() {
-                        println!("{}  {}  {}", row["id"].as_str().unwrap_or(""), row["cwd"].as_str().unwrap_or(""), row["card"].as_str().filter(|s| !s.is_empty()).or_else(|| row["title"].as_str()).unwrap_or(""));
-                    }
-                    if rows.as_array().unwrap().is_empty() { println!("no sessions on {peer}"); }
-                }
-                0
-            }
-            Err(e) => { eprintln!("everett: {e}"); e.code }
-        };
+// A prefix unique in a capped list can still match hidden sessions on send.
+pub(crate) fn send_args(session: &Session, hours: f64) -> Option<String> {
+    let target = crate::registry::local_target(&session.harness, &session.id)?;
+    let mut args = format!("--to {target}");
+    if crate::adapters::external::is_external(&session.harness) {
+        args.push_str(" --mode inbox");
+        if session.remote_registration {
+            args.push_str(" --dry-run");
+        }
     }
-    let sessions = crate::registry::scan(args.hours, args.all, Some(crate::registry::CAP), args.harness.as_deref().unwrap_or(""));
-    if args.json {
+    if hours > crate::registry::DEFAULT_HOURS {
+        args.push_str(&format!(" --hours {hours}"));
+    }
+    Some(args)
+}
+
+fn clipped(text: &str, columns: usize) -> std::borrow::Cow<'_, str> {
+    let (visible, _) = text.unicode_truncate(columns);
+    if visible.len() == text.len() || columns == 0 {
+        visible.into()
+    } else {
+        format!("{}…", text.unicode_truncate(columns - 1).0).into()
+    }
+}
+
+pub fn cmd_ls(hours: f64, peer: Option<&str>, harness: Option<&str>, all: bool, json: bool) -> i32 {
+    if let Some(peer) = peer {
+        return report(crate::peer::ls(peer, hours, all, harness.unwrap_or("")), |rows| {
+            if json {
+                println!("{rows:#}");
+                return;
+            }
+            let rows = rows.as_array().expect("peer::ls validates the response");
+            let columns = width();
+            for row in rows {
+                let cwd = row["cwd"].as_str().unwrap_or_default();
+                let title = row["card"].as_str().filter(|s| !s.is_empty()).or_else(|| row["title"].as_str()).unwrap_or_default();
+                let label = format!("{cwd}  {title}").replace(char::is_control, " ");
+                println!("{}", clipped(&label, columns));
+                let id = row["id"].as_str().expect("peer::ls validates each id");
+                if crate::peer::target(id).is_ok() {
+                    let sep = if id.starts_with('-') { "=" } else { " " };
+                    println!("  --to{sep}{} --mode inbox --dry-run", crate::proc::shlex_quote(id));
+                } else {
+                    println!("  Invalid peer address {id:?}");
+                }
+            }
+            if rows.is_empty() { println!("no sessions on {peer}"); }
+        });
+    }
+    let sessions = crate::registry::scan(hours, all, Some(crate::registry::CAP), harness.unwrap_or(""));
+    if json {
         let rows: Vec<_> = sessions.iter().map(|s| {
             let mut row = s.to_dict();
             if let Some(thread) = &s.t3_thread_id {
@@ -130,42 +244,29 @@ pub fn cmd_ls(args: &Args) -> i32 {
     }
     if sessions.is_empty() {
         println!("no sessions");
-        println!("Next: start a coding agent, or look back further with `everett ls --hours 168`; `everett doctor` shows what Everett can read.");
+        println!("Next: start a coding agent, or look back further with `everett ls --hours 168`; `everett setup doctor` shows what Everett can read.");
         return 0;
     }
-    let wide = sessions.iter().map(|s| project_label(&s.cwd).chars().count()).max().unwrap_or(0).min(20);
-    let harness_labels: Vec<String> = sessions
-        .iter()
-        .map(|s| {
-            let profile = s.profile.trim();
-            if s.harness == "hermes" && !profile.is_empty() {
-                format!("{} ({})", s.harness, profile)
-            } else {
-                s.harness.clone()
-            }
-        })
-        .collect();
-    let harness_wide = harness_labels
-        .iter()
-        .map(|label| label.chars().count())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    for (s, harness_label) in sessions.iter().zip(&harness_labels) {
-        let dot = if s.running { "●" } else { "○" };
-        let mut project = project_label(&s.cwd);
-        if project.chars().count() > wide {
-            project = format!("{}…", project.chars().take(wide.saturating_sub(1)).collect::<String>());
-        }
-        let mut work = if !s.card.is_empty() {
-            s.card.clone()
-        } else if !s.title.is_empty() {
-            s.title.clone()
-        } else if !s.first_user.is_empty() {
-            s.first_user.clone()
+    let columns = width();
+    let mut project_width = 0;
+    let mut harness_width = 6;
+    let rows: Vec<_> = sessions.iter().map(|s| {
+        let profile = s.profile.trim();
+        let label = if s.harness == "hermes" && !profile.is_empty() {
+            format!("hermes ({profile})")
         } else {
-            "(no text)".to_string()
+            s.harness.clone()
         };
+        let project = project_label(&s.cwd);
+        harness_width = harness_width.max(label.unicode_truncate(24).1);
+        project_width = project_width.max(project.unicode_truncate(20).1);
+        (s, label, project)
+    }).collect();
+    for (s, harness, project) in rows {
+        let dot = if s.running { "●" } else { "○" };
+        let harness = clipped(&harness, harness_width);
+        let project = clipped(&project, project_width);
+        let mut work = s.summary().unwrap_or("(no text)").to_owned();
         if s.source == "t3code" {
             work = format!("[t3code] {}", work);
         }
@@ -173,38 +274,34 @@ pub fn cmd_ls(args: &Args) -> i32 {
             work = format!("⚠ {} · {}", s.state, work);
         }
         let line = format!(
-            "{} {:<hw$} {:>4}  {:<width$}  {}",
-            dot,
-            harness_label,
+            "{dot} {} {:>4}  {}  {work}",
+            harness.unicode_pad(harness_width, Alignment::Left, false),
             ago(s.last_active),
-            project,
-            work,
-            hw = harness_wide,
-            width = wide
+            project.unicode_pad(project_width, Alignment::Left, false),
         );
-        let line: String = line.chars().take(width()).collect();
-        println!("{}", line);
+        println!("{}", clipped(&line, columns));
+        if let Some(flags) = send_args(s, hours) {
+            let indent = if flags.len() + 2 <= columns { "  " } else { "" };
+            println!("{indent}{flags}");
+        }
     }
     0
 }
 
-pub fn cmd_cards(args: &Args) -> i32 {
-    if args.regenerate_auto {
-        let hours = args.regen_hours.unwrap_or(args.hours);
-        let sessions = crate::registry::scan(hours, true, None, "");
-        let (rewritten, skipped) = match crate::cards::regenerate_auto(&sessions, args.dry_run) {
+pub fn cmd_cards(hours: f64, regenerate_auto: bool, dry_run: bool) -> i32 {
+    let sessions = crate::registry::scan(hours, true, None, "");
+    if regenerate_auto {
+        let (rewritten, skipped) = match crate::cards::regenerate_auto(&sessions, dry_run) {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("everett: {e}");
                 return 2;
             }
         };
-        let label = if args.dry_run { "Would rewrite" } else { "Rewrote" };
+        let label = if dry_run { "Would rewrite" } else { "Rewrote" };
         println!("{} {} auto card(s), skipped {} (last {} hours).", label, rewritten, skipped, crate::fmt::g(hours));
         return 0;
     }
-    let hours = args.regen_hours.unwrap_or(args.hours);
-    let sessions = crate::registry::scan(hours, true, None, "");
     let (counts, totals) = crate::cards::coverage(&sessions);
     println!("Sessions (last {} hours): {}", crate::fmt::g(hours), totals.total());
     println!("Agent cards: {}", totals.agent);
@@ -224,7 +321,7 @@ fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// `everett skills --match TASK`: the one skill that fits, exit 1 when none does.
+/// `everett ls skills --match TASK`: the one skill that fits, exit 1 when none does.
 pub fn cmd_skill_match(task: &str, json: bool) -> i32 {
     let result = crate::skill_match::match_result(task, &cwd());
     if json {
@@ -244,7 +341,7 @@ pub fn cmd_skill_match(task: &str, json: bool) -> i32 {
     }
 }
 
-/// `everett skills --shortlist`: what every session in this project is told up front.
+/// `everett ls skills --shortlist`: what every session in this project is told up front.
 pub fn cmd_skill_shortlist(json: bool) -> i32 {
     let cwd = cwd();
     if json {
@@ -256,7 +353,7 @@ pub fn cmd_skill_shortlist(json: bool) -> i32 {
     0
 }
 
-/// `everett skills`: the CLI face of the MCP skill hub.
+/// `everett ls skills`: the CLI face of the MCP skill hub.
 pub fn cmd_skills(query: Option<&str>, get: Option<&str>, source: Option<&str>, json: bool) -> i32 {
     if let Some(name) = get {
         let matches = crate::skills::find(name, source);
@@ -302,23 +399,17 @@ pub fn cmd_skills(query: Option<&str>, get: Option<&str>, source: Option<&str>, 
 }
 
 fn session_label(session: &Session) -> String {
-    let work = if !session.card.is_empty() {
-        session.card.clone()
-    } else if !session.title.is_empty() {
-        session.title.clone()
-    } else {
-        session.first_user.chars().take(80).collect::<String>()
-    };
-    format!("[{}] {} — {}", session.harness, session.cwd, work)
+    let work = session.summary().unwrap_or_default();
+    format!("[{}] {} — {work:.80}", session.harness, session.cwd)
 }
 
-pub fn cmd_route(args: &Args) -> i32 {
-    let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
+pub fn cmd_route(hours: f64, text: &str, router: Option<&str>, json: bool) -> i32 {
+    let sessions = crate::registry::scan(hours, false, Some(crate::registry::CAP), "");
     let caller = crate::host::caller_session_id();
-    let r = match crate::route::route(
-        args.text.as_deref().unwrap_or(""),
+    let crate::route::RouteSelection { response: r, session } = match crate::route::route_selection(
+        text,
         &sessions,
-        args.router.as_deref(),
+        router,
         if caller.is_empty() { None } else { Some(caller.as_str()) },
     ) {
         Ok(r) => r,
@@ -328,7 +419,7 @@ pub fn cmd_route(args: &Args) -> i32 {
         }
     };
     warn_fallback(&r);
-    if args.json {
+    if json {
         println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
         return 0;
     }
@@ -339,18 +430,8 @@ pub fn cmd_route(args: &Args) -> i32 {
         r.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0),
         r.get("router").and_then(|v| v.as_str()).unwrap_or("jev")
     );
-    if r.get("decision").and_then(|v| v.as_str()) == Some("SESSION") {
-        if let Some(s) = r.get("session").and_then(|v| v.as_object()) {
-            let title = s.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let first = s.get("first_user").and_then(|v| v.as_str()).unwrap_or("");
-            let desc = if !title.is_empty() { title.to_string() } else { first.chars().take(80).collect() };
-            println!(
-                "  → [{}] {} — {}",
-                s.get("harness").and_then(|v| v.as_str()).unwrap_or(""),
-                s.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
-                desc
-            );
-        }
+    if let Some(session) = session {
+        println!("  → {}", session_label(&session));
     }
     if let Some(suggested) = r.get("suggested").and_then(|v| v.as_str()) {
         if !suggested.is_empty() {
@@ -384,12 +465,12 @@ fn emit(json_mode: bool, payload: &Map<String, Value>, lines: Vec<Option<String>
     }
 }
 
-fn spawn_cmd(args: &Args, r: &Map<String, Value>, sessions: &[Session]) -> i32 {
-    let harness = args.spawn_harness.clone().unwrap_or_else(crate::route::default_harness);
+fn spawn_cmd(args: &SendArgs, r: &Map<String, Value>, sessions: &[Session]) -> i32 {
+    let harness = args.harness.clone().unwrap_or_else(crate::route::default_harness);
     let cwd = match &args.dir {
         Some(d) => crate::paths::realpath(&crate::paths::expanduser(d)).to_string_lossy().to_string(),
         None => {
-            let bd = crate::route::best_dir(args.text.as_deref().unwrap_or(""), sessions);
+            let bd = crate::route::best_dir(args.text.as_str(), sessions);
             if !bd.is_empty() {
                 bd
             } else {
@@ -400,7 +481,7 @@ fn spawn_cmd(args: &Args, r: &Map<String, Value>, sessions: &[Session]) -> i32 {
     if args.dry_run {
         let command = crate::execution::spawn_command(
             &harness,
-            args.text.as_deref().unwrap_or(""),
+            args.text.as_str(),
             if harness == "claude" || harness == "grok" { "<new-session-id>" } else { "" },
             "",
         )
@@ -429,7 +510,7 @@ fn spawn_cmd(args: &Args, r: &Map<String, Value>, sessions: &[Session]) -> i32 {
             return e.code;
         }
     };
-    match crate::send::spawn(&harness, args.text.as_deref().unwrap_or(""), &cwd, args.timeout, Some(&env)) {
+    match crate::send::spawn(&harness, args.text.as_str(), &cwd, args.timeout, Some(&env)) {
         Ok(result) => {
             let mut payload = r.clone();
             payload.insert("delivered".into(), json!(true));
@@ -461,14 +542,16 @@ fn spawn_cmd(args: &Args, r: &Map<String, Value>, sessions: &[Session]) -> i32 {
     }
 }
 
-fn cmd_remote_send(args: &Args, to: &str) -> i32 {
-    if args.spawn || args.mode == "resume" || !args.wait.is_finite() || args.wait != 0.0 {
-        eprintln!("everett: remote sends are inbox-only; no --spawn, --mode resume, or --wait. Poll everett peer status.");
-        return 2;
-    }
-    if args.mode == "ping" {
-        eprintln!("everett: No immediate remote ping transport. Nothing was queued. Use --mode inbox only for legacy relay/hooks/polling.");
-        return 4;
+fn peer_status_command(peer: &str, id: &str) -> String {
+    let peer_sep = if peer.starts_with('-') { "=" } else { " " };
+    let id_sep = if id.starts_with('-') { " -- " } else { " " };
+    format!("everett status --peer{peer_sep}{}{id_sep}{}", crate::proc::shlex_quote(peer), crate::proc::shlex_quote(id))
+}
+
+fn cmd_remote_send(args: &SendArgs, to: &str) -> i32 {
+    if let Err(error) = crate::send::validate_remote_send(&args.mode, args.spawn, args.wait) {
+        eprintln!("everett: {error}");
+        return error.code;
     }
     if args.dry_run {
         if crate::relay::inbox_address(to) {
@@ -478,42 +561,35 @@ fn cmd_remote_send(args: &Args, to: &str) -> i32 {
             }));
             return 0;
         }
-        return match crate::peer::target(to).and_then(|(peer, harness, _)| {
+        let preview = crate::peer::target(to).and_then(|(peer, harness, _)| {
             let relay = crate::peer::uses_cloudflare(peer)?;
             if relay {
                 crate::relay::validate_unaddressed_recipient(harness)?;
             }
-            Ok((peer, relay))
-        }) {
-            Ok((peer, relay)) => {
-                println!("{}", json!({
-                    "peer":peer, "target":to, "mode":"inbox", "dry_run":true,
-                    "transport":if relay { "cloudflare" } else { "ssh" },
-                    "pickup":if relay { "Cloudflare relay" } else { "status polling" }
-                }));
-                0
-            }
-            Err(e) => { eprintln!("everett: {e}"); e.code }
-        };
+            Ok(json!({
+                "peer":peer, "target":to, "mode":"inbox", "dry_run":true,
+                "transport":if relay { "cloudflare" } else { "ssh" },
+                "pickup":if relay { "Cloudflare relay" } else { "status polling" }
+            }))
+        });
+        return report(preview, |value| println!("{value}"));
     }
-    match crate::peer::send(to, args.text.as_deref().unwrap_or(""), args.idempotency_key.as_deref(), None) {
-        Ok(value) => {
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap());
-            } else {
-                println!("{}  remote inbox {} message {}. Poll: everett peer status {} {}", value["state"].as_str().unwrap_or("queued").to_uppercase(), to,
-                    value["message_id"].as_str().unwrap_or(""), value["peer"].as_str().unwrap_or(""), value["message_id"].as_str().unwrap_or(""));
-                println!("idempotency key: {}", value["idempotency_key"].as_str().unwrap_or(""));
-            }
-            0
+    report(crate::peer::send(to, &args.text, args.idempotency_key.as_deref(), None), |value| {
+        if args.json {
+            println!("{value:#}");
+            return;
         }
-        Err(e) => { eprintln!("everett: {e}"); e.code }
-    }
+        let state = value["state"].as_str().unwrap_or("queued").to_uppercase();
+        let id = value["message_id"].as_str().unwrap_or_default();
+        let follow = peer_status_command(value["peer"].as_str().unwrap_or_default(), id);
+        println!("{state}  remote inbox {to} message {id}. Poll: {follow}");
+        println!("idempotency key: {}", value["idempotency_key"].as_str().unwrap_or(""));
+    })
 }
 
-pub fn cmd_proof_wake(args: &Args) -> i32 {
-    let report = crate::proof_wake::run(args.to.as_deref().unwrap_or(""), args.hours, args.timeout, args.dry_run);
-    if args.json {
+pub fn cmd_proof_wake(to: &str, hours: f64, timeout: f64, dry_run: bool, json: bool) -> i32 {
+    let report = crate::proof_wake::run(to, hours, timeout, dry_run);
+    if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
         println!("{}", report.human());
@@ -521,7 +597,17 @@ pub fn cmd_proof_wake(args: &Args) -> i32 {
     report.exit_code
 }
 
-pub fn cmd_send(args: &Args) -> i32 {
+pub fn cmd_send(args: &SendArgs, hours: f64) -> i32 {
+    let text = args.text.as_str();
+    if text.trim().is_empty() {
+        let action = if args.mode == "ping" { "Ping" } else { "Send" };
+        eprintln!("everett: {action} requires non-empty text.");
+        return 2;
+    }
+    if !args.wait.is_finite() || args.wait < 0.0 {
+        eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
+        return 2;
+    }
     if args.wake {
         if args.to.is_none() || args.spawn || args.mode == "resume" {
             eprintln!("everett: --wake requires one exact --to Claude session and cannot be combined with --spawn or --mode resume.");
@@ -572,7 +658,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             eprintln!("everett: --to and --spawn are exclusive.");
             return 2;
         }
-        let sessions = crate::registry::scan(args.hours, true, None, "");
+        let sessions = crate::registry::candidates(to, hours);
         let session = match crate::registry::find_cli_target(to, &sessions) {
             Ok(s) => s,
             Err(e) => {
@@ -584,7 +670,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             eprintln!("everett: --wake requires the full exact session ID; prefixes and names are not allowed.");
             return 2;
         }
-        r.insert("input".into(), json!(args.text.clone().unwrap_or_default()));
+        r.insert("input".into(), json!(args.text));
         r.insert("decision".into(), json!("SESSION"));
         r.insert("choice".into(), json!("to"));
         r.insert("confidence".into(), json!(1.0));
@@ -592,10 +678,10 @@ pub fn cmd_send(args: &Args) -> i32 {
         r.insert("session".into(), session.to_dict());
         session
     } else {
-        let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
+        let sessions = crate::registry::scan(hours, false, Some(crate::registry::CAP), "");
         let caller = crate::host::caller_session_id();
         let crate::route::RouteSelection { response: result, session: selected } = match crate::route::route_selection(
-            args.text.as_deref().unwrap_or(""),
+            args.text.as_str(),
             &sessions,
             args.router.as_deref(),
             if caller.is_empty() { None } else { Some(caller.as_str()) },
@@ -655,14 +741,29 @@ pub fn cmd_send(args: &Args) -> i32 {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, caller) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            return e.code;
+    let delivery = if args.wake {
+        crate::send::Delivery::Inbox
+    } else {
+        match crate::send::plan_send(&session, &args.mode, caller, text, args.timeout) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                eprintln!("everett: {error}");
+                return error.code;
+            }
         }
-    }};
+    };
+    if session.remote_registration {
+        if let Err(error) = crate::send::validate_remote_send(&args.mode, args.spawn, args.wait) {
+            eprintln!("everett: {error}");
+            return error.code;
+        }
+    }
     if args.dry_run {
+        if args.mode == "inbox" && !args.wake && crate::adapters::external::is_external(&session.harness) {
+            if let Some(to) = crate::adapters::external::device_target(&session.id) {
+                return cmd_remote_send(args, &to);
+            }
+        }
         if let Err(e) = delivery.validate_inbox_target(&session) {
             eprintln!("everett: {}", e.message);
             return e.code;
@@ -675,9 +776,10 @@ pub fn cmd_send(args: &Args) -> i32 {
         }
         return send_inbox_cmd(args, &r, &session, &label, routed_line);
     }
-    if let (false, crate::send::Delivery::Ping { binding, .. }) = (args.dry_run, &delivery) {
-        return match crate::send::ping_with_binding(&session, args.text.as_deref().unwrap_or(""), args.timeout, None, None, binding.as_ref()) {
-            Ok(result) => {
+    if !args.dry_run && matches!(delivery, crate::send::Delivery::Ping { .. }) {
+        return match crate::send::ping_execute(&session, text, args.timeout, None, None, &delivery, None) {
+            Ok(outcome) => {
+                let result = outcome.receipt;
                 let heading = if result.get("pinged").and_then(Value::as_bool) == Some(true) {
                     "PINGED"
                 } else if result.get("fallback").and_then(Value::as_str) == Some("inbox") {
@@ -713,13 +815,6 @@ pub fn cmd_send(args: &Args) -> i32 {
         };
     }
     if args.dry_run {
-        let text = args.text.as_deref().unwrap_or("");
-        if mode == "ping" {
-            if let Err(error) = crate::send::validate_ping(text, args.timeout) {
-                eprintln!("everett: {error}");
-                return error.code;
-            }
-        }
         let transport = if let crate::send::Delivery::Ping { transport, .. } = &delivery {
             transport.name()
         } else {
@@ -777,7 +872,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             return e.code;
         }
     };
-    match crate::send::send(&session, args.text.as_deref().unwrap_or(""), args.timeout, 120.0, Some(&env)) {
+    match crate::send::send(&session, text, args.timeout, 120.0, Some(&env)) {
         Ok(result) => {
             let mut payload = r.clone();
             payload.insert("manual_command".into(), r.get("command").cloned().unwrap_or(Value::Null));
@@ -802,7 +897,7 @@ pub fn cmd_send(args: &Args) -> i32 {
     }
 }
 
-fn send_wake_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: &str, routed_line: Option<String>) -> i32 {
+fn send_wake_cmd(args: &SendArgs, r: &Map<String, Value>, session: &Session, label: &str, routed_line: Option<String>) -> i32 {
     if let Err(e) = crate::claude_wake::validate_target(session) {
         eprintln!("everett: {}", e.message);
         return e.code;
@@ -820,10 +915,6 @@ fn send_wake_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: 
         ]);
         return 0;
     }
-    if !args.wait.is_finite() || args.wait < 0.0 {
-        eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
-        return 2;
-    }
     let prepared = match crate::claude_wake::prepare(session) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -831,7 +922,7 @@ fn send_wake_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: 
             return error.code;
         }
     };
-    let queued = match crate::send::send_inbox(session, args.text.as_deref().unwrap_or(""), 0.0, None, 1.0, None) {
+    let queued = match crate::send::send_inbox(session, args.text.as_str(), 0.0, None, 1.0, None) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("everett: {}", error.message);
@@ -903,7 +994,7 @@ fn wake_json(outcome: &crate::claude_wake::WakeOutcome) -> Value {
     }
 }
 
-fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: &str, routed_line: Option<String>) -> i32 {
+fn send_inbox_cmd(args: &SendArgs, r: &Map<String, Value>, session: &Session, label: &str, routed_line: Option<String>) -> i32 {
     if args.dry_run {
         let mut payload = r.clone();
         payload.insert("delivered".into(), json!(false));
@@ -933,15 +1024,11 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         );
         return 0;
     }
-    if !args.wait.is_finite() || args.wait < 0.0 {
-        eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
-        return 2;
-    }
-    let text = args.text.as_deref().unwrap_or("");
+    let text = args.text.as_str();
     let fallback = args.mode == "ping";
     let result = match crate::send::send_inbox_with_options(session, text, None, None, crate::send::InboxOptions {
         wait: args.wait, poll: 1.0, key: args.idempotency_key.as_deref(), t3_binding: None,
-        local_only: fallback, dispatch_local_webhook: true,
+        local_only: fallback || args.spawn, dispatch_local_webhook: true,
         // A ping that fell back may still be woken by a watcher that arms later.
         ping_wake: fallback,
     }) {
@@ -957,6 +1044,7 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         }
     };
     let picked_up = result.get("delivered").and_then(Value::as_bool) == Some(true);
+    let remote = result.get("peer").and_then(Value::as_str);
     let webhook_state = result.get("webhook").and_then(|value| value.get("state")).and_then(Value::as_str);
     let wake_clause = match webhook_state {
         Some("accepted") => "owner webhook returned HTTP 200; routine acceptance is not inbox consumption",
@@ -975,7 +1063,9 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         Some(format!(
             "  message {}: {wake_clause}; {}",
             result.get("message_id").and_then(|v| v.as_str()).unwrap_or(""),
-            if picked_up {
+            if remote.is_some() {
+                "queued for the remote device".to_string()
+            } else if picked_up {
                 "inbox pickup was observed".to_string()
             } else if result.get("hooked").and_then(|v| v.as_bool()).unwrap_or(false) {
                 "hooks or `everett inbox` must pick it up".to_string()
@@ -991,10 +1081,8 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         )));
     }
     let id = result.get("message_id").and_then(Value::as_str).unwrap_or_default();
-    let follow = if result.get("transport").and_then(Value::as_str) == Some("relay") {
-        let peer = result.get("peer").and_then(Value::as_str).unwrap_or("<peer>");
-        let command = ["everett", "peer", "status", "--", peer, id].map(str::to_owned);
-        format!("check with `{}`", crate::proc::shlex_join(&command))
+    let follow = if let Some(peer) = remote {
+        format!("check with `{}`", peer_status_command(peer, id))
     } else {
         format!("check with `everett status {id}`")
     };
@@ -1022,55 +1110,45 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
     0
 }
 
-pub fn cmd_reply(args: &Args) -> i32 {
+pub fn cmd_reply(id: &str, text: &str) -> i32 {
     let caller = crate::host::caller_session_id();
-    match crate::send::reply(
-        args.id.as_deref().unwrap_or(""),
-        args.text.as_deref().unwrap_or(""),
-        (!caller.is_empty()).then_some(caller.as_str()),
-    ) {
-        Ok(result) => {
-            if result.get("mode").and_then(Value::as_str) == Some("peer-reply") {
-                println!("RETAINED  reply to {} for status polling by the sender; no callback or remote inbox delivery claimed", result["reply_to"].as_str().unwrap_or(""));
-                return 0;
-            }
-            println!(
-                "REPLIED  to {} (inbox {}), message {}",
-                result.get("reply_to").and_then(|v| v.as_str()).unwrap_or(""),
-                result.get("to").and_then(|v| v.as_str()).unwrap_or(""),
-                result.get("message_id").and_then(|v| v.as_str()).unwrap_or("")
-            );
-            0
+    report(crate::send::reply(id, text, (!caller.is_empty()).then_some(caller.as_str())), |result| {
+        let field = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default();
+        let original = field("reply_to");
+        if field("mode") == "peer-reply" {
+            println!("RETAINED  reply to {original} for status polling by the sender; no callback or remote inbox delivery claimed");
+        } else {
+            let inbox = field("to");
+            let message = field("message_id");
+            println!("REPLIED  to {original} (inbox {inbox}), message {message}");
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
-        }
-    }
+    })
 }
 
 pub fn cmd_sent(to: Option<&str>, json: bool) -> i32 {
     let identity = crate::host::caller_identity();
     let sender = crate::inbox::Recipient::caller(&identity);
-    let requests = match crate::inbox::recent_sent_requests(sender, to) {
-        Ok(requests) => requests,
-        Err(error) => {
-            eprintln!("everett: {}", error.message);
-            return error.code;
+    report(crate::inbox::recent_sent_requests(sender, to, !json), |requests| {
+        if json {
+            println!("{:#}", json!({"requests": requests}));
+        } else if requests.is_empty() {
+            println!("No recent local requests sent.");
+        } else {
+            for request in requests {
+                let stamp = crate::timefmt::strftime_local("%m-%d %H:%M", request.ts);
+                use crate::delivery_status::DeliveryState::*;
+                let state = match request.state {
+                    Queued => "QUEUED",
+                    PickedUp => "PICKED UP",
+                    Replied => "REPLIED",
+                    Expired => "EXPIRED",
+                    Unknown => "UNKNOWN",
+                };
+                println!("{state:<9}  {}  {stamp}  to {}", request.message_id, request.to);
+            }
+            println!("Read a reply with `everett status MESSAGE_ID`.");
         }
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&json!({"requests": requests})).unwrap());
-    } else if requests.is_empty() {
-        println!("No recent local requests sent.");
-    } else {
-        for request in requests {
-            let stamp = crate::timefmt::strftime_local("%m-%d %H:%M", request.ts);
-            println!("{}  {stamp}  to {}", request.message_id, request.to);
-        }
-        println!("Check pickup and reply with `everett status MESSAGE_ID`.");
-    }
-    0
+    })
 }
 
 pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
@@ -1099,44 +1177,45 @@ pub fn cmd_retry(message_id: &str, json: bool) -> i32 {
     }
 }
 
-pub fn cmd_status(message_id: &str, json: bool) -> i32 {
-    let identity = crate::host::caller_identity();
-    let sender = crate::inbox::Recipient::caller(&identity);
-    match crate::inbox::sent_status(sender, message_id).and_then(|(status, reply)| {
-        crate::inbox::reveal_status_reply(sender, reply.as_ref())?;
-        Ok(status)
-    }) {
-        Ok(status) => {
-            if json {
-                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+pub fn cmd_status(message_id: &str, peer: Option<&str>, json: bool) -> i32 {
+    let result = if let Some(peer) = peer {
+        crate::peer::status(peer, message_id)
+    } else {
+        let identity = crate::host::caller_identity();
+        let sender = crate::inbox::Recipient::caller(&identity);
+        crate::inbox::sent_status(sender, message_id).and_then(|(status, reply)| {
+            crate::inbox::reveal_status_reply(sender, reply.as_ref())?;
+            Ok(status)
+        })
+    };
+    report(result, |status| {
+        if json {
+            println!("{status:#}");
+            return;
+        }
+        let state = status["state"].as_str().unwrap_or("unknown").replace('_', " ").to_uppercase();
+        let to = peer.or_else(|| status["to"].as_str()).unwrap_or_default();
+        println!("{state}  {message_id}  to {to}");
+        if let Some(note) = status["note"].as_str() {
+            println!("  {note}");
+        }
+        if let Some(reply) = status["reply"].as_object() {
+            let author = reply.get("from").and_then(Value::as_str).unwrap_or(to);
+            let text = if peer.is_some() {
+                crate::inbox::consumption_text(reply)
             } else {
-                let state = status["state"].as_str().unwrap_or_default().replace('_', " ").to_uppercase();
-                println!("{state}  {message_id}  to {}", status["to"].as_str().unwrap_or_default());
-                if let Some(text) = status["reply"]["text"].as_str() {
-                    let pickup = if status["picked_up"] == true { "observed" } else { "unconfirmed" };
-                    let author = status["reply"]["from"].as_str().unwrap_or_default();
-                    println!("  Inbox pickup {pickup}");
-                    println!("  Reply from {author}");
-                    println!("{text}");
-                }
-            }
-            0
+                let pickup = if status["picked_up"] == true { "observed" } else { "unconfirmed" };
+                println!("  Inbox pickup {pickup}");
+                // Local status has already labeled external replies.
+                reply.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()
+            };
+            println!("  Reply from {author}\n{text}");
         }
-        Err(error) => {
-            eprintln!("everett: {error}");
-            error.code
-        }
-    }
+    })
 }
 
-pub fn cmd_inbox(
-    args: &Args,
-    snapshot: Option<&std::path::Path>,
-    rebind: Option<&str>,
-    recipient_installation: bool,
-    profile_generation: bool,
-    rotate_installation: bool,
-) -> i32 {
+pub fn cmd_inbox(args: &InboxArgs) -> i32 {
+    let rebind = args.rebind.as_deref();
     let identity = crate::host::caller_identity();
     let caller = identity.get("session_id").and_then(Value::as_str).unwrap_or("");
     let sid = args.session.as_deref().unwrap_or(if caller.is_empty() { crate::inbox::HUMAN } else { caller });
@@ -1158,13 +1237,13 @@ pub fn cmd_inbox(
         String::new()
     };
     let recipient = crate::inbox::Recipient::new(sid, &harness);
-    if rebind.is_some() || rotate_installation {
+    if rebind.is_some() || args.rotate_installation {
         use std::io::IsTerminal;
         if !caller.is_empty() || !std::io::stdin().is_terminal() {
             eprintln!("everett: inbox ownership changes require a direct local terminal.");
             return 2;
         }
-        if rotate_installation {
+        if args.rotate_installation {
             return match crate::inbox::rotate_hermes_installation(sid) {
                 Ok(()) => {
                     println!("ROTATED  Hermes installation for {sid}");
@@ -1193,8 +1272,8 @@ pub fn cmd_inbox(
             }
         };
     }
-    if recipient_installation {
-        let result = if profile_generation {
+    if args.recipient_installation {
+        let result = if args.profile_generation {
             if caller.is_empty() || harness != "hermes" {
                 return 4;
             }
@@ -1210,7 +1289,7 @@ pub fn cmd_inbox(
             _ => 4,
         };
     }
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = &args.snapshot {
         return match crate::inbox::snapshot_ids(recipient, snapshot) {
             Ok(messages) => {
                 println!("{}", json!({"session":sid,"messages":messages}));
@@ -1231,15 +1310,11 @@ pub fn cmd_inbox(
     };
     let items = &selection.items;
     let viewed_ids: Vec<_> = items.iter().filter_map(|row| row["id"].as_str()).collect();
-    if let Err(error) = selection.reveal(&viewed_ids, args.peek) {
+    use crate::inbox::Pickup;
+    let pickup = if args.peek { Pickup::Peek } else if caller.is_empty() { Pickup::Owner } else { Pickup::Agent };
+    if let Err(error) = selection.reveal(&viewed_ids, pickup) {
         eprintln!("everett: {error}");
         return error.code;
-    }
-    if !args.peek {
-        if let Some(hops) = items.iter().filter(|m| m.contains_key("peer_client") || m.contains_key("peer_reply_id") || m.contains_key("relay_device"))
-            .filter_map(|m| m.get("hops").and_then(Value::as_i64)).max() {
-            crate::inbox::record_hops_for(selection.recipient(), hops);
-        }
     }
     if args.json {
         println!(
@@ -1271,12 +1346,12 @@ pub fn cmd_inbox(
     0
 }
 
-pub fn cmd_event(args: &Args) -> i32 {
+pub fn cmd_event(kind: &str, message: &str, session: Option<&str>, project: Option<&str>) -> i32 {
     match crate::events::record(
-        args.kind.as_deref().unwrap_or(""),
-        args.message.as_deref().unwrap_or(""),
-        args.session.as_deref(),
-        args.project.as_deref(),
+        kind,
+        message,
+        session,
+        project,
         "",
         None,
         "manual",
@@ -1305,15 +1380,15 @@ pub fn cmd_event(args: &Args) -> i32 {
     }
 }
 
-pub fn cmd_events(args: &Args) -> i32 {
-    let window = match crate::events::parse_since(&args.since) {
+pub fn cmd_events(since: &str, session: Option<&str>, json: bool, check: bool) -> i32 {
+    let window = match crate::events::parse_since(since) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("everett: {}", e.message);
             return e.code;
         }
     };
-    if args.check {
+    if check {
         for data in crate::events::check_escalations(None, None) {
             let tag = data
                 .get("project")
@@ -1331,17 +1406,17 @@ pub fn cmd_events(args: &Args) -> i32 {
             println!("escalated: {} [{}]", crate::events::describe(&data, None), tag);
         }
     }
-    let filter = args.session.clone().unwrap_or_default();
+    let filter = session.unwrap_or_default();
     let items: Vec<Map<String, Value>> = crate::events::read(now() - window)
         .into_iter()
-        .filter(|e| filter.is_empty() || e.get("session").and_then(|v| v.as_str()).unwrap_or("").starts_with(&filter))
+        .filter(|e| filter.is_empty() || e.get("session").and_then(|v| v.as_str()).unwrap_or("").starts_with(filter))
         .collect();
-    if args.json {
+    if json {
         println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
         return 0;
     }
     if items.is_empty() {
-        println!("no events in the last {}", args.since);
+        println!("no events in the last {}", since);
         return 0;
     }
     for e in &items {
@@ -1366,20 +1441,20 @@ pub fn cmd_events(args: &Args) -> i32 {
     0
 }
 
-pub fn cmd_subscribe(args: &Args) -> i32 {
+pub fn cmd_subscribe(target: &str, subscriber: Option<&str>, remove: bool) -> i32 {
     let identity = crate::host::caller_identity();
     let caller = crate::inbox::Recipient::caller(&identity);
-    let subscriber = args.as_.as_deref().unwrap_or_else(|| identity.get("session_id").and_then(Value::as_str).unwrap_or(""));
+    let subscriber = subscriber.unwrap_or_else(|| identity.get("session_id").and_then(Value::as_str).unwrap_or(""));
     if caller.id != crate::inbox::HUMAN && subscriber != caller.id {
         eprintln!("everett: --as conflicts with the host-detected caller session.");
         return 2;
     }
     let harness = if subscriber == caller.id { caller.harness } else { "" };
     let recipient = crate::inbox::Recipient::new(subscriber, harness);
-    let target = crate::events::resolve_target(args.target.as_deref().unwrap_or(""));
-    match crate::events::subscribe_for(recipient, &target, args.remove) {
+    let target = crate::events::resolve_target(target);
+    match crate::events::subscribe_for(recipient, &target, remove) {
         Ok(current) => {
-            let verb = if args.remove { "unsubscribed from" } else { "subscribed to" };
+            let verb = if remove { "unsubscribed from" } else { "subscribed to" };
             println!(
                 "{} {} {}; now following: {}",
                 subscriber,
@@ -1396,12 +1471,12 @@ pub fn cmd_subscribe(args: &Args) -> i32 {
     }
 }
 
-pub fn cmd_trunk(args: &Args) -> i32 {
-    match args.action.as_deref().unwrap_or("view") {
+pub fn cmd_trunk(args: &TrunkArgs, hours: f64) -> i32 {
+    match args.action.as_str() {
         "merge" => cmd_merge(args),
         "schedule" => cmd_trunk_schedule(args),
         _ => {
-            let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
+            let sessions = crate::registry::scan(hours, false, Some(crate::registry::CAP), "");
             if args.dry_run {
                 println!("{}", crate::trunk::render(&sessions, None));
                 return 0;
@@ -1420,7 +1495,7 @@ pub fn cmd_trunk(args: &Args) -> i32 {
     }
 }
 
-fn cmd_merge(args: &Args) -> i32 {
+fn cmd_merge(args: &TrunkArgs) -> i32 {
     let llm = args.llm.clone().unwrap_or_else(crate::core::default_llm);
     let result = match crate::core::merge(&llm, args.dry_run) {
         Ok(r) => r,
@@ -1457,9 +1532,9 @@ fn cmd_merge(args: &Args) -> i32 {
     0
 }
 
-fn cmd_trunk_schedule(args: &Args) -> i32 {
+fn cmd_trunk_schedule(args: &TrunkArgs) -> i32 {
     let Some(scheduler) = crate::trunk_schedule::Scheduler::current() else {
-        eprintln!("everett: automatic scheduling requires macOS launchd or Linux systemd. Run `everett trunk merge --llm none` manually.");
+        eprintln!("everett: automatic scheduling requires macOS launchd or Linux systemd. Run `everett memory trunk merge --llm none` manually.");
         return 2;
     };
     let llm = args.llm.clone().unwrap_or_else(|| "claude".to_string());
@@ -1509,76 +1584,55 @@ fn cmd_trunk_schedule(args: &Args) -> i32 {
     }
 }
 
-pub fn cmd_learn(args: &Args, ttl_seconds: Option<u64>, key: Option<&str>) -> i32 {
-    match crate::core::learn_keyed(
-        args.fact.as_deref().unwrap_or(""),
-        args.project.as_deref(),
-        args.scope.as_deref(),
-        None,
-        ttl_seconds,
-        key,
-    ) {
-        Ok(entry) => {
-            let where_ = if entry.get("scope").and_then(|v| v.as_str()) == Some("project") {
-                format!("project {}", entry.get("project").and_then(|v| v.as_str()).unwrap_or(""))
-            } else {
-                "global".to_string()
-            };
-            if let Some(expires_at) = entry.get("expires_at") {
-                println!("learned ({where_}) for local search; expires at Unix time {expires_at}");
-            } else {
-                println!("learned ({}); it joins the shared core at the next `everett trunk merge`", where_);
-            }
-            if let Some(memory) = entry.get("memory") {
-                if let Some(error) = memory.get("error").and_then(Value::as_str) {
-                    eprintln!("everett: learned, but memory.db was not updated: {error}");
-                }
-                let redacted: Vec<&str> = memory
-                    .get("redacted")
-                    .and_then(Value::as_array)
-                    .map(|kinds| kinds.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                if !redacted.is_empty() {
-                    eprintln!("everett: memory.db copy had {} redacted", redacted.join(", "));
-                }
-            }
-            0
+pub fn cmd_learn(fact: &str, project: Option<&str>, scope: Option<&str>, ttl_seconds: Option<u64>, key: Option<&str>) -> i32 {
+    report(crate::core::learn_keyed(fact, project, scope, None, ttl_seconds, key), |entry| {
+        let where_ = if entry.get("scope").and_then(|v| v.as_str()) == Some("project") {
+            format!("project {}", entry.get("project").and_then(|v| v.as_str()).unwrap_or(""))
+        } else {
+            "global".to_string()
+        };
+        if let Some(expires_at) = entry.get("expires_at") {
+            println!("learned ({where_}) for local search; expires at Unix time {expires_at}");
+        } else {
+            println!("learned ({}); it joins the shared core at the next `everett memory trunk merge`", where_);
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
+        if let Some(memory) = entry.get("memory") {
+            if let Some(error) = memory.get("error").and_then(Value::as_str) {
+                eprintln!("everett: learned, but memory.db was not updated: {error}");
+            }
+            let redacted: Vec<&str> = memory
+                .get("redacted")
+                .and_then(Value::as_array)
+                .map(|kinds| kinds.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if !redacted.is_empty() {
+                eprintln!("everett: memory.db copy had {} redacted", redacted.join(", "));
+            }
         }
-    }
+    })
 }
 
 pub fn cmd_recall(query: &str, project: Option<&str>, scope: Option<&str>, limit: usize, json: bool, explain: bool) -> i32 {
-    match crate::memory::recall(query, project, scope, limit, explain) {
-        Ok(result) if json => {
+    report(crate::memory::recall(query, project, scope, limit, explain), |result| {
+        if json {
             println!("{}", Value::Object(result));
-            0
+            return;
         }
-        Ok(result) => {
-            let memories = result["memories"].as_array().expect("recall returns a memories array");
-            if memories.is_empty() {
-                println!("No matching memories.");
+        let memories = result["memories"].as_array().expect("recall returns a memories array");
+        if memories.is_empty() {
+            println!("No matching memories.");
+        }
+        for memory in memories {
+            println!(
+                "{}  [{}]",
+                memory["content"].as_str().expect("memories contain content"),
+                memory["scope"].as_str().expect("memories contain scope")
+            );
+            if explain {
+                println!("    score {} {}", memory["score"], memory["why"]);
             }
-            for memory in memories {
-                println!(
-                    "{}  [{}]",
-                    memory["content"].as_str().expect("memories contain content"),
-                    memory["scope"].as_str().expect("memories contain scope")
-                );
-                if explain {
-                    println!("    score {} {}", memory["score"], memory["why"]);
-                }
-            }
-            0
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
-        }
-    }
+    })
 }
 
 fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
@@ -1592,7 +1646,7 @@ fn run_control(intent: crate::control::Intent) -> crate::error::Result<Value> {
 pub fn cmd_control_threads(project: &str) -> i32 {
     let mut intent = crate::control::Intent::new(crate::control::Action::Threads);
     intent.project = project.to_string();
-    print_control_result(run_control(intent))
+    report(run_control(intent), |value| println!("{value}"))
 }
 
 pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, hours: f64) -> i32 {
@@ -1601,75 +1655,50 @@ pub fn cmd_control_read(thread: &str, session: Option<&str>, messages: usize, ho
     intent.session = session.unwrap_or_default().to_string();
     intent.messages = messages;
     intent.since_hours = hours;
-    print_control_result(run_control(intent))
+    report(run_control(intent), |value| println!("{value}"))
 }
 
 pub fn cmd_control_capabilities(harness: &str, markdown: bool) -> i32 {
     let mut intent = crate::control::Intent::new(crate::control::Action::Capabilities);
     intent.harness = harness.to_string();
     intent.markdown = markdown;
-    let result = run_control(intent);
-    if markdown {
-        return match result {
-            Ok(Value::String(text)) => {
-                print!("{text}");
-                0
-            }
-            Ok(_) => unreachable!("capabilities markdown returns text"),
-            Err(error) => print_control_result(Err(error)),
-        };
-    }
-    print_control_result(result)
-}
-
-fn print_control_result(result: crate::error::Result<Value>) -> i32 {
-    match result {
-        Ok(value) => {
+    report(run_control(intent), |value| {
+        if markdown {
+            print!("{}", value.as_str().expect("capabilities markdown returns text"));
+        } else {
             println!("{value}");
-            0
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
-        }
-    }
+    })
 }
 
 pub fn cmd_core_search(query: &str, project: Option<&str>, json: bool) -> i32 {
-    match crate::core::search(query, project, None, 5) {
-        Ok(result) if json => {
+    report(crate::core::search(query, project, None, 5), |result| {
+        if json {
             println!("{}", Value::Object(result));
-            0
+            return;
         }
-        Ok(result) => {
-            let facts = result["facts"].as_array().expect("core search returns a facts array");
-            if facts.is_empty() {
-                println!("No matching facts.");
-            }
-            for fact in facts {
-                println!("{}", fact["text"].as_str().expect("stored facts contain text"));
-            }
-            0
+        let facts = result["facts"].as_array().expect("core search returns a facts array");
+        if facts.is_empty() {
+            println!("No matching facts.");
         }
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            e.code
+        for fact in facts {
+            println!("{}", fact["text"].as_str().expect("stored facts contain text"));
         }
-    }
+    })
 }
 
-pub fn cmd_core(args: &Args) -> i32 {
-    let project = match &args.project {
+pub fn cmd_core(action: &str, requested: Option<&str>) -> i32 {
+    let project = match requested {
         Some(p) => crate::core::slug(p),
         None => crate::core::project_for(
             &std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         ),
     };
-    match args.action.as_deref().unwrap_or("show") {
+    match action {
         "edit-path" => {
             println!(
                 "{}",
-                (if args.project.is_some() {
+                (if requested.is_some() {
                     crate::core::project_path(&project)
                 } else {
                     crate::core::global_path()
@@ -1693,7 +1722,7 @@ pub fn cmd_core(args: &Args) -> i32 {
             0
         }
         _ => {
-            let text = if args.project.is_none() {
+            let text = if requested.is_none() {
                 crate::core::context(
                     &std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
                 )
@@ -1709,14 +1738,19 @@ pub fn cmd_core(args: &Args) -> i32 {
             println!("{}", if text.is_empty() { "(empty)" } else { &text });
             let pending = crate::core::read_inbox().len();
             if pending > 0 {
-                println!("\n({} learning(s) waiting in the inbox; run `everett trunk merge`)", pending);
+                println!("\n({} learning(s) waiting in the inbox; run `everett memory trunk merge`)", pending);
             }
             0
         }
     }
 }
 
-fn harnesses(args: &Args, mcp: bool) -> Vec<&'static str> {
+pub enum Install {
+    Hooks,
+    Mcp { hermes: bool, repair: bool },
+}
+
+fn harnesses(args: &InstallArgs, hermes: bool) -> Vec<&'static str> {
     let choices = [
         ("claude", args.claude),
         ("codex", args.codex),
@@ -1724,7 +1758,7 @@ fn harnesses(args: &Args, mcp: bool) -> Vec<&'static str> {
         ("grok", args.grok),
         ("pi", args.pi),
         ("devin", args.devin),
-        ("hermes", mcp && args.hermes),
+        ("hermes", hermes),
         ("muse", args.muse),
     ];
     let explicit: Vec<_> = choices.iter().filter_map(|&(name, selected)| selected.then_some(name)).collect();
@@ -1738,50 +1772,38 @@ fn harnesses(args: &Args, mcp: bool) -> Vec<&'static str> {
     }).collect()
 }
 
-pub fn cmd_install_hooks(args: &Args) -> i32 {
-    for harness in harnesses(args, false) {
-        if args.apply {
-            match crate::install::apply(harness, None) {
-                Ok(msg) => println!("{}", msg),
-                Err(e) => {
-                    eprintln!("everett: {}: {}", harness, e);
-                    return 1;
-                }
-            }
-        } else {
-            println!("## {}", harness);
-            println!("{}", crate::install::snippet(harness));
-        }
-    }
-    if !args.apply {
-        println!("# run again with --apply to merge these (a backup is written first)");
-    } else if let Some(note) = crate::install::launcher::note() {
-        println!("{note}");
-    }
-    0
-}
-
-pub fn cmd_install_mcp(args: &Args) -> i32 {
-    if args.repair && !args.apply {
+pub fn cmd_install(args: &InstallArgs, install: Install) -> i32 {
+    if matches!(install, Install::Mcp { repair: true, .. }) && !args.apply {
         eprintln!("everett: --repair requires --apply (backs up and refreshes the Everett entry).");
         return 2;
     }
-    for harness in harnesses(args, true) {
-        if args.apply {
-            match crate::install::apply_mcp(harness, args.repair) {
-                Ok(msg) => println!("{}", msg),
-                Err(e) => {
-                    eprintln!("everett: {}: {}", harness, e);
-                    return 1;
-                }
+    for harness in harnesses(args, matches!(install, Install::Mcp { hermes: true, .. })) {
+        if !args.apply {
+            let snippet = match install {
+                Install::Hooks => crate::install::snippet(harness),
+                Install::Mcp { .. } => crate::install::mcp_snippet(harness),
+            };
+            println!("## {harness}\n{snippet}");
+            continue;
+        }
+        let result = match install {
+            Install::Hooks => crate::install::apply(harness, None),
+            Install::Mcp { repair, .. } => crate::install::apply_mcp(harness, repair),
+        };
+        match result {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("everett: {harness}: {e}");
+                return 1;
             }
-        } else {
-            println!("## {}", harness);
-            println!("{}", crate::install::mcp_snippet(harness));
         }
     }
     if !args.apply {
-        println!("# run again with --apply to register it (a backup is written first)");
+        let action = match install {
+            Install::Hooks => "merge these",
+            Install::Mcp { .. } => "register it",
+        };
+        println!("# run again with --apply to {action} (a backup is written first)");
     } else if let Some(note) = crate::install::launcher::note() {
         println!("{note}");
     }
@@ -1799,36 +1821,45 @@ fn auth_provider(provider: Option<&str>) -> crate::error::Result<()> {
 pub fn cmd_login(provider: Option<&str>, options: &crate::cloudflare_auth::LoginOptions, json: bool) -> i32 {
     match auth_provider(provider) {
         Ok(()) => crate::cloudflare_auth::cmd_login(options, json),
-        Err(e) => { eprintln!("everett login: {e}"); e.code },
+        Err(e) => { eprintln!("everett account login: {e}"); e.code },
     }
 }
 
 pub fn cmd_whoami(provider: Option<&str>, json: bool) -> i32 {
     match auth_provider(provider) {
         Ok(()) => crate::cloudflare_auth::cmd_whoami(json),
-        Err(e) => { eprintln!("everett whoami: {e}"); e.code },
+        Err(e) => { eprintln!("everett account whoami: {e}"); e.code },
     }
 }
 
 pub fn cmd_logout(provider: Option<&str>, revoke_device: bool, json: bool) -> i32 {
     match auth_provider(provider) {
         Ok(()) => crate::cloudflare_auth::cmd_logout(revoke_device, json),
-        Err(e) => { eprintln!("everett logout: {e}"); e.code },
+        Err(e) => { eprintln!("everett account logout: {e}"); e.code },
     }
 }
 
 #[cfg(test)]
-mod wake_reply_tests {
+mod tests {
     use super::*;
 
     #[test]
+    fn peer_status_preserves_the_name_as_one_argument() {
+        assert_eq!(peer_status_command("-box", "-id"), "everett status --peer=-box -- -id");
+        assert_eq!(peer_status_command("Max NUC", "123"), "everett status --peer 'Max NUC' 123");
+    }
+
+    #[test]
     fn wake_cli_rejects_noninteractive_invocation_before_session_lookup() {
-        let args = Args {
-            wake: true,
-            to: Some("1f57ab77-c669-4bb6-9ac8-f9a9073de8ea".into()),
-            text: Some("request".into()),
-            ..Args::default()
-        };
-        assert_eq!(cmd_send(&args), 2);
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct TestSend {
+            #[command(flatten)]
+            args: SendArgs,
+        }
+        let args = TestSend::parse_from([
+            "send", "request", "--wake", "--to", "1f57ab77-c669-4bb6-9ac8-f9a9073de8ea",
+        ]);
+        assert_eq!(cmd_send(&args.args, crate::registry::DEFAULT_HOURS), 2);
     }
 }

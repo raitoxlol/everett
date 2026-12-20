@@ -537,13 +537,13 @@ fn t3_cli_json_failed_ping_returns_a_recovery_receipt() {
     assert_eq!(receipt["state"], "queued");
     assert_eq!(receipt["dispatch_state"], "dispatch_unconfirmed");
     assert!(receipt["error"].as_str().unwrap().contains(id));
-    assert!(String::from_utf8_lossy(&failed.stderr).contains(&format!("everett retry {id}")));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(&format!("everett status --retry {id}")));
     let status = run(&["status", id, "--json"]);
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["state"], "queued");
 
     fake_t3(&fx.home(), 0);
-    let retry = run(&["retry", id, "--json"]);
+    let retry = run(&["status", "--retry", id, "--json"]);
     assert!(retry.status.success(), "{retry:?}");
     assert_argv(&fx.home(), id);
     let pending = fx.run(&["inbox", "--session", SESSION, "--peek", "--json"]);
@@ -559,7 +559,7 @@ fn t3_cli_json_failed_ping_returns_a_recovery_receipt() {
         .env_clear().env("HOME", fx.home()).env("EVERETT_HOME", fx.home()).envs(caller)
         .stdout(writer).stderr(std::process::Stdio::piped()).output().unwrap();
     assert_eq!(closed_stdout.status.code(), Some(4), "{closed_stdout:?}");
-    assert!(String::from_utf8_lossy(&closed_stdout.stderr).contains("everett retry"), "{closed_stdout:?}");
+    assert!(String::from_utf8_lossy(&closed_stdout.stderr).contains("everett status --retry"), "{closed_stdout:?}");
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn t3_retry_does_not_nudge_again_after_dispatch_was_confirmed() {
     let output = fx.home().join("t3-argv");
     assert_argv(&fx.home(), id);
     fs::remove_file(&output).unwrap();
-    let retry = fx.run_stdin(&["retry", id, "--json"], "", &env);
+    let retry = fx.run_stdin(&["status", "--retry", id, "--json"], "", &env);
     assert!(retry.status.success(), "{retry:?}");
     assert!(!output.exists(), "retry sent a second T3 nudge: {retry:?}");
     let retry: Value = serde_json::from_slice(&retry.stdout).unwrap();
@@ -630,9 +630,9 @@ fn t3_retry_does_not_nudge_again_after_dispatch_was_confirmed_or_uncertain() {
     for failed in [interrupted, unsaved, missing] {
         let error = String::from_utf8_lossy(&failed.stderr);
         assert!(error.contains("Check the original T3 thread"), "{failed:?}");
-        assert!(!error.contains("use `everett retry"), "{failed:?}");
+        assert!(!error.contains("use `everett status --retry"), "{failed:?}");
         let receipt: Value = serde_json::from_slice(&failed.stdout).unwrap();
-        let retry = run(&["retry", receipt["message_id"].as_str().unwrap(), "--json"]);
+        let retry = run(&["status", "--retry", receipt["message_id"].as_str().unwrap(), "--json"]);
         assert_eq!(retry.status.code(), Some(4), "{retry:?}");
         assert!(!fx.home().join("t3-argv").exists());
     }
@@ -642,7 +642,7 @@ fn t3_retry_does_not_nudge_again_after_dispatch_was_confirmed_or_uncertain() {
     assert_eq!(failed.status.code(), Some(4), "{failed:?}");
     let failed: Value = serde_json::from_slice(&failed.stdout).unwrap();
     fake_t3(&fx.home(), 0);
-    let retry = run(&["retry", failed["message_id"].as_str().unwrap(), "--json"]);
+    let retry = run(&["status", "--retry", failed["message_id"].as_str().unwrap(), "--json"]);
     assert_eq!(retry.status.code(), Some(4), "{retry:?}");
     assert!(String::from_utf8_lossy(&retry.stderr).contains("Check the original T3 thread"), "{retry:?}");
 }
@@ -657,7 +657,7 @@ fn t3_retry_does_not_nudge_again_after_dispatch_was_confirmed_or_in_flight() {
     assert_eq!(failed.status.code(), Some(4), "{failed:?}");
     let failed: Value = serde_json::from_slice(&failed.stdout).unwrap();
     let id = failed["message_id"].as_str().unwrap();
-    let args = ["retry", id, "--json"];
+    let args = ["status", "--retry", id, "--json"];
 
     fake_t3(&fx.home(), 0);
     let script = fs::read_to_string(&bin).unwrap().replace("exit 0", concat!(
@@ -705,7 +705,7 @@ fn t3_retry_reuses_the_original_request_after_dispatch_failure() {
     let queued = peek();
     let id = queued[0]["id"].as_str().unwrap();
     assert_argv(&fx.home(), id);
-    let retry = ["retry", id, "--json"];
+    let retry = ["status", "--retry", id, "--json"];
     fs::remove_file(fx.home().join("t3-argv")).unwrap();
     fake_t3(&fx.home(), 0);
 
@@ -768,7 +768,7 @@ fn t3_retry_reuses_the_original_request_after_dispatch_failure() {
 
     let recovered = run(&retry, "caller");
     assert!(recovered.status.success(), "{recovered:?}");
-    assert!(String::from_utf8_lossy(&first.stderr).contains(&format!("everett retry {id}")));
+    assert!(String::from_utf8_lossy(&first.stderr).contains(&format!("everett status --retry {id}")));
     let receipt: Value = serde_json::from_slice(&recovered.stdout).unwrap();
     assert_eq!(receipt["message_id"], id);
     assert_eq!(receipt["thread_id"], THREAD);
@@ -799,7 +799,7 @@ fn t3_retry_refuses_requests_queued_without_a_ping() {
     let sent = fx.run_stdin(&["send", "--to", THREAD, "--mode", "inbox", "--json", BODY], "", &caller);
     assert!(sent.status.success(), "{sent:?}");
     let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
-    let retry = fx.run_stdin(&["retry", sent["message_id"].as_str().unwrap()], "", &caller);
+    let retry = fx.run_stdin(&["status", "--retry", sent["message_id"].as_str().unwrap()], "", &caller);
     assert_eq!(retry.status.code(), Some(2), "{retry:?}");
     assert!(String::from_utf8_lossy(&retry.stderr).contains("no original T3 ping binding"), "{retry:?}");
 }
@@ -873,7 +873,7 @@ fn t3_retry_rechecks_pickup_after_waiting_for_projection() {
     let db = Connection::open(&projection).unwrap();
     db.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let retry = Command::new(env!("CARGO_BIN_EXE_everett"))
-        .args(["retry", id]).env_clear().env("HOME", fx.home()).env("EVERETT_HOME", fx.home())
+        .args(["status", "--retry", id]).env_clear().env("HOME", fx.home()).env("EVERETT_HOME", fx.home())
         .env("EVERETT_SESSION_ID", "caller").env("EVERETT_T3_BIN", bin)
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .spawn().unwrap();

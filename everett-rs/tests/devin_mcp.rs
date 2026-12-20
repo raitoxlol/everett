@@ -213,27 +213,27 @@ fn devin_doctor_reports_mcp_hooks_and_stale_states() {
     std::fs::create_dir_all(fx.home().join("session-data")).unwrap();
     let text = fx.stdout(&run(&fx, &["doctor"]));
     assert!(
-        text.contains("everett install-mcp --devin --apply"),
+        text.contains("everett setup mcp --devin --apply"),
         "{text}"
     );
-    assert!(text.contains("install-hooks --devin"), "{text}");
+    assert!(text.contains("setup hooks --devin"), "{text}");
     success(&run(&fx, &["install-mcp", "--devin", "--apply"]));
     let text = fx.stdout(&run(&fx, &["doctor"]));
     assert!(
         text.contains("[ok  ]   devin   24 tools over stdio (initialize + tools/list + tools/call passed)"),
         "{text}"
     );
-    assert!(text.contains("install-hooks --devin"), "{text}");
+    assert!(text.contains("setup hooks --devin"), "{text}");
     success(&run(&fx, &["install-hooks", "--devin", "--apply"]));
     let text = fx.stdout(&run(&fx, &["doctor"]));
-    assert!(!text.contains("everett install-mcp --devin"), "{text}");
-    assert!(!text.contains("install-hooks --devin"), "{text}");
+    assert!(!text.contains("everett setup mcp --devin"), "{text}");
+    assert!(!text.contains("setup hooks --devin"), "{text}");
     let mut data = config(&fx);
     data["mcpServers"]["everett"]["disabled"] = json!(true);
     write_config(&fx, &data.to_string());
     let text = fx.stdout(&run(&fx, &["doctor"]));
     assert!(
-        text.contains("everett install-mcp --devin --repair --apply"),
+        text.contains("everett setup mcp --devin --repair --apply"),
         "{text}"
     );
 }

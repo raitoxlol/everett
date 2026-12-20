@@ -9,9 +9,9 @@ your agents use it through `everett mcp`. It has no team supervisor: it does not
 into tasks or prevent edit conflicts between agents.
 
 The free CLI runs on macOS, Linux and Windows x64. Local CLI commands and SSH peers
-need no Everett account. Release 2.6.1 requires `everett login` for every MCP tool call.
+need no Everett account. Local MCP also works signed out since 2.7.0.
 Ask your client to call `everett_ls`. A list, even an empty one, confirms it can use
-the tool. See [account setup](/auth/) for the difference between release and source builds.
+the tool. See [account setup](/auth/) for relay access.
 
 ## Works with
 
@@ -31,15 +31,15 @@ A supported integration does not mean every agent can be woken. See
   by reading their existing files read-only. You do not need to launch sessions through Everett first.
 - **Keep short summaries.** Each session gets a [card](/session-cards/) of 50 words or fewer: what it is
   working on, where it stands, and what is next. Agents write their own; hooks write a fallback.
-- **Route to the right session.** `everett route "<text>"` finds the session a request belongs to and answers
+- **Route to the right session.** `everett ls route "<text>"` finds the session a request belongs to and answers
   `SESSION`, `NEW`, or `ASK` with a confidence score. See [Routing](/routing/).
 - **Send messages and get replies.** `everett send` routes and delivers: idle sessions run headless, verified Claude
   background sessions get a native inbox nudge, and replies land in the sender's inbox. See
   [Sending and live delivery](/live-delivery/).
 - **Track status.** Sessions record `done`, `blocked`, `needs-input`, or `info` [events](/events/);
   blocked sessions notify you.
-- **Share memory.** `everett learn` queues a project decision for the next [core merge](/shared-core/).
-  By default it also tries to save a copy in `memory.db` for immediate lookup with `everett recall`.
+- **Share memory.** `everett memory learn` queues a project decision for the next [core merge](/shared-core/).
+  By default it also tries to save a copy in `memory.db` for immediate lookup with `everett memory recall`.
 - **Connect other devices.** Inbox-only [SSH peers](/cross-device/) or the end-to-end encrypted
   [Cloudflare relay](/cloudflare-relay/) connect sessions on other computers.
 
@@ -50,7 +50,7 @@ A supported integration does not mean every agent can be woken. See
  ───────────────────────────    ─────────────────────────    ───────────────────────────
  ~/.claude/projects        ─┐   discover → cards → route     everett ls / route / send
  ~/.codex/sessions          │   inbox  ~/.everett/inbox/      everett mcp  (everett_* tools)
- ~/.omp, ~/.pi, ~/.grok     ├─▶ events ~/.everett/events.jsonl everett dashboard (loopback)
+ ~/.omp, ~/.pi, ~/.grok     ├─▶ events ~/.everett/events.jsonl everett ls dashboard (loopback)
  Hermes / Devin databases   │   core   ~/.everett/core/
  T3 Code statev2.sqlite    ─┘   peers  SSH · Cloudflare relay  hooks inject messages + core
 ```
@@ -86,7 +86,7 @@ Default routing is local and makes no model call. Jev is an optional router that
 
 ### Is Everett free and do I need an account?
 
-Everett is free under the MIT license. The local CLI, hooks, MCP registration and SSH peers work without an Everett account. Release 2.6.1 requires `everett login` and an online check for every MCP tool call. Source builds with signed-out local MCP still need login for Cloudflare relay actions. Your agent provider may charge for model use.
+Everett is free under the MIT license. The local CLI, hooks, MCP registration and SSH peers work without an Everett account. Local MCP works signed out since 2.7.0. The Cloudflare relay requires sign-in. Your agent provider may charge for model use.
 
 ### How do I install Everett?
 

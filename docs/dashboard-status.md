@@ -2,7 +2,7 @@
 
 Use `everett status <message-id> --json` or native MCP `everett_status` for
 a request from the current local sender. For an encrypted relay request, use
-`everett peer status <peer> <message-id>` or native MCP `everett_agent_status`.
+`everett status --peer <peer> <message-id> --json` or native MCP `everett_agent_status`.
 Lookups remain scoped to the current sender or relay account and key. A missing,
 foreign, or unauthorized ID returns the existing error.
 

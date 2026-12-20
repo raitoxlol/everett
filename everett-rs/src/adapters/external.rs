@@ -29,8 +29,7 @@ pub struct Registration {
     pub title: String,
     pub cwd: String,
     pub updated: f64,
-    /// Optional relay target `PEER/HARNESS/SESSION`: sends ride the durable
-    /// encrypted relay instead of the local inbox file.
+    /// Optional peer destination `PEER/HARNESS/SESSION`.
     #[serde(default)]
     pub device: Option<String>,
 }
@@ -81,9 +80,7 @@ impl Store {
         records
     }
 
-    /// The bound relay target (`PEER/HARNESS/SESSION`) for a registered external
-    /// inbox, if any. Sends to bound registrations leave this device through the
-    /// encrypted relay and stay queued server-side until the remote peer picks up.
+    /// A bound inbox sends to PEER/HARNESS/SESSION over that peer's configured transport.
     pub fn device_target(&self, id: &str) -> Option<String> {
         self.get(id).ok().flatten().and_then(|r| r.device)
     }
@@ -215,6 +212,7 @@ pub fn scan(harness: &str) -> Vec<Session> {
         let mut session = Session::new(&record.harness, &record.id, &record.cwd, "", "", record.updated);
         session.title = record.title;
         session.source = "external".into();
+        session.remote_registration = record.device.is_some();
         sessions.push(session);
     }
     sessions

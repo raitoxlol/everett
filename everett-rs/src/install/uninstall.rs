@@ -1,4 +1,4 @@
-//! `everett uninstall`: take Everett's registrations back out of harness settings.
+//! `everett setup uninstall`: take Everett's registrations back out of harness settings.
 //!
 //! A dry run unless `--apply`. Only what Everett writes is removed: its exact
 //! hook commands and MCP launches, the retired Python package's equivalents, and
@@ -437,7 +437,7 @@ fn other_registrations() -> Vec<String> {
         #[cfg(not(windows))]
         let scheduled = scheduler.path().exists() || scheduler.path().with_extension("service").exists();
         if scheduled {
-            steps.push(format!("{} nightly merge: `everett trunk schedule --remove --apply`", scheduler.name()));
+            steps.push(format!("{} nightly merge: `everett memory trunk schedule --remove --apply`", scheduler.name()));
         }
     }
     let hermes = hermes_active_home();
@@ -466,7 +466,7 @@ fn other_registrations() -> Vec<String> {
     }
     let keys = fs::read_to_string(home().join(".ssh/authorized_keys")).unwrap_or_default();
     for (_, client) in keys.lines().filter_map(|line| line.rsplit_once("# everett-peer:")) {
-        let step = format!("SSH peer key: `everett peer revoke {}`", shlex_quote(client.trim()));
+        let step = format!("SSH peer key: `everett connect peer revoke {}`", shlex_quote(client.trim()));
         if !steps.contains(&step) {
             steps.push(step);
         }
@@ -502,7 +502,7 @@ pub fn run(apply: bool) -> i32 {
     }
     by_hand.extend(other_registrations());
 
-    println!("everett uninstall{}", if apply { "" } else { " (dry run: nothing has changed)" });
+    println!("everett setup uninstall{}", if apply { "" } else { " (dry run: nothing has changed)" });
     let removals = !done.is_empty();
     if !removals {
         println!("Nothing to remove: no Everett hooks, MCP servers or extensions that can be removed automatically.");
@@ -520,7 +520,7 @@ pub fn run(apply: bool) -> i32 {
     }
     println!("\nKept: ~/.everett (cards, memory, config) and the everett binary.");
     if removals && !apply {
-        println!("Run `everett uninstall --apply` to remove them; each file is backed up first.");
+        println!("Run `everett setup uninstall --apply` to remove them; each file is backed up first.");
     } else if removals {
         println!("Restart running agents so they stop calling Everett.");
     }

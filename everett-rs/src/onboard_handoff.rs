@@ -163,17 +163,17 @@ fn apply(plan: Plan) -> Vec<(&'static str, Result<String, String>)> {
 
 pub fn run(token: Option<&str>, preview: bool, conflicting_options: bool) -> i32 {
     let Some(token) = token else {
-        eprintln!("everett onboard: --handoff-preview requires --handoff");
+        eprintln!("everett setup: --handoff-preview requires --handoff");
         return 2;
     };
     if conflicting_options {
-        eprintln!("everett onboard: --handoff cannot be combined with existing onboarding options");
+        eprintln!("everett setup: --handoff cannot be combined with existing onboarding options");
         return 2;
     }
     let plan = match parse_token(token) {
         Ok(plan) => plan,
         Err(error) => {
-            eprintln!("everett onboard: {error}");
+            eprintln!("everett setup: {error}");
             return 2;
         }
     };
@@ -184,7 +184,7 @@ pub fn run(token: Option<&str>, preview: bool, conflicting_options: bool) -> i32
         return 0;
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        eprintln!("everett onboard: --handoff requires interactive stdin and stdout; use --handoff-preview to inspect without applying");
+        eprintln!("everett setup: --handoff requires interactive stdin and stdout; use --handoff-preview to inspect without applying");
         return 2;
     }
     println!("{summary}");

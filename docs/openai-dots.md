@@ -26,16 +26,16 @@ The examples below use the same ids as [Grok Bot registration](grok-bot.md).
 2. Register that same id for local listing and routing:
 
    ```sh
-   everett external add \
+   everett connect external add \
      --id ext-dot-wright --harness openai-dot \
      --title 'Owner-authorized Dot'
    ```
 
-   `everett external add --id` and the config `agent_id` must be the same
+   `everett connect external add --id` and the config `agent_id` must be the same
    string. The gateway binds `EVERETT_SESSION_ID` from `agent_id` and does not
    write the registration. If the two differ, `everett_whoami` shows the config
    id and local agents cannot address the registered one.
-3. Check the gateway locally before the tunnel uses it. `everett gateway
+3. Check the gateway locally before the tunnel uses it. `everett connect gateway
    --config ~/.config/everett/dot.json` should start and wait on MCP stdio.
    Do not point the tunnel at bare `everett mcp`: that bypasses the gateway's
    restrictions.
@@ -113,7 +113,7 @@ OpenAI help, and the one that worked here, is
 Connectors, add the custom MCP server from that screen. The tunnel id and
 authentication choices are the same. Prefer Plugins when both exist.
 
-Put the runtime key in an owner-only env file. `everett tunnel watch` reads
+Put the runtime key in an owner-only env file. `everett connect tunnel watch` reads
 this file and passes `CONTROL_PLANE_API_KEY` to the client. It refuses a
 group- or world-readable file, a symlink, or a file that sets
 `OPENAI_ADMIN_KEY`, and it does not forward an inherited `OPENAI_ADMIN_KEY`.
@@ -132,7 +132,7 @@ tunnel-client init \
   --sample sample_mcp_stdio_local \
   --profile everett-dot \
   --tunnel-id YOUR_TUNNEL_ID \
-  --mcp-command "/absolute/path/to/everett gateway --config /absolute/path/to/dot.json"
+  --mcp-command "/absolute/path/to/everett connect gateway --config /absolute/path/to/dot.json"
 tunnel-client doctor --profile everett-dot --explain
 ```
 
@@ -299,7 +299,7 @@ new control-plane connection. The in-process backoff had not started forwarding
 again. Treat that as a stuck poll the client did not recover from, not as a
 vendor patch you can turn on.
 
-`everett tunnel watch` is the supported keeper:
+`everett connect tunnel watch` is the supported keeper:
 
 - It runs `tunnel-client run --profile everett-dot`.
 - It restarts the client when the process exits.
@@ -318,7 +318,7 @@ vendor patch you can turn on.
   `sk-…` tokens redacted. The env file is never printed.
 
 ```sh
-everett tunnel watch \
+everett connect tunnel watch \
   --profile everett-dot \
   --env-file ~/.config/everett/tunnel.env
 ```

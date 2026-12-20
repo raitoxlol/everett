@@ -35,7 +35,7 @@ Everett's unit of work is the real harness session. It can:
 
 Everett is not a team runtime. It does not provide an autonomous lead that decomposes a project, supervises teammates, or prevents file conflicts. It also does not make every agent wakeable: some sessions can be resumed headless, some open sessions have native or extension wake paths, and others rely on hooks or explicit MCP polling. Remote delivery is inbox-only. Receipts are evidence about queueing, pickup, and replies, not proof that the requested task succeeded. See [Delivery policy](message-delivery.md) and [Agent support and wake](agent-support.md).
 
-Local CLI discovery, routing, inboxes, hooks and SSH peers need no Everett account. Release 2.6.1 requires `everett login` for all MCP calls. See [native MCP sign-in](auth.md#native-mcp-sign-in) for source builds. Optional Jev routing and the optional Cloudflare relay use network services; the relay encrypts message bodies but still exposes account, device, timing, and routing metadata described in the [relay threat model](relay-threat-model.md).
+Local CLI discovery, routing, inboxes, hooks and SSH peers need no Everett account. [Local MCP](auth.md#native-mcp-sign-in) works signed out since 2.7.0. Optional Jev routing and the optional Cloudflare relay use network services; the relay encrypts message bodies but still exposes account, device, timing, and routing metadata described in the [relay threat model](relay-threat-model.md).
 
 ### Is Everett an alternative to MCP Agent Mail?
 
@@ -46,7 +46,7 @@ Yes, if the job is to contact a session you already started. For example, use `e
 | Who gets the request? | An existing session, by ID or a routing match | An agent registered in a project |
 | How do you follow up? | Check the original message ID for pickup and a reply | Read the threaded mailbox or search the archive |
 | Who is editing a path? | Agree on ownership separately | Agents can reserve paths for a time. The reservations are advisory. |
-| What can you try locally? | The free CLI lists eight supported agent types. Release 2.6.1 requires login for MCP calls. | The README walks through project registration, agent names, a reservation and a message. See its [license and rider](https://github.com/Dicklesworthstone/mcp_agent_mail_rust/blob/main/LICENSE). |
+| What can you try locally? | The free CLI lists eight supported agent types. Local MCP works offline since 2.7.0. | The README walks through project registration, agent names, a reservation and a message. See its [license and rider](https://github.com/Dicklesworthstone/mcp_agent_mail_rust/blob/main/LICENSE). |
 
 If you only need another opinion on the diff, [OpenAI’s Codex plugin for Claude Code](https://github.com/openai/codex-plugin-cc) offers `/codex:review`. Use Everett when the reply needs to come from a particular session with its own history.
 

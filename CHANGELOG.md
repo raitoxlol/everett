@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Start with nine top-level commands instead of 39. Setup, session tools, inbox replies, events, memory, accounts and connections each have one place in help. Existing 2.x command lines still work.
+- Run `everett status` to see delivery states for recent sends, `everett status ID` to read a reply or `everett status --retry ID` to nudge a queued T3 request. Use `everett account devices` for device IDs or add `--names` for labels.
+- Use `everett ls --peer NAME` to copy a remote preview and `everett status --peer NAME ID` to check the reply. Older peer commands still work.
+- Find a session, preview a send and check the reply from one screen of help. In the terminal wizard, press Enter for local setup, Enter to review detected agents and `a` to apply. Sign-in and historical cards are optional.
+- Copy exact `--to local:HARNESS/SESSION` addresses from `everett ls` or ambiguous matches. Local MCP accepts the same addresses. JSON listings stay compatible.
+- Skip historical counts during setup, read T3 threads once per directory lookup and skip unrelated cards for exact targets. The dashboard and CLI share card freshness rules.
+- CLI and MCP use one delivery decision. Remote sends require explicit inbox mode. Local ping fallback enforces message size limits and checks watcher liveness after queueing.
+- Report unreadable pickup and reply files. Bound CLI inbox reads preserve hop counts for selected messages.
+
 ## 2.7.0 (2026-12-14)
 
 Verification scope: release checks cover isolated local CLI/MCP inbox delivery, offline diagnostics, and Worker fixture/mixed-version recovery. Hosted remote MCP deployment and cross-provider live wake/pickup acceptance remain separate operational gates.

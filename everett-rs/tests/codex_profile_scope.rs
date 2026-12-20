@@ -456,7 +456,7 @@ fn codex_mcp_treats_a_registered_profile_alias_as_stale_before_retargeting() {
     assert!(!stale.status.success(), "{stale:?}");
     let detail = String::from_utf8_lossy(&stale.stderr);
     assert!(
-        detail.contains("install-mcp --codex --repair --apply"),
+        detail.contains("setup mcp --codex --repair --apply"),
         "{detail}"
     );
     run(
@@ -639,7 +639,7 @@ fn codex_mcp_repair_replaces_stale_home_and_preserves_other_settings() {
             "{detail}"
         );
         assert!(
-            detail.contains("install-mcp --codex --repair --apply"),
+            detail.contains("setup mcp --codex --repair --apply"),
             "{detail}"
         );
         run(

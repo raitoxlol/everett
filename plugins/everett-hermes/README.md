@@ -43,7 +43,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
   address book.
   Everett 2.4.1 labels exact IDs; runtimes that advertise `name` can filter those IDs
   by name. Either way, pass `ids`.
-- No account is needed for local tools. Run `everett login` in the same local Everett profile only for
+- No account is needed for local tools. Run `everett account login` in the same local Everett profile only for
   Cloudflare relay and cross-device features. Everett 2.6.1 and older require it for every tool call.
 - Hermes Agent `>=0.20` with native plugin support (tested on 0.23.3).
 
@@ -90,11 +90,11 @@ few seconds and run it again; config is unchanged until it succeeds.
 
 Restart Hermes (or the Hermes gateway) after enabling. Remove it with `hermes plugins remove everett-hermes`.
 
-If you previously added a manual `mcp_servers.everett` entry, remove it from the active profile's `config.yaml` so Hermes does not expose duplicate Everett tools. The default profile uses `~/.hermes/config.yaml`; `everett install-mcp --hermes` prints its manual fallback for that default path, so adapt it to the selected profile when using a named profile or custom `HERMES_HOME`. It does not edit configuration or support `--apply`. The manual entry has no session-ID override, so process detection can bind only one unambiguous interactive Hermes CLI session in the server's directory. An explicit `EVERETT_SESSION_ID` or `HERMES_SESSION_ID` binds that one session instead; it does not provide the native plugin's per-session gateway binding.
+If you previously added a manual `mcp_servers.everett` entry, remove it from the active profile's `config.yaml` so Hermes does not expose duplicate Everett tools. The default profile uses `~/.hermes/config.yaml`; `everett setup mcp --hermes` prints its manual fallback for that default path, so adapt it to the selected profile when using a named profile or custom `HERMES_HOME`. It does not edit configuration or support `--apply`. The manual entry has no session-ID override, so process detection can bind only one unambiguous interactive Hermes CLI session in the server's directory. An explicit `EVERETT_SESSION_ID` or `HERMES_SESSION_ID` binds that one session instead; it does not provide the native plugin's per-session gateway binding.
 
 ## Active Hermes profile and doctor
 
-`everett doctor` inspects the selected profile's plugin files and `config.yaml`. It reports native plugin installation/enablement, recognizes an older portable package, and flags a manual `mcp_servers.everett` entry when it duplicates an enabled native plugin. It checks configuration state; it does not prove that a running Hermes client loaded the plugin or that a session call works.
+`everett setup doctor` inspects the selected profile's plugin files and `config.yaml`. It reports native plugin installation/enablement, recognizes an older portable package, and flags a manual `mcp_servers.everett` entry when it duplicates an enabled native plugin. It checks configuration state; it does not prove that a running Hermes client loaded the plugin or that a session call works.
 
 Profile selection follows Hermes's home settings: a non-empty `HERMES_HOME` overrides the default root, with `~/` (or `~\` on Windows) expanded against OS `$HOME`; otherwise the root is `$HOME/.hermes` (not `EVERETT_HOME`). A valid non-`default` name in that root's `active_profile` selects `profiles/<name>` when that directory exists; otherwise the root/default profile is inspected. Edit settings and remove duplicate MCP entries in the selected profile's `config.yaml`.
 
@@ -128,7 +128,7 @@ live wake. The MCP server still needs `EVERETT_SESSION_ID`/`HERMES_SESSION_ID` i
 or a detectable Hermes process for session-bound calls. Use the native plugin
 for inbox and delivery calls that require a generation pin.
 
-The manual `everett install-mcp --hermes` entry is a separate basic setup for Hermes itself, not
+The manual `everett setup mcp --hermes` entry is a separate basic setup for Hermes itself, not
 the portable Agent Plugins fallback. Use it only instead of the native plugin; the printed entry
 does not add the native plugin's per-session bridge, hooks, or commands, and a static session ID
 binds only that one session. Use the native plugin for generation-bound delivery.
@@ -174,7 +174,7 @@ the session's next turn through `pre_llm_call`, `transform_tool_result`, and `pr
 
 - **No fabricated identity**: native tool calls require a valid Hermes session ID and never fall back to process-based heuristics. Foreign harness env vars (`CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, etc.) are stripped from child processes.
 - **Allowlisted child environment**: the `everett` child gets only `PATH`, `HOME`, the locale/terminal/temp names, `XDG_*`, `SSH_AUTH_SOCK`, `HERMES_HOME`/`HERMES_PROFILE`, and `EVERETT_*`. Provider keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) are never forwarded. The only secret added back is `TYPESAFE_API_KEY`, declared in `plugin.yaml` and read through `agent.secret_scope.get_secret`.
-- **Account boundary**: local tools need no account. Everett verifies `everett login` online before any Cloudflare relay operation.
+- **Account boundary**: local tools need no account. Everett verifies `everett account login` online before any Cloudflare relay operation.
 - **Untrusted inbox isolation**: inbox hooks and live wake traverse owned, non-group/world-writable ancestor directories and read only user-owned, private (`0600`) regular files via `O_NOFOLLOW` with per-record bounds, validate session and message IDs against strict ASCII patterns, exclude relay and named-peer records from live wake, and emit only constant-template notices containing IDs—never raw sender text.
 - **Approval policy**: Hermes requires approval for every operation that can start or nudge a turn: any `everett_send` or `everett_broadcast` whose `mode` is not exactly `inbox` (a missing mode means ping, and unrecognized modes count too), replies included, plus `everett_retry`. Queue-only calls (`mode: "inbox"`, `everett_agent_send`) need no approval. A profile owner can set `allow_ping_without_prompt: true` under `plugins.entries.everett-hermes.settings` to grant standing permission for ordinary `everett_send` pings. Everett still applies its transport rules, and Hermes keeps its approval checks for broadcasts, spawns, resumes, automatic delivery, run-starting controls, and T3 wake retries. Headless Hermes runs started by Everett cannot start further runs. On Hermes hosts that expose final-tool authorization, the plugin registers `pre_tool_authorize` so the policy sees the final tool arguments after rewrites. Older hosts use the legacy `pre_tool_call` hook instead.
 - **No recursion**: when Everett spawns Hermes with `EVERETT_SEND` set, prompt injection, inbox hooks, auto-cards, and live wake stay silent.
@@ -192,7 +192,7 @@ the session's next turn through `pre_llm_call`, `transform_tool_result`, and `pr
   IDs only. Under `plugins.isolation: host` no thread starts (see
   [Live wake under host isolation](#live-wake-under-host-isolation)).
 - **Network:** the plugin opens no connections itself. The `everett` binary contacts Everett's
-  account and relay service only for what you configure there (`everett login`, cross-device or
+  account and relay service only for what you configure there (`everett account login`, cross-device or
   hosted inbox delivery).
 - **No telemetry and no self-update.** Updates come only from a new catalog pin.
 

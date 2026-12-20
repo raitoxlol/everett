@@ -94,7 +94,7 @@ class BinaryDiscoveryTests(unittest.TestCase):
         self.assertIn("2.3.9", message)
         self.assertIn(EVERETT.MIN_EVERETT, message)
         self.assertIn(EVERETT.INSTALL_COMMAND, message)
-        self.assertIn("everett login", message)
+        self.assertIn("everett account login", message)
 
     def test_minimum_version_is_accepted(self):
         binary = self._fake_binary(self.home / ".local" / "bin" / "everett", version=EVERETT.MIN_EVERETT)
@@ -136,7 +136,7 @@ class BinaryDiscoveryTests(unittest.TestCase):
         for location in self.locations:
             self.assertIn(location, message)
         self.assertIn(EVERETT.INSTALL_COMMAND, message)
-        self.assertIn("everett login", message)
+        self.assertIn("everett account login", message)
 
     def test_configured_missing_message_names_the_setting(self):
         message = EVERETT.missing_binary_message("/nope/everett")
@@ -166,7 +166,7 @@ class BinaryDiscoveryTests(unittest.TestCase):
             pool.close_all()
         self.assertTrue(result.get("isError"))
         self.assertIn("Everett unavailable", result["error"])
-        self.assertIn("everett login", result["error"])
+        self.assertIn("everett account login", result["error"])
         self.assertIn("restart Hermes", result["error"])
 
     def test_pool_call_preserves_json_rpc_tool_errors_verbatim(self):

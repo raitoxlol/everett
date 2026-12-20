@@ -119,11 +119,11 @@ fn require_with_hint(action: CloudflareAction, hint: &str) -> Result<()> {
         AccountState::Verified(_) => return Ok(()),
         AccountState::SignedOut => (
             REQUIRED,
-            format!("{name} needs a signed-in Everett account. Run `everett login` in this Everett profile, then retry.{hint} Nothing was sent; local tools work signed out."),
+            format!("{name} needs a signed-in Everett account. Run `everett account login` in this Everett profile, then retry.{hint} Nothing was sent; local tools work signed out."),
         ),
         AccountState::Unverified(reason) => (
             UNVERIFIED,
-            format!("{name} needs a verified Everett account. {reason} Check with `everett whoami` or sign in again with `everett login`.{hint} Nothing was sent; local tools still work."),
+            format!("{name} needs a verified Everett account. {reason} Check with `everett account whoami` or sign in again with `everett account login`.{hint} Nothing was sent; local tools still work."),
         ),
     };
     Err(EverettError::new(1, json!({"code":code,"action":name,"error":message}).to_string()))
@@ -144,7 +144,7 @@ pub(crate) fn require_if_relay_destination(target: &str, action: CloudflareActio
     require_with_hint(
         action,
         if unknown_ssh_peer {
-            " If you meant an SSH peer, run `everett peer list` to check its exact name."
+            " If you meant an SSH peer, run `everett connect peer list` to check its exact name."
         } else {
             ""
         },

@@ -10,7 +10,7 @@ Retired credentials and relay trust state are never imported.
 
 ## Same-owner Cloudflare devices
 
-Run `everett relay` on each registered device. Same-owner Cloudflare devices verify
+Run `everett connect relay` on each registered device. Same-owner Cloudflare devices verify
 active signed bundles through the authenticated service without manual pins.
 Call `everett_agent_relay` with `{"action":"names"}` to discover hosted names.
 Send through `everett_send` to `Max NUC/codex/SESSION_ID` using a unique name and
@@ -48,7 +48,7 @@ own Cloudflare device credentials. The recipient registers an address against on
 exact harness/session:
 
 ```sh
-everett relay register-inbox review@team --harness claude --session SESSION_ID
+everett connect relay register-inbox review@team --harness claude --session SESSION_ID
 ```
 
 An active address cannot be silently rebound to another device or inbox. The first owner to
@@ -59,10 +59,10 @@ its exact sender owner/device has an active grant for that inbox.
 The receiving owner or authorized admin grants that exact sender:
 
 ```sh
-everett relay grant-inbox review@team --sender-owner SENDER_OWNER --sender-device SENDER_DEVICE
+everett connect relay grant-inbox review@team --sender-owner SENDER_OWNER --sender-device SENDER_DEVICE
 ```
 
-The sender account can report these values with `everett relay whoami`; its output fields are
+The sender account can report these values with `everett connect relay whoami`; its output fields are
 named `owner` and `deviceId`. The receiving account uses them to create the grant.
 The grant is scoped to this address and sender identity; it does not add the sender to the
 recipient account or expose other inboxes or sessions. The sender can then use the CLI or the
@@ -73,22 +73,22 @@ everett send --to review@team --mode inbox "Please review this change"
 ```
 
 An addressed send creates a new hop-1 root request. For a correlated reply on that request and
-grant, the recipient uses the message ID with `everett reply`:
+grant, the recipient uses the message ID with `everett inbox reply`:
 
 ```sh
-everett reply MESSAGE_ID "This review looks good"
+everett inbox reply MESSAGE_ID "This review looks good"
 ```
 
 `everett_agent_send` and `everett_agent_relay`'s device
 directory remain same-owner MCP surfaces; grant and address administration uses the CLI.
-The sender's local `everett access` policy can still block outbound cross-account traffic, and
+The sender's local `everett connect access` policy can still block outbound cross-account traffic, and
 the recipient's local policy can still reject inbound messages. These local settings do not
 revoke the hosted grant; the inbox owner must revoke it separately below.
 
 Revoke one grant from the inbox device or an account admin with the returned grant ID:
 
 ```sh
-everett relay revoke-inbox-grant GRANT_ID
+everett connect relay revoke-inbox-grant GRANT_ID
 ```
 
 Revocation blocks later relay resolution and use of that grant, including queued pickup and
@@ -97,7 +97,7 @@ address revokes all active grants; run this on the receiving account's inbox dev
 account admin:
 
 ```sh
-everett relay register-inbox review@team --harness claude --session SESSION_ID --remove
+everett connect relay register-inbox review@team --harness claude --session SESSION_ID --remove
 ```
 
 Cross-account content is labeled external/untrusted after import. The relay encrypts message
@@ -119,7 +119,7 @@ to 32 sessions per agent. An updated Cloudflare Worker is required.
 
 ## Register and pin
 
-Start `everett relay` on each device. It writes to local inboxes. Optional local
+Start `everett connect relay` on each device. It writes to local inboxes. Optional local
 receiver policies control wake actions. Within the agent's Everett MCP connection:
 
 ```json

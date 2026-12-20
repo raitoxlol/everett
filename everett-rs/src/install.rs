@@ -1,4 +1,4 @@
-//! `everett install-hooks` / `everett install-mcp`: print or merge hook + MCP registrations.
+//! `everett setup hooks` / `everett setup mcp`: print or merge hook + MCP registrations.
 //! `--apply` backs up each file it changes (<file>.everett-bak-<timestamp>), merges
 //! idempotently, never duplicates an Everett entry and never removes anyone else's hooks.
 
@@ -761,6 +761,10 @@ pub fn mcp_entry(harness: &str, data: &Map<String, Value>) -> std::result::Resul
 }
 
 fn mcp_launch_matches(command: &str, args: &[String], harness: &str, windows: bool) -> bool {
+    let args = match args {
+        [group, rest @ ..] if group == "connect" => rest,
+        _ => args,
+    };
     let name = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or_default();
     (name == "everett" || (windows && name.eq_ignore_ascii_case("everett.exe")))
         && args == mcp_args(harness)
@@ -1007,7 +1011,7 @@ pub fn mcp_snippet(harness: &str) -> String {
     let (command, args, env) = mcp_launch();
     match harness {
         "pi" => format!(
-            "# Pi: run `everett install-hooks --pi --apply`; the extension in {} exposes Everett tools through Pi's\n# registerTool API and starts a session-bound MCP bridge. Do not also list it in ~/.pi/agent/mcp.json.\n",
+            "# Pi: run `everett setup hooks --pi --apply`; the extension in {} exposes Everett tools through Pi's\n# registerTool API and starts a session-bound MCP bridge. Do not also list it in ~/.pi/agent/mcp.json.\n",
             pi_extension_path().display()
         ),
         "hermes" => format!(
@@ -1116,7 +1120,7 @@ fn register_mcp(harness: &str, repair: bool) -> std::result::Result<String, Stri
         return apply("pi", None).map(|m| format!("{} (the extension exposes Everett tools through Pi)", m));
     }
     if harness == "hermes" {
-        return Err("Install the native plugin with `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes` (or use `everett install-mcp --hermes` for the manual YAML snippet).".into());
+        return Err("Install the native plugin with `hermes plugins install raitoxlol/everett#plugins/everett-hermes --no-enable && hermes plugins enable everett-hermes` (or use `everett setup mcp --hermes` for the manual YAML snippet).".into());
     }
     let requested_path = mcp_path(harness);
     let settings = match harness {
@@ -1154,7 +1158,7 @@ fn register_mcp(harness: &str, repair: bool) -> std::result::Result<String, Stri
     if old.is_some() && !repair && !legacy {
         let (state, detail) = mcp_entry_status(harness, old.as_ref(), codex_home.map(Path::new));
         if state != "ready" {
-            return Err(format!("{}; run `everett install-mcp --{} --repair --apply`", detail, harness));
+            return Err(format!("{}; run `everett setup mcp --{} --repair --apply`", detail, harness));
         }
         if needs_schema {
             let mut fixed = data.clone();
@@ -1613,6 +1617,14 @@ pub fn hermes_plugin_status() -> (Option<bool>, String, Option<&'static str>) {
 #[cfg(test)]
 mod mcp_tests {
     use super::*;
+
+    #[test]
+    fn grouped_mcp_launch_still_requires_the_exact_harness() {
+        let args = ["connect", "mcp", "--harness", "omp"].map(str::to_owned);
+        assert!(mcp_launch_matches("everett", &args, "omp", false));
+        assert!(!mcp_launch_matches("everett", &args, "devin", false));
+        assert!(!mcp_launch_matches("everett", &args[..1], "codex", false));
+    }
 
     #[test]
     fn recognizes_windows_mcp_launcher_with_exact_arguments() {

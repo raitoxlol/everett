@@ -21,7 +21,7 @@ fn missing_harness_fails_before_waiting_for_a_session() {
     assert!(start.elapsed() < Duration::from_secs(5));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_ne!(out.status.code(), Some(0));
-    assert!(err.contains("not on PATH") && err.contains("everett doctor"), "{err}");
+    assert!(err.contains("not on PATH") && err.contains("everett setup doctor"), "{err}");
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn doctor_probes_stdio_and_explains_empty_home() {
     let out = fx.run_stdin(&["doctor"], "", &[("PATH", "/nonexistent")]);
     assert_eq!(out.status.code(), Some(0));
     let text = fx.stdout(&out);
-    assert!(text.contains("24 tools over stdio") && text.contains("No harness CLI") && text.contains("everett onboard --yes"), "{text}");
+    assert!(text.contains("24 tools over stdio") && text.contains("No harness CLI") && text.contains("everett setup --yes"), "{text}");
     assert!(!text.contains("\nhealthy\n"));
 }
 

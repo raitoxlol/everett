@@ -88,7 +88,7 @@ inside a T3-created provider session.
 
 Ask the agent already running in the receiving T3 thread to drive these checks.
 Use the same Everett profile for the terminal and the MCP server. Local CLI listing
-needs no sign-in. Release 2.6.1 requires it for MCP calls. If it is missing, stop and obtain authorization before running `everett login`.
+and local MCP tools work signed out on 2.7.0 and later. Ask before signing in for relay access.
 
 1. The agent runs `everett ls --json` and identifies its exact underlying provider
    session ID. A T3 application thread ID is a destination alias, not a caller ID.

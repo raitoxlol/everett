@@ -2,7 +2,7 @@
 
 A local stdio plugin for the ChatGPT desktop app (Codex mode) and Codex.
 Uses the existing Everett account without a ChatGPT hosted OAuth connector.
-Local tools need no account. Run `everett login` in the same Everett profile only for
+Local tools need no account. Run `everett account login` in the same Everett profile only for
 Cloudflare relay and cross-device features; Everett verifies the account online before
 each relay operation. Everett 2.6.1 and older require sign-in for every tool call.
 Requires Python 3.9+ and Everett 2.2.1+. Remote delivery still uses the configured

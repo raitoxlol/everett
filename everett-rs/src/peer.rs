@@ -190,7 +190,7 @@ pub fn peers() -> Result<BTreeMap<String, Peer>> {
 fn load(name: &str) -> Result<Peer> {
     let path = config_path(name)?;
     let raw =
-        fs::read(path).map_err(|_| bad(format!("unknown peer {name:?}; use everett peer add")))?;
+        fs::read(path).map_err(|_| bad(format!("unknown peer {name:?}; use everett connect peer add")))?;
     serde_json::from_slice(&raw).map_err(|e| bad(format!("invalid peer config: {e}")))
 }
 
@@ -1049,7 +1049,7 @@ pub fn send_as(
     let mut result = result;
     result["peer"] = json!(name);
     result["idempotency_key"] = json!(key);
-    result["pickup"] = json!("remote inbox polling or hook; replies via peer status");
+    result["pickup"] = json!("remote inbox polling or hook; check replies with everett status --peer <peer> <message-id>");
     Ok(result)
 }
 
@@ -1192,7 +1192,7 @@ fn remove_alias_binding<T>(
         )),
         None if cloudflare => remove_cloudflare(),
         None if ssh => remove_ssh(),
-        None => Err(bad("unknown peer; use everett peer add")),
+        None => Err(bad("unknown peer; use everett connect peer add")),
         Some("ssh") if ssh => remove_ssh(),
         Some("cloudflare") if cloudflare => remove_cloudflare(),
         Some("ssh") => Err(bad("alias has no SSH binding")),

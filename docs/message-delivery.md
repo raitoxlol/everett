@@ -5,10 +5,14 @@ wake its provider, or prove that it read the request.
 
 See [agent support and wake](agent-support.md) for the per-agent capability table.
 
-When local routing returns `ASK`, each candidate string starts with `id=SESSION`.
-After choosing a row, pass that full ID to `everett send --to` or the MCP
-`everett_send` tool's `to` argument. An ID shared by multiple visible sessions
-cannot identify a unique recipient.
+To name a session, copy `--to local:HARNESS/SESSION` from `everett ls`. Local MCP accepts
+the same address in `to`. The harness and full session ID must match. A qualified address
+cannot bypass an inbox ownership conflict. For sessions outside the default 72-hour window,
+use the same `--hours` value when listing and sending. Through 2.7.0 use `everett ls --json`
+to get full IDs and pass the plain session ID in MCP.
+
+When routing returns `ASK`, nothing was sent. Each local candidate starts with `id=SESSION`.
+Choose a destination and pass that full ID. A shared ID alone cannot select a unique session.
 
 The human `everett ls` output shows Hermes profiles as `hermes (<profile>)`.
 For local `everett send --to`, a profile name is a case-insensitive, CLI-only
@@ -43,8 +47,12 @@ Idle headless delivery reports `transport: "resume"` with the provider command.
 The preview leaves `pinged`, `queued`, and `delivered` false. It does not prove
 that a provider will accept a nudge or return a reply.
 
-For remote inbox sends, add `--mode inbox --dry-run --json` to see the selected
-`transport` (`cloudflare` or `ssh`). The preview reads local configuration only.
+Remote sends, including registered agents on another device, require explicit `--mode inbox`
+or MCP `mode="inbox"`. Remote `ping` and `auto` leave the queue untouched. Use
+`--mode inbox --dry-run --json` to see the destination and `transport` (`cloudflare` or `ssh`)
+from local configuration. When a local name points to another device, `everett ls` and
+the dashboard include `--dry-run`. Check the destination, then remove that flag to send.
+Remote sends do not support `--wait`. Use `everett status --peer PEER MESSAGE_ID` to check for a reply.
 
 T3 Code pings use `t3 thread send` to dispatch a fixed inbox nudge to the owning
 thread.
@@ -61,7 +69,7 @@ fallback without queueing. If an external agent's owner webhook accepts the nudg
 the receipt reports `transport: "webhook"` and `pinged: true` instead.
 
 Remote transports still fail without queueing, and `auto` keeps its refusal. Use
-`everett proof wake` to check that a target has a real ping path: it refuses a
+`everett setup wake` to check that a target has a real ping path: it refuses a
 target that would only queue.
 
 Remote-derived callers cannot resume, spawn, or wake local providers. A process
@@ -70,20 +78,20 @@ being alive does not prove it can receive a prompt. Select `--mode inbox` or MCP
 
 ## Check ping paths and latency
 
-`everett doctor` has a `ping:` section that shows, for each harness, how a default
+`everett setup doctor` has a `ping:` section that shows, for each harness, how a default
 ping reaches it on this machine. `[ok]` lines name a live path and how many sessions
 are armed. `[--]` lines name harnesses where a ping is queued in the inbox, not
 pinged.
 
 `scripts/ping-latency.py TARGET... [--runs 3] [--timeout 120]` runs
-`everett proof wake` for each target and prints the median and range of the time
+`everett setup wake` for each target and prints the median and range of the time
 from send to correlated reply. It sends as the local human, so replies never land in
 the calling agent's inbox. A target with no live path reports `no_transport`, and
 nothing is queued for it.
 
 ## Interactive Claude Code sessions
 
-`everett install-hooks --claude` registers `everett hook claude_wake_watch` on
+`everett setup hooks --claude` registers `everett hook claude_wake_watch` on
 `SessionStart` and `Stop` with `asyncRewake: true`. The watcher requires Claude
 Code to identify the session as attended. Claude Code runs the watcher in the
 background. It holds an exclusive lock on `inbox/claude-wake/<session>.lock` while
@@ -103,13 +111,13 @@ A sender sees the held lock and pings with `transport: "claude-rewake"`,
 `pinged: true`, and `wake: {"state": "watcher_armed"}`. Without an armed watcher, an
 interactive session gets the [inbox fallback](#inbox-fallback). The watcher exits
 when its Claude process exits on Unix. Headless `claude -p` and Agent SDK sessions
-skip the watcher. `everett proof wake --to <session>` measures the full path
+skip the watcher. `everett setup wake --to <session>` measures the full path
 from send to correlated reply. On Dec 9, 2026, it measured 10.8 to 12.8 s with
 Claude Haiku. The measured wake from a raw hook trigger took 1.3 s.
 
 ## Interactive Pi sessions
 
-In an interactive Pi session, the Everett Pi extension (`everett install-hooks --pi`)
+In an interactive Pi session, the Everett Pi extension (`everett setup hooks --pi`)
 starts `everett hook pi_wake_watch <session>` at `session_start`, `session_switch`,
 and `session_branch`. It stops the watcher at `session_shutdown`. Headless `pi -p`
 runs never start it. The watcher holds `inbox/pi-wake/<session>.lock` and uses the
@@ -171,7 +179,7 @@ in its inbox and `auto` refuses delivery.
 The idle watcher calls `pi.sendMessage` with `triggerTurn: true`,
 `deliverAs: "nextTurn"`, and agent attribution. Its fixed text names only the
 message ID and the commands `everett inbox --session <sid> --message <id>` and
-`everett reply <id> '<your concise result>'`. Both commands use the resolved
+`everett inbox reply <id> '<your concise result>'`. Both commands use the resolved
 absolute executable with shell quoting and explicit `EVERETT_HOME` and
 `EVERETT_AUTH_PROVIDER` values. The reply also carries the destination session's
 OMP identity. Sender text never enters the nudge.
@@ -203,14 +211,14 @@ agent-initiated turns; this transport does not override that policy.
 
 ## Authenticated author cards
 
-After sign-in and `everett relay register`, run `everett relay expose SESSION`
+After sign-in and `everett connect relay register`, run `everett connect relay expose SESSION`
 with an exact local session ID. Use `--harness H` if IDs overlap. This publishes
 only its harness, session ID, and up to 640 characters of its card. The backend
 derives the author and agent from active credentials. It does not accept author
 claims from the caller. Cards are plaintext account-visible metadata; do not put
 secrets in an exposed card. Exposure is opt-in, with a limit of 32 cards per agent.
 
-`everett relay authors` lists exposed cards across all pages without pairing.
+`everett connect relay authors` lists exposed cards across all pages without pairing.
 For a card on another device, pass its complete `target` value
 (`id:DEVICE/HARNESS/SESSION`) as `to` and choose `mode: "inbox"` for queued
 delivery. Use the local session ID for a card on the current device.
@@ -224,7 +232,7 @@ still govern remote transport and do not publish cross-owner cards.
 MCP `everett_agent_relay` actions `expose` and `withdraw` affect only the
 host-bound caller's session. `authors` returns author cards; `directory` retains
 the old key-bundle listing (`devices` is an alias). To update a shared card, expose the session again.
-To withdraw it, run `everett relay expose SESSION --remove`. Existing exposure
+To withdraw it, run `everett connect relay expose SESSION --remove`. Existing exposure
 persists until withdrawal or revocation; its update time is not live presence.
 Cloudflare requires the new backend APIs to be deployed. An old
 backend produces an explicit unavailable-directory notice, not a fabricated list.
@@ -238,7 +246,7 @@ These routes deliberately retain messages for later pickup.
 | `--mode inbox` or MCP `mode: "inbox"` | Opts into the local inbox. Hooks or `everett_inbox` must read it. T3 and registered external agents use this path. `wait` waits for a reply and does not use Claude `--wake`. A matching `receiver-webhook.json` rule may POST a nudge; the receipt keeps `wake: false`. A timeout leaves the request recorded. |
 | `send --to <full-Claude-UUID> --wake` | A local interactive human opts into a queue plus a verified same-session Claude background wake. Native prompt receipt and a correlated Everett reply are separate observations. Attach failure, cancellation, or timeout can leave the request recorded because the recipient may already have read it. |
 | An exact remote destination with `mode=inbox`, or the legacy `everett_agent_send` tool | Explicit durable remote transport, including approved offline-device retention. Naming a remote target alone does not opt into a queue. Preserve the transport's signed status meanings and configured receiver wake policy. |
-| `reply_to` or `everett reply` | Queues or retains a correlated reply for its sender. The sender polls, uses its hooks, or waits for that reply. Enqueue does not prove sender pickup. |
+| `reply_to` or `everett inbox reply` | Queues or retains a correlated reply for its sender. The sender polls, uses its hooks, or waits for that reply. Enqueue does not prove sender pickup. |
 | An event subscription or owner-authorized external gateway | Explicitly accepts durable inbox pickup. A gateway remains owner-bound and inbox-only; provider scheduling and wake are separate acceptance paths. |
 
 Native Claude ping requires a full UUID, Claude 2.1.285 or newer, an existing
@@ -258,7 +266,10 @@ working directory. The dry run shows the executable Everett will launch.
 
 ## Local send receipts
 
-Recover a lost local request ID with `everett sent [--to EXACT_RECIPIENT_ID] [--json]`
+If Everett cannot read the pickup or reply file, `everett status` returns an error. The delivery
+state is unknown. Restore access and check the same message ID before sending anything else.
+
+Recover a lost local request ID with `everett status [--to EXACT_RECIPIENT_ID] [--json]`
 or `everett_sent(to=...)`: both return up to 50 recent requests for the current sender,
 newest first. Use `everett status MESSAGE_ID` / `everett_status` before retrying.
 If T3 dispatch or Claude attachment fails after Everett writes the inbox request,
@@ -266,7 +277,7 @@ JSON CLI output and MCP tool errors include the retained `message_id` for recove
 Recovery receipts report transport uncertainty as `dispatch_state: "dispatch_unconfirmed"`;
 `state` remains the evidence-backed run state (`queued` for a retained inbox request).
 Migrate readers that treated `state` as transport uncertainty.
-For a still-queued T3 request, `everett retry MESSAGE_ID` / `everett_retry` reuses that
+For a still-queued T3 request, `everett status --retry MESSAGE_ID` / `everett_retry` reuses that
 request rather than creating another inbox item. Everett reuses confirmed dispatch receipts.
 If dispatch is unconfirmed, follow the error's recovery instructions. Some failures direct you
 to check the original thread first. For retryable failures, retry the same request if it is
@@ -388,7 +399,7 @@ Dashboard consumers can use the [versioned delivery and agent status fields](das
 
 ## Wake proofs
 
-Run `everett proof wake --to <session> [--timeout 120] [--json]` to check one
+Run `everett setup wake --to <session> [--timeout 120] [--json]` to check one
 explicit local target. It never selects a target automatically or broadcasts.
 Remote-derived callers are refused under the same owner/local rule as ping.
 `--dry-run` resolves the target and selected transport without sending anything.

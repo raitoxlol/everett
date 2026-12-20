@@ -9,8 +9,15 @@ use crate::{cards, events};
 pub const LIVE_WINDOW: f64 = 600.0;
 pub const CAP: usize = 40;
 pub const DEFAULT_HOURS: f64 = 72.0;
-pub(crate) const LOCAL_TARGET_PREFIX: &str = "local:";
+const LOCAL_TARGET_PREFIX: &str = "local:";
+
 pub const AUTO_PREFIXES: &[&str] = &["You are ", "Automation:"];
+
+/// An exact address that can safely be copied into a command.
+pub(crate) fn local_target(harness: &str, id: &str) -> Option<String> {
+    (crate::inbox::valid_id(harness) && crate::inbox::valid_id(id))
+        .then(|| format!("{LOCAL_TARGET_PREFIX}{harness}/{id}"))
+}
 
 pub fn is_auto(s: &Session, spawned: &HashSet<String>) -> bool {
     if spawned.contains(&s.id) {
@@ -60,20 +67,45 @@ pub fn session_running(s: &Session, ps_out: Option<&str>, at: Option<f64>) -> bo
 
 /// Recent local and durable external sessions; `harness` filters before the local cap.
 pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness: &str) -> Vec<Session> {
+    scan_with(since_hours, include_auto, limit, harness, cards::View::Brief, |_, _| {})
+}
+
+fn discover(
+    since_hours: f64, harness: &str, visit_thread: impl FnMut(&str, &Session),
+) -> Vec<Session> {
     let mut sessions: Vec<Session> = Vec::new();
     for name in crate::harness::NATIVE {
         if harness.is_empty() || name == &harness {
             sessions.extend(crate::adapters::scan(name, since_hours));
         }
     }
-    sessions.extend(external::scan(harness));
-    t3code::overlay(&mut sessions, since_hours, harness);
+    if harness.is_empty() || external::is_external(harness) {
+        sessions.extend(external::scan(harness));
+    }
+    t3code::overlay_with(&mut sessions, since_hours, harness, visit_thread);
     for s in sessions.iter_mut() {
         if s.first_user.is_empty() {
             s.first_user.clone_from(&s.last_user);
             s.indexed_first_user.clone_from(&s.indexed_last_user);
         }
     }
+    sessions
+}
+
+fn annotate(sessions: &mut [Session], view: cards::View) {
+    if sessions.is_empty() {
+        return;
+    }
+    mark_running(sessions, &ps_commands(), now());
+    cards::apply_view(sessions, view);
+    events::apply(sessions);
+}
+
+pub(crate) fn scan_with(
+    since_hours: f64, include_auto: bool, limit: Option<usize>, harness: &str, view: cards::View,
+    visit_thread: impl FnMut(&str, &Session),
+) -> Vec<Session> {
+    let mut sessions = discover(since_hours, harness, visit_thread);
     if !include_auto {
         let spawned = crate::spawn_history::ids();
         sessions.retain(|s| !is_auto(s, &spawned));
@@ -89,10 +121,24 @@ pub fn scan(since_hours: f64, include_auto: bool, limit: Option<usize>, harness:
             local_count <= limit
         });
     }
-    let ps = ps_commands();
-    mark_running(&mut sessions, &ps, now());
-    cards::apply(&mut sessions);
-    events::apply(&mut sessions);
+    annotate(&mut sessions, view);
+    sessions
+}
+
+fn local_parts(local: &str) -> Option<(&str, &str)> {
+    local.split_once('/').filter(|(h, id)| !h.is_empty() && !id.is_empty() && !id.contains('/'))
+}
+
+/// Only an exact address can skip unrelated stores and cards. Keep duplicate
+/// rows for ambiguity checks. Inbox delivery still checks every owner below.
+pub(crate) fn candidates(target: &str, hours: f64) -> Vec<Session> {
+    let Some(local) = target.trim().strip_prefix(LOCAL_TARGET_PREFIX) else {
+        return scan(hours, true, None, "");
+    };
+    let Some((harness, id)) = local_parts(local) else { return Vec::new() };
+    let mut sessions = discover(hours, harness, |_, _| {});
+    sessions.retain(|s| s.id == id);
+    annotate(&mut sessions, cards::View::Brief);
     sessions
 }
 
@@ -189,13 +235,10 @@ pub(crate) fn inbox_harness(id: &str) -> Option<String> {
 }
 
 fn name(s: &Session) -> String {
-    let text = if !s.card.is_empty() { s.card.clone() } else { s.title.clone() };
-    let text = text.split("What:").last().unwrap_or("").trim().to_string();
-    let head = match text.chars().take(40).collect::<String>().find(':') {
-        Some(_) => text.split(':').next().unwrap_or("").to_string(),
-        None => String::new(),
-    };
-    head.trim().to_lowercase()
+    let text = if s.card.is_empty() { &s.title } else { &s.card };
+    text.rsplit("What:").next().unwrap_or_default().trim()
+        .split_once(':').filter(|(head, _)| head.chars().count() < 40)
+        .map(|(head, _)| head.trim().to_lowercase()).unwrap_or_default()
 }
 
 /// Resolve an exact ID or T3 thread ID, ID prefix, title, card or project.
@@ -205,12 +248,11 @@ pub fn find(target: &str, sessions: &[Session]) -> Result<Session> {
 
 /// Resolve a local CLI target, including qualified exact IDs and unique Hermes profile names.
 pub fn find_cli_target(target: &str, sessions: &[Session]) -> Result<Session> {
-    let Some(local) = target.strip_prefix(LOCAL_TARGET_PREFIX) else {
-        return find_target(target, sessions, true);
-    };
-    let (harness, id) = local
-        .split_once('/')
-        .filter(|(harness, id)| !harness.is_empty() && !id.is_empty() && !id.contains('/'))
+    find_target(target, sessions, true)
+}
+
+fn find_qualified(target: &str, local: &str, sessions: &[Session]) -> Result<Session> {
+    let (harness, id) = local_parts(local)
         .ok_or_else(|| EverettError::new(2, "Use local:HARNESS/SESSION for an exact local target."))?;
     let mut matches = sessions.iter().filter(|s| s.harness == harness && s.id == id);
     match (matches.next(), matches.next()) {
@@ -245,10 +287,13 @@ fn hermes_profile_wake_target<'a>(profile: &str, sessions: &'a [Session]) -> Opt
         .map(|(session, _)| session)
 }
 
-fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -> Result<Session> {
+fn find_target(target: &str, sessions: &[Session], cli: bool) -> Result<Session> {
     let target = target.trim();
     if target.is_empty() {
         return Err(EverettError::new(2, "--to needs a session id prefix or name."));
+    }
+    if let Some(local) = target.strip_prefix(LOCAL_TARGET_PREFIX) {
+        return find_qualified(target, local, sessions);
     }
     let mut exact = sessions.iter().filter(|s| s.id == target);
     if let Some(s) = exact.next() {
@@ -259,79 +304,55 @@ fn find_target(target: &str, sessions: &[Session], allow_hermes_profile: bool) -
         }
         return Ok(s.clone());
     }
-    let aliases: Vec<_> = sessions.iter().filter(|s| s.t3_thread_id.as_deref() == Some(target)).collect();
-    if aliases.is_empty() && t3code::has_thread(target)? {
+    let mut hits: Vec<_> = sessions.iter().filter(|s| s.t3_thread_id.as_deref() == Some(target)).collect();
+    if hits.is_empty() && t3code::has_thread(target)? {
         return Err(EverettError::new(2, format!(
             "no session matches T3 thread \"{target}\" because it has no eligible provider session in the look-back window."
         )));
     }
-    let target_fold = target.to_lowercase();
-    let mut named: Vec<&Session> = sessions.iter().filter(|s| name(s) == target_fold).collect();
-    // A lone card that only repeats its own project name must not hide the project's other sessions.
-    if named.len() == 1 && crate::session::project_match_key(named[0]) == target_fold {
-        named.clear();
+    // Stop at the first matching kind, including an ambiguous match. Lower-priority
+    // choices can involve profile state, project paths and spawn history.
+    if hits.is_empty() {
+        hits.extend(sessions.iter().filter(|s| s.id.starts_with(target)));
     }
-    // A Hermes profile name ("max") means that agent's pingable session: the most recently
-    // active one whose plugin armed live wake, else (while its host is restarting) the session
-    // the plugin most recently remembered as a wake target, which it re-arms on startup.
-    let armed_profile: Vec<&Session> = hermes_profile_wake_target(target_fold.as_str(), sessions)
-        .into_iter()
-        .collect();
-    let mut passes: Vec<Vec<&Session>> = vec![
-        aliases,
-        sessions.iter().filter(|s| s.id.starts_with(target)).collect(),
-        sessions.iter().filter(|s| s.title.trim().to_lowercase() == target_fold).collect(),
-        named,
-        armed_profile,
-        sessions.iter().filter(|s| crate::session::project_match_key(s) == target_fold).collect(),
-    ];
-    if allow_hermes_profile {
+    let folded = target.to_lowercase();
+    if hits.is_empty() {
+        hits.extend(sessions.iter().filter(|s| s.title.trim().to_lowercase() == folded));
+    }
+    if hits.is_empty() {
+        hits.extend(sessions.iter().filter(|s| name(s) == folded));
+        // One card repeating its project name must not hide other sessions in that project.
+        if hits.len() == 1 && crate::session::project_match_key(hits[0]) == folded {
+            hits.clear();
+        }
+    }
+    if hits.is_empty() {
+        hits.extend(hermes_profile_wake_target(&folded, sessions));
+    }
+    if hits.is_empty() {
+        hits.extend(sessions.iter().filter(|s| crate::session::project_match_key(s) == folded));
+    }
+    if hits.is_empty() && cli {
         let spawned = crate::spawn_history::ids();
-        passes.push(
-            sessions
-                .iter()
-                .filter(|s| {
-                    s.harness == "hermes"
-                        && s.source != "external"
-                        && !is_auto(s, &spawned)
-                        && s.profile.trim().to_lowercase() == target_fold
-                })
-                .collect(),
-        );
+        hits.extend(sessions.iter().filter(|s| s.harness == "hermes" && s.source != "external"
+            && !is_auto(s, &spawned) && s.profile.trim().to_lowercase() == folded));
     }
-    for hits in passes {
-        if hits.len() == 1 {
-            return Ok(hits[0].clone());
-        }
-        if hits.len() > 1 {
-            let lines: Vec<String> = hits
-                .iter()
-                .take(10)
-                .map(|s| {
-                    let work = if !s.card.is_empty() {
-                        s.card.clone()
-                    } else if !s.title.is_empty() {
-                        s.title.clone()
-                    } else {
-                        s.first_user.clone()
-                    };
-                    let work: String = work.chars().take(70).collect();
-                    format!("  {}  [{}] {} — {}", s.id, s.harness, s.cwd, work)
-                })
-                .collect();
-            return Err(EverettError::new(
-                2,
-                format!(
-                    "\"{}\" matches {} sessions; use a longer id prefix:\n{}",
-                    target,
-                    hits.len(),
-                    lines.join("\n")
-                ),
-            ));
+    match hits.as_slice() {
+        [] => Err(EverettError::new(2, format!("no session matches \"{target}\" in the look-back window (try --hours)."))),
+        [session] => Ok((*session).clone()),
+        _ => {
+            let lines: Vec<_> = hits.iter().take(10).map(|s| {
+                let address = match local_target(&s.harness, &s.id) {
+                    Some(target) if cli => format!("--to {target}"),
+                    Some(target) => target,
+                    None => "[invalid session ID]".into(),
+                };
+                let work = s.summary().unwrap_or_default();
+                format!("  {address}  {} — {work:.70}", s.cwd)
+            }).collect();
+            Err(EverettError::new(2, format!(
+                "\"{target}\" matches {} sessions. Choose an exact destination.\n{}", hits.len(), lines.join("\n")
+            )))
         }
     }
-    Err(EverettError::new(
-        2,
-        format!("no session matches \"{}\" in the look-back window (try --hours).", target),
-    ))
 }

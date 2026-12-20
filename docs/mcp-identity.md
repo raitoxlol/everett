@@ -4,23 +4,22 @@ Everett tools that act as "you" (`everett_card`, `everett_inbox`, `everett_event
 `everett_subscribe`, replies and delivery through `everett_send`) need to know which session is
 calling. Everett binds the caller from the host, never from tool arguments. Check the result with
 `everett_whoami`: `session_id`, `harness`, `source`, and a `note` with the fix when unbound.
-Release 2.6.1 requires `everett login` for every MCP call. Source builds with
-signed-out local MCP still require login for Cloudflare relay actions.
+Local MCP works signed out since 2.7.0. Cloudflare relay actions require login.
 See [native MCP sign-in](auth.md#native-mcp-sign-in).
 
 | Harness | How it binds | Setup |
 | --- | --- | --- |
-| Claude Code | `CLAUDE_CODE_SESSION_ID` in the MCP process env | `everett install-mcp --claude --apply` |
-| Codex | launch env first, then per-call `_meta.threadId` for local stdio (2.0.0) | `everett install-mcp --codex --apply` |
-| Grok CLI 1.0.4+ | `GROK_SESSION_ID` | `everett install-mcp --grok --apply` |
-| Muse Code | `MUSE_SESSION_ID` (Unreleased) | `everett install-mcp --muse --apply` |
-| Pi | Everett's extension exposes tools through Pi's `registerTool` API and starts a session-bound MCP bridge with `EVERETT_SESSION_ID` (Unreleased) | `everett install-hooks --pi --apply`; do not also list Everett in `~/.pi/agent/mcp.json` |
-| OMP | `everett mcp --harness omp` + the OMP extension records the session the omp process holds (Unreleased) | `everett install-hooks --omp --apply` and `everett install-mcp --omp --repair --apply` |
-| Devin CLI | `everett mcp --harness devin` + `SessionStart`/`UserPromptSubmit` hooks record the session (Unreleased) | `everett install-hooks --devin --apply` and `everett install-mcp --devin --repair --apply` |
+| Claude Code | `CLAUDE_CODE_SESSION_ID` in the MCP process env | `everett setup mcp --claude --apply` |
+| Codex | launch env first, then per-call `_meta.threadId` for local stdio (2.0.0) | `everett setup mcp --codex --apply` |
+| Grok CLI 1.0.4+ | `GROK_SESSION_ID` | `everett setup mcp --grok --apply` |
+| Muse Code | `MUSE_SESSION_ID` (Unreleased) | `everett setup mcp --muse --apply` |
+| Pi | Everett's extension exposes tools through Pi's `registerTool` API and starts a session-bound MCP bridge with `EVERETT_SESSION_ID` (Unreleased) | `everett setup hooks --pi --apply`; do not also list Everett in `~/.pi/agent/mcp.json` |
+| OMP | `everett mcp --harness omp` + the OMP extension records the session the omp process holds (Unreleased) | `everett setup hooks --omp --apply` and `everett setup mcp --omp --repair --apply` |
+| Devin CLI | `everett mcp --harness devin` + `SessionStart`/`UserPromptSubmit` hooks record the session (Unreleased) | `everett setup hooks --devin --apply` and `everett setup mcp --devin --repair --apply` |
 | Hermes Agent (native plugin) | Unreleased: the plugin starts a per-session MCP bridge with the Hermes session ID in `EVERETT_SESSION_ID`; supports CLI, TUI, Desktop, and shared gateway sessions | Install and enable the [native plugin](../plugins/everett-hermes/README.md), then restart Hermes |
-| Hermes Agent (manual MCP) | `--harness hermes` accepts `EVERETT_SESSION_ID` or `HERMES_SESSION_ID`; without either, it uses process detection | `everett install-mcp --hermes` prints native-plugin install/enable guidance plus a separate fallback entry with no explicit ID; it does not edit config or support `--apply`. Detection can bind only one unambiguous interactive Hermes CLI session in the server's directory. A static ID binds that one session but does not provide the native plugin's per-session gateway binding |
+| Hermes Agent (manual MCP) | `--harness hermes` accepts `EVERETT_SESSION_ID` or `HERMES_SESSION_ID`; without either, it uses process detection | `everett setup mcp --hermes` prints native-plugin install/enable guidance plus a separate fallback entry with no explicit ID; it does not edit config or support `--apply`. Detection can bind only one unambiguous interactive Hermes CLI session in the server's directory. A static ID binds that one session but does not provide the native plugin's per-session gateway binding |
 | T3 Code | provider binding when available; verify in the thread | Follow the [binding check and dedicated launch fallback](t3code.md#have-the-agent-verify-its-binding-first); stop if tools or identity are missing |
-| Remote connections | `everett gateway` supplies a fixed binding or verifies a private conversation handle | see [gateway.md](gateway.md#http-conversation-identity) |
+| Remote connections | `everett connect gateway` supplies a fixed binding or verifies a private conversation handle | see [gateway.md](gateway.md#http-conversation-identity) |
 
 ## How `--harness` binds
 
@@ -80,13 +79,13 @@ tool-argument metadata is rejected.
 These fields grant no authority and persist no receipts. The gateway reuses current
 OAuth validation, handle resolution and backend identity checks. Its existing
 `authorized_destinations` and send checks remain authoritative. Tokens and private
-handles are not included in the added object. The native CLI `everett whoami`
+handles are not included in the added object. The native CLI `everett account whoami`
 continues to verify the account/device; the diagnostic command below explains the
 separate session ownership limitation.
 
 ## Read-only identity diagnostics
 
-Run `everett identity diagnose` for readable output, or add `--json` for status
+Run `everett account diagnose` for readable output, or add `--json` for status
 fields. Native mode reads the existing credential and verifies it with the configured
 issuer. It reports the account as verified separately from session ownership.
 Historical native sessions remain `unmapped` because no supported ownership receipt
@@ -96,7 +95,7 @@ account ownership. Local session routing and existing grants remain unchanged.
 To diagnose an existing logical chat registration, use:
 
 ```sh
-everett identity diagnose --gateway-config /absolute/path/to/binding.json --credentials-stdin --json
+everett account diagnose --gateway-config /absolute/path/to/binding.json --credentials-stdin --json
 ```
 
 Supply a JSON object containing only `access_token` and `identity_handle` through
@@ -116,7 +115,7 @@ provenance and fixed legacy bindings remain explicitly unmapped.
 `availability` stays `unknown`. Dispatch, pickup and reply stay `not_observed`.
 A mapped diagnostic is not a send grant or delivery receipt. The command does not
 invoke the backend, register, send, wake, acknowledge messages, or write local state.
-Auth verification can perform read-only network requests, like `everett whoami`.
+Auth verification can perform read-only network requests, like `everett account whoami`.
 
 Exit 0 means the diagnostic completed, including an explained unmapped result.
 Exit 1 means verification/resolution failed or is unavailable. Exit 2 means malformed

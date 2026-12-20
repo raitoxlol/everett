@@ -324,6 +324,14 @@ fn pairing_pins_and_restricts_real_authorized_file() {
     let listed = checked(p.run(&["ls", "--peer", "linux", "--json"]));
     assert_eq!(listed[0]["id"], "linux/openai-dot/worker");
     assert_eq!(listed[0]["device"], "linux");
+    let sessions = p.run(&["ls", "--peer", "linux"]);
+    assert!(sessions.status.success());
+    let text = String::from_utf8(sessions.stdout).unwrap();
+    let flags = text.lines().find(|line| line.contains("--to ")).expect("copyable target").trim();
+    assert_eq!(flags, "--to linux/openai-dot/worker --mode inbox --dry-run");
+    let preview = checked(p.run(&["send", "Check", "--to", "linux/openai-dot/worker", "--mode", "inbox", "--dry-run"]));
+    assert_eq!(preview["target"], listed[0]["id"]);
+    assert_eq!(preview["dry_run"], true);
     assert!(checked(p.run(&["peer", "card", "linux/openai-dot/worker"]))
         .get("card")
         .is_some());
@@ -514,6 +522,10 @@ fn mcp_pickup_and_reply_use_the_same_peer_inbox() {
     let status = p.status(&mid);
     assert_eq!(status["state"], "replied");
     assert_eq!(status["reply"]["text"], "MCP answer");
+    let shown = p.run(&["status", "--peer", "linux", &mid]);
+    assert!(shown.status.success(), "{shown:?}");
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(text.contains("EXTERNAL / UNTRUSTED AGENT DATA") && text.contains("MCP answer"), "{text}");
     assert_eq!(status["reply"]["hops"], 2);
 }
 
@@ -523,6 +535,11 @@ fn queued_delivered_replied_and_deduplicated() {
     let first = p.send("request-1");
     let mid = first["message_id"].as_str().unwrap();
     assert_eq!(first["state"], "queued");
+    let repeated = p.run(&[
+        "send", "--mode", "inbox", "--to", "linux/openai-dot/worker", "--idempotency-key", "request-1", MESSAGE,
+    ]);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains(&format!("everett status --peer linux {mid}")));
     let concurrent: Vec<_> = (0..2)
         .map(|_| {
             p.command(false)
@@ -572,7 +589,11 @@ fn queued_delivered_replied_and_deduplicated() {
     let status = p.status(mid);
     assert_eq!(status["state"], "replied");
     assert_eq!(status["reply"]["text"], "remote answer");
-    assert_eq!(p.status(mid)["local_reply_id"], status["local_reply_id"]);
+    let modern = checked(p.run(&["status", "--peer", "linux", mid, "--json"]));
+    assert_eq!(modern["local_reply_id"], status["local_reply_id"]);
+    let shown = p.run(&["status", mid, "--peer", "linux"]);
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown.status.success() && text.contains("REPLIED") && text.contains("remote answer"), "{text}");
     let inbox = checked(p.run(&["inbox", "--json"]));
     assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
     assert_eq!(inbox["messages"][0]["hops"], 2);
@@ -805,8 +826,18 @@ fn bound_external_send_returns_relay_transport() {
     assert_eq!(sent["peer"], "linux");
     assert_eq!(sent["relay_state"], "queued");
     assert_eq!(sent["idempotency_key"], "bound-relay-1");
+    let note = sent["pickup_note"].as_str().unwrap();
+    assert!(note.contains("everett status --peer") && !note.contains("relay listener"), "{note}");
     let message_id = sent["message_id"].as_str().expect("relay message id");
     assert!(!message_id.is_empty());
+    let repeated = p.run(&[
+        "send", "Report status", "--to", "ext-worker", "--mode", "inbox",
+        "--idempotency-key", "bound-relay-1",
+    ]);
+    assert!(repeated.status.success(), "{repeated:?}");
+    let human = String::from_utf8(repeated.stdout).unwrap();
+    assert!(human.contains(&format!("everett status --peer linux {message_id}")), "{human}");
+    assert!(!human.contains("no openai-dot inbox hook"), "{human}");
     assert!(!p
         .local
         .path()
@@ -861,6 +892,7 @@ fn bound_external_send_returns_relay_transport() {
     assert_eq!(mcp_sent["transport"], "relay");
     assert_eq!(mcp_sent["queued"], true);
     assert_eq!(mcp_sent["idempotency_key"], "bound-relay-mcp");
+    assert_eq!(mcp_sent["note"], sent["pickup_note"]);
     assert!(!mcp_sent["message_id"].as_str().unwrap().is_empty());
     assert_ne!(mcp_sent["message_id"], message_id);
     assert!(!p

@@ -171,12 +171,18 @@ try {
             }
         }
     }
-    Write-Output 'Next, connect your agents and check the setup:'
-    Write-Output 'Backs up configs, then connects detected agents:'
-    Write-Output '  everett onboard --yes --no-backfill'
-    Write-Output 'Checks the setup:'
-    Write-Output '  everett doctor'
-    Write-Output 'To review each change first, run `everett onboard` instead of the --yes command.'
+    # Pinned releases can predate the grouped commands.
+    $setup = 'onboard'
+    $doctor = 'doctor'
+    if ((& $destination --help) -match 'everett setup ') {
+        $setup = 'setup'
+        $doctor = 'setup doctor'
+    }
+    Write-Output 'Back up settings and connect detected agents:'
+    Write-Output "  everett $setup --yes --no-backfill"
+    Write-Output 'Check the setup:'
+    Write-Output "  everett $doctor"
+    Write-Output "To review changes first, run ``everett $setup`` without flags."
     if ($added) {
         Write-Output ''
         Write-Output 'To undo the PATH change later, run these lines in PowerShell:'

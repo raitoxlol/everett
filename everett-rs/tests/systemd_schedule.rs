@@ -161,7 +161,7 @@ fn systemd_status_rejects_a_removed_scheduled_executable() {
     std::fs::write(&service, replaced).unwrap();
     let (ok, detail) = Scheduler::Systemd.status();
     assert_eq!(ok, Some(false), "{detail}");
-    assert!(detail.contains("run `everett trunk schedule --apply`"), "{detail}");
+    assert!(detail.contains("run `everett memory trunk schedule --apply`"), "{detail}");
 }
 
 #[test]

@@ -86,9 +86,14 @@ if [ ! "$found" -ef "$bin/everett" ]; then
     printf "  export PATH='%s':\"\$PATH\"\n" "$(printf '%s' "$bin" | sed "s/'/'\\\\''/g")"
   fi
 fi
-echo "Next, connect your agents and check the setup:"
-echo "Backs up configs, then connects detected agents:"
-echo "  everett onboard --yes --no-backfill"
-echo "Checks the setup:"
-echo "  everett doctor"
-echo "To review each change first, run \`everett onboard\` instead of the --yes command."
+# Pinned releases can predate the grouped commands.
+setup=onboard
+doctor=doctor
+case "$("$bin/everett" --help)" in
+  *"everett setup "*) setup=setup; doctor="setup doctor" ;;
+esac
+echo "Back up settings and connect detected agents:"
+echo "  everett $setup --yes --no-backfill"
+echo "Check the setup:"
+echo "  everett $doctor"
+echo "To review changes first, run \`everett $setup\` without flags."

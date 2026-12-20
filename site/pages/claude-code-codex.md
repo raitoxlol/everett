@@ -19,7 +19,7 @@ continues, and delivers messages plus replies between them.
 
 - macOS or Linux with [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) installed.
 - The latest Everett release (step 1 installs it).
-- For agent tools on release 2.6.1, an Everett account. Skip sign-in if you only want to use the local CLI. See [native MCP sign-in](/auth/#native-mcp-sign-in) for source builds.
+- For local MCP without an account, use 2.7.0 or later.
 
 ## 1. Install Everett
 
@@ -42,43 +42,31 @@ Check the install:
 
 ```sh
 everett --version
-everett doctor
 ```
 
-## 2. Sign in for MCP on release 2.6.1
-
-```sh
-everett login
-everett whoami
-```
-
-`everett login` opens a device-approval page; compare the code shown there with your terminal
-before approving. `everett whoami` should print your account and device. The published
-2.6.1 build (revision `4e161a7`) verifies the account online for every MCP tool call.
-The Cloudflare relay also requires sign-in.
-
-## 3. Connect both agents
+## 2. Connect both agents
 
 The fastest path registers hooks and MCP for every agent Everett detects:
 
 ```sh
-everett onboard --yes --no-backfill
+everett setup --yes --no-backfill
+everett setup doctor
 ```
 
 `--no-backfill` skips generating cards for old sessions; drop it if you want history
 summarized. To configure one agent at a time instead:
 
 ```sh
-everett install-hooks --claude --apply
-everett install-mcp --claude --apply
-everett install-hooks --codex --apply
-everett install-mcp --codex --apply
+everett setup hooks --claude --apply
+everett setup mcp --claude --apply
+everett setup hooks --codex --apply
+everett setup mcp --codex --apply
 ```
 
 Each `--apply` backs up the harness config before merging. Then **quit and reopen** Claude Code
 and Codex so they load the new hooks and MCP server.
 
-## 4. Verify each agent can see Everett
+## 3. Verify each agent can see Everett
 
 In a fresh Claude Code session and a fresh Codex session, ask each agent to call
 `everett_whoami` and `everett_ls`. `everett_whoami` should return a non-empty `session_id`
@@ -94,7 +82,7 @@ state, and the next step. Cards are what routing reads, so a good card means bet
 Agents write their own cards; the Stop hook writes a fallback when one is missing (see
 [Session cards and hooks](/session-cards/)).
 
-## 5. Identify the sessions
+## 4. Identify the sessions
 
 For an existing Codex session, find the `id` for the right project and recent work.
 Use JSON for the full ID. A recent session can be idle or closed.
@@ -106,14 +94,14 @@ everett ls --harness codex --hours 72 --json
 If you are unsure which session has the context, preview routing without sending.
 
 ```sh
-everett route "cap upload retries at 5 and add a test"
+everett ls route "cap upload retries at 5 and add a test"
 ```
 
 Routing answers `SESSION` (one clear match — `send` would deliver there), `NEW` (no match), or
 `ASK` (several close candidates — `send` delivers nothing and returns the candidates). See
 [Routing](/routing/) for the local lexical router and the optional Jev router.
 
-## 6. Send a request from one agent to the other
+## 5. Send a request from one agent to the other
 
 ### Ask a specific session for a review
 
@@ -136,13 +124,11 @@ even if it is in the same directory as Claude Code.
 Use `everett_send` with just `text`, or run `everett send "<request>"`. Check the selected
 session and delivery result. See the [agent operating guide](/agent-guide/).
 
-Inbox mode queues the request until a hook or poll reads it. It cannot guarantee an
-immediate response. The default `ping` mode can resume a verified idle local session
-and return the reply inline. Fallback behavior varies by build. Choose `--mode inbox`
-explicitly for this workflow. See [Delivery policy](/message-delivery/) and
-[Agent support and wake](/agent-support/).
+A default ping can resume an idle session, nudge a live agent or queue locally.
+Check the receipt before sending again. Use `--mode inbox` to wait for the next hook
+or poll. See [Delivery policy](/message-delivery/) and [Agent support and wake](/agent-support/).
 
-## 7. Read the reply
+## 6. Read the reply
 
 Headless ping returns captured output inline. For an inbox-mode send, the
 recipient replies with `reply_to`, and the correlated reply lands in the inbox of
@@ -151,7 +137,7 @@ the sending session or terminal:
 ```sh
 everett inbox --peek
 everett status MESSAGE_ID --json
-everett sent
+everett status
 ```
 
 Replace `MESSAGE_ID` with the original `message_id`. In the same sender's output,
@@ -167,13 +153,12 @@ that a session is running. See [Agent support and wake](/agent-support/).
 
 ## Troubleshooting
 
-- **Tools missing in the agent** — run `everett doctor` and restart the client. If
-  `everett_ls` asks for an account on release 2.6.1, use `everett login` in the
-  client's profile even if Doctor said “Ready”.
+- **Tools missing in the agent** — run `everett setup doctor` and restart the client. If
+  `everett_ls` asks for an account on 2.6.1, upgrade and restart the client.
 - **`everett_whoami` shows no `session_id`** — listing and routing still work, but other
   sessions cannot reply to this one yet. See [MCP caller identity](/mcp-identity/).
-- **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett route` and either
+- **Send reports `ASK` or `NEW`** — nothing was delivered. Re-run `everett ls route` and either
   pick a candidate with `--to`, or pass `--spawn` to start a new session deliberately.
 - **Message queued but never picked up** — the target has no injection hook or polling yet.
   Check [Troubleshoot delivery](/messaging-troubleshooting/) for the failed step.
-- **Nothing works** — `everett doctor` prints the exact next command for each launcher.
+- **Nothing works** — `everett setup doctor` prints the exact next command for each launcher.

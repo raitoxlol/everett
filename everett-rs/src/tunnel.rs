@@ -189,19 +189,19 @@ fn token_re() -> &'static Regex {
 
 pub fn run(config: WatchConfig) -> i32 {
     if let Err(error) = validate_config(&config) {
-        eprintln!("everett tunnel: {error}");
+        eprintln!("everett connect tunnel: {error}");
         return 2;
     }
     let parsed = match load_env_file(&config.env_file) {
         Ok(parsed) => parsed,
         Err(error) => {
-            eprintln!("everett tunnel: {error}");
+            eprintln!("everett connect tunnel: {error}");
             return 2;
         }
     };
     if let Some(resource) = &config.expected_resource {
         if let Err(error) = validate_resource(resource, parsed.get("CONTROL_PLANE_TUNNEL_ID").map(String::as_str)) {
-            eprintln!("everett tunnel: {error}");
+            eprintln!("everett connect tunnel: {error}");
             return 2;
         }
     }
@@ -210,7 +210,7 @@ pub fn run(config: WatchConfig) -> i32 {
     install_stop_handler();
     #[cfg(windows)]
     if let Err(error) = windows::install_stop_handler() {
-        eprintln!("everett tunnel: could not register the console stop handler: {error}");
+        eprintln!("everett connect tunnel: could not register the console stop handler: {error}");
         return 4;
     }
     let mut restarts = 0u32;
@@ -221,7 +221,7 @@ pub fn run(config: WatchConfig) -> i32 {
         let mut supervised = match spawn_client(&config, &env) {
             Ok(supervised) => supervised,
             Err(error) => {
-                eprintln!("everett tunnel: {error}");
+                eprintln!("everett connect tunnel: {error}");
                 if !restart_budget(restarts, config.max_restarts) { return 4; }
                 restarts += 1;
                 if !sleep_interruptible(config.restart_delay) { return 0; }
@@ -229,7 +229,7 @@ pub fn run(config: WatchConfig) -> i32 {
             }
         };
         eprintln!(
-            "everett tunnel: started tunnel-client profile {}",
+            "everett connect tunnel: started tunnel-client profile {}",
             config.profile
         );
         let mut watch = PollWatch::new(config.timeout_streak);
@@ -240,26 +240,26 @@ pub fn run(config: WatchConfig) -> i32 {
             StopReason::ConnectionAge => {
                 if !restart_budget(restarts, config.max_restarts) { return 0; }
                 restarts += 1;
-                eprintln!("everett tunnel: renewing control-plane connection after {}s; forwarding health is unconfirmed", config.max_connection_age.as_secs());
+                eprintln!("everett connect tunnel: renewing control-plane connection after {}s; forwarding health is unconfirmed", config.max_connection_age.as_secs());
             }
             StopReason::PollTimeouts => {
                 if !restart_budget(restarts, config.max_restarts) {
-                    eprintln!("everett tunnel: stopping after {restarts} restart(s)");
+                    eprintln!("everett connect tunnel: stopping after {restarts} restart(s)");
                     return 0;
                 }
                 restarts += 1;
                 eprintln!(
-                    "everett tunnel: restarting tunnel-client after {} consecutive poll timeouts",
+                    "everett connect tunnel: restarting tunnel-client after {} consecutive poll timeouts",
                     config.timeout_streak
                 );
             }
             StopReason::Exited(code) => {
                 if !restart_budget(restarts, config.max_restarts) {
-                    eprintln!("everett tunnel: stopping after {restarts} restart(s)");
+                    eprintln!("everett connect tunnel: stopping after {restarts} restart(s)");
                     return 0;
                 }
                 restarts += 1;
-                eprintln!("everett tunnel: tunnel-client exited ({code}); restarting");
+                eprintln!("everett connect tunnel: tunnel-client exited ({code}); restarting");
             }
         }
         if !sleep_interruptible(config.restart_delay) {
@@ -316,7 +316,7 @@ fn supervise(supervised: &mut Supervised, watch: &mut PollWatch, max_age: Durati
                 return StopReason::ConnectionAge;
             }
             if !deferred {
-                eprintln!("everett tunnel: retaining connection while local control-plane polling is fresh; request completion remains unconfirmed");
+                eprintln!("everett connect tunnel: retaining connection while local control-plane polling is fresh; request completion remains unconfirmed");
                 deferred = true;
             }
             next_health_check = Instant::now() + Duration::from_secs(2);
@@ -536,7 +536,7 @@ fn signal_group(pid: u32, signal: i32) {
 fn ensure_stopped(supervised: &mut Supervised) -> i32 {
     if let Some(job) = supervised.job.take() {
         if let Err(error) = job.terminate() {
-            eprintln!("everett tunnel: job termination failed: {error}; closing the job");
+            eprintln!("everett connect tunnel: job termination failed: {error}; closing the job");
         }
     }
     let code = supervised.child.wait().map(exit_code).unwrap_or(-1);
