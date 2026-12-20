@@ -9,7 +9,7 @@ Call `everett_ls` to verify access. An empty list is valid. If the tool requests
 or returns `account_required` or `account_unverified`, stop and tell the owner which
 profile needs sign-in. Never change delivery paths to work around that error.
 
-1. **Check the tool list.** Local stdio offers nine tools by default in this build. Use
+1. **Check the tool list.** Starting in 2.9.0, local stdio offers nine tools by default. Use
    `everett connect mcp --all-tools` for the original 24 tools, then restart the client.
    Native Hermes keeps the full list. If no tools appear, run `everett setup doctor`.
 2. **Check who you are.** Call `everett_whoami`. It returns your session ID, harness, hop count, and

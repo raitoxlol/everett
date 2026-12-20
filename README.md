@@ -202,8 +202,7 @@ The first interactive `everett` opens the wizard. Use `everett setup` to run it 
 If you cancel or applying changes fails, first-run setup stays pending. Explicit commands and
 noninteractive runs skip the wizard.
 
-On release 2.7.0, choose the setup path and press `l` for local setup. In this source build
-the wizard starts with the local option selected.
+Since 2.8.0, the wizard starts with the local option selected. On 2.7.0, press `l` for local setup.
 
 1. **Choose how to connect.** Press Enter or `l` on the welcome screen to stay local. For Cloudflare relay, press `g`
    when offered to approve GitHub sign-in. The browser opens locally. Over SSH use the printed URL
@@ -822,7 +821,7 @@ the final arguments. See the [plugin's approval policy](plugins/everett-hermes/R
 
 ### Nine tools for everyday work
 
-In this source build, `everett connect mcp` (also `everett mcp`) advertises nine tools over stdio. Released 2.8.0 advertises the full list below.
+Starting in 2.9.0, `everett connect mcp` (also `everett mcp`) advertises nine tools over stdio. Version 2.8.0 advertises all 24 tools.
 
 | Goal | Default MCP call |
 |---|---|

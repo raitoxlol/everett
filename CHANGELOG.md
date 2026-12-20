@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.9.0 (2026-12-21)
+
 - Local MCP now advertises nine tools by default. Search with `everett_ls(query=...)` and recover sent requests with `everett_status()`. Existing calls still work. To show the original 24 schemas, start `everett connect mcp --all-tools` and refresh the client. Native Hermes and gateway grants stay unchanged.
 
 ## 2.8.0 (2026-12-20)
