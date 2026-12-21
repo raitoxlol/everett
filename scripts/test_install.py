@@ -381,6 +381,42 @@ Test-Undo $e 'C:\A' 'String' { param($k) $k.value = 'C:\A' }
             r'String C:\A',
         ])
 
+    def test_swap_retries_only_while_the_executable_is_in_use(self):
+        # Windows reports these through .NET as IOException HResults, wrapped by PowerShell's method call.
+        lines = self.run_installer_functions(r"""
+function New-Failure($Inner) { [System.Management.Automation.MethodInvocationException]::new('Exception calling "Replace"', $Inner) }
+function New-Win32([int] $Code) { [System.IO.IOException]::new("Win32 error $Code", [int](0x80070000 -bor $Code)) }
+function Try-Swap([int] $FailFor, $Failure, [int] $Timeout = 5000) {
+    $script:tries = 0
+    try {
+        $result = Invoke-WhileFileInUse 'C:\Everett\everett.exe' { $script:tries++; if ($script:tries -le $FailFor) { throw $Failure }; 'swapped' } $Timeout
+        "$result after $script:tries"
+    } catch {
+        "failed after $script:tries`: $($_.Exception.Message)"
+    }
+}
+# Sharing, lock and ReplaceFile in-use errors clear up and the swap goes through.
+Try-Swap 2 (New-Failure (New-Win32 32))
+Try-Swap 1 (New-Failure (New-Win32 33))
+Try-Swap 1 (New-Failure (New-Win32 1175))
+Try-Swap 1 (New-Win32 1176)
+# Still in use at the deadline: stop with a clear message and keep the original error.
+Try-Swap 1000 (New-Failure (New-Win32 32)) 500
+# Anything else is not retried.
+Try-Swap 5 (New-Failure (New-Win32 5))
+Try-Swap 5 (New-Failure ([System.IO.FileNotFoundException]::new('gone')))
+Try-Swap 5 (New-Failure ([System.UnauthorizedAccessException]::new('denied')))
+Try-Swap 5 ([System.InvalidOperationException]::new('bad'))
+""")
+        self.assertEqual(lines[:4], ['swapped after 3', 'swapped after 2', 'swapped after 2', 'swapped after 2'])
+        self.assertRegex(lines[4], r'^failed after ([2-9]|\d\d+): Could not install C:\\Everett\\everett\.exe: it is still in use by another process after 0 seconds\. .*\(Win32 error 32\)$')
+        self.assertEqual(lines[5:], [
+            'failed after 1: Exception calling "Replace"',
+            'failed after 1: Exception calling "Replace"',
+            'failed after 1: Exception calling "Replace"',
+            'failed after 1: bad',
+        ])
+
     def test_duplicate_check_is_ordinal(self):
         lines = self.run_installer_functions(r"""
 $fake = New-FakeKey "C:\Ever`u{00AD}ett" 'String'
