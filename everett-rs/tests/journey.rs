@@ -2021,9 +2021,22 @@ fn onboard_tui_animation_and_multiple_colors_reach_the_terminal() {
     let mut p = spawn_tui_command(tui_command(&fx, &["--no-backfill"]), 80, 24);
     p.see("Welcome to Everett");
     p.see("Enter ↵   Continue on this computer");
+    // The balloon changes glyphs within every 100 ms of its 6 s run, then rests. A loaded runner
+    // can stall the wizard for a few hundred ms, so wait for the next frame instead of sampling once,
+    // and stop well before the animation would end on its own.
     let first = p.screen();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_ne!(first, p.screen(), "welcome animation did not reach the PTY");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let screen = p.screen();
+        if screen != first {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "welcome animation did not reach the PTY:\n{screen}"
+        );
+    }
     let mut frames = Vec::new();
     let mut record = |p: &mut TuiProc, count| {
         for _ in 0..count {
