@@ -15,7 +15,7 @@
 
 - Hooks print a message before they tidy up. A hook stopped at its time limit could mark a message as read without showing it.
 - Hooks no longer wait for locks held by other sessions, flush the disk for each lock, or read every transcript when there is nothing to deliver.
-- A headless run that exits without a reply reports `delivered: false`, `process_exited: true` and `NO REPLY`. It used to report `delivered: true`. CLI and MCP receipts agree.
+- A headless run, new or resumed, that exits without a reply reports `delivered: false`, `process_exited: true` and `NO REPLY`. It used to report `delivered: true`. CLI and MCP receipts agree.
 - The published Linux binary uses a faster memory allocator.
 - Relay messages stay available for 24 hours instead of one, so a sleeping laptop still receives them. The relay still holds at most 256 waiting messages per device.
 - One slow local health check no longer ends a healthy tunnel connection.

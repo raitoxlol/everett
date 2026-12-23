@@ -281,3 +281,29 @@ fn messages_sent_while_hooks_run_arrive_exactly_once() {
         }
     }
 }
+
+/// A newly started agent follows the same rule as a resumed one, from both access points.
+#[test]
+fn starting_a_new_agent_reports_the_same_receipt_everywhere() {
+    for reply in ["", "done"] {
+        let started = || {
+            let (fx, path) = idle_claude(reply);
+            fs::remove_dir_all(fx.home().join(".claude/projects")).unwrap();
+            (fx, path)
+        };
+        let send = ["send", "Check the build", "--router", "local", "--spawn", "--harness", "claude"];
+        let (fx, path) = started();
+        let text = run_within(&fx, &send, "", &[("PATH", &path)], Duration::from_secs(30)).unwrap();
+        let text = String::from_utf8_lossy(&text.stdout).into_owned();
+        assert_eq!(text.contains("NO REPLY"), reply.is_empty(), "{text}");
+        let (fx, path) = started();
+        let out = run_within(&fx, &[&send[..], &["--json"]].concat(), "", &[("PATH", &path)], Duration::from_secs(30)).unwrap();
+        let cli: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        let (fx, path) = started();
+        let mcp = call_mcp(&fx, &path, "everett_send", json!({"text":"Check the build","spawn":true,"harness":"claude"}));
+        assert_eq!(cli["delivered"], json!(!reply.is_empty()), "{cli}");
+        for key in ["delivered", "process_exited", "reply", "note"] {
+            assert_eq!(cli[key], mcp[key], "{key} differs\nCLI {cli}\nMCP {mcp}");
+        }
+    }
+}

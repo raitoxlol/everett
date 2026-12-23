@@ -513,7 +513,7 @@ fn spawn_cmd(args: &SendArgs, r: &Map<String, Value>, sessions: &[Session]) -> i
     match crate::send::spawn(&harness, args.text.as_str(), &cwd, args.timeout, Some(&env)) {
         Ok(result) => {
             let mut payload = r.clone();
-            payload.insert("delivered".into(), json!(true));
+            crate::send::record_exit(&mut payload, &result.reply);
             payload.insert("spawn".into(), json!(true));
             payload.insert("harness".into(), json!(harness));
             payload.insert("cwd".into(), json!(cwd));
@@ -530,7 +530,11 @@ fn spawn_cmd(args: &SendArgs, r: &Map<String, Value>, sessions: &[Session]) -> i
                         cwd,
                         if result.session_id.is_empty() { "(id not found)" } else { &result.session_id }
                     )),
-                    if result.reply.is_empty() { None } else { Some(result.reply) },
+                    Some(if payload["delivered"] == true {
+                        result.reply
+                    } else {
+                        format!("NO REPLY  {}", crate::send::NO_REPLY_NOTE)
+                    }),
                 ],
             );
             0
