@@ -5,7 +5,7 @@ This release fixes a way messages could be lost, makes hooks much faster, and ad
 ## Reliable and faster hooks
 
 - A hook now shows a message before it tidies up. Before, a hook stopped at its time limit could mark a message as read without showing it.
-- On a synthetic history of 566 sessions and 909 live records on one Linux machine, the hook took 4 ms with nothing new (about 450 ms in 2.9.0) and 34 ms with a message (about 450 ms). `everett ls` took about 160 ms (about 470 ms). Run `scripts/bench-hooks.py` to repeat this.
+- On a synthetic history of 566 sessions and 909 live records on one Linux machine, the hook took about 5 ms with nothing new (about 450 ms in 2.9.0) and under 50 ms with a message (about 450 ms). `everett ls` took about 160 ms (about 470 ms). Run `scripts/bench-hooks.py` to repeat this.
 
 ## Update from one command
 
