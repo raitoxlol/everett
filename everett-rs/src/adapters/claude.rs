@@ -143,8 +143,19 @@ fn session_id<'a>(path: &Path, mut rows: impl Iterator<Item = &'a Map<String, Va
         .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string())
 }
 
+/// The conversation's first record. Claude Code copies a transcript when a conversation
+/// moves to another folder and keeps this record, so two files that share a session ID
+/// and this record are one session.
+fn origin(head: &[Map<String, Value>]) -> Option<(String, String)> {
+    let text = |row: &Map<String, Value>, key: &str| row.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+    head.iter().map(|row| (text(row, "uuid"), text(row, "timestamp"))).find(|(uuid, _)| !uuid.is_empty())
+}
+
 pub fn parse(path: &Path) -> Option<Session> {
-    let (head, tail) = read_edges(path);
+    parse_edges(path, read_edges(path))
+}
+
+fn parse_edges(path: &Path, (head, tail): crate::session::EdgeRows) -> Option<Session> {
     let rows: Vec<&Map<String, Value>> = head.iter().chain(tail.iter()).collect();
     let cwd = rows.iter().find_map(|d| d.get("cwd").and_then(|v| v.as_str())).unwrap_or("").to_string();
     let sid = session_id(path, rows.iter().copied());
@@ -168,11 +179,24 @@ pub fn parse(path: &Path) -> Option<Session> {
 
 pub fn scan(since_hours: f64) -> Vec<Session> {
     let root = config_dir().join("projects");
-    let mut out = Vec::new();
+    let mut out: Vec<Session> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
     for p in recent_files(paths::glob(&root, "*/*.jsonl"), since_hours) {
-        if let Some(s) = parse(&p) {
-            out.push(s);
+        let edges = read_edges(&p);
+        let origin = origin(&edges.0);
+        let Some(s) = parse_edges(&p, edges) else { continue };
+        // Of the copies of one conversation, the one written last is in use.
+        if let Some(origin) = origin {
+            if let Some(&index) = seen.get(&(s.id.clone(), origin.clone())) {
+                let known: &mut Session = &mut out[index];
+                if s.last_active > known.last_active {
+                    *known = s;
+                }
+                continue;
+            }
+            seen.insert((s.id.clone(), origin), out.len());
         }
+        out.push(s);
     }
     out
 }
@@ -181,12 +205,15 @@ pub(crate) fn inbox_owner_count(id: &str) -> usize {
     let root = config_dir().join("projects");
     // `session_id` can only return the file name or a value from the file's edges.
     let Ok(mention) = regex::bytes::Regex::new(&format!("(?i){}", regex::escape(id))) else { return 0 };
+    let mut seen = std::collections::HashSet::new();
     let ids = paths::glob(&root, "*/*.jsonl").into_iter().filter(|path| {
         path.file_stem().is_some_and(|stem| crate::inbox::same_name(&stem.to_string_lossy(), id))
             || crate::session::edges_mention(path, &mention)
-    }).map(|path| {
+    }).filter_map(|path| {
         let (head, tail) = read_edges(&path);
-        session_id(&path, head.iter().chain(&tail))
+        let session = session_id(&path, head.iter().chain(&tail));
+        let copy = origin(&head).is_some_and(|origin| !seen.insert((session.clone(), origin)));
+        (!copy).then_some(session)
     });
     crate::inbox::owner_count(id, ids)
 }
