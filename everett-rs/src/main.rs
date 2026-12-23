@@ -1,5 +1,9 @@
 use clap::{CommandFactory, Parser, Subcommand};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use everett::cli;
 
 const EVENT_KINDS: &[&str] = &["done", "blocked", "needs-input", "info"];
@@ -172,6 +176,26 @@ enum Cmd {
 enum SetupCmd {
     /// check stores, hooks, cards, and router
     Doctor,
+    /// check for a newer Everett, or install it with --apply
+    ///
+    /// Installs only the latest official release, checks its checksum, keeps the
+    /// current version for --rollback, and points Everett's own hooks and MCP
+    /// registrations at the updated install.
+    Update {
+        /// install the latest release
+        #[arg(long)]
+        apply: bool,
+        /// put the previous version back
+        #[arg(long, conflicts_with_all = ["apply", "auto"])]
+        rollback: bool,
+        /// check once a day and install new releases (off by default)
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"], conflicts_with = "apply")]
+        auto: Option<String>,
+        #[arg(long, hide = true, conflicts_with_all = ["apply", "rollback", "auto"])]
+        background: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// print (or --apply) the harness hook registrations
     Hooks(cli::InstallArgs),
     /// print (or --apply) the MCP server registration
@@ -1159,6 +1183,8 @@ fn main() {
         }
         Cmd::Account(AccountCmd::Whoami { json, provider }) => cli::cmd_whoami(provider.as_deref(), json),
         Cmd::Account(AccountCmd::Logout { provider, json, revoke_device }) => cli::cmd_logout(provider.as_deref(), revoke_device, json),
+        Cmd::Setup { action: Some(SetupCmd::Update { apply, rollback, auto, background, json }), .. } =>
+            everett::update::run(&everett::update::Options { apply, rollback, auto, background, json }),
         Cmd::Setup { action: Some(SetupCmd::Doctor), .. } => everett::doctor::run(cli.hours),
         Cmd::Setup {
             action: None,

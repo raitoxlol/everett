@@ -166,7 +166,7 @@ fn an_old_pi_extension_with_a_working_binary_is_stale() {
         next_steps(&report).contains("everett setup hooks --pi --apply"),
         "{report}"
     );
-    let mcp = report.split_once("\nmcp:\n").unwrap().1;
+    let mcp = report.split_once("\nmcp:\n").unwrap().1.split_once("\nversions:\n").unwrap().0;
     assert!(
         !mcp.lines().any(|line| line.starts_with("[ok  ]   pi ")),
         "{report}"

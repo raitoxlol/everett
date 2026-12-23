@@ -954,6 +954,19 @@ pub(crate) fn prepare_ping(
     Ok(PreparedPing { delivery, attached: None })
 }
 
+pub const NO_REPLY_NOTE: &str = "The agent process exited normally but printed no reply. Everett cannot tell whether it read the request.";
+
+/// Receipt fields for a finished headless run. Exit code 0 alone proves nothing
+/// about the request, so only a reply counts as delivered.
+pub(crate) fn record_exit(receipt: &mut Map<String, Value>, reply: &str) {
+    let replied = !reply.trim().is_empty();
+    receipt.insert("delivered".into(), json!(replied));
+    receipt.insert("process_exited".into(), json!(true));
+    if !replied {
+        receipt.insert("note".into(), json!(NO_REPLY_NOTE));
+    }
+}
+
 pub(crate) struct PingOutcome {
     pub(crate) receipt: Map<String, Value>, pub(crate) evidence: Vec<Evidence>,
 }
@@ -991,8 +1004,9 @@ pub(crate) fn ping_execute(
             return Err(EverettError::new(4, "The session became live. Nothing was sent. Try --mode inbox.").into());
         }
         let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
-            "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
+        let mut receipt: Map<String, Value> = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
+            "command":result.command,"reply":result.reply})).unwrap();
+        record_exit(&mut receipt, &result.reply);
         return Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0 }] });
     }
     if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake

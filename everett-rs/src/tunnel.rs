@@ -312,7 +312,14 @@ fn supervise(supervised: &mut Supervised, watch: &mut PollWatch, max_age: Durati
             return StopReason::Signal;
         }
         if started.elapsed() >= max_age && Instant::now() >= next_health_check {
-            if !health_url.zip(client_instance.as_deref()).is_some_and(|(url, instance)| polling_is_fresh(url, instance)) {
+            let probe = health_url.zip(client_instance.as_deref());
+            let fresh = || probe.is_some_and(|(url, instance)| polling_is_fresh(url, instance));
+            // One slow answer on a busy machine must not end a healthy connection.
+            let healthy = fresh() || (probe.is_some() && sleep_interruptible(Duration::from_millis(500)) && fresh());
+            if stop_requested() {
+                return StopReason::Signal;
+            }
+            if !healthy {
                 return StopReason::ConnectionAge;
             }
             if !deferred {

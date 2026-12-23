@@ -32,6 +32,33 @@ function Add-PathEntry($Key, [string] $Folder) {
     return @{ Existed = $existed; Before = $current; Kind = [string] $kind; After = $updated }
 }
 
+# Windows can hold an executable open for a moment after it was written or run (antivirus scans,
+# the image loader), so retry the swap while the file is in use. Any other failure stops at once.
+# ReplaceFile leaves both files under their own names on these errors, and Action re-checks which
+# file exists, so a retry never installs over a half-done swap.
+function Invoke-WhileFileInUse([string] $Path, [scriptblock] $Action, [int] $TimeoutMilliseconds = 15000) {
+    # 32 sharing violation, 33 lock violation, 1175 replaced file not removable, 1176 replacement not movable.
+    $inUse = @(32, 33, 1175, 1176)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            return & $Action
+        } catch {
+            $failure = $_.Exception
+            while ($failure -is [System.Management.Automation.MethodInvocationException] -and $failure.InnerException) {
+                $failure = $failure.InnerException
+            }
+            if ($failure -isnot [System.IO.IOException] -or $inUse -notcontains ($failure.HResult -band 0xFFFF)) {
+                throw
+            }
+            if ($clock.ElapsedMilliseconds -ge $TimeoutMilliseconds) {
+                throw "Could not install $Path`: it is still in use by another process after $([int]($TimeoutMilliseconds / 1000)) seconds. Close any program running it and run the installer again. ($($failure.Message.Trim()))"
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
 function Invoke-EnvironmentChangeNotification {
     $name = 'EVERETT_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
     [System.Environment]::SetEnvironmentVariable($name, [System.Management.Automation.Language.NullString]::Value, 'User')
@@ -122,10 +149,12 @@ try {
         $reported[0] -cne "everett $($Version.Substring(1))") {
         throw "The extracted executable does not match $Version."
     }
-    if ([System.IO.File]::Exists($destination)) {
-        [System.IO.File]::Replace($stage, $destination, [System.Management.Automation.Language.NullString]::Value)
-    } else {
-        [System.IO.File]::Move($stage, $destination)
+    Invoke-WhileFileInUse $destination {
+        if ([System.IO.File]::Exists($destination)) {
+            [System.IO.File]::Replace($stage, $destination, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [System.IO.File]::Move($stage, $destination)
+        }
     }
     Write-Output "Installed $destination"
 

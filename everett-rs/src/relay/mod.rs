@@ -35,7 +35,8 @@ use crypto::{Device, Envelope, Keys, Parent};
 use thread::{StoredThreadMessage, ThreadMember, ThreadRef};
 
 const DEADLINE: Duration = Duration::from_secs(20);
-const TTL: i64 = 3_600_000;
+/// The longest lifetime the relay accepts, so a sleeping laptop still gets its messages.
+const TTL: i64 = 86_400_000;
 const CROSS_OWNER_MAX_HOPS: i64 = 3;
 const OUTGOING_ACTIVITY_MS: i64 = 60_000;
 
@@ -3659,6 +3660,7 @@ async fn run_native(
     keys: &Keys,
     ingress: &Path,
     register: &Value,
+    replaced: Option<&crate::update::Replaced>,
 ) -> Result<Value> {
     let mode = crate::config::get("relay.transport", Some("EVERETT_RELAY_TRANSPORT"), "push");
     if !matches!(mode.as_str(), "push" | "poll") { return Err(bad("relay.transport must be push or explicit legacy poll")); }
@@ -3671,6 +3673,7 @@ async fn run_native(
     let mut reconciliation = ReconcileCache::default();
     let mut delay = 5;
     let mut polling = PollSchedule::new(tokio::time::Instant::now());
+    let mut last_update_check = tokio::time::Instant::now();
     let mut registered = false;
     let mut notices: Option<notifications::Listener> = None;
     let mut consumed = 0u64;
@@ -3752,8 +3755,19 @@ async fn run_native(
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {},
             }
         } else { tokio::time::sleep(Duration::from_secs(delay)).await; }
+        // Nothing is in flight here, so this is the safe place to change versions.
+        if replaced.is_some_and(crate::update::Replaced::happened) {
+            return Err(EverettError::new(RESTART, "Everett was updated; restarting the receiver"));
+        }
+        if last_update_check.elapsed() >= Duration::from_secs(3600) {
+            last_update_check = tokio::time::Instant::now();
+            crate::update::start_if_due();
+        }
     }
 }
+
+/// Internal: the receiver loop stopped so `run` can continue as the updated binary.
+const RESTART: i32 = -291;
 
 pub fn run() -> Result<Value> {
     let owner = relay_account()?.owner;
@@ -3763,11 +3777,21 @@ pub fn run() -> Result<Value> {
     let _lease = receiver::Lease::start(&root(), &owner, &keys.device.device_id)?;
     let ingress = root().join("ingress");
     crate::storage::private_dir(&ingress)?;
+    crate::update::start_if_due();
+    let replaced = crate::update::Replaced::watch();
     // A credential can change independently of the device. The next daemon reauthorizes its stages.
-    tokio::runtime::Runtime::new().map_err(bad)?.block_on(async {
+    let result = tokio::runtime::Runtime::new().map_err(bad)?.block_on(async {
         let client = client(&owner).await?;
-        run_native(client, &keys, &ingress, &register).await
-    })
+        run_native(client, &keys, &ingress, &register, replaced.as_ref()).await
+    });
+    if let (Err(error), Some(replaced)) = (&result, &replaced) {
+        if error.code == RESTART {
+            eprintln!("everett connect relay: {}", error.message);
+            drop((_guard, _lease));
+            return Err(replaced.restart());
+        }
+    }
+    result
 }
 
 #[cfg(test)]

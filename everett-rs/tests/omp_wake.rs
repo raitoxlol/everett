@@ -444,6 +444,8 @@ fn overlapping_bind_hooks_leave_one_current_binding_and_working_heartbeat() {
     for sid in ["00-barrier", "race-a", "race-b"] {
         f.write(&format!(".everett/inbox/live/{sid}.json"), "{\"pid\":0}");
     }
+    // Cleanup locks only this process's own records, so the barrier must be one.
+    f.write(".everett/inbox/live/00-barrier.json", &json!({"pid": std::process::id()}).to_string());
     let root = f.home().join(".everett/inbox");
     let barrier = OpenOptions::new().create(true).write(true).truncate(false)
         .open(root.join("live/00-barrier.lock")).unwrap();

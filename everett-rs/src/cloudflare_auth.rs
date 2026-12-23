@@ -60,6 +60,10 @@ impl Credential {
     pub(crate) fn expired(&self) -> bool {
         self.expires_at <= (session::now() * 1000.0) as u64
     }
+
+    pub(crate) fn days_left(&self) -> f64 {
+        (self.expires_at as f64 / 1000.0 - session::now()) / 86_400.0
+    }
 }
 
 #[derive(Serialize, Deserialize)]

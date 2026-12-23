@@ -527,3 +527,26 @@ fn unsupported_worker_requires_explicit_poll_mode_instead_of_silent_idle_cost() 
     assert!(error.contains("deploy the matching Worker"));
     assert!(error.contains("EVERETT_RELAY_TRANSPORT=poll"));
 }
+
+#[test]
+fn receiver_continues_as_the_updated_binary() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let f = fixture();
+    let server = Server::new(true);
+    server.configure(&f);
+    let program = f.home().join("bin/everett");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    symlink(env!("CARGO_BIN_EXE_everett"), &program).unwrap();
+    let mut child = Running(Command::new(&program).args(["connect", "relay"]).env_clear()
+        .env("HOME", f.home()).env("EVERETT_HOME", f.home()).env("PATH", common::HERMETIC_PATH)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    started(&server, &mut child);
+    let new = f.write("new-everett", "#!/bin/sh\necho \"$$ $*\" > \"$HOME/restarted\"\nexec sleep 30\n");
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&new, &program).unwrap();
+    let restarted = f.home().join("restarted");
+    until(15, || fs::read_to_string(&restarted).is_ok_and(|text| text.ends_with('\n')));
+    // Same process, same arguments: a service manager sees no exit.
+    assert_eq!(fs::read_to_string(&restarted).unwrap().trim(), format!("{} connect relay", child.0.id()));
+    assert!(child.0.try_wait().unwrap().is_none());
+}

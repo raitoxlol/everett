@@ -36,6 +36,29 @@ function Get-PrintedBlock($Output, [string] $Heading) {
     return , $lines
 }
 
+# Opens $Path from another process without delete sharing, as an antivirus scan does, for $Milliseconds.
+function Start-FileHold([string] $Path, [int] $Milliseconds) {
+    $ready = Join-Path $env:RUNNER_TEMP ('everett-hold-' + [guid]::NewGuid())
+    $script = "`$h = [System.IO.File]::Open(`$env:EVERETT_CI_HOLD, 'Open', 'Read', 'Read'); [System.IO.File]::WriteAllText(`$env:EVERETT_CI_HOLD_READY, ''); Start-Sleep -Milliseconds $Milliseconds; `$h.Dispose()"
+    $env:EVERETT_CI_HOLD = $Path
+    $env:EVERETT_CI_HOLD_READY = $ready
+    try {
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
+        $holder = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded -PassThru -WindowStyle Hidden
+    } finally {
+        Remove-Item Env:EVERETT_CI_HOLD, Env:EVERETT_CI_HOLD_READY
+    }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path -LiteralPath $ready)) {
+        if ($holder.HasExited -or $clock.ElapsedMilliseconds -gt 30000) { throw "Could not hold $Path open" }
+        Start-Sleep -Milliseconds 50
+    }
+    Remove-Item -LiteralPath $ready
+    return $holder
+}
+
+function Get-StagedFiles { @(Get-ChildItem -LiteralPath $install -Force -Filter '.everett-*.exe') }
+
 $existed = Test-HasPath
 $original = Get-UserPath
 $originalKind = if ($existed) { $key.GetValueKind('Path') } else { 'ExpandString' }
@@ -60,6 +83,37 @@ try {
     } finally {
         $env:PATH = $processPath
     }
+
+    # An upgrade waits out a short hold on the installed executable instead of failing.
+    # The installer takes about a second and a half, so finishing well before the hold ends means it did not wait.
+    $holder = Start-FileHold $exe 6000
+    try {
+        $null = Invoke-Installer
+        if (!$holder.WaitForExit(1000)) { throw 'The upgrade finished while everett.exe was held open, so the hold did not block it' }
+    } finally {
+        if (!$holder.HasExited) { Stop-Process -Id $holder.Id -Force }
+        $holder.WaitForExit()
+    }
+    if (Get-StagedFiles) { throw 'The upgrade left a staged executable behind' }
+    Write-Output 'Upgrade waited for a short hold on everett.exe.'
+
+    # A hold that outlasts the wait fails clearly and keeps the installed executable.
+    $installed = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    [System.IO.File]::SetLastWriteTimeUtc($exe, [datetime]::new(2001, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc))
+    $holder = Start-FileHold $exe 120000
+    $failure = $null
+    try {
+        try { $null = Invoke-Installer } catch { $failure = $_ }
+    } finally {
+        if (!$holder.HasExited) { Stop-Process -Id $holder.Id -Force }
+        $holder.WaitForExit()
+    }
+    if (!$failure) { throw 'The upgrade succeeded while everett.exe stayed in use' }
+    if ("$failure" -notmatch 'still in use by another process') { throw "Unexpected upgrade failure: $failure" }
+    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $installed) { throw 'A failed upgrade changed everett.exe' }
+    if ([System.IO.File]::GetLastWriteTimeUtc($exe).Year -ne 2001) { throw 'A failed upgrade replaced everett.exe' }
+    if (Get-StagedFiles) { throw 'A failed upgrade left a staged executable behind' }
+    Write-Output 'Upgrade reported an executable that stayed in use.'
 
     # Each start state must come back exactly: value, separators, %VARIABLE% text, type, or absence.
     $cases = @(

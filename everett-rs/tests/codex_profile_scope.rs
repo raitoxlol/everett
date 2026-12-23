@@ -874,7 +874,7 @@ fn headless_codex_resume_passes_a_non_utf8_home_without_changing_its_bytes() {
         ],
     );
     let send: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(send["delivered"], true);
+    assert_eq!((&send["process_exited"], &send["delivered"]), (&Value::Bool(true), &Value::Bool(false)), "the stub prints no reply");
     assert_eq!(
         fs::read(fx.home().join("child-codex-home")).unwrap(),
         profile.canonicalize().unwrap().as_os_str().as_bytes()

@@ -1,6 +1,6 @@
 [package]
 name = "everett"
-version = "2.9.0"
+version = "2.9.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Let your agents talk to each other across sessions and machines"
@@ -59,6 +59,10 @@ caseless = "0.2.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+# musl's allocator makes the published Linux build about twice as slow as a glibc one.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Globalization", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

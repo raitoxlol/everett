@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 2.9.1
+
+### Added
+
+- `everett setup update` checks for a newer release and `--apply` installs it. It installs only the latest official release, verifies its checksum, keeps the current version for `--rollback`, and moves hooks and MCP registrations that start another Everett to the updated install. Homebrew, mise, Cargo and Nix installs are left to those tools.
+- `everett setup update --auto on` checks once a day and installs new releases. It is off by default. A running `everett connect relay` continues as the new version on its own.
+- `everett setup doctor` has a `versions:` section that lists the Everett version behind the command, each hook, each MCP registration and each running service.
+- `everett setup doctor` warns seven days before the Cloudflare sign-in expires.
+
+### Fixed
+
+- Hooks print a message before they tidy up. A hook stopped at its time limit could mark a message as read without showing it.
+- Hooks no longer wait for locks held by other sessions, flush the disk for each lock, or read every transcript when there is nothing to deliver.
+- A headless run, new or resumed, that exits without a reply reports `delivered: false`, `process_exited: true` and `NO REPLY`. It used to report `delivered: true`. CLI and MCP receipts agree.
+- The published Linux binary uses a faster memory allocator.
+- Relay messages stay available for 24 hours instead of one, so a sleeping laptop still receives them. The relay still holds at most 256 waiting messages per device.
+- One slow local health check no longer ends a healthy tunnel connection.
+- The Windows installer waits while `everett.exe` is briefly in use (#378).
+- The capability table lists the Claude Code, Codex, Pi and Hermes wake paths that already existed.
+
 ## 2.9.0 (2026-12-21)
 
 - Local MCP now advertises nine tools by default. Search with `everett_ls(query=...)` and recover sent requests with `everett_status()`. Existing calls still work. To show the original 24 schemas, start `everett connect mcp --all-tools` and refresh the client. Native Hermes and gateway grants stay unchanged.
@@ -115,7 +135,7 @@ This release focuses on reliability. Everett recovers pending messages after a c
 
 ### If you're upgrading from 2.5.0
 
-This release includes the inbox pickup and T3 session listing improvements from 2.5.4. In tests with synthetic data, inbox pickup through MCP was up to 54× faster. T3 session listing was up to 217× faster on databases without lookup indexes and about 1.3× to 6× faster on databases that already had them. [2.5.4 notes](https://github.com/raitoxlol/everett/blob/v2.5.4/RELEASE_NOTES.md)
+This release includes the inbox pickup and T3 session listing improvements from 2.5.4. In the largest synthetic tests, inbox pickup through MCP was up to 54× faster (1.75× in a small one). T3 session listing was up to 217× faster (about 1.25× in a small one) on databases without lookup indexes and about 1.3× to 6× faster on databases that already had them. [2.5.4 notes](https://github.com/raitoxlol/everett/blob/v2.5.4/RELEASE_NOTES.md)
 
 ## 2.5.4 (2026-12-02)
 

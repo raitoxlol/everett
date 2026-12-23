@@ -62,7 +62,7 @@ messages into the receiving session at its next prompt or tool call; harnesses w
 hooks read with `everett_inbox`. Replies use `reply_to` and land in the sender's inbox.
 
 Receipts are evidence, not task completion: `queued` (written), `delivered`/`picked_up` (the
-inbox was read), `replied` (a correlated reply exists). See [Delivery policy](/message-delivery/)
+inbox was read, or a headless run printed a reply), `replied` (a correlated reply exists). See [Delivery policy](/message-delivery/)
 and [Status JSON](/dashboard-status/).
 
 ## Wake
