@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A Claude Code conversation that moved to another folder is one session again. Claude Code keeps the old transcript, so Everett saw two sessions with one ID and refused to deliver to either. Everett now uses the copy written last. Different conversations that share an ID are still refused.
+
 ## 2.9.1
 
 ### Added
