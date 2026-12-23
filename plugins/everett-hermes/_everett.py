@@ -110,6 +110,7 @@ _READ_ONLY_TOOLS = frozenset({
     "everett_route",
     "everett_sent",
     "everett_status",
+    "everett_answers",
     "everett_whoami",
     "everett_skill",
     "everett_agent_status",
@@ -316,6 +317,7 @@ def resolved_hermes_home() -> Path | None:
 _INSTALLATION_ENV = "EVERETT_HERMES_INSTALLATION"
 _INSTALLATION_TOKEN = re.compile(r"v2-[0-9a-f]{64}")
 _VERIFIED_INBOX_TOOLS = frozenset({
+    "everett_ask", "everett_answers",
     "everett_inbox", "everett_send", "everett_broadcast", "everett_sent", "everett_status", "everett_retry",
     "everett_agent_send", "everett_agent_status", "everett_event", "everett_subscribe",
 })
@@ -883,8 +885,10 @@ class McpPool:
                 return json.dumps({"error": version_problem, "isError": True})
 
             timeout = _call_timeout_seconds(name, arguments)
-            new_inbox_send = arguments.get("mode") == "inbox" and (
-                name == "everett_broadcast" or (name == "everett_send" and not arguments.get("reply_to"))
+            new_inbox_send = name == "everett_ask" or (
+                arguments.get("mode") == "inbox" and (
+                    name == "everett_broadcast" or (name == "everett_send" and not arguments.get("reply_to"))
+                )
             )
 
             attempts = 2 if _is_retryable_call(name, arguments) else 1
@@ -1014,6 +1018,10 @@ def _call_timeout_seconds(name: str, arguments: Mapping[str, Any]) -> float:
             max(reply_budget + idle_budget + TIMEOUT_HEADROOM_SECONDS, CALL_TIMEOUT_SECONDS),
             MAX_SEND_TIMEOUT_SECONDS,
         )
+
+    if name in ("everett_ask", "everett_answers"):
+        wait_secs = _positive_number(arguments.get("wait")) or 0.0
+        return min(max(wait_secs + TIMEOUT_HEADROOM_SECONDS, CALL_TIMEOUT_SECONDS), MAX_CALL_TIMEOUT_SECONDS)
 
     if name == "everett_broadcast":
         targets = arguments.get("targets")

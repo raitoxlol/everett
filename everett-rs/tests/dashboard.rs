@@ -415,6 +415,31 @@ fn authored_card_omits_ping_for_attached_standalone_codex() {
 }
 
 #[test]
+fn session_commands_include_the_lookback_and_external_mode() {
+    let fx = common::lib_home();
+    let fixture = common::Fixture { dir: fx.dir };
+    let registration = fixture.run(&[
+        "external", "add", "--id", "writer", "--harness", "openai-dot",
+        "--device", "other/openai-dot/remote-writer",
+    ]);
+    assert!(registration.status.success(), "{registration:?}");
+    let sessions = everett::registry::scan(168.0, false, None, "");
+    let page = everett::dashboard::render(&sessions, 168.0, 1_000.0);
+    let line = page.lines().find(|line| line.contains("Copy preview command")).unwrap();
+    let command = line.split_once("data-copy=\"").unwrap().1.split_once('"').unwrap().0;
+    assert!(command.contains("--to local:openai-dot/writer") && command.contains("--mode inbox"), "{command}");
+    assert!(command.contains("--hours 168"), "{command}");
+    assert!(command.contains("--dry-run"), "{command}");
+    assert!(page.contains("another device"));
+    assert!(fixture.stdout(&fixture.run(&["ls"])).contains("--to local:openai-dot/writer --mode inbox --dry-run"));
+    let mut args = command.split_whitespace().skip_while(|s| *s != "--to").collect::<Vec<_>>();
+    args.splice(..0, ["send", "Check", "--json"]);
+    let result = fixture.run(&args);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["target"], "other/openai-dot/remote-writer");
+}
+
+#[test]
 fn authored_external_card_copies_local_inbox_command() {
     let home = common::lib_home();
     let fixture = common::Fixture { dir: home.dir };
@@ -519,6 +544,16 @@ fn dashboard_serves_local_sessions_without_mutating_stores() {
     assert!(page.contains("API: repair the login retry path"));
     assert!(page.contains("API: repair the login retry path\n\nLong card line\n"));
     assert!(page.contains("END-OF-FULL-CARD &amp; &lt;safe&gt;"));
+    // Idle transcripts must not bring expired cards back to life on the dashboard.
+    for (path, hours) in [(&transcript, 30), (&fixture.home().join(".everett/cards/c-1.md"), 32)] {
+        std::fs::File::options().write(true).open(path).unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+    }
+    let idle = request(port, "GET", "/", &host).unwrap();
+    assert!(idle.contains("everett events --session c-1"));
+    assert!(!idle.contains("END-OF-FULL-CARD"));
+    assert!(!idle.contains("API: repair the login retry path"));
+    assert_eq!(fixture.ls_json()[0]["card"], "");
     assert!(page.contains("Copy route command"));
     assert!(page.contains("everett events --session c-1"));
     assert!(page.contains("Claude Code"));

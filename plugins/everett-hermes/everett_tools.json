@@ -1,18 +1,18 @@
 [
   {
     "name": "everett_ls",
-    "description": "List recent local sessions (newest first) with cards for overview only; use everett_send to route tasks.",
+    "description": "Recent local sessions and cards, newest first. Route with everett_send.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "hours": {
           "type": "number",
-          "description": "Look-back hours (default 72).",
+          "description": "Look back 72h by default.",
           "minimum": 0
         },
         "all": {
           "type": "boolean",
-          "description": "Include automation sessions (default false)."
+          "description": "Include automation."
         },
         "harness": {
           "type": "string",
@@ -29,8 +29,7 @@
             "grok-bot",
             "devin-bot",
             "muse-agent"
-          ],
-          "description": "Filter by harness."
+          ]
         }
       },
       "additionalProperties": false
@@ -38,13 +37,12 @@
   },
   {
     "name": "everett_route",
-    "description": "Dry-run routing preview: returns SESSION, NEW, or ASK with confidence and router without sending.",
+    "description": "Preview SESSION, NEW or ASK with confidence. Sends nothing.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "text": {
-          "type": "string",
-          "description": "Request text to route."
+          "type": "string"
         },
         "router": {
           "type": "string",
@@ -52,11 +50,11 @@
             "local",
             "jev"
           ],
-          "description": "Default: jev if set, else local."
+          "description": "Jev if configured, else local."
         },
         "hours": {
           "type": "number",
-          "description": "Look-back hours (default 72).",
+          "description": "Look back 72h by default.",
           "minimum": 0
         }
       },
@@ -68,17 +66,17 @@
   },
   {
     "name": "everett_send",
-    "description": "Ping a session immediately (routed by text, or explicit `to`). Idle local targets run headless; attached Claude/T3 targets get an inbox nudge (pinged=true confirms dispatch, not completion). With no live path, a local ping can queue in the inbox and report pinged=false. Use mode=inbox for remote queue delivery, reply_to for replies, spawn=true to allow NEW. Local and SSH sends need no account; Cloudflare relay destinations and replies to relayed messages need `everett login`.",
+    "description": "Route or send to `to`. Ping may resume, nudge or queue (pinged=false). A nudge does not confirm pickup. Reply via reply_to. Only Cloudflare needs `everett login`.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "text": {
           "type": "string",
-          "description": "Self-contained request text."
+          "description": "Request or reply."
         },
         "to": {
           "type": "string",
-          "description": "Session ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE (remote requires mode=inbox)."
+          "description": "Exact local:HARNESS/SESSION, ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE."
         },
         "idempotency_key": {
           "type": "string",
@@ -86,17 +84,17 @@
         },
         "hours": {
           "type": "number",
-          "description": "Look-back hours (default 72).",
+          "description": "Look back 72h by default.",
           "minimum": 0
         },
         "spawn": {
           "type": "boolean",
-          "description": "Allow spawning NEW session.",
+          "description": "Allow NEW.",
           "default": false
         },
         "dir": {
           "type": "string",
-          "description": "Working directory for spawned session."
+          "description": "Spawn directory."
         },
         "harness": {
           "type": "string",
@@ -110,11 +108,11 @@
             "devin",
             "muse"
           ],
-          "description": "Harness for spawned session."
+          "description": "Spawn harness."
         },
         "timeout": {
           "type": "number",
-          "description": "Reply wait seconds (default 300).",
+          "description": "Reply timeout (300s).",
           "minimum": 1,
           "maximum": 1800
         },
@@ -126,17 +124,17 @@
             "resume",
             "inbox"
           ],
-          "description": "ping (default), inbox (legacy queue), auto, or resume."
+          "description": "Default ping. Use inbox for queue only or remote."
         },
         "wait": {
           "type": "number",
           "minimum": 0,
           "maximum": 1800,
-          "description": "Inbox mode reply wait seconds (default 0)."
+          "description": "Local inbox wait (0s)."
         },
         "reply_to": {
           "type": "string",
-          "description": "Message ID to reply to."
+          "description": "Original message ID."
         }
       },
       "required": [
@@ -147,7 +145,7 @@
   },
   {
     "name": "everett_directory",
-    "description": "Label exact destination IDs with kind, project, title, host, availability, and permitted actions.",
+    "description": "Label exact IDs with destination details and permitted actions.",
     "annotations": {
       "readOnlyHint": true,
       "openWorldHint": false
@@ -162,14 +160,13 @@
           "items": {
             "type": "string",
             "maxLength": 128
-          },
-          "description": "Exact destination IDs to label."
+          }
         },
         "name": {
           "type": "string",
           "minLength": 1,
           "maxLength": 100,
-          "description": "Exact case-insensitive name filter."
+          "description": "Exact, case-insensitive."
         }
       },
       "required": [
@@ -180,7 +177,7 @@
   },
   {
     "name": "everett_inbox",
-    "description": "Read pending Everett messages for your session and mark delivered.",
+    "description": "Read and acknowledge your pending messages.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -191,11 +188,11 @@
         },
         "message_id": {
           "type": "string",
-          "description": "Read only this message ID."
+          "description": "Only this message."
         },
         "reply_to": {
           "type": "string",
-          "description": "Read only replies to this message ID."
+          "description": "Replies to this ID only."
         }
       },
       "additionalProperties": false
@@ -203,13 +200,13 @@
   },
   {
     "name": "everett_sent",
-    "description": "List up to 50 recent local requests sent by your session, newest first.",
+    "description": "Your last 50 local requests, newest first.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "to": {
           "type": "string",
-          "description": "Filter by exact recipient session ID."
+          "description": "Exact recipient ID."
         }
       },
       "additionalProperties": false
@@ -217,13 +214,12 @@
   },
   {
     "name": "everett_status",
-    "description": "Check pickup and recover retained reply for a sent local message_id without marking unread replies read.",
+    "description": "Check pickup and recover your local reply without marking it read.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "message_id": {
-          "type": "string",
-          "description": "Sent request message_id."
+          "type": "string"
         }
       },
       "required": [
@@ -234,13 +230,12 @@
   },
   {
     "name": "everett_retry",
-    "description": "Re-nudge the T3 thread for a queued local ping using its original message_id.",
+    "description": "Re-nudge a queued local T3 ping by its original ID.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "message_id": {
-          "type": "string",
-          "description": "Original T3 request message_id."
+          "type": "string"
         }
       },
       "required": [
@@ -251,7 +246,7 @@
   },
   {
     "name": "everett_event",
-    "description": "Report session status (done, blocked, needs-input, info). blocked/needs-input notify the human and subscribers.",
+    "description": "Report status. Blocked and needs-input notify the user and subscribers.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -271,7 +266,7 @@
         },
         "project": {
           "type": "string",
-          "description": "Project name (default: cwd project)."
+          "description": "Defaults to current project."
         }
       },
       "required": [
@@ -304,7 +299,7 @@
   },
   {
     "name": "everett_learn",
-    "description": "Store one fact (max 500 chars; secrets rejected) in shared core and Teresis memory.db. Optional ttl_seconds makes it temporary/search-only.",
+    "description": "Save a fact to shared core and memory.db. Secrets rejected. Set ttl_seconds for temporary search only.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -315,7 +310,7 @@
         },
         "project": {
           "type": "string",
-          "description": "Project name (default: cwd project)."
+          "description": "Defaults to current project."
         },
         "scope": {
           "type": "string",
@@ -333,7 +328,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 31536000,
-          "description": "Optional TTL in seconds (search-only)."
+          "description": "Expire after this many seconds."
         }
       },
       "required": [
@@ -344,7 +339,7 @@
   },
   {
     "name": "everett_recall",
-    "description": "Search durable memory in Teresis memory.db (project + global by default) with stem and typo-tolerant matching.",
+    "description": "Search memory.db across project and global facts with typo tolerance.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -359,7 +354,7 @@
         },
         "project": {
           "type": "string",
-          "description": "Project name (default: cwd project)."
+          "description": "Defaults to current project."
         },
         "scope": {
           "type": "string",
@@ -387,7 +382,7 @@
   },
   {
     "name": "everett_core",
-    "description": "Read (default), BM25 search, forget, or correct facts in shared core and pending learnings.",
+    "description": "Read, search, forget or correct shared and pending facts.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
@@ -398,7 +393,7 @@
       "properties": {
         "project": {
           "type": "string",
-          "description": "Project name (default: cwd project)."
+          "description": "Defaults to current project."
         },
         "action": {
           "type": "string",
@@ -412,12 +407,12 @@
         },
         "query": {
           "type": "string",
-          "description": "Literal search words (action=search).",
+          "description": "Literal search terms.",
           "maxLength": 500
         },
         "limit": {
           "type": "integer",
-          "description": "Max search results (default 5).",
+          "description": "Search results (5).",
           "minimum": 1,
           "maximum": 20
         },
@@ -427,7 +422,7 @@
         },
         "replacement": {
           "type": "string",
-          "description": "Replacement fact (action=correct).",
+          "description": "For correct.",
           "maxLength": 500
         },
         "scope": {
@@ -448,16 +443,13 @@
       "type": "object",
       "properties": {
         "what": {
-          "type": "string",
-          "description": "Session topic."
+          "type": "string"
         },
         "state": {
-          "type": "string",
-          "description": "Current state."
+          "type": "string"
         },
         "next": {
-          "type": "string",
-          "description": "Next step."
+          "type": "string"
         }
       },
       "required": [
@@ -470,7 +462,7 @@
   },
   {
     "name": "everett_skill",
-    "description": "Skill hub over installed SKILL.md playbooks. Prefer action=match(task) over list; use action=get(name) for named skills; action=list(query) browses.",
+    "description": "Find installed skills. Prefer match(task), use get(name) for a known skill or list(query) to browse.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -484,16 +476,13 @@
           "default": "list"
         },
         "task": {
-          "type": "string",
-          "description": "Task description (action=match)."
+          "type": "string"
         },
         "query": {
-          "type": "string",
-          "description": "Filter (action=list)."
+          "type": "string"
         },
         "name": {
-          "type": "string",
-          "description": "Skill name (action=get)."
+          "type": "string"
         },
         "source": {
           "type": "string",
@@ -505,7 +494,7 @@
   },
   {
     "name": "everett_whoami",
-    "description": "Show host-bound caller session ID, harness, detection source, and account state (signed_out, verified, or unverified).",
+    "description": "Show your host-bound session ID, harness, detection source and account state.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -614,7 +603,7 @@
   },
   {
     "name": "everett_agent_relay",
-    "description": "Cloudflare relay control: authors, expose/withdraw card, directory/devices, diagnose, identity, register, pair/unpair, credentials, memberships, and revocations. Needs `everett login`, except local diagnose and unpair.",
+    "description": "Manage the Cloudflare relay. All actions except local diagnose and unpair require `everett login`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -660,7 +649,7 @@
   },
   {
     "name": "everett_agent_send",
-    "description": "Legacy queue-only encrypted Cloudflare relay send (does not wake). Needs `everett login`. Prefer everett_send.",
+    "description": "Legacy encrypted relay queue. No wake. Requires `everett login`. Prefer everett_send.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -673,8 +662,7 @@
           "description": "Exact recipient session ID."
         },
         "harness": {
-          "type": "string",
-          "description": "Recipient harness."
+          "type": "string"
         },
         "text": {
           "type": "string",
@@ -682,7 +670,7 @@
         },
         "idempotency_key": {
           "type": "string",
-          "description": "Required stable unique key."
+          "description": "Stable unique key."
         }
       },
       "required": [
@@ -697,13 +685,12 @@
   },
   {
     "name": "everett_agent_status",
-    "description": "Sender-only relay status (unconfirmed, expired, queued, delivered, claimed, replied) and local posted flag. Needs `everett login`.",
+    "description": "Your relay delivery status and local posted flag. Requires `everett login`.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "message_id": {
-          "type": "string",
-          "description": "Outgoing message ID."
+          "type": "string"
         }
       },
       "required": [
@@ -724,12 +711,11 @@
       "properties": {
         "query": {
           "type": "string",
-          "description": "Search terms.",
           "maxLength": 500
         },
         "hours": {
           "type": "number",
-          "description": "Look-back hours (default 72).",
+          "description": "Look back 72h by default.",
           "minimum": 0
         },
         "harness": {
@@ -747,12 +733,11 @@
             "grok-bot",
             "devin-bot",
             "muse-agent"
-          ],
-          "description": "Filter by harness."
+          ]
         },
         "all": {
           "type": "boolean",
-          "description": "Include automation sessions (default false)."
+          "description": "Include automation."
         },
         "limit": {
           "type": "integer",
@@ -769,7 +754,7 @@
   },
   {
     "name": "everett_peers",
-    "description": "List paired SSH/relay peers (action=list) or one SSH peer's recent sessions (action=sessions).",
+    "description": "List paired devices or one SSH peer’s sessions.",
     "annotations": {
       "readOnlyHint": true,
       "openWorldHint": true
@@ -791,12 +776,12 @@
         },
         "hours": {
           "type": "number",
-          "description": "Look-back hours (default 72).",
+          "description": "Look back 72h by default.",
           "minimum": 0
         },
         "all": {
           "type": "boolean",
-          "description": "Include automation sessions."
+          "description": "Include automation."
         },
         "harness": {
           "type": "string",
@@ -813,22 +798,20 @@
             "grok-bot",
             "devin-bot",
             "muse-agent"
-          ],
-          "description": "Filter by harness."
+          ]
         }
       },
       "additionalProperties": false
     }
   },
   {
-    "name": "everett_broadcast",
-    "description": "Send one request to up to 16 explicit targets sequentially through everett_send; one failure does not stop the rest and does not roll back earlier deliveries.",
+    "name": "everett_ask",
+    "description": "Queue one question for explicit local sessions. No wake, resume or remote delivery. Collect independent replies with everett_answers.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "text": {
           "type": "string",
-          "description": "Request text sent to each target.",
           "maxLength": 65536
         },
         "targets": {
@@ -839,7 +822,81 @@
             "type": "string",
             "maxLength": 256
           },
-          "description": "Target values accepted by everett_send `to`."
+          "description": "Full session IDs or local:HARNESS/SESSION from everett_ls."
+        },
+        "hours": {
+          "type": "number",
+          "description": "Look back 72h by default.",
+          "minimum": 0
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": false,
+          "description": "Check all recipients without sending."
+        },
+        "wait": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1800.0,
+          "default": 0,
+          "description": "One wait in seconds for the whole question."
+        }
+      },
+      "required": [
+        "text",
+        "targets"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "everett_answers",
+    "description": "Recover your local question and replies by question_id. Defaults to your latest. No resending or marking read.",
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "type": "string",
+          "description": "ID returned by everett_ask."
+        },
+        "list": {
+          "type": "boolean",
+          "description": "List your last 20 questions and counts. Use alone."
+        },
+        "wait": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1800.0,
+          "default": 0,
+          "description": "One wait in seconds for the whole question."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "everett_broadcast",
+    "description": "Send to each target sequentially. Failure does not stop later sends and does not roll back earlier ones.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "description": "Destinations as in everett_send."
         },
         "mode": {
           "type": "string",
@@ -849,23 +906,23 @@
             "resume",
             "inbox"
           ],
-          "description": "Delivery mode (default ping)."
+          "description": "Defaults to ping."
         },
         "timeout": {
           "type": "number",
           "minimum": 1,
           "maximum": 1800,
-          "description": "Per-target wait seconds (default 300)."
+          "description": "Per target (300s)."
         },
         "wait": {
           "type": "number",
           "minimum": 0,
           "maximum": 1800,
-          "description": "Inbox mode wait seconds (default 0)."
+          "description": "Per inbox (0s)."
         },
         "hours": {
           "type": "number",
-          "description": "Look-back hours (default 72).",
+          "description": "Look back 72h by default.",
           "minimum": 0
         }
       },
@@ -878,7 +935,7 @@
   },
   {
     "name": "everett_tasks",
-    "description": "Shared project task board (<project>/.everett/tasks.json): list (default), add, claim, done, remove.",
+    "description": "Manage this project’s shared task board.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -895,11 +952,11 @@
         },
         "id": {
           "type": "string",
-          "description": "Task ID (claim/done/remove)."
+          "description": "For claim, done or remove."
         },
         "title": {
           "type": "string",
-          "description": "Task text (add)."
+          "description": "For add."
         }
       },
       "additionalProperties": false

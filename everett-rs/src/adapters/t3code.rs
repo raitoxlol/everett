@@ -388,6 +388,12 @@ pub(crate) fn thread_id_in(session: &Session, db_path: &Path) -> Option<String> 
 }
 
 pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
+    overlay_with(sessions, since_hours, harness, |_, _| {});
+}
+
+pub(crate) fn overlay_with(
+    sessions: &mut Vec<Session>, since_hours: f64, harness: &str, mut visit: impl FnMut(&str, &Session),
+) {
     let cutoff = now() - since_hours * 3600.0;
     let projection = read_threads(&db_path(), Some(PromptScope { cutoff, harness }));
     sessions.retain(|s| {
@@ -403,6 +409,8 @@ pub fn overlay(sessions: &mut Vec<Session>, since_hours: f64, harness: &str) {
         if !harness.is_empty() && t.harness != harness {
             continue;
         }
+        // A directory can label older threads even when their sessions are outside the list window.
+        visit(&thread.id, &t);
         t.t3_thread_id = Some(thread.id);
         if let Some(&i) = indexes.get(&key) {
             let s = &mut sessions[i];

@@ -220,7 +220,7 @@ fn devin_doctor_reports_mcp_hooks_and_stale_states() {
     success(&run(&fx, &["install-mcp", "--devin", "--apply"]));
     let text = fx.stdout(&run(&fx, &["doctor"]));
     assert!(
-        text.contains("[ok  ]   devin   24 tools over stdio (initialize + tools/list + tools/call passed)"),
+        text.contains("[ok  ]   devin   26 tools over stdio (initialize + tools/list + tools/call passed)"),
         "{text}"
     );
     assert!(text.contains("install-hooks --devin"), "{text}");

@@ -1,11 +1,9 @@
 # Accounts, agents, and relay authorization
 
-Local use needs no sign-in: indexing, routing, inboxes, hooks, MCP registration, the local stdio
-MCP tools and explicit SSH peers all work signed out and offline. `everett login` is only for
-Cloudflare relay and cross-device features, which verify the saved account online before each
-operation. Releases up to 2.6.1 require it for every MCP tool call.
-Cloudflare is the only hosted relay. See [two-device setup](cloudflare-native.md)
-and the [relay threat model](relay-threat-model.md).
+Local indexing, inboxes, hooks, local routing and stdio MCP tools work without sign-in.
+SSH peers use SSH credentials. The hosted [Cloudflare relay](cloudflare-native.md)
+checks your Everett account online. On releases through 2.6.1, every MCP tool call
+also needs `everett login`. See the [relay threat model](relay-threat-model.md).
 
 ## Register local agents without an account
 
@@ -33,20 +31,15 @@ interactive Hermes CLI session in its directory. An explicit `EVERETT_SESSION_ID
 `HERMES_SESSION_ID` in the MCP server's environment binds that one session instead; it does not
 provide the native plugin's per-session gateway binding, hooks, or commands. Choose one setup to
 avoid duplicate registrations.
-Restart the configured agents and run `everett ls`. An empty list means no sessions were
-found in the look-back window. No sign-in is needed for local MCP tools.
-Restart each MCP client and ask it to call `everett_ls`; a returned list, even empty,
-verifies that the tool works. Then use `everett_whoami` to check caller identity.
-A successful registration does not prove that a running agent has loaded the tools. When Hermes is
-detected, `everett doctor` also inspects its active profile for the native plugin's installed and
-enabled status and a duplicate manual `mcp_servers.everett` entry; it still cannot verify that a
-running Hermes client loaded the tools.
-A relay action that reports `account_required` needs `everett login`; local tools do not.
 
-The wizard welcomes you with "Local setup needs no Everett account. Local MCP tools work signed
-out; sign in only for Cloudflare relay." Choose "Choose setup path", then "Choose how to
-connect". Press `l` to continue with local registration. When the wizard offers sign-in, Enter
-starts device approval.
+Restart each configured client. Ask it to call `everett_ls`, then `everett_whoami`.
+A returned list, even empty, verifies that the tool works. The second call checks caller
+identity. For Hermes, `everett doctor` can detect a disabled plugin or a duplicate
+`mcp_servers.everett` entry. Only a tool call checks what the client loaded.
+
+In the source version, press Enter or `l` on the welcome screen to continue locally.
+When GitHub approval is available, press `g` to start it. Local setup leaves existing credentials
+in place. You can run `everett login` later to use the Cloudflare relay.
 
 The local stdio server does not contact the account service for local tools or prompts.
 `everett_whoami` checks it to report `signed_out`, `verified` or `unverified`.

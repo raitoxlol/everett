@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Ask several sessions one question.** Run `everett ask --demo` to try it offline. Search and select up to 16 local sessions, watch independent replies arrive, then leave and reopen with `everett answers`. Use `everett answers --list` to find an older question. Bound local agents get `everett_ask` and `everett_answers`. Delivery defaults to each session's inbox. The CLI can request live nudges with `--ping`.
+
 - `everett uninstall` takes Everett back out of agent settings. It is a dry run unless `--apply`, which backs up each file and removes only the hook commands, MCP servers and extensions Everett writes (including the retired Python package's). Your own hooks and servers, wrappers around Everett, `~/.everett` and the binary are kept. Files that cannot be edited safely, and registrations other tools own, are listed with what to do by hand.
 - Live ping for interactive Claude Code sessions. `everett install-hooks --claude` adds an `asyncRewake` wake watcher on `SessionStart` and `Stop`. It is armed as soon as the session starts. When a local message arrives, it can wake the session while it is idle. Sends report `transport: "claude-rewake"` and `pinged: true`. `everett proof wake` measures the path end to end; with Haiku, a send got its reply in 10.8 to 12.8 s.
 
@@ -17,6 +19,9 @@
 
 ### Changed
 
+- Press Enter to stay local or `g` for GitHub sign-in when available. Choose agents, then press `a` at review to apply changes. Setup skips historical session counts, shows which clients to restart and prints the optional prompt only on request.
+- `everett ls` and ambiguous CLI matches show exact `--to local:HARNESS/SESSION` addresses. Local MCP accepts these addresses in `to`. JSON listings stay compatible.
+- Remote sends require explicit inbox mode. Commands suggested for a local name bound to another device include `--dry-run` so you can check the destination.
 - `install.sh` and `install.ps1` end by printing the next commands to run, with a PATH line when a plain `everett` would not run the new copy.
 - Local stdio MCP tools and prompts work signed out and offline. `everett login` is only needed for Cloudflare relay and cross-device operations. Those verify the account online and otherwise fail with an `account_required` or `account_unverified` error that names the action, without sending anything. `everett_whoami` reports `signed_out`, `verified` or `unverified`. Servers bound to the gateway still require a verified account.
 - `everett doctor` runs a real MCP tool call, checks Pi's extension and Devin's hooks, and lists missing or stale hooks under Next.
@@ -27,6 +32,10 @@
 
 ### Fixed
 
+- Status reports unreadable pickup and reply files. Bound CLI inbox reads now preserve hop counts for the selected messages.
+- Local ping fallback respects the same size limit as live delivery. Dispatch keeps its selected transport and checks watcher liveness after queueing.
+- Directory lookups reuse the T3 scan across requested IDs. Exact local addresses skip unrelated cards. Dashboard cards and CLI summaries use the same freshness check.
+- The terminal wizard keeps the selected row visible when resized. It shortens paths under your home directory and preserves paths to other profiles.
 - Honor `CLAUDE_CONFIG_DIR` for Claude session discovery, hooks, MCP registration, skills, doctor, resume commands and spawned `claude` processes. Installing under the variable saves it as `claude_config_dir` so Everett processes started without it use the same single profile.
 - Register the `everett` launcher on `PATH` when it resolves to the running binary, so hooks, MCP entries, extensions and the nightly merge schedule survive package-manager upgrades instead of pointing into a removed version directory.
 - Hermes plugin approval gate (Hermes catalog review, NousResearch/hermes-agent#161469): every `everett_send` and `everett_broadcast` whose mode is not exactly `inbox` now needs approval, including replies, unrecognized modes and a missing mode (ping). `everett_retry` always needs approval, with or without a message ID. The owner setting `allow_ping_without_prompt` still covers only ordinary `everett_send` pings. The gate is Hermes-side only: the binary and other harnesses are unchanged.

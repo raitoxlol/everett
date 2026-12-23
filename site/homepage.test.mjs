@@ -40,6 +40,21 @@ const visible = (html) => html.replace(/<script[\s\S]*?<\/script>/g, "").replace
   .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
   .replace(/\s+/g, " ");
 
+test("the Ask demo works as a direct link and keeps every reply without JavaScript", async () => {
+  const page = await readFile(path.join(SITE_DIR, "dist/ask/index.html"), "utf8");
+  const markdown = await readFile(path.join(SITE_DIR, "dist/ask.md"), "utf8");
+  assert.match(homepage, /href="\.\/ask\/#try-it-offline"/);
+  assert.match(page, /id="try-it-offline"/);
+  assert.match(page, /class="ask-playback" hidden/);
+  assert.match(page, /src="\.\.\/assets\/ask\.js" defer/);
+  assert.doesNotMatch(homepage, /assets\/ask\.js/);
+  const rows = [...page.matchAll(/<dt><span>([^<]+)<\/span><small>Replied<\/small><\/dt>\s*<dd><span>([^<]+)<\/span><\/dd>/g)];
+  assert.deepEqual(rows.map(match => match[1]), ["claude/api", "codex/tests", "pi/rollout"]);
+  for (const [, session, reply] of rows) {
+    assert.ok(markdown.includes(session) && markdown.includes(reply));
+  }
+});
+
 test("homepage SoftwareApplication JSON-LD matches the visible summary", () => {
   const [ld] = ldBlocks(homepage);
   assert.equal(ld["@type"], "SoftwareApplication");

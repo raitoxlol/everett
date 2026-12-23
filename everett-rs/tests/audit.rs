@@ -62,6 +62,33 @@ fn markup_first_message_is_listed() {
 }
 
 #[test]
+fn cli_pickup_remembers_only_selected_local_hops_for_the_bound_agent() {
+    let fx = fixture_with_session();
+    let item = |id, hops| json!({
+        "id":id, "to":"reader", "to_harness":"claude", "from":"writer",
+        "text":"forward", "ts":now_ts(), "hops":hops, "kind":"message"
+    });
+    fx.write(".everett/inbox/reader.jsonl", &jsonl(&[item("terminal", 3), item("first", 1), item("last", 3)]));
+    let env = [("CLAUDE_SESSION_ID", "reader")];
+    let memory = fx.home().join(".everett/inbox/hops/claude/reader.json");
+    let read = |args: &[&str]| {
+        let out = fx.run_stdin(args, "", &env);
+        assert!(out.status.success(), "{out:?}");
+    };
+    let inspected = fx.run(&["inbox", "--session", "reader", "--message", "terminal", "--json"]);
+    assert!(inspected.status.success(), "{inspected:?}");
+    assert!(!memory.exists());
+    read(&["inbox", "--peek", "--json"]);
+    assert!(!memory.exists());
+    read(&["inbox", "--message", "first", "--json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&memory).unwrap()).unwrap()["hops"], 1);
+    read(&["inbox", "--message", "last", "--json"]);
+    let send = fx.run_stdin(&["send", "onward", "--to", "c-1", "--mode", "inbox"], "", &env);
+    assert_eq!(send.status.code(), Some(7), "{send:?}");
+    assert!(!fx.home().join(".everett/inbox/c-1.jsonl").exists());
+}
+
+#[test]
 fn live_session_hop_guard_holds_without_env() {
     let fx = fixture_with_session();
     fx.write(

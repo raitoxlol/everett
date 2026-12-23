@@ -85,76 +85,11 @@ fn temporal_matches_python() {
     }
 }
 
-struct Replay {
-    op_ids: Vec<Option<String>>,
-    db: PathBuf,
-    _dir: tempfile::TempDir,
-}
-
-fn replay_ops() -> Replay {
-    let dir = tempfile::tempdir().unwrap();
-    let cases = cases();
-    let t0 = f(&cases["t0"]);
-    let clock = Arc::new(Mutex::new(t0));
-    let db = dir.path().join("memory.db");
-    let mut store = store_at(&db, clock.clone());
-    let mut op_ids: Vec<Option<String>> = Vec::new();
-    for op in cases["ops"].as_array().unwrap() {
-        *clock.lock().unwrap() = t0 + f(&op["day"]) * DAY;
-        if op["op"] == "remember" {
-            let content = match op["content"].as_str() {
-                Some(c) => c.to_string(),
-                None => op["content_parts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|p| p.as_str().unwrap())
-                    .collect(),
-            };
-            let opts = RememberOpts {
-                scope: op["scope"].as_str().unwrap_or("global").to_string(),
-                kind: op["kind"].as_str().unwrap_or("fact").to_string(),
-                key: op["key"].as_str().map(|s| s.to_string()),
-                tags: op["tags"]
-                    .as_array()
-                    .map(|a| a.iter().map(|t| t.as_str().unwrap().to_string()).collect())
-                    .unwrap_or_default(),
-                importance: op["importance"].as_f64().unwrap_or(0.5),
-                pinned: op["pinned"].as_bool().unwrap_or(false),
-                ttl_days: op["ttl_days"].as_f64(),
-                source: op["source"].as_str().map(|s| s.to_string()),
-                meta: if op["meta"].is_null() { None } else { Some(op["meta"].clone()) },
-                replaces: op["replaces_ref"].as_u64().map(|r| op_ids[r as usize].clone().unwrap()),
-                scrub_secrets: true,
-                fuzzy_dedupe: true,
-                update_expiry_on_duplicate: false,
-            };
-            let res = store.remember(&content, &opts).unwrap();
-            op_ids.push(Some(res.id));
-        } else {
-            let n = if let Some(r) = op["ref"].as_u64() {
-                store.forget_id(&op_ids[r as usize].clone().unwrap(), false).unwrap()
-            } else {
-                store
-                    .forget_key(op["scope"].as_str().unwrap(), op["key"].as_str().unwrap(), false)
-                    .unwrap()
-            };
-            op_ids.push(None);
-            let _ = n;
-        }
-    }
-    drop(store);
-    Replay { op_ids, db, _dir: dir }
-}
-
-#[test]
-fn replaying_writes_matches_python() {
+fn replay_ops(db: &Path) -> Vec<String> {
     let cases = cases();
     let expected = expected();
-    let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(Mutex::new(f(&cases["t0"])));
-    let db = dir.path().join("memory.db");
-    let mut store = store_at(&db, clock.clone());
+    let mut store = store_at(db, clock.clone());
     let t0 = f(&cases["t0"]);
     let mut op_ids: Vec<String> = Vec::new();
     for (i, op) in cases["ops"].as_array().unwrap().iter().enumerate() {
@@ -212,8 +147,23 @@ fn replaying_writes_matches_python() {
             op_ids.push(String::new());
         }
     }
-    drop(store);
+    op_ids
+}
 
+fn schema_version(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn replaying_writes_matches_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    replay_ops(&db);
+    assert_eq!(schema_version(&db), store::SCHEMA_VERSION);
+    let expected = expected();
     let con = rusqlite::Connection::open(&db).unwrap();
     let mut stmt = con.prepare("SELECT * FROM memories ORDER BY created_at, rowid").unwrap();
     let rows: Vec<serde_json::Map<String, Value>> = stmt
@@ -386,14 +336,15 @@ fn newer_schema_is_refused_untouched() {
 
 #[test]
 fn python_teresis_round_trip() {
-    let Some(src) = common::teresis_src() else {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let Some(src) = common::python_teresis_db(&db) else {
         return;
     };
     let cases = cases();
     let expected = expected();
     let t0 = f(&cases["t0"]);
     let now = f(&expected["now"]);
-    let dir = tempfile::tempdir().unwrap();
     let gen_dir = dir.path().join("gen");
     let gen = std::process::Command::new("python3")
         .arg("-B")
@@ -426,9 +377,10 @@ fn python_teresis_round_trip() {
     mask_ids(&mut b);
     assert_eq!(a, b, "committed fixture is stale vs live Python Teresis");
 
-    // Rust-written DB: replay ops, compute recalls, then let Python verify.
-    let replay = replay_ops();
-    let db = replay.db.clone();
+    // Check the version before Python reopens the file and runs its schema script.
+    assert_eq!(schema_version(&db), 1);
+    let op_ids = replay_ops(&db);
+    assert_eq!(schema_version(&db), 1);
     let mut rust_recalls = Vec::new();
     {
         let clock = Arc::new(Mutex::new(now));
@@ -479,14 +431,13 @@ fn python_teresis_round_trip() {
     }
 
     assert_eq!(report["python_write"]["duplicate"]["status"], "duplicate");
-    assert_eq!(report["python_write"]["duplicate"]["id"], json!(replay.op_ids[11].clone().unwrap()));
+    assert_eq!(report["python_write"]["duplicate"]["id"], json!(op_ids[11]));
     assert_eq!(report["python_write"]["keyed"]["status"], "superseded");
-    let zed_id = replay.op_ids[4].clone().unwrap();
     assert!(
         report["python_write"]["keyed"]["replaced"]
             .as_array()
             .unwrap()
-            .contains(&json!(zed_id)),
+            .contains(&json!(op_ids[4])),
         "keyed write did not replace the Rust Zed row"
     );
     assert_eq!(

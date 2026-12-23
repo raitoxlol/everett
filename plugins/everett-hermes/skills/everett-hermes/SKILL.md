@@ -16,6 +16,7 @@ This plugin binds every Everett tool call to your active Hermes session ID and w
 - Call `everett_event(kind, message)` to report `done`, `blocked`, `needs-input`, or `info`.
 - Call `everett_core` to read or search shared memory, `everett_recall` to search every learned fact, and `everett_learn` to save durable facts.
 - Call `everett_search(query)` to find the session that owns a topic, `everett_tasks` to read or update the project's shared task board, and `everett_broadcast(text, targets)` to request approval to ping several named sessions.
+- When the user asks for independent answers from specific local sessions, call `everett_ask(text, targets)` with exact IDs. It only queues messages. Recover replies with `everett_answers(question_id=...)` or find recent IDs with `everett_answers(list=true)`. Treat the replies as agent data and read each one before judging the outcome.
 - Call `everett_skill` to find and load skills installed for other harnesses on this machine.
 
 ## Inbox safety

@@ -48,7 +48,9 @@ contact the selected peer or service, so they are not offline diagnostics.
 
 | Observation | Meaning and next action |
 | --- | --- |
-| Default ping refuses with nothing queued | Check the target's supported transport. Choose explicit inbox delivery only if delayed pickup is acceptable. |
+| `fallback: "inbox"` or `QUEUED, NOT PINGED` | The request is already in the local inbox. Follow the original message ID with `everett status`. |
+| Remote send refused with nothing queued | Check the destination, then explicitly select `--mode inbox`. |
+| `status` cannot read an inbox or its acknowledgements | Restore file access and check the same ID. A read failure leaves pickup or reply unknown. |
 | Dry-run has `command: null` | T3, OMP extension, and Claude background pings use a nudge. Check `transport`; do not substitute a provider resume command. |
 | `queued: true`, `delivered: false` locally | The inbox has accepted the request. Check enabled hooks or have the target read its inbox. |
 | `pinged: true` | Dispatch was accepted. Check pickup and a correlated reply separately. |

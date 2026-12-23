@@ -23,6 +23,23 @@ fn terminal(home: &std::path::Path, args: &[&str]) -> expectrl::Session {
 }
 
 #[test]
+fn no_backfill_detects_agents_without_scanning_session_history() {
+    let fx = fixture();
+    fx.write(".claude/projects/test/history.jsonl", "not a transcript");
+    fx.write(".codex/sessions/2026/01/01/rollout-example.jsonl", "");
+    fx.write(".t3/userdata/statev2.sqlite", "not a database");
+    // A positive control ensures that opening the session registry would be visible.
+    let listed = fx.run(&["ls", "--json"]);
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("statev2.sqlite"));
+    let out = fx.run(&["onboard", "--yes", "--no-backfill"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("statev2.sqlite"), "{out:?}");
+    assert!(fx.home().join(".claude/settings.json").is_file());
+    assert!(fx.home().join(".codex/config.toml").is_file());
+    assert!(!fx.home().join(".everett/cards").exists());
+}
+
+#[test]
 fn plain_onboarding_welcome_says_sign_in_is_only_for_cloudflare() {
     let fx = fixture();
     let out = fx.run_stdin(&["onboard"], "q\n", &[]);

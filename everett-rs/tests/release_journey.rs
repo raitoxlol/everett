@@ -11,6 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 const TOOLS: &[&str] = &[ "everett_agent_relay", "everett_agent_send", "everett_agent_status",
+    "everett_answers", "everett_ask",
     "everett_broadcast", "everett_card", "everett_control", "everett_core", "everett_directory", "everett_event", "everett_inbox", "everett_learn",
     "everett_ls", "everett_peers", "everett_recall", "everett_retry", "everett_route", "everett_search", "everett_send", "everett_sent", "everett_skill", "everett_status", "everett_subscribe", "everett_tasks", "everett_whoami"];
 
@@ -260,6 +261,15 @@ fn release_journey_over_cli_and_all_mcp_tools() {
     let tid = board["added"]["id"].as_str().unwrap();
     wire.call("everett_tasks", json!({"action": "claim", "id": tid}));
     wire.call("everett_tasks", json!({"action": "done", "id": tid}));
+    let question = wire.call("everett_ask", json!({"text":"What blocks release?","targets":["verify-worker"]}));
+    let question_id = &question["question_id"];
+    let request = &question["results"][0]["message_id"];
+    let pickup = worker_wire.call("everett_inbox", json!({"message_id":request}));
+    assert_eq!(pickup["messages"][0]["id"], *request);
+    worker_wire.call("everett_send", json!({"reply_to":request,"text":"Missing rollback test"}));
+    let answers = wire.call("everett_answers", json!({"question_id":question_id}));
+    assert_eq!(answers["complete"],true,"{answers}");
+    assert_eq!(answers["results"][0]["reply"]["text"],"Missing rollback test");
     let cast = wire.call("everett_broadcast", json!({"text": "Broadcast ping", "targets": ["verify-worker"], "mode": "inbox"}));
     assert_eq!(cast["sent"], 1, "{cast}");
 

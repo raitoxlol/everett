@@ -298,6 +298,8 @@ fn round_trip_over_pipes() {
             "everett_agent_relay",
             "everett_agent_send",
             "everett_agent_status",
+            "everett_answers",
+            "everett_ask",
             "everett_broadcast",
             "everett_card",
             "everett_control",

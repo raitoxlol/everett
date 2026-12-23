@@ -15,7 +15,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Start here", &["onboard", "dashboard", "ls", "doctor"]),
     (
         "Work across sessions",
-        &["send", "route", "inbox", "reply", "sent", "status", "retry", "proof", "event", "events", "subscribe"],
+        &["ask", "answers", "send", "route", "inbox", "reply", "sent", "status", "retry", "proof", "event", "events", "subscribe"],
     ),
     ("Cross-org shared threads", &["thread", "access"]),
     ("Shared memory", &["learn", "recall", "core", "trunk", "cards", "skills"]),
@@ -136,7 +136,7 @@ enum Cmd {
         #[command(subcommand)]
         action: ControlCmd,
     },
-    /// list recent sessions
+    /// list recent sessions with exact --to addresses for everett send
     Ls {
         /// list only this paired device (local listing is unchanged by default)
         #[arg(long)]
@@ -197,7 +197,11 @@ enum Cmd {
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ROUTERS.to_vec()))]
         router: Option<String>,
     },
-    /// deliver a request to the right session (or --to one) and print its reply
+    /// ask several local sessions one question (try: everett ask --demo)
+    Ask(everett::ask::Ask),
+    /// collect replies to a question without sending it again
+    Answers(everett::ask::Answers),
+    /// send a request and print its receipt or reply
     Send {
         text: String,
         /// retry a remote inbox send without posting it twice
@@ -213,7 +217,7 @@ enum Cmd {
         timeout: f64,
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ROUTERS.to_vec()))]
         router: Option<String>,
-        /// skip routing: local:HARNESS/SESSION for an exact local match, session ID prefix, exact T3 thread ID, card name, project folder, or unique local Hermes profile
+        /// copy local:HARNESS/SESSION from everett ls, or use an ID prefix, T3 thread ID, card name, project, or unique Hermes profile
         #[arg(long, value_name = "SESSION")]
         to: Option<String>,
         /// when routing says NEW, start a new headless session
@@ -225,10 +229,10 @@ enum Cmd {
         /// harness for --spawn (default: config default_harness, else claude)
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(SPAWNABLE.to_vec()))]
         harness: Option<String>,
-        /// ping (default): immediate delivery or an explicit error; inbox is legacy queue-only delivery
+        /// ping can fall back to the local inbox. Use --mode inbox for queue-only or remote sends
         #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(MODES.to_vec()), default_value = "ping")]
         mode: String,
-        /// inbox mode: wait up to S seconds for the reply
+        /// wait up to S seconds for a local inbox reply
         #[arg(long, value_name = "S", default_value_t = 0.0)]
         wait: f64,
         /// also wake one exact local Claude background session after queueing
@@ -1144,6 +1148,8 @@ fn main() {
             a.router = router;
             cli::cmd_route(&a)
         }
+        Cmd::Ask(options) => options.run(a.hours),
+        Cmd::Answers(options) => options.run(),
         Cmd::Send {
             text,
             json,

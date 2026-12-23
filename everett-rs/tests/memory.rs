@@ -509,13 +509,13 @@ fn mcp_recall_round_trip() {
 
 #[test]
 fn python_teresis_reads_everett_and_back() {
-    let Some(src) = common::teresis_src() else {
+    let fx = fixture();
+    let db = db_path(&fx.home());
+    let Some(src) = common::python_teresis_db(&db) else {
         return;
     };
-    let fx = fixture();
     let out = fx.run(&["learn", "The relay bill is capped at five dollars", "--project", "orbit"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    let db = db_path(&fx.home());
     let script = r#"
 import json, sys
 sys.path.insert(0, sys.argv[1])

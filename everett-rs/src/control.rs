@@ -307,11 +307,11 @@ fn validate_operation(resolved: &Resolved<'_>, binding: CallerBinding) -> Result
                 let caller_harness = (!resolved.caller.harness.is_empty()).then_some(resolved.caller.harness);
                 let timeout = clamp_timeout(intent.timeout, intent.wait)?;
                 crate::send::refuse_self(session, Some(resolved.caller.id))?;
-                let transport = crate::send::prepare_ping_target(session, resolved.caller)?;
+                let delivery = crate::send::delivery_for(session, "ping", None, resolved.caller)?;
                 if binding == CallerBinding::Unbound {
                     return Err(EverettError::new(2, "Cannot authenticate the calling session for delivery; use a host-bound MCP session."));
                 }
-                return Ok(Some(crate::send::prepare_ping(session, &intent.text, timeout, transport, caller_harness)?));
+                return Ok(Some(crate::send::prepare_ping(session, &intent.text, timeout, delivery, caller_harness)?));
             }
         }
         Action::Wake => {
@@ -403,7 +403,7 @@ pub(crate) fn clamp_timeout(timeout: Option<f64>, wait: bool) -> Result<f64> {
 
 /// An Everett session id or prefix, resolved over the requested look-back window.
 pub fn resolve_session(target: &str, since_hours: f64) -> Result<Session> {
-    let sessions = crate::registry::scan(since_hours, true, None, "");
+    let sessions = crate::registry::candidates(target, since_hours);
     crate::registry::find(target, &sessions)
 }
 
@@ -534,7 +534,10 @@ fn send_ping(auth: &Authorized<'_>) -> Result<Value> {
     let caller_harness = (!caller.harness.is_empty()).then_some(caller.harness);
     let timeout = clamp_timeout(auth.timeout(), auth.wait())?;
     let prepared = auth.prepared_ping().expect("authorized non-T3 send carries a prepared ping");
-    let mut out = match crate::send::ping_execute(session, auth.text(), timeout, caller_id, caller_harness, None, Some(prepared)) {
+    let mut out = match crate::send::ping_execute(
+        session, auth.text(), timeout, caller_id, caller_harness, &prepared.delivery,
+        crate::send::PingOptions { prepared: prepared.attached.as_ref(), ..Default::default() },
+    ) {
         Ok(outcome) => {
             let mut out = outcome.receipt;
             if let Some(state) = RunState::fold_evidence(&outcome.evidence) {

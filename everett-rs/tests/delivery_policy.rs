@@ -18,6 +18,47 @@ fn remote_default_ping_never_falls_back_to_a_queue() {
 }
 
 #[test]
+fn remote_auto_needs_an_explicit_inbox_before_preview_or_dispatch() {
+    let fx = fixture();
+    for target in ["desktop/claude/remote", "dev@team"] {
+        let preview = fx.run(&["send", "request", "--to", target, "--mode", "auto", "--dry-run", "--json"]);
+        assert_eq!(preview.status.code(), Some(4), "{preview:?}");
+        assert!(preview.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&preview.stderr).contains("Nothing was queued"));
+        let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "sender")], &[("everett_send",
+            json!({"to":target,"text":"request","mode":"auto"}))]);
+        assert_eq!(result[0]["isError"], true);
+        assert!(result[0].to_string().contains("Nothing was queued"), "{result:?}");
+        let explicit = fx.run(&["send", "request", "--to", target, "--mode", "inbox", "--dry-run", "--json"]);
+        assert!(explicit.status.success(), "{explicit:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&explicit.stdout).unwrap()["mode"], "inbox");
+    }
+    assert!(!fx.home().join(".everett/peer/outgoing").exists());
+    assert!(!fx.home().join(".everett/inbox/remote.jsonl").exists());
+}
+
+#[test]
+fn oversized_ping_is_rejected_even_if_only_an_inbox_is_available() {
+    let fx = fixture();
+    fx.write(".everett/external/desk.json", &json!({
+        "id":"desk", "harness":"grok-bot", "title":"Desk", "cwd":"", "updated":everett::session::now()
+    }).to_string());
+    let text = "x".repeat(64 * 1024 + 1);
+    for preview in [true, false] {
+        let mut args = vec!["send", text.as_str(), "--to", "desk", "--json"];
+        if preview { args.push("--dry-run"); }
+        let cli = fx.run(&args);
+        assert_eq!(cli.status.code(), Some(2), "preview={preview}");
+        assert!(String::from_utf8_lossy(&cli.stderr).contains("64 KiB"));
+    }
+    let result = mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "sender")], &[("everett_send",
+        json!({"to":"desk","text":text}))]);
+    assert_eq!(result[0]["isError"], true);
+    assert!(result[0].to_string().contains("64 KiB"));
+    assert!(!fx.home().join(".everett/inbox/desk.jsonl").exists());
+}
+
+#[test]
 fn exposure_cannot_use_an_unbound_or_forged_mcp_caller() {
     let fx = fixture();
     let unbound = mcp_calls(&fx, &[], &[], &[("everett_agent_relay", json!({"action":"expose"}))]);
@@ -212,6 +253,26 @@ fn explicit_queue_dry_run_never_publishes_or_claims_pickup() {
 }
 
 #[test]
+fn invalid_inbox_requests_fail_before_preview_or_publication() {
+    let fx = live_target();
+    for (text, wait, reason) in [
+        ("Check", "--wait=-1", "--wait"),
+        ("Check", "--wait=NaN", "--wait"),
+        ("Check", "--wait=inf", "--wait"),
+        (" \t", "--wait=0", "empty"),
+    ] {
+        for extra in [Some("--dry-run"), None] {
+            let mut args = vec!["send", text, "--to", "policy-target", "--mode", "inbox", wait];
+            args.extend(extra);
+            let out = fx.run(&args);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(reason), "{out:?}");
+        }
+    }
+    assert!(!fx.home().join(".everett/inbox/policy-target.jsonl").exists());
+}
+
+#[test]
 fn explicit_queue_wait_reports_observed_pickup_and_reply() {
     let fx = live_target();
     std::thread::scope(|scope| {
@@ -394,6 +455,34 @@ exit {exit}
         }
         assert!(fx.home().join(".everett/inbox/x-1.jsonl").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_ping_selects_the_queue_once_before_dispatch() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    common::plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+    let ps = fx.write("bin/ps", "#!/bin/sh\necho ps >> \"$HOME/probes\"\necho 'codex resume x-1'\n");
+    let codex = fx.write("bin/codex", r#"#!/bin/sh
+[ "$1" = queue ] || exit 91
+if [ "$2" = --help ]; then
+  echo probe >> "$HOME/probes"
+  echo 'Usage: codex queue --thread <THREAD> --message <TEXT>'
+else
+  echo nudge >> "$HOME/probes"
+fi
+"#);
+    for file in [ps, codex] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+    let out = fx.run_stdin(&["send", "check", "--to", "x-1", "--mode", "auto", "--json"], "", &[("PATH", &path)]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "codex-queue");
+    // One registry snapshot, one transport selection. Never reselect the transport mid-send.
+    assert_eq!(std::fs::read_to_string(fx.home().join("probes")).unwrap(), "ps\nps\nprobe\nnudge\n");
 }
 
 #[cfg(unix)]

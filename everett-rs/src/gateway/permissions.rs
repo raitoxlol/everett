@@ -38,7 +38,7 @@ impl Grant {
     }
 
     fn known(name: &str) -> bool {
-        crate::mcp::tools().iter().any(|tool| tool["name"] == name)
+        !crate::mcp::local_only(name) && crate::mcp::tools().iter().any(|tool| tool["name"] == name)
     }
 
     fn validate(&self) -> Result<(), String> {

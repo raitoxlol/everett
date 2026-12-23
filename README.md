@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-Everett lets your agents message each other and share memory. See your sessions and send a ping from the same machine while signed out. Sign in to use the Cloudflare relay across your devices.
+Everett lets coding agents message each other and share memory. Hand a task from Claude Code to Codex, then check the reply in the session where you started.
 
-Everett is an open-source CLI and MCP server, written in Rust under the MIT license, that lets AI coding-agent sessions see each other, hand off work, and reply. It works with Claude Code, Codex, OMP, Pi, Hermes Agent, Grok CLI, Devin CLI, and Muse Code, and its default routing runs locally with no model call.
+Everett is an open-source Rust CLI and MCP server. It reads existing session files and routes requests locally by default, without a model call.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh | sh
@@ -21,36 +21,31 @@ curl -fsSL https://raw.githubusercontent.com/raitoxlol/everett/main/install.sh |
 
 ## How Everett works
 
-When you run more than one AI agent session at once, each session is stuck in its own tab with no idea what the others are doing. Everett reads their existing session files (read-only), keeps a short summary card for each one, and gives both you and your agents simple tools to route tasks, send messages and replies, track status, and share skills and memory.
+1. **Find a session.** `everett ls` shows what each agent is working on. Use `everett route "your request"` to preview a match.
+2. **Send a request.** Name the session or let Everett route it. A local ping can resume an idle agent, nudge a live one or leave the request in its inbox.
+3. **Follow the same message.** For queued work, the agent replies with `everett_send(reply_to=...)`. Run `everett status MESSAGE_ID` from the original sender to see whether it picked up the request or replied.
 
-In an agent-to-agent handoff:
+**New in source builds** · Run `everett ask --demo` to see one question reach three sessions
+and read their independent replies. The [offline walkthrough](docs/ask.md) uses scripted
+responders in temporary inboxes. No account or installed agents required.
 
-1. The sending agent checks its own ID with `everett_whoami` and sends a message with `everett_send`. Everett picks the right recipient automatically, or the agent names one with `to`.
-2. Everett delivers it using the best path that agent supports: resuming an idle local session, nudging a verified Claude Code background session, or dropping it in the recipient's inbox.
-3. The receiving agent gets the message via a hook or reads it with `everett_inbox`, then replies with `everett_send(reply_to=...)`.
-4. The sender checks delivery and reads the reply with `everett_status`. Delivery alone does not prove the task is finished.
-
-Discovery, inbox pickup, and wake support vary by agent and session type; see [Supported agents](#supported-agents). For a step-by-step walkthrough, read [how to get two Claude Code sessions to talk to each other](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md). For trade-offs against other options, read [Everett vs other agent-coordination tools](docs/everett-vs-agent-coordination-alternatives.md).
+See [supported agents](#supported-agents), [a two-session walkthrough](docs/how-to-get-two-claude-code-sessions-to-talk-to-each-other.md) and [how Everett compares](docs/everett-vs-agent-coordination-alternatives.md).
 
 ## Quickstart
 
-Everett is one native binary for macOS, Linux, and Windows x64. Have at least one harness CLI on your PATH.
-Everett is not published on crates.io, PyPI, or npm. The packages named `everett` on those registries are unrelated projects.
-Local use needs no account. Each network feature is optional and separate:
+Install the native binary on macOS, Linux or Windows x64. Have a supported agent CLI on your PATH.
+The packages called `everett` on crates.io, PyPI and npm are unrelated.
 
-| What you want | What it needs |
-| --- | --- |
-| Sessions, cards, routing, inboxes, messages, shared memory and MCP tools on this machine | Nothing: signed out and offline. Resuming or starting an agent still uses that agent's own provider. |
-| Smarter routing (optional) | A Jev key. Routing context is sent to Jev. |
-| Another computer over SSH (optional) | Your own SSH access; see [cross-device peers](#cross-device-peers-ssh-or-cloudflare). |
-| The Cloudflare relay (optional) | `everett login`, verified online before each relay operation; see [Accounts](#accounts). |
+**Check your build.** The installers fetch the latest release. Releases through 2.6.1 require
+`everett login` for MCP calls. Use `everett ls --json` for full IDs on those releases.
+The source here prints exact addresses in `everett ls` and runs local MCP tools signed out.
+Source builds can share a release number. Check the revision in `everett --version`.
+The 2.6.1 release is `4e161a7`.
 
-Releases up to 2.6.1 require `everett login` for every MCP tool call.
-
-The hosted relay is `https://relay.raitox.tech`. Account identity stays
-`https://everett.raitox.tech`. Hosted enrollment follows the deployed service's
-account policy. The repository's public deployment profile enables separate
-GitHub account namespaces; self-hosted deployments can restrict enrollment to one owner.
+Local discovery and inbox delivery work offline. Starting or resuming an agent still uses its model
+provider. [SSH peers](#cross-device-peers-ssh-or-cloudflare) use your SSH access. The [Cloudflare
+relay](#accounts) requires an online account check. Optional [Jev routing](#routing) sends routing
+context to Jev.
 
 ### macOS and Linux
 
@@ -93,33 +88,53 @@ For tunnel watch, use a runtime env file whose access list grants access only
 to your Windows account and SYSTEM. If Windows forcibly terminates the
 watchdog while it starts a client, a suspended client process may remain.
 
+### Send your first local message
+
+Restart the configured agents and start a session in the project you want to reach. In a separate
+terminal, run `everett ls`. Two sessions can have the same project and task. Copy the line
+starting with `--to` under the one you want. It includes `--hours` if you widened the search
+beyond 72 hours. For this example, choose a local Claude Code or Codex session.
+
+```text
+● claude   2m  api  Check the upload retry cap
+  --to local:claude/11111111-1111-4111-8111-000000000002
+```
+
+Replace the example address below with yours. The preview writes no message. Remove `--dry-run`
+to queue one request for the next inbox pickup.
+
+```bash
+everett send "What is the upload retry cap? Reply through Everett." --to local:claude/11111111-1111-4111-8111-000000000002 --mode inbox --dry-run
+```
+
+Ask the receiving agent to call `everett_inbox` and answer with `everett_send(reply_to=...)`.
+From the sending terminal, use `everett status MESSAGE_ID` with the ID on the receipt. If you lost
+it, `everett sent` lists recent requests. Check the original before sending again.
+
+If you prefer to check setup from inside a local agent, paste this after restarting it.
+
+```text
+Check whether Everett is ready in this session. Call everett_ls and everett_whoami.
+Tell me whether you can see other sessions and whether Everett knows which one you are.
+An empty list is fine. If a tool is missing, run everett doctor if you have a terminal.
+Show me the next step. Leave files, accounts and other agents alone.
+```
+
 ### What onboarding changes
 
-`onboard --yes --no-backfill` backs up and applies the default hook and MCP registrations
-for detected agents without an interactive review. It skips older session cards and does
-not sign in, require a routing key, or schedule nightly merges. To inspect registration
-examples without changing files, run `everett install-hooks` and `everett install-mcp`.
-Those commands can include agents that onboarding has not detected; they are not an
-exact preview of its selected changes.
+`everett onboard --yes --no-backfill` applies the defaults without review. It backs up settings,
+registers hooks and MCP for detected Claude Code, Codex, OMP, Grok, Devin and Muse Code clients,
+and installs the Pi extension when detected. Devin hooks bind MCP calls to their sessions.
+Codex may ask you to trust its hooks. Setup skips historical cards, sign-in and nightly merges.
+Run `everett onboard` to review the changes interactively.
 
-Onboarding detects installed CLIs even before their first session. It backs up and registers
-hooks and MCP for detected Claude Code, Codex, OMP, Grok, Devin, and Muse Code installations,
-and installs the Pi extension. Devin's hooks bind its MCP calls to their sessions.
-When Hermes is detected, the wizard prints instructions to install and enable the native
-[Hermes plugin](plugins/everett-hermes/README.md); it does not install the plugin itself.
-`everett install-mcp --hermes` prints native-plugin install/enable instructions plus a separate
-manual stdio fallback; it does not edit Hermes configuration or support `--apply`. The manual
-entry has no session-ID override, so process detection can bind one unambiguous interactive Hermes
-CLI session in the server's directory. An explicit `EVERETT_SESSION_ID` or `HERMES_SESSION_ID` in
-the MCP server's environment binds that one session instead; it does not provide the native
-plugin's per-session gateway binding. Prefer the plugin for native Hermes features, and do not
-configure both because they expose duplicate tools.
-Restart configured clients and run `everett ls`. Doctor checks registered launchers and lists next steps.
-Restart each MCP client and ask it to call `everett_ls`. A returned list, even empty,
-verifies the tool; no sign-in is needed.
-See [MCP caller identity](docs/mcp-identity.md) and the
-[per-platform identity support matrix](docs/identity.md).
-No router key or model call is needed for this setup. Codex may ask you to enable/trust its hooks.
+For Hermes, follow the [native plugin instructions](plugins/everett-hermes/README.md) printed by
+setup. `everett install-mcp --hermes` also prints a manual stdio alternative. It leaves the config
+untouched. Use one integration per profile to avoid duplicate tools.
+
+Run `everett doctor` to check registrations. After restarting each client, ask it to call
+`everett_ls`. An empty list still confirms the tool loaded. For session binding details see
+[MCP caller identity](docs/mcp-identity.md) and [platform support](docs/identity.md).
 
 ### Other install methods
 
@@ -196,52 +211,26 @@ list that only held Everett, and keeps Muse's required `schema_version`.
 
 ### Setup options
 
-Run `everett` in a terminal to start onboarding on first use. Successful setup records that the
-wizard was applied, not that an agent has loaded its tools. Cancellation or an apply error leaves
-first-run setup pending. Later bare runs show help. Run `everett onboard` to repeat setup. Explicit
-commands and noninteractive bare runs do not prompt.
+The first interactive `everett` opens the wizard. Use `everett onboard` to run it again.
+If you cancel or applying changes fails, first-run setup stays pending. Explicit commands and
+noninteractive runs skip the wizard.
 
-The welcome says "Local setup needs no Everett account. Local MCP tools work signed out; sign in
-only for Cloudflare relay."
-Its primary action is "Choose setup path"; the next screen is "Choose how to connect".
-Press `l` to continue locally. When the wizard offers sign-in, Enter starts device approval.
-The wizard then guides you through agent selection, per-agent setup, review and apply, and a
-copyable instruction prompt. For sign-in, the CLI opens the approval page locally, prints a
-URL and code usable on another device, waits for
-approval, saves its private credential, and verifies its identity with the server before continuing.
-SSH sessions keep the URL/code path. Fresh interactive setup defaults to
-`https://relay.raitox.tech` for the network endpoint, with account identity
-`https://everett.raitox.tech`. That service accepts GitHub accounts into separate relay namespaces.
-Explicit account configuration is preserved. After a failed or cancelled sign-in, press
-`l` in the terminal wizard to continue locally. To skip browser sign-in entirely, use the
-account-free quickstart above. See [account setup](docs/auth.md).
+1. **Choose how to connect.** Press Enter or `l` on the welcome screen to stay local. For Cloudflare relay, press `g`
+   when offered to approve GitHub sign-in. The browser opens locally. Over SSH use the printed URL
+   and code. After a failed or cancelled approval, Enter continues locally. See [account setup](docs/auth.md).
+2. **Choose your agents.** Space selects supported integrations. Press `d` for individual settings
+   and paths. The local list uses installed tools and session stores. Cloud and VM connections stay
+   pending until you complete their setup. Muse is a separate VM agent from Muse Code. Hark support
+   remains unverified.
+3. **Review and apply.** Press `d` for paths or `v` for routing keys, older cards and nightly
+   merges. Older cards and nightly merges start off. Press `a` to apply the settings. Press
+   `q`, Escape or Ctrl-C to cancel. Completed account approval stays in place.
+4. **Verify.** Restart each client and try `everett_ls`. Scroll guides with `j` and `k`. The final
+   prompt is available to copy after the wizard exits. Everett leaves agent instruction files untouched.
 
-Local choices use detected sessions and installed CLIs. Cloud and VM tabs include Dots, Grok Bot,
-Hark, Muse and another computer. Each selected local agent gets a guide for its actual settings,
-restart and tool verification. Cloud/VM choices remain pending until their own connection is
-completed. Everett account approval, local hooks/MCP and external-client OAuth are separate.
-The Muse tab is the Meta Muse VM agent, not the Muse Code CLI. Muse connects as a registered external inbox agent; Hark compatibility is unverified.
-
-Space selects a local agent's supported integrations together. Press `d` for individual controls and
-file paths. At review, `d` shows exact changes and `v` opens Advanced. Routing keys, nightly merges,
-and older session cards live there. Cards and nightly merges start off in the interactive wizard.
-`--schedule-merge` explicitly enables the schedule. Plain prompts and `--yes` retain their defaults.
-
-The result distinguishes apply errors from settings saved. Loading and using Everett tools in the
-chosen agent still needs verification. The final prompt asks each agent to read its appropriate
-instruction Markdown and show a scoped addition before applying it. The wizard never edits those
-instruction files. The prompt is printed after leaving the full-screen UI so it can be selected and
-copied. Results, guides and the prompt scroll with `j` and `k`.
-
-`q`, Escape or Ctrl-C cancels before apply; completed account approval is retained. `d` on welcome
-opens the optional explanation, with Overview, Local, Cloud and VM tabs on keys `1`-`4`; the chooser
-uses `1`-`3`. A usable terminal starts at 54 columns and 14 rows. Smaller terminals ask you to resize.
-The large balloon layout needs 76 columns and 22 rows; the compact balloon appears from 60 columns.
-Without a usable terminal, Everett uses plain prompts. While entering a key, Escape or Ctrl-C cancels.
-
-The welcome has an animated balloon and multiple colors. Set `EVERETT_NO_ANIM=1` to disable motion
-or `NO_COLOR=1` to disable color. Input stays available during animation. To review with synthetic
-sessions in a disposable home, build the debug binary and run `sh scripts/demo-onboarding.sh`.
+The wizard needs 54 columns and 14 rows. Without a usable terminal it uses plain prompts.
+Set `EVERETT_NO_ANIM=1` to skip animation or `NO_COLOR=1` to disable color.
+For a disposable demo, build the debug binary and run `sh scripts/demo-onboarding.sh`.
 
 `--yes` explicitly applies defaults without prompting:
 
@@ -327,6 +316,19 @@ Everett lists your agent sessions, routes a task to the session that already has
 
 ## Demo
 
+### One question, several sessions
+
+```bash
+everett ask --demo
+everett ask "Can we ship automatic upload retries? Name one risk and one test."
+everett answers --list
+```
+
+The first command uses temporary inboxes. The second opens your local session picker.
+Search with `/`, select with Space, review with Enter and send with `a`. Each session
+gets its own inbox request. Press `q` to leave while replies arrive. Run `everett answers`
+to pick up where you left off. [See delivery options and scripting examples](docs/ask.md).
+
 ### Local dashboard (Rust binary)
 
 The dashboard is part of the `everett` binary, so the [quickstart](#quickstart) install is all it needs.
@@ -350,33 +352,19 @@ verified agent heartbeat. The server binds only to `127.0.0.1`, rejects foreign
 Host headers and write methods, and sends no session data to a hosted service.
 Stop it with Ctrl-C.
 
-**Future direction:** a hosted dashboard could expose cross-device local activity.
-Optional account auth and inbox-only SSH/Cloudflare peer transports exist, but dashboard
-hosting/session synchronization (including a custom-domain frontend on Vercel) do not.
-A Rust local-data service would still be required; a static website cannot read another
-device's session stores.
-
-This is example output (paths and ids are shortened):
-CLI ages in `everett ls` and `everett inbox` use minutes below one hour, hours
-below 48 hours, and days from 48 hours onward (for example, `2d`).
+### Read the session list
 
 ```text
 $ everett ls
-● claude  2m  ~/src/api        API: adding retry/backoff to upload client; next: integration test
-○ codex  40m  ~/src/web        Web: dark-mode toggle in settings; state: styles done, wiring store
-○ omp     3h  ~/src/infra      Infra: Terraform module for the staging bucket
-
-$ everett route "the upload retries should cap at 5"
-SESSION  (choice=s0, confidence=0.84, router=local)
-  → [claude] ~/src/api — API: adding retry/backoff to upload client
-  cd ~/src/api && claude --resume 3f1c… 'the upload retries should cap at 5'
-
-$ everett send "the upload retries should cap at 5"
-SENT  [claude] ~/src/api — API: adding retry/backoff to upload client
-Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
+● claude   2m  api    Check the upload retry cap
+  --to local:claude/11111111-1111-4111-8111-000000000002
+○ codex   40m  web    Wire the dark-mode setting to the store
+  --to local:codex/11111111-1111-4111-8111-000000000003
 ```
 
-`●` means running (its id is in a live process, or its file changed in the last 10 minutes).
+`●` means Everett saw a matching process or recent activity within ten minutes. It does
+not guarantee an agent is listening. Use `--json` for scripts. Use the same `--hours` value
+when listing and sending to older sessions.
 
 ## Commands
 
@@ -391,7 +379,7 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett relay diagnose` | Prints redacted local relay diagnostics without online account verification. |
 | `everett control read THREAD [--messages N]` | Reads recent T3 thread messages as JSON for an owner-local caller. Defaults to 10 messages and clamps the count to 1–50. |
 | `everett control threads [--project P]` | Lists T3 Code threads as JSON through the local T3 CLI. Accepts an optional project filter and requires an owner-local caller. |
-| `everett ls [--json] [--all] [--harness H]` | Recent sessions from every harness. The human-readable listing shows Hermes profile names as `hermes (<profile>)`. `--all` includes scripted runs. |
+| `everett ls [--json] [--all] [--harness H]` | List recent sessions and their exact `--to` addresses. Use `--json` for full records. |
 | `everett ls --peer <name> [--json]` | Sessions on one paired SSH device, with `peer/harness/session-id` IDs. |
 | `everett devices [--json]` | List active Cloudflare device bundles. |
 | `everett peer add <name> --ssh user@host [--port N] --binary /absolute/everett --host-key SHA256:... --device-key SHA256:...` | Pair at an explicit SSH address; require both confirmed fingerprints. |
@@ -411,8 +399,10 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett peer identity / list / remove <name> / revoke <client-id>` | Inspect device keys/peers; remove a remote authorization or revoke a local tagged client key. |
 | `everett dashboard [--port 7347] [--no-open]` | Native Rust binary only: read-only local browser dashboard with session cards, filters, activity state, and copyable CLI actions. |
 | `everett route "<text>" [--router local\|jev] [--json]` | Picks the session a request continues: `SESSION`, `NEW`, or `ASK`, with a confidence and the resume command. It never sends. |
-| `everett send "<text>" [--dry-run] [--timeout S] [--router …]` | Routes and pings immediately. Idle local sessions run headless; verified local Claude background sessions receive a native inbox nudge. With no live path, a local ping queues in the inbox and the receipt says `QUEUED, NOT PINGED`. `NEW` and `ASK` send nothing unless explicitly resolved. See [Live delivery](#live-delivery). |
-| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` can fall back to the local inbox when there is no live path. Explicit `inbox` queues for hooks, polling, or remote transports. `auto` and `resume` retain compatibility behavior. |
+| `everett send "<text>" [--to local:HARNESS/SESSION] [--dry-run]` | Name an exact destination or let Everett route. Preview the transport with `--dry-run`. |
+| `everett send … [--mode ping\|auto\|resume\|inbox] [--wait S]` | Default `ping` may resume, nudge or queue locally. Use `inbox` for pickup without a provider resume and for all remote sends. `--wait` waits for a local inbox reply. |
+| `everett ask "question" [--to SESSION] [--ping] [--wait S] [--dry-run] [--json]` | [Ask up to 16 local sessions](docs/ask.md). Repeat `--to` or pick interactively. Inbox delivery is the default. Live nudges can start model turns. |
+| `everett answers [QUESTION_ID] [--wait S] [--json]` | Reopen by ID or show your latest question. Use `--list` alone for your 20 most recent retained questions. |
 | `everett status MESSAGE_ID [--json]` | Check a local request you sent. The original message ID shows pickup and any reply, even after the inbox has been read. |
 | `everett sent [--to ID] [--json]` | Recover up to 50 recent local request receipts for the current sender, newest first. `--to` filters by exact recipient session ID. |
 | `everett retry MESSAGE_ID [--json]` | Nudge the original T3 thread for a still-queued ping you sent. Reuses the inbox request and message ID. Check pickup with `everett status MESSAGE_ID`. |
@@ -428,7 +418,7 @@ Done. MAX_RETRIES is now 5 and the backoff test covers the cap.
 | `everett send --spawn [--dir D] [--harness H] "<text>"` | When routing says `NEW` with confidence ≥ 0.6, starts a new headless session and prints its reply and new session id. The directory defaults to the folder of the best-matching session, else the current one. |
 | `everett cards [--regenerate-auto] [--dry-run] [--hours N]` | Card coverage per harness; optionally refresh existing automatic cards. |
 | `everett skills [QUERY] [--match TASK] [--get NAME] [--source S] [--shortlist] [--json]` | The skill hub over every harness's `SKILL.md` playbooks. `--match` prints the one skill that fits a task (exit 1 when none does); `--get` prints a named skill from the best source that has it; `--shortlist` shows what sessions in this project are told up front; a bare query lists. |
-| `everett onboard [--yes] [--span-days N] [--no-backfill] [--no-mcp]` | Human setup TUI (welcome, account approval, agents, guides, review/apply and instruction prompt; optional settings under Advanced); `--yes` runs it non-interactively for scripts. |
+| `everett onboard [--yes] [--span-days N] [--no-backfill] [--no-mcp]` | Choose agents, review settings and press `a` to apply. Hermes and remote connections include manual steps. `--yes` applies defaults without review. |
 | `everett install-hooks [--claude] [--codex] [--omp] [--grok] [--pi] [--devin] [--muse] [--apply]` | Prints the hook registrations. `--apply` backs up the file, then merges idempotently. |
 | `everett mcp [--harness H]` | Runs the stdio MCP server (harnesses start it; see below). Local tools work signed out; Cloudflare relay actions require `everett login`. |
 | `everett install-mcp [--claude] [--codex] [--omp] [--grok] [--devin] [--pi] [--hermes] [--muse] [--repair] [--apply]` | Prints or registers MCP. Pi uses its extension; `--hermes` prints native-plugin install/enable guidance plus a manual stdio fallback, but does not edit Hermes config or support `--apply`. Use one setup path. `--repair --apply` refreshes stale registrations. |
@@ -662,20 +652,31 @@ SSH needs no registry, account sign-in, hosted relay, or Everett listener. See
 
 ## Live delivery
 
-Default sends use `ping`: an immediate headless run for an idle local session or a
-verified same-session native Claude background nudge. A local target without a live
-path can receive an inbox fallback. A native nudge uses a durable inbox item. If
-attachment fails afterward, the error identifies that retained item. Inbox consumption
-and task completion are reported separately from dispatch.
-See [agent support and wake](docs/agent-support.md) and the
-[delivery policy and explicit queue exceptions](docs/message-delivery.md).
+Start with the receipt. A session can pick up a message without finishing the work.
 
-1. **Which path.** `send --mode ping` is the default in CLI and MCP. Native Claude dispatch requires a full UUID, supported version, and verified background state. Attached OMP 18.12.2 sessions accept local `ping`/`auto` through the running Everett extension when a fresh per-session capability proves support. The receipt reports `transport: "omp-extension"` and `extension_pending`; pickup and reply remain unconfirmed. T3 pings nudge the owning thread through `t3 thread send`; confirmed dispatch is not pickup. For external agents and attached sessions without a supported wake transport, a ping queues in the inbox as the fallback and the receipt says it was not pinged ([inbox fallback](docs/message-delivery.md#inbox-fallback)). Remote transports require explicit `--mode inbox`. `auto` and `resume` are compatibility options, not defaults. Remote provenance never permits a local provider wake or resume. See the [OMP behavior and trust boundary](docs/message-delivery.md#attached-omp-sessions).
-2. **Explicit Claude wake.** `send --to <full-session-UUID> --wake` is a separate local CLI opt-in. Everett verifies the Claude version and exact background-session state, queues the original request, then attaches to that same session in a PTY with a fixed nudge to read and answer the queued inbox item. It reports the native prompt receipt separately from a real Everett reply. `--wake` rejects prefixes, routed destinations, remote sessions, T3 Code, relay-derived callers, and non-Claude sessions. The request remains recorded if the attach or reply wait fails, but Claude may already have read it. A timeout does not mean the request is still pending. MCP, gateway, and ordinary `auto` sends cannot request wake.
-3. **Inbox.** `~/.everett/inbox/<session-id>.jsonl`, one message per line: `id`, `from` (the sender's session id, or `human` from a terminal), `from_harness`, `from_card`, `text`, `ts`, `reply_to`, `hops`, `kind` (`message`, `reply`, or `event`). Delivered ids go to `<session-id>.done`. Undelivered messages expire after 7 days.
-4. **Injection.** The hook adds at most 5 messages (2,000 characters each, 6,000 in total) as context, marked as coming from Everett with the sender's session and card, and marks exactly those delivered. The rest arrive at the next hook. The hook reads local files only, takes about 40 ms, and prints nothing on any error.
-5. **Replies.** The receiving agent answers with `everett_send(reply_to="<id>", text=…)` or `everett reply <id> "<text>"`. The reply lands in the sender's inbox and is injected there the same way. A sender can instead block on it: `everett send --wait 120 …` or `everett_send(wait=120)`. `everett inbox` / `everett_inbox` read an inbox directly.
-6. **Safety.** With the hop limit on, a thread can go back and forth at most 3 hops (exit 7); it is off by default (docs/hop-limit.md). The calling session is never a target, and headless `everett send` runs (`EVERETT_SEND=1`) never consume inbox messages.
+| What you see | What to do |
+|---|---|
+| A reply from a resumed agent | Read the answer in the send result. |
+| `PINGED` or `PENDING` with a message ID | The request is recorded. Check `everett status MESSAGE_ID` for pickup and a reply. |
+| `QUEUED, NOT PINGED` | The local inbox already has the request. Have the agent call `everett_inbox`. Reuse the ID to check progress. |
+| A remote inbox receipt | Follow its `everett peer status` command. Remote delivery requires explicit `--mode inbox`. |
+
+The default `ping` can run an idle agent, nudge the current session or [queue locally](docs/message-delivery.md#inbox-fallback).
+A verified T3 dispatch or an [OMP watcher](docs/message-delivery.md#attached-omp-sessions) accepting a request
+does not confirm pickup. To skip the live ping, choose `--mode inbox`. A local sender can add `--wait 120`
+to wait up to two minutes for a reply. Answer with `everett reply MESSAGE_ID "result"` or
+`everett_send(reply_to="MESSAGE_ID", text="result")`.
+
+For a verified Claude background session, the local interactive CLI also supports
+`everett send "request" --to FULL_CLAUDE_UUID --wake`. It queues before attaching.
+If the attachment fails or times out, check the retained ID before retrying. See the
+[delivery policy](docs/message-delivery.md) and [agent support table](docs/agent-support.md).
+
+Local inboxes use `~/.everett/inbox/SESSION.jsonl` and record pickups in `SESSION.done`.
+Pending messages expire after seven days. Hooks can deliver up to five messages at once,
+with 2,000 characters per message and a 6,000-character batch budget. Only the selected
+messages are marked delivered. Headless send runs skip inbox pickup. The optional
+[hop limit](docs/hop-limit.md) defaults to off and allows three hops when enabled with `on`.
 
 **Private local storage (Unix).** Inbox compaction, live-record, and event-state writes use same-directory temporary files created with mode `0600` before writing, then atomically persist replacements. Compaction replaces the session `.jsonl` and `.done` files. Live-record replacements are at `~/.everett/inbox/live/<session-id>.json` (or `$EVERETT_HOME/.everett/inbox/live/` when `EVERETT_HOME` is set). The `live/` directory is created with mode `0700` and has group/other permission bits removed; associated lock files request mode `0600` at creation and reapply it when opened. Event-state replacements are the per-session `~/.everett/state/<session-id>.json` files and `~/.everett/subscriptions.json`; their directories keep their existing permissions.
 
@@ -900,6 +901,8 @@ After 2.6.1, the stdio server uses shorter initialization instructions and tool 
 | `everett_skill` | `action?`, `task?`, `name?`, `query?`, `source?` | The skill hub. `match` returns the one skill that fits `task`, or null; `get` returns a named skill's instructions, sibling files, and path; `list` (default) browses. Every skill is also an MCP prompt (`prompts/list`, `prompts/get`) for clients that support them. |
 | `everett_whoami` | none | The caller's session id, harness, hop count, and how they were detected. |
 | `everett_inbox` | `peek?`, `message_id?`, `reply_to?` | Read and mark matching messages in your local inbox. Use `reply_to` to read only pending replies to an original request ID. |
+| `everett_ask` | `text`, `targets`, `hours?`, `dry_run?`, `wait?` | Local stdio only. Ask 1–16 explicit local sessions independently with one reply window. Inbox delivery only. |
+| `everett_answers` | `question_id?`, `wait?`, `list?` | Local stdio only. Reopen a question without consuming replies. Defaults to the latest. Use `list: true` alone for recent IDs and counts. |
 | `everett_sent` | `to` (optional) | Local stdio MCP only. Recover recent request IDs for the current sender, newest first. Filter by exact recipient ID with `to`. |
 | `everett_status` | `message_id` | Local stdio MCP only. Check pickup and recover a retained reply from the session that sent the request. Use the original ID from `everett_send`. |
 | `everett_retry` | `message_id` | Local stdio MCP only. Nudge the original T3 thread for a still-queued ping from your session using the existing inbox request. |

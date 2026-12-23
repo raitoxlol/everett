@@ -10,6 +10,8 @@ Inbox delivery, replies, consumption, subscriptions, status events and headless 
 
 ## Driving it with the release helper
 
+Run `everett ask --demo --json` in an isolated home. Check that `demo` and `complete` are true, three original IDs are distinct, and each reply names its row's message ID. The demo uses scripted responders and temporary inboxes. The release journey exchanges a question between two stdio clients, then reopens it. `cargo test --locked --test ask` also checks CLI interoperability, history, partial sends, untrusted replies, nudge fallback, sender scope and size limits.
+
 An MCP request receives a CLI reply; a CLI request receives an MCP reply. Verify message ids, reply_to, text and destination. A second inbox read is empty after consumption. A done event must arrive in the subscriber's inbox and appear in session listing and CLI events.
 
 A fake Codex reads stdin during both resume and spawn over MCP. It must receive EOF, and the server must answer a subsequent ping. This catches a harness consuming or waiting on the parent's protocol pipe.

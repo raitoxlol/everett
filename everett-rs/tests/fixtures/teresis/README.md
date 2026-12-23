@@ -19,6 +19,11 @@ git -C "$teresis_repo" archive --output="$reference/source.tar" \
 ```
 
 With `TERESIS_SRC` unset, only the two live Python round trips are skipped.
-An explicitly selected source must pass the checks as-is. Newer Teresis
-versions that use schema v2 are not compatible with this Everett version;
-do not regenerate the schema-v1 fixtures from them.
+Use the pinned Python revision for these comparisons. It creates an empty
+v1 database before Everett writes to it. Opening a new v4 store with that
+old Python writer would reset its version.
+
+Everett opens existing stores at versions 1 through 4 in place. The write
+replay also checks a fresh Everett database against the same operations and
+expected rows, and verifies the current schema version. Keep the original
+v1 fixtures so older stores stay covered.

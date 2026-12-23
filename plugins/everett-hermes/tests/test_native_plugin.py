@@ -270,7 +270,13 @@ class NativePluginUnitTests(unittest.TestCase):
         PLUGIN.register(ctx)
         self.addCleanup(ctx.unload)
 
-        self.assertEqual(len(ctx.tools), 24)
+        self.assertEqual(len(ctx.tools), 26)
+        for name in ("everett_ask", "everett_answers"):
+            self.assertIn(name, ctx.tools)
+            self.assertTrue(EVERETT_MOD._requires_verified_inbox(name, {}))
+            self.assertEqual(EVERETT_MOD._call_timeout_seconds(name, {"wait": 60, "targets": ["a", "b"]}), 90)
+        self.assertFalse(EVERETT_MOD._is_retryable_call("everett_ask", {}))
+        self.assertTrue(EVERETT_MOD._is_retryable_call("everett_answers", {}))
         self.assertEqual(ctx.tools["everett_whoami"]["toolset"], "everett")
         hooks = set(ctx.hooks)
         auth_hooks = hooks & {"pre_tool_call", "pre_tool_authorize"}
@@ -1490,6 +1496,53 @@ class InstallationPoolTest(unittest.TestCase):
 
 
 class InstallationNoticeTest(unittest.TestCase):
+    def test_two_bound_hermes_sessions_reopen_only_their_own_questions(self):
+        binary = _real_everett_binary()
+        if not binary:
+            self.skipTest("requires built Everett")
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "hermes"
+            profile.mkdir()
+            with closing(sqlite3.connect(profile / "state.db")) as db, db:
+                db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, last_activity_at REAL)")
+                for sid in ("author", "reviewer"):
+                    db.execute("INSERT INTO sessions VALUES (?, 'cli', ?, ?)", (sid, time.time(), time.time()))
+                db.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                db.execute("INSERT INTO state_meta VALUES ('db_file_generation', ?)", ("a" * 32,))
+            env = {"HOME": tmp, "EVERETT_HOME": tmp, "HERMES_HOME": str(profile),
+                   "PATH": "/usr/bin:/bin", "EVERETT_NOTIFY": "none"}
+            ctx = FakeContext(settings={"binary": binary, "live_wake": False}, cwd=tmp)
+            with patch.dict(os.environ, env, clear=True):
+                PLUGIN.register(ctx)
+                self.addCleanup(ctx.unload)
+                for sid in ("author", "reviewer"):
+                    ctx.hooks["on_session_start"][0](session_id=sid)
+
+                def call(sid, name, **args):
+                    result = json.loads(ctx.tools[name]["handler"](args, session_id=sid))
+                    self.assertFalse(result.get("isError"), result)
+                    return result
+
+                args = {"text": "Which retry test?", "targets": ["local:hermes/reviewer"]}
+                self.assertEqual(call("author", "everett_ask", dry_run=True, **args)["sent"], 0)
+                question = call("author", "everett_ask", **args)
+                mid = question["results"][0]["message_id"]
+                self.assertEqual(call("reviewer", "everett_answers", list=True)["questions"], [])
+                received = call("reviewer", "everett_inbox", message_id=mid)["messages"][0]
+                self.assertEqual(received["text"], args["text"])
+                self.assertNotIn("ask", received)
+                call("reviewer", "everett_send", text="Lose the first response", reply_to=mid, mode="inbox")
+                result = call("author", "everett_answers", question_id=question["question_id"])
+                self.assertTrue(result["complete"], result)
+                self.assertEqual(result["results"][0]["reply"]["text"], "Lose the first response")
+                self.assertNotIn("hermes_profile", json.dumps(result))
+                self.assertEqual(call("author", "everett_answers", list=True)["questions"][0]["replied"], 1)
+                with closing(sqlite3.connect(profile / "state.db")) as db, db:
+                    db.execute("UPDATE state_meta SET value = ? WHERE key = 'db_file_generation'", ("b" * 32,))
+                stale = json.loads(ctx.tools["everett_answers"]["handler"]({}, session_id="author"))
+                self.assertTrue(stale.get("isError"), stale)
+                self.assertNotIn("Lose the first response", json.dumps(stale))
+
     def test_notices_and_wake_use_the_authorized_installation(self):
         binary = _real_everett_binary()
         if not binary:

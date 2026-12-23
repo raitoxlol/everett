@@ -6,6 +6,7 @@ It connects Hermes to your local Everett runtime with per-session caller identit
 
 ## What it adds
 
+- **Questions across local sessions** — [`everett_ask` and `everett_answers`](../../docs/ask.md) queue one question in up to 16 local inboxes and recover the independent answers for the bound Hermes session. Asking is queue-only. It requires a compatible Everett binary and the current verified Hermes installation.
 - **Per-session bound Everett tools** (`everett` toolset): registers only tools declared in `plugin.yaml`, including `everett_directory` since plugin 0.2.1. It discovers their schemas from `everett mcp --harness hermes` and runs a bounded session-scoped stdio pool so shared gateways bind each conversation to its real Hermes session ID.
 - **Prompt-cache-safe shared core**: registers a bounded `everett` system prompt section frozen once per new session, injecting card guidance and Everett's compact shared core without mutating the cached prompt mid-conversation.
 - **Automatic inbox pickup**: skips missing inboxes with a `stat` check, verifies the active installation with Everett, streams validated `O_NOFOLLOW` + `0600` files directly with per-record bounds, and surfaces only validated message-ID notices in `pre_llm_call`, `transform_tool_result` (preserving JSON object structure), and `pre_verify`. Call `everett_inbox` to read message contents; raw sender text never enters hook nudges.

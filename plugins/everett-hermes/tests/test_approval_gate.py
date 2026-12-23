@@ -128,6 +128,8 @@ class ApprovalHookTests(unittest.TestCase):
     def test_plain_send_to_existing_inbox_needs_no_approval(self):
         ctx = self._registered()
         hook = _hook(ctx)
+        self.assertIsNone(hook(tool_name="everett_ask", args={"text": "Risks?", "targets": ["a", "b"]}))
+        self.assertIsNone(hook(tool_name="everett_answers", args={"list": True}))
         for args in (
             {"text": "hi", "to": "hermes-2", "mode": "inbox"},
             {"text": "hi", "to": "hermes-2", "mode": " INBOX "},

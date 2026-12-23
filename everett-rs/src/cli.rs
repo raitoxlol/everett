@@ -5,6 +5,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
+use unicode_truncate::{Alignment, UnicodeTruncateStr};
 
 use crate::session::{now, project_label, Session};
 
@@ -99,6 +100,31 @@ fn width() -> usize {
         .unwrap_or(100)
 }
 
+// A prefix unique in a capped list can still match hidden sessions on send.
+pub(crate) fn send_args(session: &Session, hours: f64) -> Option<String> {
+    let target = crate::registry::local_target(&session.harness, &session.id)?;
+    let mut args = format!("--to {target}");
+    if crate::adapters::external::is_external(&session.harness) {
+        args.push_str(" --mode inbox");
+        if session.remote_registration {
+            args.push_str(" --dry-run");
+        }
+    }
+    if hours > crate::registry::DEFAULT_HOURS {
+        args.push_str(&format!(" --hours {hours}"));
+    }
+    Some(args)
+}
+
+fn clipped(text: &str, columns: usize) -> std::borrow::Cow<'_, str> {
+    let (visible, _) = text.unicode_truncate(columns);
+    if visible.len() == text.len() || columns == 0 {
+        visible.into()
+    } else {
+        format!("{}…", text.unicode_truncate(columns - 1).0).into()
+    }
+}
+
 pub fn cmd_ls(args: &Args) -> i32 {
     if let Some(peer) = &args.peer {
         return match crate::peer::ls(peer, args.hours, args.all, args.harness.as_deref().unwrap_or("")) {
@@ -133,39 +159,26 @@ pub fn cmd_ls(args: &Args) -> i32 {
         println!("Next: start a coding agent, or look back further with `everett ls --hours 168`; `everett doctor` shows what Everett can read.");
         return 0;
     }
-    let wide = sessions.iter().map(|s| project_label(&s.cwd).chars().count()).max().unwrap_or(0).min(20);
-    let harness_labels: Vec<String> = sessions
-        .iter()
-        .map(|s| {
-            let profile = s.profile.trim();
-            if s.harness == "hermes" && !profile.is_empty() {
-                format!("{} ({})", s.harness, profile)
-            } else {
-                s.harness.clone()
-            }
-        })
-        .collect();
-    let harness_wide = harness_labels
-        .iter()
-        .map(|label| label.chars().count())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    for (s, harness_label) in sessions.iter().zip(&harness_labels) {
-        let dot = if s.running { "●" } else { "○" };
-        let mut project = project_label(&s.cwd);
-        if project.chars().count() > wide {
-            project = format!("{}…", project.chars().take(wide.saturating_sub(1)).collect::<String>());
-        }
-        let mut work = if !s.card.is_empty() {
-            s.card.clone()
-        } else if !s.title.is_empty() {
-            s.title.clone()
-        } else if !s.first_user.is_empty() {
-            s.first_user.clone()
+    let columns = width();
+    let mut project_width = 0;
+    let mut harness_width = 6;
+    let rows: Vec<_> = sessions.iter().map(|s| {
+        let profile = s.profile.trim();
+        let label = if s.harness == "hermes" && !profile.is_empty() {
+            format!("hermes ({profile})")
         } else {
-            "(no text)".to_string()
+            s.harness.clone()
         };
+        let project = project_label(&s.cwd);
+        harness_width = harness_width.max(label.unicode_truncate(24).1);
+        project_width = project_width.max(project.unicode_truncate(20).1);
+        (s, label, project)
+    }).collect();
+    for (s, harness, project) in rows {
+        let dot = if s.running { "●" } else { "○" };
+        let harness = clipped(&harness, harness_width);
+        let project = clipped(&project, project_width);
+        let mut work = s.summary().unwrap_or("(no text)").to_owned();
         if s.source == "t3code" {
             work = format!("[t3code] {}", work);
         }
@@ -173,17 +186,16 @@ pub fn cmd_ls(args: &Args) -> i32 {
             work = format!("⚠ {} · {}", s.state, work);
         }
         let line = format!(
-            "{} {:<hw$} {:>4}  {:<width$}  {}",
-            dot,
-            harness_label,
+            "{dot} {} {:>4}  {}  {work}",
+            harness.unicode_pad(harness_width, Alignment::Left, false),
             ago(s.last_active),
-            project,
-            work,
-            hw = harness_wide,
-            width = wide
+            project.unicode_pad(project_width, Alignment::Left, false),
         );
-        let line: String = line.chars().take(width()).collect();
-        println!("{}", line);
+        println!("{}", clipped(&line, columns));
+        if let Some(flags) = send_args(s, args.hours) {
+            let indent = if flags.len() + 2 <= columns { "  " } else { "" };
+            println!("{indent}{flags}");
+        }
     }
     0
 }
@@ -302,20 +314,14 @@ pub fn cmd_skills(query: Option<&str>, get: Option<&str>, source: Option<&str>, 
 }
 
 fn session_label(session: &Session) -> String {
-    let work = if !session.card.is_empty() {
-        session.card.clone()
-    } else if !session.title.is_empty() {
-        session.title.clone()
-    } else {
-        session.first_user.chars().take(80).collect::<String>()
-    };
-    format!("[{}] {} — {}", session.harness, session.cwd, work)
+    let work = session.summary().unwrap_or_default();
+    format!("[{}] {} — {work:.80}", session.harness, session.cwd)
 }
 
 pub fn cmd_route(args: &Args) -> i32 {
     let sessions = crate::registry::scan(args.hours, false, Some(crate::registry::CAP), "");
     let caller = crate::host::caller_session_id();
-    let r = match crate::route::route(
+    let crate::route::RouteSelection { response: r, session } = match crate::route::route_selection(
         args.text.as_deref().unwrap_or(""),
         &sessions,
         args.router.as_deref(),
@@ -339,18 +345,8 @@ pub fn cmd_route(args: &Args) -> i32 {
         r.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0),
         r.get("router").and_then(|v| v.as_str()).unwrap_or("jev")
     );
-    if r.get("decision").and_then(|v| v.as_str()) == Some("SESSION") {
-        if let Some(s) = r.get("session").and_then(|v| v.as_object()) {
-            let title = s.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let first = s.get("first_user").and_then(|v| v.as_str()).unwrap_or("");
-            let desc = if !title.is_empty() { title.to_string() } else { first.chars().take(80).collect() };
-            println!(
-                "  → [{}] {} — {}",
-                s.get("harness").and_then(|v| v.as_str()).unwrap_or(""),
-                s.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
-                desc
-            );
-        }
+    if let Some(session) = session {
+        println!("  → {}", session_label(&session));
     }
     if let Some(suggested) = r.get("suggested").and_then(|v| v.as_str()) {
         if !suggested.is_empty() {
@@ -462,13 +458,9 @@ fn spawn_cmd(args: &Args, r: &Map<String, Value>, sessions: &[Session]) -> i32 {
 }
 
 fn cmd_remote_send(args: &Args, to: &str) -> i32 {
-    if args.spawn || args.mode == "resume" || !args.wait.is_finite() || args.wait != 0.0 {
-        eprintln!("everett: remote sends are inbox-only; no --spawn, --mode resume, or --wait. Poll everett peer status.");
-        return 2;
-    }
-    if args.mode == "ping" {
-        eprintln!("everett: No immediate remote ping transport. Nothing was queued. Use --mode inbox only for legacy relay/hooks/polling.");
-        return 4;
+    if let Err(error) = crate::send::validate_remote_send(&args.mode, args.spawn, args.wait) {
+        eprintln!("everett: {error}");
+        return error.code;
     }
     if args.dry_run {
         if crate::relay::inbox_address(to) {
@@ -522,6 +514,16 @@ pub fn cmd_proof_wake(args: &Args) -> i32 {
 }
 
 pub fn cmd_send(args: &Args) -> i32 {
+    let text = args.text.as_deref().unwrap_or("");
+    if text.trim().is_empty() {
+        let action = if args.mode == "ping" { "Ping" } else { "Send" };
+        eprintln!("everett: {action} requires non-empty text.");
+        return 2;
+    }
+    if !args.wait.is_finite() || args.wait < 0.0 {
+        eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
+        return 2;
+    }
     if args.wake {
         if args.to.is_none() || args.spawn || args.mode == "resume" {
             eprintln!("everett: --wake requires one exact --to Claude session and cannot be combined with --spawn or --mode resume.");
@@ -572,7 +574,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             eprintln!("everett: --to and --spawn are exclusive.");
             return 2;
         }
-        let sessions = crate::registry::scan(args.hours, true, None, "");
+        let sessions = crate::registry::candidates(to, args.hours);
         let session = match crate::registry::find_cli_target(to, &sessions) {
             Ok(s) => s,
             Err(e) => {
@@ -655,14 +657,23 @@ pub fn cmd_send(args: &Args) -> i32 {
         eprintln!("everett: {}", e.message);
         return e.code;
     }
-    let delivery = if args.wake { crate::send::Delivery::Inbox } else { match crate::send::delivery_for(&session, &args.mode, None, caller) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("everett: {}", e.message);
-            return e.code;
+    let delivery = if args.wake {
+        crate::send::Delivery::Inbox
+    } else {
+        match crate::send::plan_send(&session, &args.mode, caller, text, args.timeout) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                eprintln!("everett: {error}");
+                return error.code;
+            }
         }
-    }};
+    };
     if args.dry_run {
+        if args.mode == "inbox" && !args.wake && crate::adapters::external::is_external(&session.harness) {
+            if let Some(to) = crate::adapters::external::device_target(&session.id) {
+                return cmd_remote_send(args, &to);
+            }
+        }
         if let Err(e) = delivery.validate_inbox_target(&session) {
             eprintln!("everett: {}", e.message);
             return e.code;
@@ -675,9 +686,10 @@ pub fn cmd_send(args: &Args) -> i32 {
         }
         return send_inbox_cmd(args, &r, &session, &label, routed_line);
     }
-    if let (false, crate::send::Delivery::Ping { binding, .. }) = (args.dry_run, &delivery) {
-        return match crate::send::ping_with_binding(&session, args.text.as_deref().unwrap_or(""), args.timeout, None, None, binding.as_ref()) {
-            Ok(result) => {
+    if !args.dry_run && matches!(delivery, crate::send::Delivery::Ping { .. }) {
+        return match crate::send::ping_execute(&session, text, args.timeout, None, None, &delivery, Default::default()) {
+            Ok(outcome) => {
+                let result = outcome.receipt;
                 let heading = if result.get("pinged").and_then(Value::as_bool) == Some(true) {
                     "PINGED"
                 } else if result.get("fallback").and_then(Value::as_str) == Some("inbox") {
@@ -713,13 +725,6 @@ pub fn cmd_send(args: &Args) -> i32 {
         };
     }
     if args.dry_run {
-        let text = args.text.as_deref().unwrap_or("");
-        if mode == "ping" {
-            if let Err(error) = crate::send::validate_ping(text, args.timeout) {
-                eprintln!("everett: {error}");
-                return error.code;
-            }
-        }
         let transport = if let crate::send::Delivery::Ping { transport, .. } = &delivery {
             transport.name()
         } else {
@@ -777,7 +782,7 @@ pub fn cmd_send(args: &Args) -> i32 {
             return e.code;
         }
     };
-    match crate::send::send(&session, args.text.as_deref().unwrap_or(""), args.timeout, 120.0, Some(&env)) {
+    match crate::send::send(&session, text, args.timeout, 120.0, Some(&env)) {
         Ok(result) => {
             let mut payload = r.clone();
             payload.insert("manual_command".into(), r.get("command").cloned().unwrap_or(Value::Null));
@@ -819,10 +824,6 @@ fn send_wake_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label: 
             Some("  would queue the request, then attach through a PTY with a fixed inbox nudge".into()),
         ]);
         return 0;
-    }
-    if !args.wait.is_finite() || args.wait < 0.0 {
-        eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
-        return 2;
     }
     let prepared = match crate::claude_wake::prepare(session) {
         Ok(prepared) => prepared,
@@ -933,14 +934,10 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         );
         return 0;
     }
-    if !args.wait.is_finite() || args.wait < 0.0 {
-        eprintln!("everett: --wait must be a finite number of seconds, 0 or more.");
-        return 2;
-    }
     let text = args.text.as_deref().unwrap_or("");
     let fallback = args.mode == "ping";
     let result = match crate::send::send_inbox_with_options(session, text, None, None, crate::send::InboxOptions {
-        wait: args.wait, poll: 1.0, key: args.idempotency_key.as_deref(), t3_binding: None,
+        wait: args.wait, poll: 1.0, key: args.idempotency_key.as_deref(), t3_binding: None, question: None,
         local_only: fallback, dispatch_local_webhook: true,
         // A ping that fell back may still be woken by a watcher that arms later.
         ping_wake: fallback,
@@ -957,6 +954,7 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         }
     };
     let picked_up = result.get("delivered").and_then(Value::as_bool) == Some(true);
+    let remote = result.get("peer").and_then(Value::as_str);
     let webhook_state = result.get("webhook").and_then(|value| value.get("state")).and_then(Value::as_str);
     let wake_clause = match webhook_state {
         Some("accepted") => "owner webhook returned HTTP 200; routine acceptance is not inbox consumption",
@@ -975,7 +973,9 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         Some(format!(
             "  message {}: {wake_clause}; {}",
             result.get("message_id").and_then(|v| v.as_str()).unwrap_or(""),
-            if picked_up {
+            if remote.is_some() {
+                "queued for the remote device".to_string()
+            } else if picked_up {
                 "inbox pickup was observed".to_string()
             } else if result.get("hooked").and_then(|v| v.as_bool()).unwrap_or(false) {
                 "hooks or `everett inbox` must pick it up".to_string()
@@ -991,8 +991,7 @@ fn send_inbox_cmd(args: &Args, r: &Map<String, Value>, session: &Session, label:
         )));
     }
     let id = result.get("message_id").and_then(Value::as_str).unwrap_or_default();
-    let follow = if result.get("transport").and_then(Value::as_str) == Some("relay") {
-        let peer = result.get("peer").and_then(Value::as_str).unwrap_or("<peer>");
+    let follow = if let Some(peer) = remote {
         let command = ["everett", "peer", "status", "--", peer, id].map(str::to_owned);
         format!("check with `{}`", crate::proc::shlex_join(&command))
     } else {
@@ -1231,15 +1230,11 @@ pub fn cmd_inbox(
     };
     let items = &selection.items;
     let viewed_ids: Vec<_> = items.iter().filter_map(|row| row["id"].as_str()).collect();
-    if let Err(error) = selection.reveal(&viewed_ids, args.peek) {
+    use crate::inbox::Pickup;
+    let pickup = if args.peek { Pickup::Peek } else if caller.is_empty() { Pickup::Owner } else { Pickup::Agent };
+    if let Err(error) = selection.reveal(&viewed_ids, pickup) {
         eprintln!("everett: {error}");
         return error.code;
-    }
-    if !args.peek {
-        if let Some(hops) = items.iter().filter(|m| m.contains_key("peer_client") || m.contains_key("peer_reply_id") || m.contains_key("relay_device"))
-            .filter_map(|m| m.get("hops").and_then(Value::as_i64)).max() {
-            crate::inbox::record_hops_for(selection.recipient(), hops);
-        }
     }
     if args.json {
         println!(

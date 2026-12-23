@@ -39,6 +39,8 @@ provides_tools:
   - everett_agent_status
   - everett_search
   - everett_peers
+  - everett_ask
+  - everett_answers
   - everett_broadcast
   - everett_tasks
 provides_hooks:

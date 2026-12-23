@@ -62,13 +62,6 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         .collect();
     let expected: std::collections::HashSet<&str> =
         crate::mcp::tools().iter().filter_map(|t| t["name"].as_str()).collect();
-    if result.code != 0 || names != expected || tools.len() != crate::mcp::tools().len() {
-        return (false, format!(
-            "MCP probe failed: expected {} tools, received {}; run `everett mcp`",
-            crate::mcp::tools().len(),
-            tools.len()
-        ));
-    }
     let has_tools_cap = replies
         .get(&1)
         .and_then(|r| r.get("result"))
@@ -94,6 +87,15 @@ fn probe_mcp(launch: Option<(String, Vec<String>, std::collections::HashMap<Stri
         .is_some_and(|r| r.get("isError").and_then(Value::as_bool) != Some(true));
     if !called {
         return (false, format!("MCP tool call failed: {}", call_failure(call)));
+    }
+    // A gateway can advertise fewer tools and also refuse the call. Show
+    // the actionable failure first, then require the complete local catalog.
+    if result.code != 0 || names != expected || tools.len() != crate::mcp::tools().len() {
+        return (false, format!(
+            "MCP probe failed: expected {} tools, received {}; run `everett mcp`",
+            crate::mcp::tools().len(),
+            tools.len()
+        ));
     }
     (true, format!("{} tools over stdio (initialize + tools/list + tools/call passed)", tools.len()))
 }

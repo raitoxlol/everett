@@ -7,13 +7,28 @@ use std::process::{Command, Output};
 /// Host-installed harness CLIs (omp, devin, pi, ...) must not leak into tests.
 pub const HERMETIC_PATH: &str = "/usr/bin:/bin";
 
-pub fn teresis_src() -> Option<PathBuf> {
+/// Start the live round trip in the reference writer's own schema. Old
+/// Teresis re-runs its DDL and resets user_version when opening newer stores.
+pub fn python_teresis_db(db: &Path) -> Option<PathBuf> {
     let Some(src) = std::env::var_os("TERESIS_SRC") else {
         eprintln!("skipped: set TERESIS_SRC to the Python reference documented in tests/fixtures/teresis/README.md");
         return None;
     };
     let src = PathBuf::from(src);
     assert!(src.join("teresis/store.py").is_file(), "TERESIS_SRC must point to the Python source directory containing teresis/store.py: {}", src.display());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let init = Command::new("python3")
+        .args(["-B", "-c", r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+from teresis.store import MemoryStore
+MemoryStore(sys.argv[2], embedder=None, reranker=None).close()
+"#])
+        .arg(&src)
+        .arg(db)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     Some(src)
 }
 

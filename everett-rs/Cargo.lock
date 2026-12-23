@@ -808,6 +808,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "unicode-normalization",
+ "unicode-truncate",
  "ureq",
  "url",
  "uuid",

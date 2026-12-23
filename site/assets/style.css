@@ -165,6 +165,33 @@ kbd { padding: 2px 6px; color: var(--faint); border: 1px solid var(--line); bord
 .prose td:first-child { color: var(--bone); min-width: 9em; }
 .prose td code { white-space: normal; }
 
+/* Scripted inbox example. Keep each answer's space while it is pending. */
+.ask-demo { margin: 16px 0 24px; }
+.ask-demo dl { margin: 0; border-bottom: 1px solid var(--line); }
+.ask-demo dl > div { display: grid; grid-template-columns: 124px 1fr; gap: 16px; padding: 14px 0; border-top: 1px solid var(--line); }
+.ask-demo dt { font: 400 13px/1.6 var(--mono); color: var(--bone); letter-spacing: 0; }
+.ask-demo small { display: block; font-size: 12px; color: var(--sun); }
+.ask-demo dd { display: grid; margin: 0; color: var(--bone); font-size: 14px; }
+.ask-demo dd span, .ask-demo dd::before { grid-area: 1 / 1; }
+.ask-demo [data-stage="Queued"] small, .ask-demo dd::before { color: var(--muted); }
+.ask-demo [data-stage="Picked up"] small { color: var(--bone); }
+.ask-demo [data-stage="Queued"] dd::before { content: "Waiting for pickup."; }
+.ask-demo [data-stage="Picked up"] dd::before { content: "Waiting for a reply."; }
+.ask-demo [data-stage]:not([data-stage="Replied"]) dd span { visibility: hidden; }
+.ask-playback { display: flex; gap: 14px; align-items: center; margin-top: 12px; font: 400 12px/1.4 var(--mono); }
+.ask-playback button { min-width: 76px; padding: 9px 12px; border: 1px solid var(--faint); border-radius: 8px; background: var(--raised); color: var(--bone); }
+.ask-playback button:hover { border-color: var(--sun); }
+.ask-playback input { flex: 1; min-width: 42px; height: 32px; margin: 0; accent-color: var(--sun); cursor: pointer; }
+@media (max-width: 540px) {
+  .ask-demo dl > div { grid-template-columns: 1fr; gap: 6px; }
+  .ask-demo dt { display: flex; justify-content: space-between; }
+  .ask-playback { gap: 10px; }
+}
+@media print {
+  .ask-demo dd span { visibility: visible !important; }
+  .ask-demo small, .ask-demo dd::before, .ask-playback { display: none; }
+}
+
 .code { position: relative; margin: 16px 0 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
 .code pre { margin: 0; padding: 14px 64px 14px 14px; overflow-x: auto; color: var(--bone); font: 400 13px/1.6 var(--mono); letter-spacing: 0; tab-size: 2; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .code-lang { position: absolute; right: 14px; bottom: 8px; color: var(--faint); font: 400 10px/1 var(--mono); letter-spacing: 0; text-transform: lowercase; pointer-events: none; opacity: .7; }

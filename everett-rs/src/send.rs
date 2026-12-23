@@ -103,30 +103,17 @@ pub const POLL: f64 = 5.0;
 
 /// Busy = its id is in a live process, or its session file was written in the last IDLE_QUIET s.
 pub fn is_busy(session: &Session, ps_out: &str, now: f64) -> bool {
-    if !session.id.is_empty()
-        && ps_out
-            .lines()
-            .any(|line| line.contains(&session.id) && crate::harness::binary_pattern().is_match(line))
-    {
+    if crate::registry::session_process(session, Some(ps_out)) {
         return true;
     }
-    let mtime = if session.harness == "hermes" || (session.harness == "devin" && session.path.ends_with(".db")) {
-        session.last_active
+    let modified = if session.harness == "hermes" || (session.harness == "devin" && session.path.ends_with(".db")) {
+        0.0
     } else if session.harness == "grok" {
-        let t = grok_adapter::activity(session.transcript_path());
-        if t > 0.0 {
-            t
-        } else {
-            session.last_active
-        }
+        grok_adapter::activity(session.transcript_path())
     } else {
-        let t = file_mtime(session.transcript_path());
-        if t > 0.0 {
-            t
-        } else {
-            session.last_active
-        }
+        file_mtime(session.transcript_path())
     };
+    let mtime = if modified > 0.0 { modified } else { session.last_active };
     now - mtime < IDLE_QUIET
 }
 
@@ -474,6 +461,16 @@ pub(crate) fn guard_delivery_for(mode: &str, spawn: bool, caller: Recipient<'_>)
     Ok(())
 }
 
+pub(crate) fn validate_remote_send(mode: &str, spawn: bool, wait: f64) -> Result<()> {
+    if spawn || mode == "resume" || wait != 0.0 {
+        return Err(EverettError::new(2, "Remote sends are inbox-only; no spawn, resume, or wait. Poll everett peer status."));
+    }
+    if mode != "inbox" {
+        return Err(EverettError::new(4, "No immediate remote ping transport. Nothing was queued. Use --mode inbox (MCP mode=\"inbox\") for remote delivery."));
+    }
+    Ok(())
+}
+
 pub fn refuse_self(session: &Session, caller: Option<&str>) -> Result<()> {
     let caller = caller.map(|c| c.to_string()).unwrap_or_else(caller_session_id);
     if !caller.is_empty()
@@ -599,14 +596,7 @@ pub fn inbox_hooked(harness: &str) -> bool {
 
 /// A harness process is attached to this session right now (its TUI is open or it is mid-run).
 pub fn attached(session: &Session, ps_out: Option<&str>) -> bool {
-    if inbox::live(&session.id).is_some() {
-        return true;
-    }
-    let ps = ps_out.map(|p| p.to_string()).unwrap_or_else(ps_commands);
-    !session.id.is_empty()
-        && ps
-            .lines()
-            .any(|line| line.contains(&session.id) && crate::harness::binary_pattern().is_match(line))
+    inbox::live(&session.id).is_some() || crate::registry::session_process(session, ps_out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,15 +643,6 @@ fn ping_transport_until(session: &Session, ps_out: Option<&str>, deadline: Optio
     } else if crate::capability::wake_transport_kind(&session.harness) == crate::capability::WakeTransportKind::OmpWatcher
         && crate::omp_wake::available(session) {
         PingTransport::OmpExtension
-    } else if session.harness == "codex"
-        && !attached(session, ps_out)
-        && crate::registry::session_process(session, ps_out)
-        && crate::codex_queue::supported(deadline)
-    {
-        // A TUI started as plain `codex` carries no session ID in its argv and, until its hooks
-        // are trusted, writes no live record; a busy-looking session would refuse a headless
-        // resume, so queue the nudge for it instead.
-        PingTransport::CodexQueue
     } else if attached(session, ps_out) {
         if session.harness == "hermes" {
             PingTransport::InboxOnly
@@ -758,6 +739,17 @@ impl Delivery {
     }
 }
 
+pub(crate) fn plan_send(
+    session: &Session, mode: &str, caller: Recipient<'_>, text: &str, timeout: f64,
+) -> Result<Delivery> {
+    let delivery = delivery_for(session, mode, None, caller)?;
+    // A local fallback still carries the original ping and its size limit.
+    if mode == "ping" || matches!(delivery, Delivery::Ping { .. }) {
+        validate_ping(text, timeout)?;
+    }
+    Ok(delivery)
+}
+
 pub(crate) fn delivery_for(
     session: &Session, mode: &str, ps_out: Option<&str>, caller: Recipient<'_>,
 ) -> Result<Delivery> {
@@ -801,10 +793,10 @@ pub(crate) fn delivery_for_until(
         let binding = crate::t3_wake::validate_binding(session)?;
         return Ok(Delivery::Ping { transport, binding: Some(binding) });
     }
+    if external::is_external(&session.harness) && external::device_target(&session.id).is_some() {
+        validate_remote_send(mode, false, 0.0)?;
+    }
     if mode == "ping" {
-        if external::is_external(&session.harness) && external::device_target(&session.id).is_some() {
-            return Err(EverettError::new(4, "No immediate remote ping transport. Nothing was queued. Use --mode inbox for remote delivery."));
-        }
         if ping_falls_back(session, transport) {
             return Ok(Delivery::Inbox);
         }
@@ -886,12 +878,16 @@ pub fn ping_as(
     caller: Option<&str>,
     caller_harness: Option<&str>,
 ) -> Result<Map<String, Value>> {
-    ping_with_binding(session, text, timeout, caller, caller_harness, None).map_err(|failure| failure.error)
+    let identity = caller_identity();
+    let recipient = Recipient::caller_as(&identity, caller, caller_harness);
+    let delivery = plan_send(session, "ping", recipient, text, timeout)?;
+    ping_execute(session, text, timeout, caller, caller_harness, &delivery, Default::default())
+        .map(|outcome| outcome.receipt).map_err(|failure| failure.error)
 }
 
 pub(crate) struct PingFailure {
     pub error: EverettError,
-    retained_message_id: Option<String>,
+    pub(crate) retained_message_id: Option<String>,
 }
 
 impl PingFailure {
@@ -921,7 +917,7 @@ impl From<EverettError> for PingFailure {
     }
 }
 
-pub(crate) fn validate_ping(text: &str, timeout: f64) -> Result<()> {
+fn validate_ping(text: &str, timeout: f64) -> Result<()> {
     if text.trim().is_empty() || text.len() > crate::peer::BODY_CAP || !timeout.is_finite() || timeout <= 0.0 {
         return Err(EverettError::new(2, "Ping requires non-empty text within 64 KiB and a positive finite timeout"));
     }
@@ -929,43 +925,33 @@ pub(crate) fn validate_ping(text: &str, timeout: f64) -> Result<()> {
 }
 
 pub(crate) struct PreparedPing {
-    transport: PingTransport, attached: Option<crate::claude_wake::PreparedWake>,
+    pub(crate) delivery: Delivery,
+    pub(crate) attached: Option<crate::claude_wake::PreparedWake>,
 }
 
-/// Resolve the immediate target kind without queueing.
-pub(crate) fn prepare_ping_target(
-    session: &Session, caller: Recipient<'_>,
-) -> Result<PingTransport> {
-    match delivery_for(session, "ping", None, caller)? {
-        Delivery::Ping { transport, .. } => Ok(transport),
-        // The ping falls back to the inbox; ping_execute queues it and marks the receipt.
-        Delivery::Inbox => Ok(PingTransport::InboxOnly),
-        Delivery::Resume => Err(EverettError::new(4, "No immediate ping transport for this session. Nothing was queued. Use --mode inbox only for legacy hooks/polling.")),
-    }
-}
-
-/// Validate ping input and resolve the attachable native target after caller policy has passed.
-pub(crate) fn prepare_ping(session: &Session, text: &str, timeout: f64, transport: PingTransport, caller_harness: Option<&str>) -> Result<PreparedPing> {
+/// Control holds the selected transport and any native lock across authorization.
+pub(crate) fn prepare_ping(
+    session: &Session, text: &str, timeout: f64, delivery: Delivery, caller_harness: Option<&str>,
+) -> Result<PreparedPing> {
     validate_ping(text, timeout)?;
-    if transport == PingTransport::OmpExtension && caller_harness.is_some_and(external::is_external) {
-        return Err(EverettError::new(2, "External callers are inbox-only."));
+    delivery.validate_inbox_target(session)?;
+    match delivery {
+        Delivery::Ping { transport: PingTransport::OmpExtension, .. } if caller_harness.is_some_and(external::is_external) => {
+            return Err(EverettError::new(2, "External callers are inbox-only."));
+        }
+        Delivery::Ping { transport: PingTransport::Headless, .. } => {
+            resume_command(session, text, None)?;
+            require_idle(session, 0.0)?;
+        }
+        Delivery::Ping { transport: PingTransport::Attached, .. } => {
+            return Ok(match crate::claude_wake::prepare(session) {
+                Ok(prepared) => PreparedPing { delivery, attached: Some(prepared) },
+                Err(_) => PreparedPing { delivery: Delivery::Inbox, attached: None },
+            });
+        }
+        _ => {}
     }
-    if matches!(transport, PingTransport::T3 | PingTransport::Attached | PingTransport::OmpExtension | PingTransport::ClaudeRewake | PingTransport::CodexQueue | PingTransport::PiWake) {
-        local_inbox_target(session)?;
-    }
-    if transport == PingTransport::Headless {
-        resume_command(session, text, None)?;
-        require_idle(session, 0.0)?;
-    }
-    if transport == PingTransport::Attached {
-        // An open Claude session that is not a verified background agent has no native nudge;
-        // the ping queues in its inbox as the fallback.
-        return Ok(match crate::claude_wake::prepare(session) {
-            Ok(prepared) => PreparedPing { transport, attached: Some(prepared) },
-            Err(_) => PreparedPing { transport: PingTransport::InboxOnly, attached: None },
-        });
-    }
-    Ok(PreparedPing { transport, attached: None })
+    Ok(PreparedPing { delivery, attached: None })
 }
 
 pub(crate) struct PingOutcome {
@@ -983,210 +969,168 @@ fn inbox_evidence(out: &Map<String, Value>) -> Vec<Evidence> {
     evidence
 }
 
-pub(crate) fn ping_with_binding(
-    session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
-    binding: Option<&inbox::t3_dispatch::Binding>,
-) -> std::result::Result<Map<String, Value>, PingFailure> {
-    ping_execute(session, text, timeout, caller, caller_harness, binding, None).map(|outcome| outcome.receipt)
+#[derive(Default)]
+pub(crate) struct PingOptions<'a> {
+    pub prepared: Option<&'a crate::claude_wake::PreparedWake>,
+    pub question: Option<inbox::questions::Stamp<'a>>,
 }
 
+/// Execute the selected transport. Recheck ownership and liveness without rerouting a
+/// queued request or turning a stale watcher into a provider resume.
 pub(crate) fn ping_execute(
     session: &Session, text: &str, timeout: f64, caller: Option<&str>, caller_harness: Option<&str>,
-    binding: Option<&inbox::t3_dispatch::Binding>, prepared_ping: Option<&PreparedPing>,
+    delivery: &Delivery, options: PingOptions<'_>,
 ) -> std::result::Result<PingOutcome, PingFailure> {
+    let PingOptions { prepared, question } = options;
     let identity = caller_identity();
     let caller_recipient = Recipient::caller_as(&identity, caller, caller_harness);
     require_local_prompt_for(caller_recipient)?;
     refuse_self(session, caller)?;
-    validate_ping(text, timeout)?;
-    let transport = prepared_ping.map(|prepared| prepared.transport).unwrap_or_else(|| ping_transport(session, None));
-    if transport == PingTransport::T3 {
-        let resolved;
-        let binding = match binding {
-            Some(binding) => binding,
-            None => {
-                resolved = crate::t3_wake::validate_binding(session)?;
-                &resolved
-            }
-        };
-        let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-            wait: 0.0, poll: 1.0, key: None, t3_binding: Some(binding), local_only: false,
-            dispatch_local_webhook: true, ping_wake: false,
-        })?;
-        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_string();
-        let mid = mid.as_str();
-        let receipt = crate::t3_wake::wake_bound(binding, session, mid).map_err(|failure| {
-            let (status, retry) = if caller.is_some() {
-                (format!("everett_status(message_id={mid:?})"), format!("everett_retry(message_id={mid:?})"))
-            } else {
-                (format!("everett status {mid}"), format!("everett retry {mid}"))
-            };
-            let recovery = if failure.retryable {
-                format!(" If it's still queued, use `{retry}` to nudge the same request.")
-            } else {
-                " Check the original T3 thread before any further dispatch.".to_owned()
-            };
-            let error = EverettError::new(4, format!(
-                "Immediate T3 ping not confirmed: {}. Inbox message {mid} remains recorded and may have been read. Check `{status}`.{recovery} Do not blindly retry with a new send.",
-                failure.error.message,
-            ));
-            PingFailure { error, retained_message_id: Some(mid.to_owned()) }
-        })?;
-        out.insert("wake".into(), json!({"state":"prompt_sent","transport":"t3","thread_id":binding.thread,"receipt":receipt}));
-        out.insert("mode".into(), json!("ping"));
-        out.insert("pinged".into(), json!(true));
-        let picked_up = inbox::done_ids(&session.id).contains(mid);
-        out.insert("delivered".into(), json!(picked_up));
-        out.insert("queued".into(), json!(!picked_up));
-        out.remove("pickup");
-        out.remove("poll_session_id");
-        out.remove("pickup_note");
-        let confirmation = if picked_up { "Pickup is confirmed; reply is not confirmed." } else { "consumption and reply are not confirmed." };
-        out.insert("note".into(), json!(format!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; {confirmation}")));
-        let evidence = inbox_evidence(&out);
-        return Ok(PingOutcome { receipt: out, evidence });
+    let (mut transport, binding) = match delivery {
+        Delivery::Inbox => (PingTransport::InboxOnly, None),
+        Delivery::Ping { transport, binding } => (*transport, binding.as_ref()),
+        Delivery::Resume => return Err(EverettError::new(2, "Cannot dispatch a resume as a ping.").into()),
+    };
+    if transport == PingTransport::Headless {
+        let env = hop_env_for_recipient(caller_recipient)?;
+        let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
+        let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
+            "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
+        return Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0 }] });
     }
-    let delivery = delivery_for(session, "ping", None, caller_recipient)?;
-    if transport == PingTransport::InboxOnly || matches!(delivery, Delivery::Inbox) {
-        let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-            wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: true, dispatch_local_webhook: true, ping_wake: true,
-        })?;
-        mark_ping_fallback(&mut out, session);
-        let evidence = inbox_evidence(&out);
-        return Ok(PingOutcome { receipt: out, evidence });
+    if matches!(transport, PingTransport::OmpExtension | PingTransport::HermesWake | PingTransport::ClaudeRewake
+        | PingTransport::PiWake | PingTransport::CodexQueue) && caller_harness.is_some_and(external::is_external)
+    {
+        return Err(EverettError::new(2, "External callers are inbox-only.").into());
     }
-    if transport == PingTransport::OmpExtension {
-        if caller_harness.is_some_and(external::is_external) {
-            return Err(EverettError::new(2, "External callers are inbox-only.").into());
-        }
-        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
-        out.insert("mode".into(), json!("ping"));
-        out.insert("transport".into(), json!("omp-extension"));
-        out.insert("pinged".into(), json!(false));
-        out.insert("wake".into(), json!({"state":"extension_pending"}));
-        out.insert("note".into(), json!("Accepted by the live OMP watcher transport. Nudge, consumption, and reply are not confirmed."));
-        let evidence = inbox_evidence(&out);
-        return Ok(PingOutcome { receipt: out, evidence });
-    }
-    if transport == PingTransport::HermesWake {
-        if caller_harness.is_some_and(external::is_external) {
-            return Err(EverettError::new(2, "External callers are inbox-only.").into());
-        }
-        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
-        out.insert("mode".into(), json!("ping"));
-        out.insert("transport".into(), json!("hermes-wake"));
-        out.insert("pinged".into(), json!(true));
-        out.insert("wake".into(), json!({"state":"watcher_armed"}));
-        out.insert("note".into(), json!("Queued for the Hermes plugin's armed live-wake watcher, which starts a turn within its poll interval (1s by default) and retries until Hermes accepts it. The inbox copy is the fallback; consumption and reply are not confirmed."));
-        let evidence = inbox_evidence(&out);
-        return Ok(PingOutcome { receipt: out, evidence });
-    }
-    if matches!(transport, PingTransport::ClaudeRewake | PingTransport::PiWake) {
-        if caller_harness.is_some_and(external::is_external) {
-            return Err(EverettError::new(2, "External callers are inbox-only.").into());
-        }
-        let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-            wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: false, dispatch_local_webhook: true,
-            ping_wake: true,
-        })?;
-        // The arm was checked before the write; the watcher may have exited since. Only a
-        // watcher still holding the arm after the row exists is a ping.
-        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
-        let (harness, who) = if transport == PingTransport::PiWake {
-            ("pi", "Everett Pi extension's wake watcher")
+    let native;
+    let attached = if transport == PingTransport::Attached {
+        if let Some(prepared) = prepared {
+            crate::claude_wake::recheck_version(prepared).map_err(|error| EverettError::new(4,
+                format!("Ping unavailable for {}: {}", session.id, error.message)))?;
+            Some(prepared)
         } else {
-            ("claude", "Claude Code wake watcher")
-        };
-        if !crate::rewake::ping_landed(&session.id, harness, mid) {
-            mark_ping_fallback(&mut out, session);
-            out.insert("note".into(), json!(format!("Not pinged: the session's {who} disarmed before the request was queued. It stays in the inbox; a watcher armed later wakes it, otherwise the session sees it at its next prompt or tool call.")));
-            let evidence = inbox_evidence(&out);
-            return Ok(PingOutcome { receipt: out, evidence });
+            native = crate::claude_wake::prepare(session).ok();
+            if native.is_none() {
+                transport = PingTransport::InboxOnly;
+            }
+            native.as_ref()
         }
-        out.insert("mode".into(), json!("ping"));
-        out.insert("transport".into(), json!(transport.name()));
-        out.insert("pinged".into(), json!(true));
-        out.insert("wake".into(), json!({"state":"watcher_armed"}));
-        out.insert("note".into(), json!(format!("Queued for the session's armed {who}, which starts a turn within a second of the inbox write, even while idle. The inbox copy is the fallback; consumption and reply are not confirmed.")));
-        let evidence = inbox_evidence(&out);
-        return Ok(PingOutcome { receipt: out, evidence });
-    }
-    if transport == PingTransport::CodexQueue {
-        if caller_harness.is_some_and(external::is_external) {
-            return Err(EverettError::new(2, "External callers are inbox-only.").into());
+    } else {
+        None
+    };
+    let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
+        wait: 0.0, poll: 1.0, key: None, t3_binding: binding, local_only: true, dispatch_local_webhook: true, question,
+        ping_wake: matches!(transport, PingTransport::InboxOnly | PingTransport::ClaudeRewake | PingTransport::PiWake),
+    })?;
+    let mid = out["message_id"].as_str().unwrap_or_default().to_owned();
+    match transport {
+        PingTransport::InboxOnly => mark_ping_fallback(&mut out, session),
+        PingTransport::T3 => {
+            let binding = binding.expect("T3 delivery carries the original verified binding");
+            dispatch_t3(session, caller, binding, &mid, &mut out)?;
         }
-        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
-        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("").to_owned();
-        match crate::codex_queue::dispatch(session, &mid, timeout) {
+        PingTransport::OmpExtension if !crate::omp_wake::available(session) => mark_ping_fallback(&mut out, session),
+        PingTransport::OmpExtension => {
+            out.insert("mode".into(), json!("ping"));
+            out.insert("transport".into(), json!(transport.name()));
+            out.insert("pinged".into(), json!(false));
+            out.insert("wake".into(), json!({"state":"extension_pending"}));
+            out.insert("note".into(), json!("Accepted by the live OMP watcher transport. Nudge, consumption, and reply are not confirmed."));
+        }
+        PingTransport::HermesWake | PingTransport::ClaudeRewake | PingTransport::PiWake => {
+            // A watcher may disarm between selection and the durable write.
+            let armed = if transport == PingTransport::HermesWake {
+                inbox::wake_armed(&session.id, "hermes")
+            } else {
+                crate::rewake::ping_landed(&session.id, &session.harness, &mid)
+            };
+            if armed {
+                let note = if transport == PingTransport::HermesWake {
+                    "Queued for the Hermes plugin's armed live-wake watcher, which starts a turn within its poll interval (1s by default) and retries until Hermes accepts it. The inbox copy is the fallback; consumption and reply are not confirmed.".to_owned()
+                } else {
+                    let who = if transport == PingTransport::PiWake { "Everett Pi extension's wake watcher" } else { "Claude Code wake watcher" };
+                    format!("Queued for the session's armed {who}, which starts a turn within a second of the inbox write, even while idle. The inbox copy is the fallback; consumption and reply are not confirmed.")
+                };
+                out.insert("mode".into(), json!("ping"));
+                out.insert("transport".into(), json!(transport.name()));
+                out.insert("pinged".into(), json!(true));
+                out.insert("wake".into(), json!({"state":"watcher_armed"}));
+                out.insert("note".into(), json!(note));
+            } else {
+                mark_ping_fallback(&mut out, session);
+                if transport != PingTransport::HermesWake {
+                    out.insert("note".into(), json!("Not pinged: the session's watcher disarmed before the request was queued. It stays in the inbox; a watcher armed later wakes it, otherwise the session sees it at its next prompt or tool call."));
+                }
+            }
+        }
+        PingTransport::CodexQueue => match crate::codex_queue::dispatch(session, &mid, timeout) {
             Ok(receipt) => {
                 out.insert("mode".into(), json!("ping"));
-                out.insert("transport".into(), json!("codex-queue"));
+                out.insert("transport".into(), json!(transport.name()));
                 out.insert("pinged".into(), json!(true));
                 out.insert("wake".into(), json!({"state":"prompt_queued","transport":"codex-queue","receipt":receipt}));
                 out.insert("note".into(), json!("Codex accepted a fixed inbox nudge into its queue. A TUI reading that queue can submit it as its next turn. Consumption and reply are unconfirmed."));
             }
             Err(error) => {
-                // The request is already in the inbox; report the fallback honestly.
                 mark_ping_fallback(&mut out, session);
-                let note = format!("Not pinged: {}. The request was queued in the Codex session's inbox as the fallback; its Everett hooks surface it at the next prompt or tool call.", error.message);
-                out.insert("note".into(), json!(note));
+                out.insert("note".into(), json!(format!("Not pinged: {}. The request was queued in the Codex session's inbox as the fallback; its Everett hooks surface it at the next prompt or tool call.", error.message)));
             }
-        }
-        let evidence = inbox_evidence(&out);
-        return Ok(PingOutcome { receipt: out, evidence });
-    }
-    if transport == PingTransport::Attached {
-        let fallback;
-        let authorized = prepared_ping.is_some_and(|prepared| prepared.attached.is_some());
-        let prepared = if let Some(prepared) = prepared_ping.and_then(|prepared| prepared.attached.as_ref()) {
-            prepared
-        } else {
-            match crate::claude_wake::prepare(session) {
-                Ok(prepared) => {
-                    fallback = prepared;
-                    &fallback
-                }
-                Err(_) => {
-                    let mut out = send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-                        wait: 0.0, poll: 1.0, key: None, t3_binding: None, local_only: false,
-                        dispatch_local_webhook: true, ping_wake: true,
-                    })?;
-                    mark_ping_fallback(&mut out, session);
-                    let evidence = inbox_evidence(&out);
-                    return Ok(PingOutcome { receipt: out, evidence });
-                }
-            }
-        };
-        if authorized {
-            crate::claude_wake::recheck_version(prepared).map_err(|error| EverettError::new(4,
-                format!("Ping unavailable for {}: {}", session.id, error.message)))?;
-        }
-        let mut out = send_inbox_as(session, text, 0.0, caller, caller_harness, 1.0, None)?;
-        let mid = out.get("message_id").and_then(Value::as_str).unwrap_or("");
-        match crate::claude_wake::wake(prepared, mid) {
+        },
+        PingTransport::Attached => match crate::claude_wake::wake(attached.expect("checked before queueing"), &mid) {
             crate::claude_wake::WakeOutcome::PromptSent { client_pid, target_pid } => {
                 out.insert("wake".into(), json!({"state":"prompt_sent","client_pid":client_pid,"target_pid":target_pid}));
                 out.insert("mode".into(), json!("ping"));
                 out.insert("pinged".into(), json!(true));
                 out.insert("note".into(), json!("Immediate native nudge sent. The durable inbox is retained; consumption and reply are not confirmed."));
-                let evidence = inbox_evidence(&out);
-                Ok(PingOutcome { receipt: out, evidence })
             }
-            outcome => Err(PingFailure {
+            outcome => return Err(PingFailure {
                 error: EverettError::new(
                     if matches!(outcome, crate::claude_wake::WakeOutcome::Cancelled { .. }) { 130 } else { 4 },
                     format!("Immediate ping not confirmed ({outcome:?}); inbox message {mid} remains recorded and may have been read. Check `everett status {mid}` before retrying. Do not blindly retry."),
                 ),
                 retained_message_id: Some(mid.to_owned()),
             }),
-        }
-    } else {
-        let env = hop_env_for_recipient(caller_recipient)?;
-        let result = send_for_recipient(session, text, timeout, 0.0, Some(&env), caller_recipient)?;
-        let receipt = serde_json::from_value(json!({"mode":"ping","pinged":true,"queued":false,
-            "delivered":true,"command":result.command,"reply":result.reply})).unwrap();
-        Ok(PingOutcome { receipt, evidence: vec![Evidence::ProcessExited { code: 0 }] })
+        },
+        PingTransport::Headless => unreachable!("headless sends never queue"),
     }
+    let evidence = inbox_evidence(&out);
+    Ok(PingOutcome { receipt: out, evidence })
+}
+
+fn dispatch_t3(
+    session: &Session, caller: Option<&str>, binding: &inbox::t3_dispatch::Binding,
+    mid: &str, out: &mut Map<String, Value>,
+) -> std::result::Result<(), PingFailure> {
+    let receipt = crate::t3_wake::wake_bound(binding, session, mid).map_err(|failure| {
+        let (status, retry) = if caller.is_some() {
+            (format!("everett_status(message_id={mid:?})"), format!("everett_retry(message_id={mid:?})"))
+        } else {
+            (format!("everett status {mid}"), format!("everett retry {mid}"))
+        };
+        let recovery = if failure.retryable {
+            format!(" If it's still queued, use `{retry}` to nudge the same request.")
+        } else {
+            " Check the original T3 thread before any further dispatch.".to_owned()
+        };
+        let error = EverettError::new(4, format!(
+            "Immediate T3 ping not confirmed: {}. Inbox message {mid} remains recorded and may have been read. Check `{status}`.{recovery} Do not blindly retry with a new send.",
+            failure.error.message,
+        ));
+        PingFailure { error, retained_message_id: Some(mid.to_owned()) }
+    })?;
+    out.insert("wake".into(), json!({"state":"prompt_sent","transport":"t3","thread_id":binding.thread,"receipt":receipt}));
+    out.insert("mode".into(), json!("ping"));
+    out.insert("pinged".into(), json!(true));
+    let picked_up = inbox::done_ids(&session.id).contains(mid);
+    out.insert("delivered".into(), json!(picked_up));
+    out.insert("queued".into(), json!(!picked_up));
+    out.remove("pickup");
+    out.remove("poll_session_id");
+    out.remove("pickup_note");
+    let confirmation = if picked_up { "Pickup is confirmed; reply is not confirmed." } else { "consumption and reply are not confirmed." };
+    out.insert("note".into(), json!(format!("T3 accepted the inbox nudge for a new or queued turn. The durable inbox is retained; {confirmation}")));
+    Ok(())
 }
 
 /// Who is sending: the calling session (with its card), else the human at a terminal.
@@ -1239,7 +1183,7 @@ pub fn send_inbox_as(
     key: Option<&str>,
 ) -> Result<Map<String, Value>> {
     send_inbox_with_options(session, text, caller, caller_harness, InboxOptions {
-        wait, poll, key, t3_binding: None, local_only: false, dispatch_local_webhook: true, ping_wake: false,
+        wait, poll, key, t3_binding: None, local_only: false, dispatch_local_webhook: true, ping_wake: false, question: None,
     })
 }
 
@@ -1257,7 +1201,7 @@ pub(crate) fn queue_conversation_inbox(
         .ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
     let recipient = inbox::Recipient::new(to.id, &harness).pinned(installation.as_ref());
     recipient.verify_current(false)?;
-    let message = post_inbox_message(recipient, text, &who, None, false)?;
+    let message = post_inbox_message(recipient, text, &who, None, false, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
         ("to".into(), json!(to.id)),
@@ -1270,6 +1214,7 @@ pub(crate) fn queue_conversation_inbox(
 }
 
 pub(crate) struct InboxOptions<'a> {
+    pub question: Option<inbox::questions::Stamp<'a>>,
     pub local_only: bool,
     pub dispatch_local_webhook: bool,
     pub wait: f64,
@@ -1307,7 +1252,7 @@ pub(crate) fn send_inbox_with_options(
     caller_harness: Option<&str>,
     options: InboxOptions<'_>,
 ) -> Result<Map<String, Value>> {
-    let InboxOptions { wait, poll, key, t3_binding, local_only, dispatch_local_webhook, ping_wake } = options;
+    let InboxOptions { wait, poll, key, t3_binding, local_only, dispatch_local_webhook, ping_wake, question } = options;
     if !wait.is_finite() || wait < 0.0 {
         return Err(EverettError::new(2, "--wait must be a finite number of seconds, 0 or more."));
     }
@@ -1316,6 +1261,7 @@ pub(crate) fn send_inbox_with_options(
             if local_only {
                 return Err(EverettError::new(2, "Destination must have a local inbox."));
             }
+            validate_remote_send("inbox", false, wait)?;
             let out = crate::peer::send_as(&target, text, key, caller, caller_harness)?;
             let reply_inbox = sender_info_as(caller, caller_harness)
                 .get("sender")
@@ -1337,14 +1283,14 @@ pub(crate) fn send_inbox_with_options(
             result.insert("reply_inbox".into(), json!(reply_inbox));
             result.insert("reply".into(), Value::Null);
             result.insert("pickup_note".into(), json!(
-                "Queued on the relay; the remote device picks it up and replies arrive via the relay listener. Poll: everett peer status <peer> <message id>."
+                "Queued for the remote device. Check pickup and replies with everett peer status <peer> <message-id>."
             ));
             return Ok(result);
         }
     }
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
-    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding, ping_wake)?;
+    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding, ping_wake, question)?;
     let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
             Ok(value) => value,
@@ -1403,6 +1349,7 @@ fn post_inbox_message(
     who: &Map<String, Value>,
     t3_ping: Option<&inbox::t3_dispatch::Binding>,
     ping_wake: bool,
+    question: Option<inbox::questions::Stamp<'_>>,
 ) -> Result<Map<String, Value>> {
     let sender = Recipient::sender(who);
     let installation = sender.installation(true)?;
@@ -1417,6 +1364,9 @@ fn post_inbox_message(
         ));
     }
     let mut metadata = context.as_ref().and_then(inbox::forward_provenance);
+    if let Some(stamp) = question {
+        metadata.get_or_insert_with(Map::new).insert("ask".into(), json!(stamp));
+    }
     if let Some(installation) = installation.as_ref() {
         metadata.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
     }
@@ -1456,29 +1406,22 @@ fn reply_original(message_id: &str, caller_id: &str, sender: Recipient<'_>) -> O
     }
 }
 
-/// Whether a reply to `message_id` leaves through the Cloudflare relay. False
-/// when there is no such message; `reply_as` reports that.
-pub(crate) fn reply_uses_relay(
-    message_id: &str,
-    caller: Option<&str>,
-    caller_harness: Option<&str>,
-) -> Result<bool> {
-    let who = sender_info_as(caller, caller_harness);
-    let sender = Recipient::sender(&who);
-    let installation = sender.installation(true)?;
-    let original = reply_original(
-        message_id.trim(),
-        caller.map(str::trim).unwrap_or(""),
-        sender.pinned(installation.as_ref()),
-    );
-    Ok(original.is_some_and(|message| message.contains_key("relay_device")))
-}
-
 pub fn reply_as(
     message_id: &str,
     text: &str,
     caller: Option<&str>,
     caller_harness: Option<&str>,
+) -> Result<Map<String, Value>> {
+    reply_checked(message_id, text, caller, caller_harness, || Ok(()))
+}
+
+/// Apply the caller's relay policy to the same message that determines the reply destination.
+pub(crate) fn reply_checked(
+    message_id: &str,
+    text: &str,
+    caller: Option<&str>,
+    caller_harness: Option<&str>,
+    authorize_relay: impl FnOnce() -> Result<()>,
 ) -> Result<Map<String, Value>> {
     let caller_id = caller.map(str::trim).unwrap_or("");
     let message_id = message_id.trim();
@@ -1508,6 +1451,7 @@ pub fn reply_as(
     sender.verify_current(true)?;
     let env_hops = caller_hops_for_recipient(sender)?;
     if original.contains_key("relay_device") {
+        authorize_relay()?;
         let hops = inbox::remote_reply_hops(&original, env_hops)?;
         return crate::relay::retain_reply(&original, text, &who, sender, hops);
     }

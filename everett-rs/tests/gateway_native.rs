@@ -1882,9 +1882,12 @@ fn owner_agent_permission_journey() {
     let catalog = run(2, "tools/list", json!({}));
     let names = |response: &Value| response["result"]["tools"].as_array().unwrap().iter()
         .map(|tool| tool["name"].clone()).collect::<Vec<_>>();
-    let native = everett::mcp::tools().iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>();
+    let native = everett::mcp::tools().iter().map(|tool| tool["name"].clone())
+        .filter(|name| name != "everett_ask" && name != "everett_answers").collect::<Vec<_>>();
     assert_eq!(names(&catalog), native);
     let call = |id, name, arguments| run(id, "tools/call", json!({"name":name,"arguments":arguments}));
+    denied(&call(30, "everett_ask", json!({"targets":["agent-two"],"text":"local only"})));
+    denied(&call(31, "everett_answers", json!({})));
     let raw_whoami = call(3, "everett_whoami", json!({}));
     let whoami = success(&raw_whoami);
     let text_copy: Value = serde_json::from_str(raw_whoami["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

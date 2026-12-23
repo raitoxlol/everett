@@ -28,6 +28,9 @@ cat > "$work/$name/README.md" <<'EOF'
 Everett routes requests, messages, skills, and shared memory across supported
 coding-agent sessions from a CLI or MCP client.
 
+Try `./everett ask --demo` before setup. It runs a question through three
+temporary inboxes with scripted replies. No login or model access is needed.
+
 Run `./everett --version` to verify the binary starts. Put the executable on
 your PATH, then run `everett onboard --yes --no-backfill` to apply local setup
 and `everett doctor` to check it. Local MCP tools need no account; `everett login`

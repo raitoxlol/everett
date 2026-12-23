@@ -96,9 +96,9 @@ Agents write their own cards; the Stop hook writes a fallback when one is missin
 
 ## 5. Identify the sessions
 
-You need each session's ID only when addressing it explicitly. `everett ls` prints short IDs;
-`everett ls --json` gives the full records. To preview where a request would go without sending
-anything:
+To choose a destination, copy the full `--to local:HARNESS/SESSION` from `everett ls`.
+Through 2.6.1 use `everett ls --json` to find the full ID. To preview automatic routing
+without sending, run the following command.
 
 ```sh
 everett route "cap upload retries at 5 and add a test"
@@ -121,12 +121,10 @@ Three equivalent ways:
 - **Address a session directly.** `everett send --to <session-id-or-project> "<request>"`
   skips routing. `--dry-run` shows the chosen transport without sending.
 
-Delivery **mode** matters. The default `ping` is immediate: a verified idle local session is
-resumed headless and returns its reply inline; paths that cannot deliver immediately **fail**
-rather than silently queue. `--mode inbox` queues the message for the session's next hook or
-polling pass instead — use it when you want pickup, not interruption. See
-[Delivery policy](/message-delivery/) and [Agent support and wake](/agent-support/) for which
-agents support live wake.
+The default `ping` can resume an idle session, nudge a live agent or fall back to the
+local inbox. A fallback already has a message ID. Check it with `everett status MESSAGE_ID`.
+Use `--mode inbox` to queue for the next hook or poll, or to send remotely. See
+[delivery policy](/message-delivery/) and [agent support and wake](/agent-support/).
 
 An idle local Codex session can be pinged even when its working directory is
 outside a Git repository.

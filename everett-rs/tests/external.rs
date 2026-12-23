@@ -328,6 +328,27 @@ fn bound_external_send_uses_the_relay_and_never_writes_a_local_inbox() {
         "",
     );
     assert!(add.status.success());
+    let preview = run(
+        &fx, &["send", "Report status", "--to", "ext-hugo", "--mode", "inbox", "--dry-run", "--json"],
+        None, "fixture-owner", "",
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(plan["target"], "hugo/grok-bot/hugo");
+    assert_eq!(plan["transport"], "ssh");
+    for extra in [None, Some("--dry-run")] {
+        let mut args = vec!["send", "Report status", "--to", "ext-hugo", "--mode", "inbox", "--wait", "1"];
+        args.extend(extra);
+        let blocked = run(&fx, &args, None, "fixture-owner", "");
+        assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("Remote sends are inbox-only"));
+    }
+    let waited = mcp(
+        &fx, &[("everett_send", json!({"to": "ext-hugo", "text": "Report status", "mode": "inbox", "wait": 1}))],
+        "fixture-owner", "",
+    );
+    assert_eq!(waited[0]["isError"], true);
+    assert!(waited[0].to_string().contains("Remote sends are inbox-only"), "{waited:?}");
     // The peer alias exists but has no relay binding in this fixture: the send
     // must fail through the peer/relay path with a clear error, not silently
     // fall back to a local inbox file.

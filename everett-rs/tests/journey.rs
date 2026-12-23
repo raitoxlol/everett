@@ -26,6 +26,94 @@ fn ls_empty_home() {
 }
 
 #[test]
+fn ls_identical_descriptions_have_copyable_exact_targets() {
+    let fx = fixture();
+    let ids = ["11111111-1111-4111-8111-000000000001", "11111111-1111-4111-8111-000000000002"];
+    for id in ids {
+        fx.write(&format!(".claude/projects/app/{id}.jsonl"), &common::jsonl(&[json!({
+            "type": "user", "sessionId": id, "cwd": "/work/dashboard",
+            "message": {"role":"user","content":"check the upload retry cap".repeat(8)}
+        })]));
+    }
+    let listing = fx.stdout(&fx.run(&["ls"]));
+    let targets: Vec<_> = listing.split_whitespace().filter(|s| s.starts_with("local:")).collect();
+    assert_eq!(targets.len(), 2, "{listing}");
+    let ambiguous = fx.run(&["send", "Check", "--to", "dashboard", "--dry-run"]);
+    assert_eq!(ambiguous.status.code(), Some(2));
+    let choices = String::from_utf8_lossy(&ambiguous.stderr);
+    for id in ids {
+        let target = format!("local:claude/{id}");
+        assert!(targets.contains(&target.as_str()), "{listing}");
+        assert!(choices.contains(&format!("--to {target}")), "{choices}");
+        let preview = fx.run(&["send", "Check", "--to", &target, "--dry-run", "--mode", "inbox", "--json"]);
+        assert!(preview.status.success(), "{preview:?}");
+        assert_eq!(parse(&preview)["session"]["id"], id);
+        assert!(!fx.home().join(format!(".everett/inbox/{id}.jsonl")).exists());
+    }
+    let rows = fx.ls_json();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("target").is_none()));
+    let results = common::mcp_calls(&fx, &[], &[("EVERETT_SESSION_ID", "sender")], &[
+        ("everett_send", json!({"to":"local:claude/11111111","text":"incomplete","mode":"inbox"})),
+        ("everett_send", json!({"to":targets[1],"text":"Check","mode":"inbox"})),
+    ]);
+    assert_eq!(results[0]["isError"], true);
+    assert_eq!(results[1]["isError"], false, "{results:?}");
+    assert_eq!(common::tool_json(&results[1])["session"]["id"], targets[1].split_once('/').unwrap().1);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_qualified_target_does_not_probe_unrelated_processes() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture_with_session();
+    let ps = fx.write("bin/ps", "#!/bin/sh\necho probe >> \"$HOME/probes\"\n");
+    std::fs::set_permissions(ps, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", fx.home().join("bin").display(), common::HERMETIC_PATH);
+    let preview = |target| fx.run_stdin(&[
+        "send", "Check", "--to", target, "--mode", "inbox", "--dry-run", "--json",
+    ], "", &[("PATH", &path)]);
+    let missing = preview("local:claude/c");
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(!fx.home().join("probes").exists());
+    let found = preview("local:claude/c-1");
+    assert!(found.status.success(), "{found:?}");
+    assert_eq!(parse(&found)["session"]["id"], "c-1");
+    assert_eq!(std::fs::read_to_string(fx.home().join("probes")).unwrap(), "probe\n");
+}
+
+#[test]
+fn ls_fits_wide_text_and_never_suggests_a_malformed_destination() {
+    let fx = fixture();
+    for id in ["invalid id", "valid"] {
+        fx.write(&format!(".claude/projects/app/{id}.jsonl"), &common::jsonl(&[json!({
+            "type": "user", "sessionId": id, "cwd": "/work/日本語",
+            "message": {"role": "user", "content": "見積もりの確認".repeat(22)}
+        })]));
+    }
+    let listing = fx.stdout(&fx.run(&["ls"]));
+    assert!(listing.contains("--to local:claude/valid"), "{listing}");
+    assert!(listing.contains("確認") && listing.contains('…'), "{listing}");
+    for line in listing.lines() {
+        assert!(ratatui::text::Line::from(line).width() <= 100, "{line}");
+    }
+    let out = fx.run(&["send", "Check", "--to", "日本語", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(2));
+    let choices = String::from_utf8_lossy(&out.stderr);
+    assert!(choices.contains("--to local:claude/valid"), "{choices}");
+    assert!(!choices.contains("--to local:claude/invalid"), "{choices}");
+}
+
+#[test]
+fn command_help_explains_the_local_fallback_and_remote_consent() {
+    let fx = fixture();
+    let help = fx.stdout(&fx.run(&["send", "--help"]));
+    assert!(help.contains("local inbox") && help.contains("remote") && help.contains("--mode inbox"), "{help}");
+    assert!(!help.contains("legacy queue"));
+    assert!(fx.stdout(&fx.run(&["ls", "--help"])).contains("--to"));
+}
+
+#[test]
 fn ls_names_the_project_behind_a_worktree() {
     let fx = fixture();
     let src = std::fs::read_to_string(
@@ -1323,8 +1411,10 @@ fn mcp_stdio_roundtrip() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 24, "{names:?}");
+    assert_eq!(names.len(), 26, "{names:?}");
     for want in [
+        "everett_ask",
+        "everett_answers",
         "everett_ls",
         "everett_send",
         "everett_route",
@@ -1480,33 +1570,6 @@ impl TuiProc {
         }
     }
 
-    fn review(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut last = String::new();
-        loop {
-            let screen = self.screen();
-            if screen.contains("Review your setup") {
-                return;
-            }
-            if screen.contains("/ setup guide") {
-                let title = screen
-                    .lines()
-                    .find(|line| line.contains("/ setup guide"))
-                    .unwrap()
-                    .to_string();
-                if title != last {
-                    self.send("\r");
-                    last = title;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "never reached review:\n{screen}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
     fn send(&mut self, keys: &str) {
         self.session.send(keys).unwrap();
     }
@@ -1612,6 +1675,59 @@ fn spawn_tui_command(cmd: std::process::Command, cols: u16, rows: u16) -> TuiPro
 
 #[cfg(unix)]
 #[test]
+fn ask_picker_search_review_and_detach() {
+    let fx = fixture();
+    plant(&fx, "claude.jsonl", ".claude/projects/app/c-1.jsonl");
+    plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/session.jsonl");
+    let inbox = fx.home().join(".everett/inbox");
+    let start = || {
+        let mut cmd = common::fixture_command(&fx.home());
+        cmd.args(["ask", "Which retry test?"]).env("TERM", "xterm").env("LANG", "en_US.UTF-8");
+        spawn_tui_command(cmd, 54, 14)
+    };
+    let mut ui = start();
+    ui.see("0 selected");
+    ui.send("/query with no matches\r ");
+    ui.see("No matches");
+    ui.send("\x7f/CLAUDE\r ");
+    ui.see("1 selected");
+    ui.see("local:claude/c-1");
+    ui.send("\x7f/codex\r \r");
+    ui.see("Ask 2 sessions");
+    ui.see("claude");
+    ui.see("codex");
+    ui.send("\r\rb");
+    ui.see("Review selection");
+    ui.send("\r");
+    ui.see("everett / review");
+    ui.resize(40, 11);
+    ui.see("Resize");
+    ui.send("a\r");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    ui.resize(54, 14);
+    ui.see("everett / review");
+    ui.send("q");
+    ui.exited();
+    assert!(!inbox.join("c-1.jsonl").exists() && !inbox.join("x-1.jsonl").exists());
+
+    let mut ui = start();
+    ui.see("0 selected");
+    ui.send(" j \r");
+    ui.see("Ask 2 sessions");
+    ui.send("a");
+    ui.see("0 of 2 replies");
+    ui.see("everett answers q");
+    ui.send("q");
+    ui.exited();
+    let recovered = parse(&fx.run(&["answers", "--json"]));
+    assert_eq!(recovered["sent"], 2);
+    for who in ["c-1","x-1"] {
+        assert_eq!(std::fs::read_to_string(inbox.join(format!("{who}.jsonl"))).unwrap().lines().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn onboard_tui_quit_makes_no_changes() {
     let fx = fixture();
     let mut p = spawn_tui(&fx);
@@ -1630,17 +1746,19 @@ fn onboard_tui_compact_account_keeps_local_and_quit_choices_visible() {
         .env("EVERETT_NO_ANIM", "1");
     let mut p = spawn_tui_command(cmd, 54, 14);
     p.see("Welcome to Everett");
-    let welcome = p.screen();
-    assert!(welcome.contains("Local setup needs no Everett account."), "{welcome}");
-    assert!(welcome.contains("Local MCP tools work signed out."), "{welcome}");
-    assert!(welcome.contains("Enter ↵   Choose setup path"), "{welcome}");
-    p.send("\r");
-    p.see("Choose how to connect");
+    p.see("Local setup and MCP need no account.");
+    p.see("Sign in for Cloudflare relay.");
     let screen = p.screen();
-    assert!(screen.contains("Enter ↵   Sign in with GitHub"), "{screen}");
-    assert!(screen.contains("enter sign in"), "{screen}");
-    assert!(screen.contains("l continue locally"), "{screen}");
+    assert!(screen.contains("Enter ↵   Continue on this computer"), "{screen}");
+    assert!(screen.contains("d explore"), "{screen}");
+    assert!(screen.contains("g sign in with GitHub"), "{screen}");
     assert!(screen.contains("q quit"), "{screen}");
+    p.send("\r");
+    p.see("Choose your agents");
+    p.see("No supported agents found");
+    assert!(!p.screen().contains("space pick"));
+    p.send("b");
+    p.see("Welcome to Everett");
     p.send("l");
     p.see("Choose your agents");
     p.send("q");
@@ -1657,27 +1775,21 @@ fn onboard_tui_full_wizard_applies() {
     fx.write("AGENTS.md", "Existing user rules.\n");
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
-    let welcome = p.screen();
-    assert!(welcome.contains("Local setup needs no Everett account."), "{welcome}");
-    assert!(welcome.contains("Local MCP tools work signed out."), "{welcome}");
-    assert!(welcome.contains("Choose setup path"), "{welcome}");
-    for screen in [
-        "Choose how to connect",
-        "Choose your agents",
-        "Review your setup",
-    ] {
-        p.send("\r");
-        if screen == "Review your setup" {
-            p.review();
-        } else {
-            p.see(screen);
-            if screen == "Choose how to connect" {
-                p.see("enter or l continue locally");
-                let account = p.screen();
-                assert!(account.contains("Local setup and MCP tools work without it") && account.contains("only Cloudflare relay"), "{account}");
-            }
-        }
-    }
+    p.see("Local setup and MCP need no account.");
+    p.see("Cloudflare sign-in unavailable.");
+    p.see("Enter ↵   Continue on this computer");
+    p.send("\r");
+    p.see("Choose your agents");
+    p.send("\r");
+    p.see("Review your setup");
+    p.see("a   Apply local changes");
+    // Repeating Enter through the wizard must stop at the write decision.
+    p.send("\r\rd");
+    p.see("Files and optional changes");
+    assert!(!fx.home().join(".claude/settings.json").exists());
+    assert!(!fx.home().join(".claude.json").exists());
+    p.send("b");
+    p.see("Review your setup");
     p.send("a");
     p.see("Local setup applied");
     p.see("Agent tools are not verified yet.");
@@ -1701,6 +1813,7 @@ fn onboard_tui_full_wizard_applies() {
     p.send("\r");
     p.see("Teach your agents about Everett");
     p.see("Prompt / review before applying");
+    p.see("Wait for my approval before editing.");
     p.send("\r");
     p.see("Copy into your selected agents:");
     assert_eq!(
@@ -1734,18 +1847,39 @@ fn onboard_tui_compact_summary_shows_priority_next_steps() {
     let mut p = spawn_tui_with(&fx, &[], 54, 14);
     p.see("Welcome to Everett");
     p.send("\r");
-    p.see("Choose how to connect");
-    p.send("\r");
     p.see("Choose your agents");
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
     p.send("a");
     p.see("Local setup applied");
     let summary = p.screen();
     assert!(summary.contains("Local tools need no sign-in."), "{summary}");
     assert!(summary.contains("Restart Claude Code."), "{summary}");
     assert!(summary.contains("Ask it to call `everett_ls`."), "{summary}");
+    assert!(!summary.contains("Remote setup pending"), "{summary}");
     assert!(fx.home().join(".claude/settings.json").exists());
+    p.send("q");
+    p.exited();
+    assert!(!p.screen().contains("Do not include credentials."));
+    assert!(fx.home().join(".everett/onboarding-complete").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn onboard_tui_compact_summary_covers_both_configured_clients() {
+    let fx = fixture_with_session();
+    plant(&fx, "codex.jsonl", ".codex/sessions/2026/09/20/rollout-x-1.jsonl");
+    let mut p = spawn_tui_with(&fx, &[], 54, 14);
+    p.see("Welcome to Everett");
+    p.send("\r\r");
+    p.see("Review your setup");
+    p.send("a");
+    p.see("Local setup applied");
+    let summary = p.screen();
+    for line in ["Restart Claude Code and Codex.", "Ask each to call `everett_ls`.", "Local tools need no sign-in."] {
+        assert!(summary.contains(line), "{summary}");
+    }
+    assert!(!summary.contains("Remote setup pending"), "{summary}");
     p.send("q");
     p.exited();
 }
@@ -1757,8 +1891,6 @@ fn onboard_tui_agents_empty_and_hermes_plugin_guide() {
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
     p.send("\r");
-    p.see("Choose how to connect");
-    p.send("\r");
     p.see("No supported agents found");
     p.see("everett onboard again.");
     p.send("q");
@@ -1767,9 +1899,7 @@ fn onboard_tui_agents_empty_and_hermes_plugin_guide() {
     std::fs::create_dir_all(fx.home().join(".hermes")).unwrap();
     let mut p = spawn_tui_with(&fx, &[], 54, 14);
     p.see("Welcome to Everett");
-    p.see("Enter ↵   Choose setup path");
-    p.send("\r");
-    p.see("Choose how to connect");
+    p.see("Enter ↵   Continue on this computer");
     p.send("\r");
     p.see("plugin (d)");
     p.see("Enter ↵   Continue without integrations");
@@ -1801,8 +1931,6 @@ fn onboard_tui_custom_agent_selection_survives_resize_and_back() {
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
     p.send("\r");
-    p.see("Choose how to connect");
-    p.send("\r");
     p.see("Choose your agents");
     p.see("[x] Claude Code");
     p.see("[x] Codex");
@@ -1819,21 +1947,38 @@ fn onboard_tui_custom_agent_selection_survives_resize_and_back() {
     p.see("Enter ↵   Continue with 2 agents");
     p.send("j");
     p.see("Selected. Changes are reviewed before applying.");
+    let compact = p.screen();
+    assert!(compact.contains("[-] Claude Code") && compact.contains("[x] Codex"), "{compact}");
     println!("54x14 agent selection:\n{}", p.screen());
     p.send("d");
     p.see("Codex / setup details");
+    assert!(p.screen().contains("~/.codex/hooks.json"));
     p.send("k");
+    p.see("Everett tools (MCP server)");
     p.see("File changed on apply:");
+    assert!(p.screen().contains("~/.codex/config.toml"));
     p.resize(80, 24);
     p.see("Receive messages after tool calls");
+    assert!(p.screen().contains("> ☑ Everett tools (MCP server)"));
     p.send("b");
     p.see("Choose your agents");
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
+    p.see("Instruction files stay unchanged.");
+    p.see("Claude Code / hooks");
+    p.see("Codex / hooks + tools");
+    p.resize(54, 14);
+    p.see("Apply local changes");
+    let review = p.screen();
+    for line in ["Claude Code / hooks", "Codex / hooks + tools", "Instruction files stay unchanged.", "Apply local changes"] {
+        assert!(review.contains(line), "{review}");
+    }
+    p.resize(80, 24);
+    p.send("d");
+    p.see("~/.claude/settings.json");
+    p.see("~/.codex/hooks.json");
     p.send("b");
-    p.see("Codex / setup guide");
-    p.send("b");
-    p.see("Claude Code / setup guide");
+    p.see("Review your setup");
     p.send("b");
     p.see("[-] Claude Code");
     p.send("q");
@@ -1841,6 +1986,23 @@ fn onboard_tui_custom_agent_selection_survives_resize_and_back() {
     assert!(!fx.home().join(".claude/settings.json").exists());
     assert!(!fx.home().join(".claude.json").exists());
     assert!(!fx.home().join(".codex/config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn onboard_tui_keeps_an_alternate_profile_path_explicit() {
+    let fx = fixture_with_session();
+    let user = fixture();
+    let mut cmd = tui_command(&fx, &[]);
+    cmd.env("HOME", user.home()).env("EVERETT_NO_ANIM", "1");
+    let mut p = spawn_tui_command(cmd, 130, 30);
+    p.see("Welcome to Everett");
+    p.send("\rd");
+    p.see("Claude Code / setup details");
+    p.see(&fx.home().join(".claude/settings.json").display().to_string());
+    p.send("q");
+    p.exited();
+    assert!(!fx.home().join(".claude/settings.json").exists());
 }
 
 #[cfg(unix)]
@@ -1876,18 +2038,21 @@ fn onboard_tui_deselected_agent_preserves_existing_settings() {
     let mut p = spawn_tui_with(&fx, &["--no-backfill"], 80, 24);
     p.see("Welcome to Everett");
     p.send("\r");
-    p.see("Choose how to connect");
-    p.send("\r");
     p.see("Choose your agents");
     p.send(" ");
     p.see("[ ] Claude Code");
     p.see("Skipped. Existing settings will be left as they are.");
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
     p.send("a");
     p.see("Local setup applied");
+    p.see("Restart Codex.");
+    assert!(!p.screen().contains("Restart Claude Code"));
     p.send("\r");
+    p.see("Print prompt and finish");
+    p.send("q");
     p.exited();
+    assert!(!p.screen().contains("Do not include credentials."));
     assert_eq!(
         std::fs::read_to_string(fx.home().join(".claude/settings.json")).unwrap(),
         settings
@@ -1911,15 +2076,14 @@ fn onboard_tui_agent_toggle_respects_no_mcp() {
     let mut p = spawn_tui_with(&fx, &["--no-mcp", "--no-backfill"], 80, 24);
     p.see("Welcome to Everett");
     p.send("\r");
-    p.see("Choose how to connect");
-    p.send("\r");
     p.see("Choose your agents");
     p.send("  ");
     p.see("[x] Claude Code");
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
     p.send("a");
     p.see("Local setup applied");
+    assert!(!p.screen().contains("Agent tools are not verified yet."));
     p.send("\r");
     p.exited();
     assert!(!fx.home().join(".claude.json").exists());
@@ -1943,7 +2107,7 @@ fn onboard_tui_animation_and_multiple_colors_reach_the_terminal() {
     std::fs::create_dir_all(fx.home().join(".hermes")).unwrap();
     let mut p = spawn_tui_command(tui_command(&fx, &["--no-backfill"]), 80, 24);
     p.see("Welcome to Everett");
-    p.see("Enter ↵   Choose setup path");
+    p.see("Enter ↵   Continue on this computer");
     let first = p.screen();
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_ne!(first, p.screen(), "welcome animation did not reach the PTY");
@@ -1957,14 +2121,11 @@ fn onboard_tui_animation_and_multiple_colors_reach_the_terminal() {
     record(&mut p, 45);
     let pressed = std::time::Instant::now();
     p.send("\r");
-    p.see("Choose how to connect");
+    p.see("Choose your agents");
     assert!(
         pressed.elapsed() < std::time::Duration::from_secs(2),
         "animation delayed input"
     );
-    record(&mut p, 14);
-    p.send("\r");
-    p.see("Choose your agents");
     p.see("Enter ↵   Continue with 2 agents");
     record(&mut p, 12);
     p.send("j");
@@ -1986,10 +2147,8 @@ fn onboard_tui_animation_and_multiple_colors_reach_the_terminal() {
     p.see("[x] Muse");
     record(&mut p, 10);
     p.send("\r");
-    p.see("Claude Code / setup guide");
-    record(&mut p, 10);
-    p.send("\r");
     p.see("Hermes Agent / setup guide");
+    record(&mut p, 10);
     p.send("\r");
     p.see("OpenAI Dots / setup needed");
     record(&mut p, 10);
@@ -1997,7 +2156,7 @@ fn onboard_tui_animation_and_multiple_colors_reach_the_terminal() {
     p.see("Muse / setup needed");
     record(&mut p, 10);
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
     p.see("OpenAI Dots / pending, not added");
     record(&mut p, 10);
     let emitted: std::collections::HashSet<_> = frames
@@ -2075,7 +2234,7 @@ fn onboard_tui_optional_explanation_and_account_back_navigation() {
     let fx = fixture();
     plant(&fx, "claude.jsonl", ".claude/projects/app/claude.jsonl");
     let mut p = spawn_tui(&fx);
-    p.see("Enter ↵   Choose setup path");
+    p.see("Enter ↵   Continue on this computer");
     p.send("d");
     p.see("What can Everett do?");
     p.see("Hand off work");
@@ -2095,16 +2254,11 @@ fn onboard_tui_optional_explanation_and_account_back_navigation() {
     p.see("Enter ↵   Check this computer");
     p.send("jjjjjjjjjjjjjjj");
     p.see("Verify send, inbox read and reply.");
-    p.send("\r");
-    p.see("Welcome to Everett");
-    p.send("\r");
-    p.see("Choose how to connect");
-    p.see("Sign-in is not available in this build");
-    p.see("only Cloudflare relay");
-    p.send("l");
-    p.see("Choose your agents");
     p.send("b");
-    p.see("Choose how to connect");
+    p.see("Welcome to Everett");
+    p.see("Cloudflare sign-in unavailable.");
+    p.send("d\r");
+    p.see("Choose your agents");
     p.send("b");
     p.see("Welcome to Everett");
     p.send("\r3q");
@@ -2120,7 +2274,7 @@ fn onboard_tui_cloud_vm_choices_remain_pending_and_cancel_without_writes() {
     let fx = fixture();
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
-    p.send("\r\r2");
+    p.send("\r2");
     p.see("OpenAI Dots / setup needed");
     p.see("Hark / unverified");
     p.send(" ");
@@ -2152,9 +2306,10 @@ fn onboard_tui_cloud_vm_choices_remain_pending_and_cancel_without_writes() {
     // The 54-col wrap is the redraw signal. "Muse / setup needed"
     // was already on the 80x26 screen, so see() would return too early
     // and Enter could be dropped before the resize settled.
-    p.see_line_ending("muse-a");
+    p.see_line_ending("--harness");
+    p.see("muse-agent");
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
     p.see("OpenAI Dots / pending, not added");
     p.see("Muse / pending, not added");
     p.send("bb");
@@ -2179,8 +2334,8 @@ fn onboard_tui_review_hides_advanced_and_preserves_opt_in() {
     plant(&fx, "claude.jsonl", ".claude/projects/app/claude.jsonl");
     let mut p = spawn_tui_with(&fx, &[], 54, 14);
     p.see("Welcome to Everett");
-    p.send("\r\r\r");
-    p.review();
+    p.send("\r\r");
+    p.see("Review your setup");
     p.send("\x1b[F");
     p.see("Older cards: off / nightly merge: off");
     p.see("Apply local changes");
@@ -2189,12 +2344,13 @@ fn onboard_tui_review_hides_advanced_and_preserves_opt_in() {
     p.send("2");
     p.see("Backfill cards / optional");
     p.see("☐ enabled");
+    p.see("Enable to count older sessions.");
     p.send(" \r\r");
-    p.review();
+    p.see("Review your setup");
     p.send("\x1b[F");
     p.see("Older cards: on / nightly merge: off");
     p.send("b\r");
-    p.review();
+    p.see("Review your setup");
     p.send("\x1b[F");
     p.see("Older cards: on / nightly merge: off");
     p.send("q");
@@ -2211,8 +2367,8 @@ fn onboard_tui_apply_failure_has_no_completion_marker() {
     fx.write(".claude.json", broken);
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
-    p.send("\r\r\r");
-    p.review();
+    p.send("\r\r");
+    p.see("Review your setup");
     p.send("a");
     p.see("Setup needs attention");
     p.see("Run: everett doctor");
@@ -2238,10 +2394,10 @@ fn onboard_tui_remote_only_apply_never_claims_a_connection() {
     let fx = fixture();
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
-    p.send("\r\r2 \r");
+    p.send("\r2 \r");
     p.see("OpenAI Dots / setup needed");
     p.send("\r");
-    p.review();
+    p.see("Review your setup");
     p.send("a");
     p.see("Remote setup pending");
     p.see("No cloud client or VM connection was added.");
@@ -2260,7 +2416,7 @@ fn onboard_tui_masked_key_accepts_q_and_escape_cancels() {
     let fx = fixture();
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
-    p.send("\r\r\rv1p");
+    p.send("\r\rv1p");
     p.see("Paste the Jev key");
     p.send("qx");
     p.see("> **");
@@ -2278,8 +2434,8 @@ fn onboard_tui_too_small_terminal_cannot_apply_hidden_review() {
     plant(&fx, "claude.jsonl", ".claude/projects/app/claude.jsonl");
     let mut p = spawn_tui(&fx);
     p.see("Welcome to Everett");
-    p.send("\r\r\r");
-    p.review();
+    p.send("\r\r");
+    p.see("Review your setup");
     p.resize(40, 10);
     p.see("terminal too small");
     p.send("a\r");
@@ -2288,7 +2444,7 @@ fn onboard_tui_too_small_terminal_cannot_apply_hidden_review() {
     assert!(!fx.home().join(".claude/settings.json").exists());
     assert!(!fx.home().join(".claude.json").exists());
     p.resize(54, 14);
-    p.review();
+    p.see("Review your setup");
     p.send("q");
     p.see("Setup stopped. Applied changes, if any, are kept.");
     assert!(!fx.home().join(".everett/onboarding-complete").exists());

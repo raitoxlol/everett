@@ -303,10 +303,9 @@ pub(super) fn bearer() {
         ))["session_id"],
         "dot-one"
     );
-    assert_eq!(
-        catalog(legacy, LEGACY_TOKEN).len(),
-        everett::mcp::tools().len()
-    );
+    let legacy_tools = catalog(legacy, LEGACY_TOKEN);
+    assert!(!legacy_tools.iter().any(|s| matches!(s.as_str(),"everett_ask"|"everett_answers")));
+    assert_eq!(legacy_tools.len(), everett::mcp::tools().len() - 2);
     let whoami =
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"everett_whoami"}});
     assert_eq!(post(legacy, &whoami, &[]).status, 401);

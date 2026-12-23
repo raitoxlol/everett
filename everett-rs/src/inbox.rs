@@ -1,4 +1,5 @@
 mod relay_publication;
+pub(crate) mod questions;
 pub(crate) mod t3_dispatch;
 
 use std::cell::OnceCell;
@@ -906,12 +907,22 @@ pub(crate) struct PendingSelection<'a> {
     pub(crate) items: Vec<Map<String, Value>>,
 }
 
-impl<'a> PendingSelection<'a> {
-    pub(crate) fn recipient(&self) -> Recipient<'_> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pickup {
+    Peek,
+    Agent,
+    /// A terminal user inspecting another session only inherits remote hops.
+    Owner,
+    /// Internal acknowledgement without delivering a prompt.
+    Claim,
+}
+
+impl PendingSelection<'_> {
+    fn recipient(&self) -> Recipient<'_> {
         Recipient::new(self.id, &self.harness).pinned(self.installation.as_ref())
     }
 
-    pub(crate) fn reveal(&self, ids: &[&str], peek: bool) -> Result<HashSet<String>> {
+    pub(crate) fn reveal(&self, ids: &[&str], pickup: Pickup) -> Result<HashSet<String>> {
         let recipient = self.recipient();
         recipient.verify_current(true)?;
         let selected: HashSet<_> = ids.iter().copied().collect();
@@ -920,8 +931,16 @@ impl<'a> PendingSelection<'a> {
         }).collect();
         persist_selected_context(recipient, &rows)?;
         let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-        if !peek && !ids.is_empty() {
+        if pickup != Pickup::Peek && !ids.is_empty() {
             acknowledge_locked(self.id, self.acknowledgments.clone(), &ids)?;
+            let hops = rows.iter().filter(|row| match pickup {
+                Pickup::Agent => true,
+                Pickup::Owner => row.contains_key("peer_client") || row.contains_key("peer_reply_id") || row.contains_key("relay_device"),
+                _ => false,
+            }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max();
+            if let Some(hops) = hops {
+                record_hops_for(recipient, hops);
+            }
         }
         Ok(ids.into_iter().map(str::to_owned).collect())
     }
@@ -957,7 +976,7 @@ pub(crate) fn claim_pending(recipient: Recipient<'_>, selected: &[&str]) -> Resu
     if selected.is_empty() {
         return Ok(HashSet::new());
     }
-    select_pending(recipient, None, None)?.reveal(selected, false)
+    select_pending(recipient, None, None)?.reveal(selected, Pickup::Claim)
 }
 
 fn acknowledge_locked(session_id: &str, mut body: String, ids: &[&str]) -> Result<()> {
@@ -1129,19 +1148,62 @@ pub(crate) fn recent_sent_requests(sender: Recipient<'_>, recipient: Option<&str
     Ok(requests)
 }
 
-fn sent_reply(messages: Vec<Map<String, Value>>, sender: Recipient<'_>, target: &str, message_id: &str) -> Option<Map<String, Value>> {
-    let addressed = sender.matching();
+fn matches_reply_author(item: &Map<String, Value>, target: Recipient<'_>) -> bool {
+    let author = item.get("from").and_then(Value::as_str);
+    let harness = item.get("from_harness").and_then(Value::as_str).unwrap_or("");
+    if target.harness.is_empty() {
+        return author == Some(target.id) || author == Some(HUMAN);
+    }
+    if item.contains_key("peer_client") {
+        return false;
+    }
+    if author == Some(HUMAN) {
+        return harness.is_empty();
+    }
+    author == Some(target.id)
+        && harness == target.harness
+        && (harness != "hermes"
+            || target.installation.is_some_and(|expected| {
+                item.get("from_hermes_profile").and_then(Value::as_str) == Some(expected.as_str())
+            }))
+}
+
+fn sent_reply<'m>(
+    messages: &'m [Map<String, Value>],
+    addressed: &impl Fn(&Map<String, Value>) -> bool,
+    target: Recipient<'_>,
+    message_id: &str,
+) -> Option<&'m Map<String, Value>> {
     messages
-        .into_iter()
+        .iter()
         .filter(|item| {
-            let author = item.get("from").and_then(Value::as_str);
             is_reply_to(item, message_id)
                 && addressed(item)
-                && (author == Some(target) || author == Some(HUMAN))
                 && !item.contains_key("relay_device")
                 && !item.contains_key("peer_reply_id")
+                && matches_reply_author(item, target)
         })
-        .min_by_key(|item| item.get("from").and_then(Value::as_str) != Some(target))
+        .min_by_key(|item| item.get("from").and_then(Value::as_str) != Some(target.id))
+}
+
+/// Grouped questions always name an exact harness. Enforce the same author
+/// when a sender opens one of those replies via status or retries the nudge.
+fn request_reply(
+    sender: Recipient<'_>,
+    target: &str,
+    request: &Map<String, Value>,
+    message_id: &str,
+    strict: bool,
+) -> Result<Option<Map<String, Value>>> {
+    let harness = if request.contains_key("ask") {
+        request.get("to_harness").and_then(Value::as_str).unwrap_or("")
+    } else {
+        ""
+    };
+    let installation = request.get("to_hermes_profile").and_then(Value::as_str).and_then(Installation::parse);
+    let recipient = Recipient::new(target, harness).pinned(installation.as_ref());
+    let messages = read_inbox(sender.id, strict)?;
+    Ok(sent_reply(&messages, &sender.matching(), recipient, message_id).cloned())
 }
 
 fn request_expired(request: &Map<String, Value>) -> bool {
@@ -1158,7 +1220,7 @@ pub(crate) fn queued_local_request(sender: Recipient<'_>, message_id: &str) -> R
         return Err(EverettError::new(2, "No retryable local request with that ID from this sender."));
     }
     if request_expired(&request)
-        || sent_reply(read_inbox(sender.id, true)?, sender, &target, message_id).is_some()
+        || request_reply(sender, &target, &request, message_id, true)?.is_some()
         || read_acknowledgments(&done_path(&target))?.split_whitespace().any(|id| id == message_id)
     {
         return Err(EverettError::new(2, "This request is no longer queued."));
@@ -1170,8 +1232,8 @@ pub(crate) fn sent_status(sender: Recipient<'_>, message_id: &str) -> Result<(Va
     let (harness, installation) = state_owner(sender)?;
     let sender = Recipient::new(sender.id, &harness).pinned(installation.as_ref());
     let (target, request) = sent_request(sender, message_id)?;
-    let picked_up = done_ids(&target).contains(message_id);
-    let reply = sent_reply(read(sender.id), sender, &target, message_id);
+    let picked_up = read_done_ids(&target)?.contains(message_id);
+    let reply = request_reply(sender, &target, &request, message_id, false)?;
     use crate::delivery_status::{unix_ms, with_status, DeliveryState, Evidence};
     let state = if reply.is_some() {
         DeliveryState::Replied
@@ -1376,7 +1438,7 @@ fn wait_reply_with_recipient(
                 return Some(item);
             }
             let selection = select_pending(sender, Some(id), None).ok()?;
-            if selection.items.first() == Some(&item) && selection.reveal(&[id], false).ok()?.contains(id) {
+            if selection.items.first() == Some(&item) && selection.reveal(&[id], Pickup::Claim).ok()?.contains(id) {
                 return Some(item);
             }
         }
@@ -1467,6 +1529,7 @@ fn label_external(message: &mut Map<String, Value>) {
 }
 
 pub fn consumption_message(mut message: Map<String, Value>) -> Map<String, Value> {
+    message.remove("ask");
     message.remove("from_hermes_profile");
     message.remove("to_hermes_profile");
     if external(&message) {
@@ -1971,16 +2034,11 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
     let (text, ids) = render_for(&pending, None, Some(selection.recipient()));
     if !ids.is_empty() {
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-        let Ok(acknowledged) = selection.reveal(&ids, false).inspect_err(|error| {
+        if let Err(error) = selection.reveal(&ids, Pickup::Agent) {
             eprintln!("everett: {}", error.message);
             reap_stale(now());
-        }) else {
             return String::new();
-        };
-        let max_hops = pending.iter().filter(|row| {
-            row["id"].as_str().is_some_and(|id| acknowledged.contains(id))
-        }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max().unwrap_or(0);
-        record_hops_for(selection.recipient(), max_hops);
+        }
     }
     if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
         compact(session_id, &target, messages.rows);
@@ -2686,5 +2744,5 @@ fn hermes_peek_fails_if_verification_becomes_unavailable_after_selection() {
     let selected = select_pending(to, None, None).unwrap();
     assert_eq!(selected.items.len(), 1);
     db.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    assert!(selected.reveal(&[selected.items[0]["id"].as_str().unwrap()], true).is_err());
+    assert!(selected.reveal(&[selected.items[0]["id"].as_str().unwrap()], Pickup::Peek).is_err());
 }

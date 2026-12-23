@@ -73,6 +73,7 @@ fn a_server_that_lists_tools_but_cannot_call_them_is_a_problem() {
 
     assert_eq!(code, 1, "{report}");
     assert!(report.contains("MCP tool call failed"), "{report}");
+    assert!(report.contains("Gateway connections require an Everett account"), "{report}");
     assert!(report.contains("setup needs attention"), "{report}");
     assert!(
         next_steps(&report).contains("everett install-mcp --claude --repair --apply"),

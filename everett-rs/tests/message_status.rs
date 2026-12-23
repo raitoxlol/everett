@@ -80,6 +80,26 @@ fn sender_can_recover_lost_request_ids_without_reading_the_target_inbox() {
 }
 
 #[test]
+fn unreadable_pickup_or_reply_evidence_is_a_status_error_for_cli_and_mcp() {
+    for path in ["worker.done", "sender.jsonl"] {
+        let fx = fixture();
+        fx.write(".everett/inbox/worker.jsonl", &jsonl(&[json!({
+            "id":"ask", "kind":"message", "from":"sender", "to":"worker", "ts":everett::session::now()
+        })]));
+        assert_eq!(run_json(&fx, "sender", &["status", "ask", "--json"])["state"], "queued");
+        std::fs::create_dir(fx.home().join(".everett/inbox").join(path)).unwrap();
+        let env = [("CLAUDE_SESSION_ID", "sender")];
+        let cli = fx.run_stdin(&["status", "ask", "--json"], "", &env);
+        assert!(!cli.status.success() && cli.stdout.is_empty(), "{path}: {cli:?}");
+        assert!(String::from_utf8_lossy(&cli.stderr).contains("cannot read inbox"));
+        let mcp = mcp_calls(&fx, &[], &env, &[("everett_status", json!({"message_id":"ask"}))]);
+        assert_eq!(mcp[0]["isError"], true, "{path}: {mcp:?}");
+        assert!(mcp[0].to_string().contains("cannot read inbox"), "{mcp:?}");
+        assert!(mcp[0]["structuredContent"]["state"].is_null());
+    }
+}
+
+#[test]
 fn sender_can_follow_a_local_request_and_recover_its_read_reply() {
     let fx = fixture();
     fx.write(

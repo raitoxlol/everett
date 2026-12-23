@@ -196,14 +196,7 @@ fn dispatch(request: &Request, hours: f64, port: u16) -> (u16, &'static str, Str
     }
     match request.target.split('?').next().unwrap_or("/") {
         "/" => {
-            let mut sessions = registry::scan(hours, false, Some(80), "");
-            for session in &mut sessions {
-                if let Some((body, mtime)) = crate::cards::read_card_body(&session.id) {
-                    if session.last_active - mtime <= crate::cards::STALE_AFTER {
-                        session.card = body;
-                    }
-                }
-            }
+            let sessions = registry::scan_with(hours, false, Some(80), "", crate::cards::View::Full, |_, _| {});
             let current_device = crate::relay::signed_in_device().ok();
             let (authors, note) = if current_device.is_some() {
                 match crate::messaging::authors() {
@@ -268,37 +261,36 @@ fn allowed_host(host: Option<&str>, port: u16) -> bool {
     matches!(host, Some(value) if value == format!("127.0.0.1:{port}") || value == format!("localhost:{port}"))
 }
 
+const REMOTE_PREVIEW: &str = "This name points to another device. Check the preview, then remove --dry-run to send.";
+
 fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions: &[Session]) -> String {
     let text = "Your message";
-    let (target, inbox) = if current_device == Some(card.agent.as_str()) {
+    let (target, inbox, preview) = if current_device == Some(card.agent.as_str()) {
         let unavailable = r#"<p class="command-note">This session is unavailable for local delivery.</p>"#;
-        let target = format!("{}{}/{}", registry::LOCAL_TARGET_PREFIX, card.harness, card.session);
+        let Some(target) = registry::local_target(&card.harness, &card.session) else { return unavailable.into() };
         let Ok(session) = registry::find_cli_target(&target, send_sessions) else {
             return unavailable.into();
         };
         let identity = crate::host::caller_identity();
         let caller = crate::inbox::Recipient::caller(&identity);
-        // A ping with no live path falls back to the inbox; show the inbox command for it.
-        let inbox = crate::send::ping_transport(&session, None) == crate::send::PingTransport::InboxOnly
-            || matches!(crate::send::delivery_for(&session, "ping", None, caller), Ok(crate::send::Delivery::Inbox));
-        let mode = if inbox { "inbox" } else { "ping" };
         if crate::send::hop_env_for_recipient(caller).is_err()
             || crate::send::refuse_self(&session, identity["session_id"].as_str()).is_err()
         {
             return unavailable.into();
         }
-        let eligible = crate::send::delivery_for(&session, mode, None, caller)
-            .is_ok_and(|delivery| {
-                use crate::send::{Delivery, PingTransport};
-                delivery.validate_inbox_target(&session).is_ok()
-                    && delivery.preview_command(&session, text).is_ok()
-                    && (!matches!(delivery, Delivery::Ping { transport: PingTransport::Headless, .. })
-                        || crate::send::wait_idle(&session, 0.0, crate::send::POLL))
-            });
-        if !eligible {
+        use crate::send::{Delivery, PingTransport};
+        let mode = if crate::adapters::external::is_external(&session.harness) { "inbox" } else { "ping" };
+        let Ok(delivery) = crate::send::delivery_for(&session, mode, None, caller) else {
+            return unavailable.into();
+        };
+        if delivery.validate_inbox_target(&session).is_err()
+            || delivery.preview_command(&session, text).is_err()
+            || (matches!(delivery, Delivery::Ping { transport: PingTransport::Headless, .. })
+                && !crate::send::wait_idle(&session, 0.0, crate::send::POLL))
+        {
             return unavailable.into();
         }
-        (target, inbox)
+        (target, matches!(delivery, Delivery::Inbox), session.remote_registration)
     } else {
         if !crate::relay::inbox_address(&card.target)
             && crate::relay::validate_unaddressed_recipient(&card.harness).is_err()
@@ -310,12 +302,14 @@ fn author_action(card: &AuthorCard, current_device: Option<&str>, send_sessions:
         if crate::relay::local_send_context(caller, &card.owner, current_device.unwrap_or("")).is_err() {
             return r#"<p class="command-note">This caller cannot send to a remote inbox.</p>"#.into();
         }
-        (card.target.clone(), true)
+        (card.target.clone(), true, false)
     };
-    let (mode, label, note) = if inbox {
+    let (mode, label, note) = if preview {
+        (" --mode inbox --dry-run", "Copy preview command", REMOTE_PREVIEW)
+    } else if inbox {
         (" --mode inbox", "Copy inbox command", "Inbox delivery queues the message for pickup.")
     } else {
-        ("", "Copy ping command", "Ping requires an immediate transport.")
+        ("", "Copy ping command", "If a live ping is unavailable, Everett can queue locally.")
     };
     let target = crate::proc::shlex_quote(&target);
     let command = format!("everett send \"{text}\" --to {target}{mode}");
@@ -364,7 +358,7 @@ pub fn render_with_authors(
         sessions
             .iter()
             .enumerate()
-            .map(|(index, session)| session_row(session, index, at))
+            .map(|(index, session)| session_row(session, index, at, hours))
             .collect()
     };
     let coverage = HARNESSES
@@ -446,37 +440,39 @@ pub fn render_with_authors(
     )
 }
 
-fn session_row(session: &Session, index: usize, at: f64) -> String {
+fn session_row(session: &Session, index: usize, at: f64, hours: f64) -> String {
     let state = filter_state(session);
     let project = project_label(&session.cwd);
     let label = harness_label(session);
-    let summary = if !session.card.is_empty() {
-        session.card.as_str()
-    } else if !session.title.is_empty() {
-        session.title.as_str()
-    } else if !session.first_user.is_empty() {
-        session.first_user.as_str()
-    } else {
+    let summary = session.summary().unwrap_or(
         "No Everett card yet. Run the session once with hooks installed to create one."
-    };
+    );
     let card_source = session.card_source.as_deref().unwrap_or("none");
     let status = status_label(session);
-    let command = format!(
-        "everett send \"Your message\" --to {}",
-        crate::proc::shlex_quote(&session.id)
-    );
-    let events = format!(
-        "everett events --session {}",
-        crate::proc::shlex_quote(&session.id)
-    );
+    let send = crate::cli::send_args(session, hours)
+        .map(|args| format!("everett send \"Your message\" {args}"));
+    let events = format!("everett events --session {}", crate::proc::shlex_quote(&session.id));
+    let send_label = if session.remote_registration { "Copy preview command" } else { "Copy send command" };
     let commands = [
-        ("Copy send command", command.as_str()),
-        ("Copy route command", "everett route \"Your task\" --router local"),
-        ("Copy events command", events.as_str()),
-    ].iter().map(|(label, command)| format!(
-        r#"<div class="command"><code>{}</code><button type="button" data-copy="{}">{}</button></div>"#,
-        html(command), attr(command), html(label),
-    )).collect::<String>();
+        (send_label, send.as_deref()),
+        ("Copy route command", Some("everett route \"Your task\" --router local")),
+        ("Copy events command", Some(events.as_str())),
+    ].into_iter().filter_map(|(label, command)| {
+        let command = command?;
+        Some(format!(
+            r#"<div class="command"><code>{}</code><button type="button" data-copy="{}">{}</button></div>"#,
+            html(command), attr(command), html(label),
+        ))
+    }).collect::<String>();
+    let note = if send.is_none() {
+        "This session has no usable send address."
+    } else if session.remote_registration {
+        REMOTE_PREVIEW
+    } else if crate::adapters::external::is_external(&session.harness) {
+        "Inbox delivery queues for pickup. Check the destination with --dry-run before sending."
+    } else {
+        "If a live ping is unavailable, Everett can queue locally. Check the receipt with everett status."
+    };
     let search = format!(
         "{} {} {} {} {} {}",
         label,
@@ -499,7 +495,7 @@ fn session_row(session: &Session, index: usize, at: f64) -> String {
       <div class="card-copy"><span>Everett card · {}</span><p>{}</p></div>
       <dl><div><dt>Provider harness</dt><dd>{}</dd></div><div><dt>Session ID</dt><dd>{}</dd></div><div><dt>Working directory</dt><dd>{}</dd></div><div><dt>Source</dt><dd>{}</dd></div><div><dt>Latest event</dt><dd>{}</dd></div></dl>
       {commands}
-      <p class="command-note">The send command pings immediately or reports an unavailable transport. There is no queue-only fallback. Add --mode inbox only for legacy hooks or polling. Route and events commands are read-only.</p>
+      <p class="command-note">{note} Route and events commands are read-only.</p>
     </div>
   </details>
 </article>"#,
@@ -636,6 +632,7 @@ mod tests {
         assert!(page.contains("Fix &lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"));
         assert!(!page.contains("<script>alert"));
         assert!(page.contains("a&amp;b"));
+        assert!(!page.contains("Copy send command"));
     }
 
     #[test]
@@ -746,10 +743,13 @@ mod tests {
             "First line\n\n{}\nEND-OF-FULL-CARD <script>",
             "Long card body. ".repeat(60)
         );
-        let page = render(&[session], 72.0, 900.0);
+        let eligible = Session::new("codex", "valid-id", "/work/app", "", "", 0.0);
+        let page = render(&[session, eligible], 72.0, 900.0);
         assert!(page.contains("First line\n\n"));
         assert!(page.contains("END-OF-FULL-CARD &lt;script&gt;"));
-        assert!(page.contains("Copy send command"));
+        assert_eq!(page.matches("Copy send command").count(), 1);
+        assert!(page.contains("--to local:codex/valid-id"));
+        assert!(page.contains("no usable send address"));
         assert!(page.contains("Copy route command"));
         assert!(page.contains("Copy events command"));
         assert!(page.contains("everett route &quot;Your task&quot; --router local"));

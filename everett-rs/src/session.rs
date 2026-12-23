@@ -158,6 +158,9 @@ pub struct Session {
     pub profile: String,
     #[serde(default)]
     pub source: String,
+    /// Display hint only. Delivery rechecks the registration before sending.
+    #[serde(skip)]
+    pub(crate) remote_registration: bool,
     #[serde(skip)]
     pub(crate) t3_thread_id: Option<String>,
     #[serde(skip)]
@@ -193,6 +196,7 @@ impl Session {
             card_source: None,
             profile: String::new(),
             source: String::new(),
+            remote_registration: false,
             t3_thread_id: None,
             codex_home: None,
             hermes_installation: None,
@@ -222,10 +226,9 @@ impl Session {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// `Session(**dict)` — the router emits sessions as to_dict() maps.
-    pub fn from_dict(d: &Map<String, Value>) -> Self {
-        serde_json::from_value(Value::Object(d.clone()))
-            .unwrap_or_else(|_| Session::new("", "", "", "", "", 0.0))
+    pub(crate) fn summary(&self) -> Option<&str> {
+        [&self.card, &self.title, &self.first_user].into_iter()
+            .find(|text| !text.is_empty()).map(String::as_str)
     }
 }
 

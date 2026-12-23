@@ -291,7 +291,24 @@ const inlineRenderer = {
   },
 };
 
-function renderMarkdown(md) {
+// Keep the plain Markdown table useful to GitHub, search and agent readers.
+// The HTML version shows the same answers even with scripting disabled.
+function askExample(rows) {
+  const replies = rows.map(([session, reply]) => `<div>
+    <dt><span>${esc(session.tokens[0].text)}</span><small>Replied</small></dt>
+    <dd><span>${esc(reply.text)}</span></dd>
+  </div>`).join('');
+  return `<div class="ask-demo" role="group" aria-label="Scripted replies from the offline demo">
+  <dl>${replies}</dl>
+  <div class="ask-playback" hidden>
+    <button type="button">Replay</button>
+    <input type="range" min="0" step="1" aria-label="Demo progress">
+    <output></output>
+  </div>
+</div>\n`;
+}
+
+function renderMarkdown(md, slug) {
   const slugger = makeSlugger();
   const headings = new Map();
   let h2Count = 0;
@@ -313,6 +330,7 @@ function renderMarkdown(md) {
         return `<div class="code">${label}<button class="cp" type="button" data-copy aria-label="Copy code">copy</button><pre><code>${highlight(text, language)}</code></pre></div>\n`;
       },
       table(token) {
+        if (slug === 'ask' && token.header[1]?.text === 'Scripted reply') return askExample(token.rows);
         return `<div class="table-wrap">${defaultTable.call(this, token)}</div>\n`;
       },
       ...inlineRenderer,
@@ -408,6 +426,7 @@ ${ld ? `<script type="application/ld+json">${JSON.stringify(ld).replace(/</g, '\
 </header>
 ${body}
 <script src="${root}assets/app.js" defer></script>
+${current === 'ask' ? `<script src="${root}assets/ask.js" defer></script>` : ''}
 </body>
 </html>
 `;
@@ -467,7 +486,7 @@ function pageLd(p, tokens) {
 function docPage(p) {
   const root = '../';
   const htmlMd = rewriteLinks(p.body.lines.map((l) => l.t).join('\n'), p.body.file, p, htmlFmt(root));
-  const { html, toc: pageToc, sections, tokens } = renderMarkdown(htmlMd);
+  const { html, toc: pageToc, sections, tokens } = renderMarkdown(htmlMd, p.slug);
   const prev = pages[p.index - 1];
   const next = pages[p.index + 1];
   const sourceLabel = p.file ? `${p.file}${p.sections ? ` · ${p.sections.join(', ')}` : ''}` : `site/pages/${p.slug}.md`;
@@ -527,7 +546,7 @@ function homePage() {
     <p class="say">Let your agents talk to each other.</p>
     <p>${esc(site.summary)}</p>
     <p>Everything you need to install Everett, use it in your terminal, and connect your agents over MCP: routing, messaging, status updates, shared memory, devices, and integrations. Built from the <a class="u" href="${site.repo}" rel="noopener">repository</a>'s own docs.</p>
-    <div class="setup-actions"><a class="setup-primary" href="${root}quickstart/">Start with the quickstart <span aria-hidden="true">→</span></a><a class="u" href="${site.repo}" rel="noopener">View on GitHub ↗</a></div>
+    <div class="setup-actions"><a class="setup-primary" href="${root}quickstart/">Start with the quickstart <span aria-hidden="true">→</span></a><a class="u" href="${root}ask/#try-it-offline">See Ask in action</a><a class="u" href="${site.repo}" rel="noopener">View on GitHub ↗</a></div>
     <p class="setup-note">Agents: read <a class="u" href="${root}llms.txt">/llms.txt</a>. Every page has a Markdown twin at <code>/&lt;page&gt;.md</code>; <a class="u" href="${root}llms-full.txt">/llms-full.txt</a> is the whole site in one file.</p>
   </header>
 
