@@ -2,3 +2,4 @@ src/core.rs 4
 src/hooks_common.rs 1
 src/install.rs 1
 src/peer.rs 1
+src/update.rs 2

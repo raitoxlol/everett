@@ -80,7 +80,10 @@ pub fn collect() -> Vec<AccessPoint> {
     let hermes = crate::install::hermes_active_home();
     let text = std::fs::read_to_string(hermes.join("config.yaml")).unwrap_or_default();
     found.extend(hermes_programs(&text).into_iter().map(|path| ("hermes config".to_owned(), path)));
-    found.extend(running(&crate::proc::ps_commands()).into_iter().map(|(role, path)| (format!("running {role}"), path)));
+    // An isolated Everett home says nothing about the rest of the machine's processes.
+    let isolated = std::env::var_os("EVERETT_HOME").is_some_and(|home| !home.is_empty());
+    let ps = if isolated { String::new() } else { crate::proc::ps_commands() };
+    found.extend(running(&ps).into_iter().map(|(role, path)| (format!("running {role}"), path)));
 
     let mut known = HashMap::new();
     let mut points: Vec<AccessPoint> = Vec::new();

@@ -157,14 +157,18 @@ fn stage(version: &Version, destination: &Path) -> Result<tempfile::TempPath> {
     Ok(staged)
 }
 
+/// Rename a binary or launcher link within the install folder.
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).map_err(|error| fail(format!("cannot move {} to {}: {error}", from.display(), to.display())))
+}
+
 /// Keep the current binary (or link) as `everett.previous`, then put `staged` in place.
 fn swap(staged: tempfile::TempPath, destination: &Path) -> Result<()> {
     let backup = previous(destination);
-    let failed = |error: std::io::Error| fail(format!("cannot replace {}: {error}", destination.display()));
-    fs::rename(destination, &backup).map_err(failed)?;
+    rename(destination, &backup)?;
     if let Err(error) = staged.persist(destination) {
-        let _ = fs::rename(&backup, destination);
-        return Err(failed(error.error));
+        let _ = rename(&backup, destination);
+        return Err(fail(format!("cannot replace {}: {}", destination.display(), error.error)));
     }
     Ok(())
 }
@@ -253,13 +257,12 @@ fn update(options: &Options) -> Result<Value> {
         let version = reported_version(&backup)
             .ok_or_else(|| EverettError::new(2, format!("There is no earlier version at {}.", backup.display())))?;
         let aside = destination.with_file_name(if cfg!(windows) { ".everett-rollback.exe" } else { ".everett-rollback" });
-        let failed = |error: std::io::Error| fail(format!("cannot restore {}: {error}", backup.display()));
-        fs::rename(&destination, &aside).map_err(failed)?;
-        if let Err(error) = fs::rename(&backup, &destination) {
-            let _ = fs::rename(&aside, &destination);
-            return Err(failed(error));
+        rename(&destination, &aside)?;
+        if let Err(error) = rename(&backup, &destination) {
+            let _ = rename(&aside, &destination);
+            return Err(error);
         }
-        fs::rename(&aside, &backup).map_err(failed)?;
+        rename(&aside, &backup)?;
         // Otherwise the next automatic check would install the same release again.
         let auto = auto_enabled();
         if auto {
