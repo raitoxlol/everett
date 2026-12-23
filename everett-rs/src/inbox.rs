@@ -2030,8 +2030,15 @@ pub fn take(session_id: &str) -> String {
 /// the messages they took: a hook killed at its time limit must not have marked
 /// a message read without showing it.
 pub(crate) fn housekeep(session_id: &str) {
-    if let (Ok(target), Ok(Some(messages))) = (path(session_id), read_inbox_if_present(session_id, true)) {
-        compact(session_id, &target, messages.rows);
+    if let Ok(target) = path(session_id) {
+        // `compact` rewrites the files, so the lock must cover the read as well: a message
+        // sent in between would be erased. If a sender or another hook holds it, tidy later.
+        let guard = open_lock(&target).ok().filter(|lock| fs2::FileExt::try_lock_exclusive(lock).is_ok());
+        if guard.is_some() {
+            if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
+                compact(session_id, &target, messages.rows);
+            }
+        }
     }
     reap_stale(now());
 }

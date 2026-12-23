@@ -102,6 +102,8 @@ fn apply_installs_and_rollback_restores() {
     symlink(env!("CARGO_BIN_EXE_everett"), &bin).unwrap();
     let restored = json_of(&update(&fx, &url, &["--rollback", "--json"]));
     assert_eq!(restored["current"], env!("CARGO_PKG_VERSION"));
+    let hook = fixture_command(&fx.home()).args(["hook", "pi_card_context", "s1"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&hook.stdout).contains(NEW), "agents were told to undo the rollback: {hook:?}");
 }
 
 #[test]
@@ -129,6 +131,27 @@ fn apply_repoints_registrations_that_start_another_everett() {
     let calls = fs::read_to_string(fx.home().join("new-everett-calls")).unwrap();
     assert!(calls.contains("setup hooks --claude --apply") && calls.contains("setup mcp --claude --repair --apply"), "{calls}");
     assert_eq!(runs(&bin), format!("everett {NEW}"));
+}
+
+#[test]
+fn apply_leaves_disabled_and_customized_servers_alone() {
+    for entry in [json!({"command":"/opt/old/everett","args":["mcp","--all-tools"]}),
+        json!({"command":"/opt/old/everett","args":["mcp"],"disabled":true}),
+        json!({"command":"ssh","args":["box","everett","mcp"]})] {
+        let (fx, _) = installed();
+        fx.write(".claude.json", &json!({"mcpServers":{"everett":entry}}).to_string());
+        assert!(update(&fx, &server(NEW, false), &["--apply"]).status.success());
+        let calls = fs::read_to_string(fx.home().join("new-everett-calls")).unwrap();
+        assert!(!calls.contains("--repair"), "{entry}: {calls}");
+    }
+}
+
+#[test]
+fn agents_hear_about_a_newer_release_after_a_check() {
+    let (fx, _) = installed();
+    update(&fx, &server(NEW, false), &["--json"]);
+    let hook = fixture_command(&fx.home()).args(["hook", "pi_card_context", "s1"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&hook.stdout).contains("everett setup update --apply"), "{hook:?}");
 }
 
 /// The commands that repair a registration must move it to the PATH install.

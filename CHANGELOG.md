@@ -6,7 +6,7 @@
 
 ### Added
 
-- `everett setup update` checks for a newer release and `--apply` installs it. It installs only the latest official release, verifies its checksum, keeps the current version for `--rollback`, and moves hooks and MCP registrations that start another Everett to the updated install. Homebrew installs are left to `brew upgrade`.
+- `everett setup update` checks for a newer release and `--apply` installs it. It installs only the latest official release, verifies its checksum, keeps the current version for `--rollback`, and moves hooks and MCP registrations that start another Everett to the updated install. Homebrew, mise, Cargo and Nix installs are left to those tools.
 - `everett setup update --auto on` checks once a day and installs new releases. It is off by default. A running `everett connect relay` continues as the new version on its own.
 - `everett setup doctor` has a `versions:` section that lists the Everett version behind the command, each hook, each MCP registration and each running service.
 - `everett setup doctor` warns seven days before the Cloudflare sign-in expires.
@@ -17,7 +17,7 @@
 - Hooks no longer wait for locks held by other sessions, flush the disk for each lock, or read every transcript when there is nothing to deliver.
 - A headless run that exits without a reply reports `delivered: false`, `process_exited: true` and `NO REPLY`. It used to report `delivered: true`. CLI and MCP receipts agree.
 - The published Linux binary uses a faster memory allocator.
-- Relay messages stay available for 24 hours instead of one, so a sleeping laptop still receives them.
+- Relay messages stay available for 24 hours instead of one, so a sleeping laptop still receives them. The relay still holds at most 256 waiting messages per device.
 - One slow local health check no longer ends a healthy tunnel connection.
 - The Windows installer waits while `everett.exe` is briefly in use (#378).
 - The capability table lists the Claude Code, Codex, Pi and Hermes wake paths that already existed.

@@ -94,6 +94,12 @@ fn destination() -> Result<PathBuf> {
     if has("Cellar") {
         return Err(EverettError::new(2, "Homebrew installed this Everett. Run `brew upgrade everett`."));
     }
+    if has("mise") && has("installs") {
+        return Err(EverettError::new(2, "mise installed this Everett. Run `mise upgrade` for it."));
+    }
+    if path.parent().is_some_and(|folder| folder.ends_with(".cargo/bin")) {
+        return Err(EverettError::new(2, "Cargo installed this Everett. Run `cargo install --locked --git https://github.com/raitoxlol/everett everett` again."));
+    }
     if real.starts_with("/nix/store") {
         return Err(EverettError::new(2, "Nix installed this Everett. Update it there."));
     }
@@ -162,15 +168,44 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
     fs::rename(from, to).map_err(|error| fail(format!("cannot move {} to {}: {error}", from.display(), to.display())))
 }
 
-/// Keep the current binary (or link) as `everett.previous`, then put `staged` in place.
-fn swap(staged: tempfile::TempPath, destination: &Path) -> Result<()> {
-    let backup = previous(destination);
-    rename(destination, &backup)?;
-    if let Err(error) = staged.persist(destination) {
-        let _ = rename(&backup, destination);
-        return Err(fail(format!("cannot replace {}: {}", destination.display(), error.error)));
+/// A second copy of the binary or link at `from`, on disk under `to`.
+#[cfg(unix)]
+fn duplicate(from: &Path, to: &Path) -> Result<()> {
+    let failed = |error: std::io::Error| fail(format!("cannot keep a copy of {}: {error}", from.display()));
+    match fs::remove_file(to) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
+        _ => {}
     }
-    Ok(())
+    if let Ok(target) = fs::read_link(from) {
+        return std::os::unix::fs::symlink(target, to).map_err(failed);
+    }
+    fs::hard_link(from, to).or_else(|_| fs::copy(from, to).map(drop)).map_err(failed)
+}
+
+/// Put `new` at `destination` and keep what was there as `keep`. One rename makes the change,
+/// so `everett` exists at every moment, even if this process is killed.
+#[cfg(unix)]
+fn exchange(new: &Path, destination: &Path, keep: &Path) -> Result<()> {
+    let aside = destination.with_file_name(".everett-replaced");
+    duplicate(destination, &aside)?;
+    rename(new, destination)?;
+    rename(&aside, keep)
+}
+
+/// Windows cannot replace a running program, but it can move one out of the way.
+#[cfg(windows)]
+fn exchange(new: &Path, destination: &Path, keep: &Path) -> Result<()> {
+    let aside = destination.with_file_name(".everett-replaced.exe");
+    rename(destination, &aside)?;
+    if let Err(error) = rename(new, destination) {
+        let _ = rename(&aside, destination);
+        return Err(error);
+    }
+    rename(&aside, keep)
+}
+
+fn swap(staged: tempfile::TempPath, destination: &Path) -> Result<()> {
+    exchange(&staged, destination, &previous(destination))
 }
 
 fn stamp_path() -> PathBuf {
@@ -181,12 +216,29 @@ fn stamp() -> Value {
     fs::read(stamp_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or(Value::Null)
 }
 
-fn record(latest: Option<&Version>) {
-    let latest = latest.map(Version::to_string).map_or_else(|| stamp()["latest"].clone(), Value::String);
-    let folder = home().join(".everett");
-    if crate::storage::private_dir(&folder).is_ok() {
-        let _ = crate::storage::save(&stamp_path(), json!({"checked_at": now(), "latest": latest}).to_string().as_bytes());
+/// Save what a check found. Each install keeps its own time, because it updates only itself.
+fn record(change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let mut state = stamp().as_object().cloned().unwrap_or_default();
+    change(&mut state);
+    if crate::storage::private_dir(&home().join(".everett")).is_ok() {
+        let _ = crate::storage::save(&stamp_path(), Value::Object(state).to_string().as_bytes());
     }
+}
+
+fn record_check() {
+    let Some((path, _)) = crate::install::launcher_path() else { return };
+    record(|state| {
+        let checked = state.entry("checked").or_insert_with(|| json!({}));
+        if let Some(checked) = checked.as_object_mut() {
+            checked.insert(path.to_string_lossy().into_owned(), json!(now()));
+        }
+    });
+}
+
+fn checked_at() -> f64 {
+    crate::install::launcher_path()
+        .and_then(|(path, _)| stamp()["checked"][&*path.to_string_lossy()].as_f64())
+        .unwrap_or(0.0)
 }
 
 pub fn auto_enabled() -> bool {
@@ -196,7 +248,7 @@ pub fn auto_enabled() -> bool {
 /// Start a quiet update in the background when automatic updates are on and the
 /// last check is a day old. Cheap enough for a session-start hook.
 pub fn start_if_due() {
-    if !auto_enabled() || now() - stamp()["checked_at"].as_f64().unwrap_or(0.0) < CHECK_EVERY {
+    if !auto_enabled() || now() - checked_at() < CHECK_EVERY {
         return;
     }
     let Ok(program) = std::env::current_exe() else { return };
@@ -210,13 +262,18 @@ pub fn start_if_due() {
 
 /// One line for a starting agent when an earlier check found a newer release.
 pub fn notice() -> Option<String> {
-    let latest = Version::parse(stamp()["latest"].as_str()?).ok()?;
+    let state = stamp();
+    if state["skipped"] == state["latest"] {
+        return None; // The owner went back from this release.
+    }
+    let latest = Version::parse(state["latest"].as_str()?).ok()?;
     (latest > installed()).then(|| format!(
         "Everett {latest} is available (this is {}). To install it, run `everett setup update --apply`.", installed()))
 }
 
 /// Point registrations that start another Everett at the new one. Each command
-/// backs up the settings file it edits and touches only Everett's own entries.
+/// backs up the settings file it edits and touches only Everett's own entries. Disabled MCP
+/// entries and ones with custom arguments stay as they are and are listed as different.
 fn align(destination: &Path) -> Vec<String> {
     let program = destination.to_string_lossy().into_owned();
     let mut repaired = Vec::new();
@@ -226,6 +283,7 @@ fn align(destination: &Path) -> Vec<String> {
         let flag = format!("--{harness}");
         let args: Vec<&str> = match kind {
             _ if same || harness == "running" || harness == "hermes" => continue,
+            "mcp" if !crate::install::mcp_only_path_differs(harness) => continue,
             "hooks" => vec!["setup", "hooks", &flag, "--apply"],
             "mcp" => vec!["setup", "mcp", &flag, "--repair", "--apply"],
             _ => continue,
@@ -256,13 +314,11 @@ fn update(options: &Options) -> Result<Value> {
         let backup = previous(&destination);
         let version = reported_version(&backup)
             .ok_or_else(|| EverettError::new(2, format!("There is no earlier version at {}.", backup.display())))?;
-        let aside = destination.with_file_name(if cfg!(windows) { ".everett-rollback.exe" } else { ".everett-rollback" });
-        rename(&destination, &aside)?;
-        if let Err(error) = rename(&backup, &destination) {
-            let _ = rename(&aside, &destination);
-            return Err(error);
-        }
-        rename(&aside, &backup)?;
+        exchange(&backup, &destination, &backup)?;
+        record(|state| {
+            let latest = state.get("latest").cloned().unwrap_or(Value::Null);
+            state.insert("skipped".into(), latest);
+        });
         // Otherwise the next automatic check would install the same release again.
         let auto = auto_enabled();
         if auto {
@@ -273,10 +329,16 @@ fn update(options: &Options) -> Result<Value> {
     }
     if options.background {
         // Record the attempt first, so a failure waits a day like a success does.
-        record(None);
+        record_check();
     }
     let latest = latest()?;
-    record(Some(&latest));
+    record_check();
+    record(|state| {
+        state.insert("latest".into(), json!(latest.to_string()));
+        if options.apply {
+            state.remove("skipped");
+        }
+    });
     let mut result = json!({"current": current.to_string(), "latest": latest.to_string(),
         "available": latest > current, "updated": false, "auto": if auto_enabled() { "on" } else { "off" }});
     let apply = options.apply || (options.background && auto_enabled());

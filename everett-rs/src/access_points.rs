@@ -53,16 +53,41 @@ fn hermes_programs(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Long-running Everett processes as (role, program) from `ps` output.
-fn running(ps: &str) -> Vec<(String, String)> {
-    ps.lines().filter_map(|line| {
-        let mut words = line.split_whitespace();
-        let program = words.next().filter(|program| Path::new(program).is_absolute() && is_everett(program))?;
-        let mut role = words.next()?;
-        if role == "connect" {
-            role = words.next()?;
+/// The role of a long-running Everett process, from its arguments.
+fn role(words: &[&str]) -> Option<String> {
+    let words = if words.first() == Some(&"connect") { &words[1..] } else { words };
+    words.first().filter(|role| ["relay", "gateway", "tunnel", "mcp"].contains(role)).map(|role| (*role).to_owned())
+}
+
+/// Running Everett processes as (role, path to show, program to ask). `/proc/PID/exe` is the
+/// program in memory, even after an update replaced its file.
+#[cfg(target_os = "linux")]
+fn running() -> Vec<(String, String, String)> {
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let process = entry.path();
+        // Another user's process has no readable link.
+        let Ok(program) = std::fs::read_link(process.join("exe")) else { continue };
+        let line = std::fs::read(process.join("cmdline")).unwrap_or_default();
+        let words: Vec<String> = line.split(|byte| *byte == 0).map(|word| String::from_utf8_lossy(word).into_owned()).collect();
+        let Some((first, rest)) = words.split_first().filter(|(first, _)| is_everett(first)) else { continue };
+        let Some(role) = role(&rest.iter().map(String::as_str).collect::<Vec<_>>()) else { continue };
+        let program = program.to_string_lossy();
+        let shown = program.strip_suffix(" (deleted)").map_or_else(|| program.to_string(), |_| format!("{first}, since replaced"));
+        if !found.iter().any(|(known, path, _)| *known == role && *path == shown) {
+            found.push((role, shown, process.join("exe").to_string_lossy().into_owned()));
         }
-        ["relay", "gateway", "tunnel", "mcp"].contains(&role).then(|| (role.to_owned(), program.to_owned()))
+    }
+    found
+}
+
+/// Elsewhere only the file a process was started from can be asked.
+#[cfg(not(target_os = "linux"))]
+fn running() -> Vec<(String, String, String)> {
+    crate::proc::ps_commands().lines().filter_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (program, rest) = words.split_first().filter(|(program, _)| Path::new(program).is_absolute() && is_everett(program))?;
+        Some((role(rest)?, (*program).to_owned(), (*program).to_owned()))
     }).collect()
 }
 
@@ -80,18 +105,21 @@ pub fn collect() -> Vec<AccessPoint> {
     let hermes = crate::install::hermes_active_home();
     let text = std::fs::read_to_string(hermes.join("config.yaml")).unwrap_or_default();
     found.extend(hermes_programs(&text).into_iter().map(|path| ("hermes config".to_owned(), path)));
+    // Settings can name any program. Only ask the ones that are Everett.
+    found.retain(|(_, path)| is_everett(path));
+    let mut found: Vec<(String, String, String)> = found.into_iter().map(|(name, path)| (name, path.clone(), path)).collect();
     // An isolated Everett home says nothing about the rest of the machine's processes.
-    let isolated = std::env::var_os("EVERETT_HOME").is_some_and(|home| !home.is_empty());
-    let ps = if isolated { String::new() } else { crate::proc::ps_commands() };
-    found.extend(running(&ps).into_iter().map(|(role, path)| (format!("running {role}"), path)));
+    if !std::env::var_os("EVERETT_HOME").is_some_and(|home| !home.is_empty()) {
+        found.extend(running().into_iter().map(|(role, path, program)| (format!("running {role}"), path, program)));
+    }
 
     let mut known = HashMap::new();
     let mut points: Vec<AccessPoint> = Vec::new();
-    for (name, path) in found {
+    for (name, path, program) in found {
         if points.iter().any(|point| point.name == name && point.path == path) {
             continue;
         }
-        let version = version(&path, &mut known);
+        let version = version(&program, &mut known);
         points.push(AccessPoint { name, path, version });
     }
     points
@@ -102,10 +130,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_long_running_everett_processes_only() {
-        let ps = "/opt/everett-709eff5 relay\n/usr/bin/vim everett relay\n/opt/everett connect gateway --port 1\n\
-                  /opt/everett ls\neverett relay\n";
-        assert_eq!(running(ps), [("relay".into(), "/opt/everett-709eff5".into()), ("gateway".into(), "/opt/everett".into())]);
+    fn recognizes_long_running_roles_only() {
+        assert_eq!(role(&["relay"]).as_deref(), Some("relay"));
+        assert_eq!(role(&["connect", "gateway", "--port", "1"]).as_deref(), Some("gateway"));
+        assert_eq!(role(&["ls"]), None);
+        assert!(is_everett("/opt/everett-709eff5") && !is_everett("/usr/bin/vim"));
     }
 
     #[test]

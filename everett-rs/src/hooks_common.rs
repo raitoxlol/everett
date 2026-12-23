@@ -339,20 +339,23 @@ pub fn deliver_output(raw: &str, harness: &str) -> String {
     if is_grok && event == "UserPromptSubmit" {
         return String::new();
     }
-    let mut parts = Vec::new();
-    if crate::inbox::path(session_id).map(|p| p.exists()).unwrap_or(false) {
-        let recipient = crate::inbox::Recipient::new(session_id, harness);
-        parts.push(crate::inbox::take_for(recipient, &Default::default()));
-    }
-    if let (true, Some(prompt)) = (event == "UserPromptSubmit", map.get("prompt").and_then(Value::as_str)) {
+    // Matching a skill scans the disk. Do it before taking messages, so a hook stopped at its
+    // time limit has not marked anything read.
+    let skill = (event == "UserPromptSubmit").then(|| map.get("prompt").and_then(Value::as_str)).flatten().and_then(|prompt| {
         let cwd = map
             .get("cwd")
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
-        parts.extend(crate::skill_match::hook_context(session_id, harness, prompt, &cwd));
+        crate::skill_match::hook_context(session_id, harness, prompt, &cwd)
+    });
+    let mut parts = Vec::new();
+    if crate::inbox::path(session_id).map(|p| p.exists()).unwrap_or(false) {
+        let recipient = crate::inbox::Recipient::new(session_id, harness);
+        parts.push(crate::inbox::take_for(recipient, &Default::default()));
     }
+    parts.extend(skill);
     parts.retain(|part| !part.is_empty());
     if parts.is_empty() {
         return String::new();

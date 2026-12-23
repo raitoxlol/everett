@@ -125,6 +125,17 @@ pub(crate) fn mcp_program(harness: &str) -> Option<String> {
         .get("command").and_then(Value::as_str).filter(|command| !command.is_empty()).map(str::to_owned)
 }
 
+/// Whether `everett setup mcp --repair` would change only which Everett this entry starts.
+/// It also enables a disabled entry and resets custom arguments, so those are left to the owner.
+pub(crate) fn mcp_only_path_differs(harness: &str) -> bool {
+    let Some(entry) = mcp_config(harness).ok().and_then(|data| mcp_entry(harness, &data).ok().flatten()) else { return false };
+    let args = entry.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
+    let grouped = args.first().and_then(Value::as_str) == Some("connect");
+    entry.get("disabled").and_then(Value::as_bool) != Some(true)
+        && entry.get("enabled").and_then(Value::as_bool) != Some(false)
+        && args[usize::from(grouped)..].iter().map(|arg| arg.as_str().unwrap_or_default()).eq(mcp_args(harness).iter().map(String::as_str))
+}
+
 fn exe_identity() -> (String, bool) {
     launcher::current()
         .map(|(path, on_path)| (path.to_string_lossy().to_string(), on_path))

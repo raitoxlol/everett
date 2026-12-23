@@ -234,3 +234,50 @@ fn doctor_flags_an_access_point_on_another_version() {
     let mcp = row("codex mcp:");
     assert!(mcp.starts_with("[ok") && mcp.contains(env!("CARGO_PKG_VERSION")), "{mcp}");
 }
+
+/// Tidying rewrites the inbox, so it must not run while a sender holds the lock.
+#[test]
+fn messages_sent_while_hooks_run_arrive_exactly_once() {
+    const SENDERS: usize = 4;
+    const EACH: usize = 10;
+    let (fx, path) = idle_claude("");
+    let hook = || {
+        let input = TOOL_CALL.replace("worker", "idle-target");
+        let out = run_within(&fx, &["hook", "claude_inbox"], &input, &[], LIMIT).unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let mut shown = String::new();
+    std::thread::scope(|scope| {
+        for sender in 0..SENDERS {
+            let (fx, path, done) = (&fx, &path, &done);
+            scope.spawn(move || {
+                for n in 0..EACH {
+                    let text = format!("unique-{sender}-{n}-end");
+                    let out = run_within(fx, &["send", &text, "--to", "idle-target", "--mode", "inbox"], "", &[("PATH", path)], LIMIT).unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        let hooks: Vec<_> = (0..2).map(|_| scope.spawn(|| {
+            let mut shown = String::new();
+            while done.load(std::sync::atomic::Ordering::SeqCst) < SENDERS {
+                shown.push_str(&hook());
+            }
+            shown
+        })).collect();
+        for hook in hooks {
+            shown.push_str(&hook.join().unwrap());
+        }
+    });
+    for _ in 0..SENDERS * EACH {
+        shown.push_str(&hook());
+    }
+    for sender in 0..SENDERS {
+        for n in 0..EACH {
+            let text = format!("unique-{sender}-{n}-end");
+            assert_eq!(shown.matches(&text).count(), 1, "{text} was lost or repeated");
+        }
+    }
+}

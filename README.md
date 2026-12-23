@@ -168,13 +168,17 @@ everett setup update --auto on    # check once a day and install new releases (o
 ```
 
 An agent can run these commands for you. Only the latest official release can be installed, and its
-SHA-256 checksum must match. Homebrew installs update with `brew upgrade everett`. A running
+SHA-256 checksum must match. Homebrew, mise, Cargo and Nix installs are left to those tools. A running
 `everett connect relay` restarts itself as the new version (on Windows, restart it yourself). Restart
 open agent sessions so their MCP server does too. Each device updates itself, so turn on `--auto on`
 on each one.
 
-`everett setup doctor` lists the version behind the command, every hook, every MCP entry and every
-running service under `versions:`.
+An MCP entry that is disabled or has custom arguments is left alone and listed instead. An agent's
+hooks are brought up to the full current set, as `everett setup hooks --apply` does.
+
+`everett setup doctor` lists the version behind the command, each hook, each MCP entry and each
+running service under `versions:`. On Linux, a running service reports the version in memory. On
+macOS and Windows, it reports the file it was started from.
 
 ### Uninstall
 
