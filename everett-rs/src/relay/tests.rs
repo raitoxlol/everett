@@ -1136,7 +1136,7 @@ fn daemon_recovers_local_publication_failures_without_restarting() {
         .build()
         .unwrap();
     let error = rt
-        .block_on(run_native(client, &b, &ingress, &json!({})))
+        .block_on(run_native(client, &b, &ingress, &json!({}), None))
         .unwrap_err();
     assert_eq!(error.message, "Cloudflare relay denied: end daemon fixture");
     assert!(crate::paths::glob(&ingress, "*.json").is_empty());

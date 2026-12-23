@@ -175,7 +175,7 @@ const MUSE: HarnessSpec = harness_spec(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeTransportKind {
-    T3Binding, OmpWatcher, ClaudeNative, None,
+    T3Binding, OmpWatcher, ClaudeNative, CodexQueue, PiWatcher, HermesPlugin, None,
 }
 
 pub fn session_is_t3_bound(session: &crate::session::Session) -> bool {
@@ -194,6 +194,9 @@ pub fn wake_transport_kind(harness: &str) -> WakeTransportKind {
         "t3" => WakeTransportKind::T3Binding,
         "omp" => WakeTransportKind::OmpWatcher,
         "claude" => WakeTransportKind::ClaudeNative,
+        "codex" => WakeTransportKind::CodexQueue,
+        "pi" => WakeTransportKind::PiWatcher,
+        "hermes" => WakeTransportKind::HermesPlugin,
         _ => WakeTransportKind::None,
     }
 }
@@ -205,7 +208,10 @@ pub fn control_wake_support(harness: &str) -> Support {
 pub fn send_ping_wake_support(harness: &str) -> Support {
     match wake_transport_kind(harness) {
         WakeTransportKind::T3Binding => Support::Partial("everett_send mode=ping can nudge a verified local T3 binding; consumption is unconfirmed"),
-        WakeTransportKind::ClaudeNative => Support::Partial("supported when the session is T3-bound; otherwise native PTY wake is available only for an exact verified attached Claude background session; consumption is unconfirmed"),
+        WakeTransportKind::ClaudeNative => Support::Partial("supported when the session is T3-bound; otherwise an open session wakes through its armed asyncRewake hook, or a native PTY wake for an exact verified attached background session; consumption is unconfirmed"),
+        WakeTransportKind::CodexQueue => Support::Partial("supported when the session is T3-bound; otherwise an open TUI is nudged with `codex queue` on Codex 0.174 or later; consumption is unconfirmed"),
+        WakeTransportKind::PiWatcher => Support::Partial("supported when the session is T3-bound; otherwise the armed Pi extension watcher starts a turn; consumption is unconfirmed"),
+        WakeTransportKind::HermesPlugin => Support::Partial("supported when the session is T3-bound; otherwise the armed native Hermes plugin watcher starts a turn; consumption is unconfirmed"),
         WakeTransportKind::OmpWatcher => Support::Partial("supported when the session is T3-bound; otherwise a live Everett OMP watcher extension can accept a nudge; consumption is unconfirmed"),
         WakeTransportKind::None => Support::Partial("supported when the session is T3-bound; otherwise there is no harness-specific immediate wake surface"),
     }
@@ -421,7 +427,7 @@ pub fn markdown() -> String {
             .join(" | ");
         out.push_str(&format!("| {} | {} | {} |\n", spec.harness, cells, spec.hooked));
     }
-    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, exact verified attached Claude background sessions, and live OMP watcher extensions can be nudged conditionally; consumption is not confirmed. Other harnesses have no immediate wake surface.\n\nHeadless start and resume receipts report `completed` or `failed` only from the harness process exit. Their `reply` field carries whatever the harness printed or wrote to its ordinary captured output; Everett does not classify that output as a final answer, commentary, or metadata. A waited T3 `completed` status is run completion evidence only; its `reply` payload is likewise not final-answer evidence.\n\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
+    out.push_str("\nWake cells are scoped to `everett_control action=wake`. `everett_send mode=ping` is separate: T3 bindings, Claude Code sessions with an armed asyncRewake hook or a verified attached background session, open Codex TUIs through `codex queue`, and sessions with an armed Pi extension, Hermes plugin or OMP extension watcher can be nudged conditionally; consumption is not confirmed. Grok, Devin and Muse have no immediate wake surface.\n\nHeadless start and resume receipts report `completed` or `failed` only from the harness process exit. Their `reply` field carries whatever the harness printed or wrote to its ordinary captured output; Everett does not classify that output as a final answer, commentary, or metadata. A waited T3 `completed` status is run completion evidence only; its `reply` payload is likewise not final-answer evidence.\n\n## Selection\n\n| Harness | Provider | Model | Effort | Verified CLI |\n| --- | --- | --- | --- | --- |\n");
     for spec in specs() {
         let selection = format!("unsupported<br>{}", unverifiable_selection_reason(spec.harness));
         out.push_str(&format!("| {} | {} | {} | {} | {} |\n", spec.harness, md(&selection), md(&selection), md(&selection), md(spec.verified)));

@@ -108,8 +108,11 @@ fn lock_path(target: &Path) -> PathBuf {
 }
 
 fn open_lock(target: &Path) -> Result<fs::File> {
-    if let Some(parent) = lock_path(target).parent().map(|p| p.to_path_buf()) {
-        crate::storage::private_dir(&parent)?;
+    if let Some(parent) = lock_path(target).parent() {
+        // Hooks take many locks; flushing an unchanged directory for each one is slow.
+        if !crate::storage::is_private_dir(parent) {
+            crate::storage::private_dir(parent)?;
+        }
     }
     #[cfg(unix)]
     let file = OpenOptions::new()
@@ -881,15 +884,22 @@ fn eligible_pending(
     at: f64,
     addressed: impl Fn(&Map<String, Value>) -> bool,
 ) -> Vec<Map<String, Value>> {
+    // Checking the address can read every transcript, so drop handled messages first.
     messages.into_iter()
-        .filter(addressed)
+        .filter(|message| pending_id(message, &seen, at).is_some() && addressed(message))
+        .collect::<Vec<_>>().into_iter()
         .filter(|message| include_pending(message, &mut seen, at))
         .collect()
 }
 
-fn include_pending(message: &Map<String, Value>, seen: &mut HashSet<String>, now: f64) -> bool {
+fn pending_id<'a>(message: &'a Map<String, Value>, seen: &HashSet<String>, now: f64) -> Option<&'a str> {
     let id = message.get("id").and_then(Value::as_str).unwrap_or("");
-    valid_id(id) && row_is_current(message, now) && seen.insert(id.to_owned())
+    (valid_id(id) && row_is_current(message, now) && !seen.contains(id)).then_some(id)
+}
+
+fn include_pending(message: &Map<String, Value>, seen: &mut HashSet<String>, now: f64) -> bool {
+    let Some(id) = pending_id(message, seen, now) else { return false };
+    seen.insert(id.to_owned())
 }
 
 pub fn mark_done(session_id: &str, ids: &[&str]) {
@@ -1985,16 +1995,22 @@ fn reap_stale(now: f64) {
         if !folder.is_dir() {
             continue;
         }
+        let stale = |file: &Path| file
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|d| now - d.as_secs_f64() > LIVE_TTL);
         for file in paths::glob(&folder, "*.json") {
-            let Ok(_guard) = lock_file(&file) else { continue };
-            let stale = file
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| now - d.as_secs_f64() > LIVE_TTL)
-                .unwrap_or(false);
-            if stale {
+            if !stale(&file) {
+                continue;
+            }
+            // A held lock means its session is updating the record. Leave it for later.
+            let Ok(guard) = open_lock(&file) else { continue };
+            if fs2::FileExt::try_lock_exclusive(&guard).is_err() {
+                continue;
+            }
+            if stale(&file) {
                 let _ = fs::remove_file(&file);
             }
         }
@@ -2005,16 +2021,23 @@ fn reap_stale(now: f64) {
 /// Select-and-mark is atomic under the session lock so two hooks on the same
 /// session can't inject the same message twice.
 pub fn take(session_id: &str) -> String {
-    take_for(Recipient::new(session_id, ""), &HashSet::new())
+    let text = take_for(Recipient::new(session_id, ""), &HashSet::new());
+    housekeep(session_id);
+    text
+}
+
+/// Compact this inbox and drop stale live records. Hooks run it after printing
+/// the messages they took: a hook killed at its time limit must not have marked
+/// a message read without showing it.
+pub(crate) fn housekeep(session_id: &str) {
+    if let (Ok(target), Ok(Some(messages))) = (path(session_id), read_inbox_if_present(session_id, true)) {
+        compact(session_id, &target, messages.rows);
+    }
+    reap_stale(now());
 }
 
 pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> String {
-    let session_id = recipient.id;
-    let Ok(target) = path(session_id) else {
-        return String::new();
-    };
     let Ok(selection) = select_pending(recipient, None, None) else {
-        reap_stale(now());
         return String::new();
     };
     let pending: Vec<_> = selection.items.iter()
@@ -2025,14 +2048,9 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
         if let Err(error) = selection.reveal(&ids, Pickup::Agent) {
             eprintln!("everett: {}", error.message);
-            reap_stale(now());
             return String::new();
         }
     }
-    if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
-        compact(session_id, &target, messages.rows);
-    }
-    reap_stale(now());
     text
 }
 
@@ -2346,13 +2364,15 @@ fn release_pid(pid: i32, keep: &str) {
         if file.file_stem().map(|s| s.to_string_lossy().to_string()) == Some(keep.to_string()) {
             continue;
         }
+        let held_by_pid = || fs::read_to_string(&file).ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|v| v.get("pid").and_then(|p| p.as_i64())) == Some(pid as i64);
+        // Lock only this process's own records, then check again under the lock.
+        if !held_by_pid() {
+            continue;
+        }
         let Ok(_guard) = lock_file(&file) else { continue };
-        let Ok(text) = fs::read_to_string(&file) else { continue };
-        let file_pid = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("pid").and_then(|p| p.as_i64()))
-            .unwrap_or(0) as i32;
-        if file_pid == pid {
+        if held_by_pid() {
             let _ = fs::remove_file(&file);
         }
     }

@@ -971,7 +971,7 @@ pub(crate) fn tool_send(
             let result = spawn_for_recipient(&harness, &text, &cwd, timeout, Some(&env), caller_recipient)
                 .map_err(ToolFailure::Tool)?;
             let mut out = decision.clone();
-            out.insert("delivered".into(), json!(true));
+            crate::send::record_exit(&mut out, &result.reply);
             out.insert("spawned".into(), json!(true));
             out.insert("harness".into(), json!(harness));
             out.insert("cwd".into(), json!(cwd));
@@ -1076,7 +1076,7 @@ pub(crate) fn tool_send(
     )
     .map_err(ToolFailure::Tool)?;
     let mut out = decision;
-    out.insert("delivered".into(), json!(true));
+    crate::send::record_exit(&mut out, &result.reply);
     out.insert("session".into(), Value::Object(session_brief(&session)));
     out.insert("reply".into(), json!(result.reply));
     Ok(out)

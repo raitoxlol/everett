@@ -36,11 +36,9 @@ pub fn session_start_context(session_id: &str, cwd: &str) -> String {
         crate::core::context(&cwd_owned)
     }))
     .unwrap_or_default();
-    if shared.is_empty() {
-        text
-    } else {
-        format!("{}\n\n{}", text, shared)
-    }
+    crate::update::start_if_due();
+    [Some(text), crate::update::notice(), Some(shared)].into_iter().flatten()
+        .filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 /// Hook stdin JSON -> stdout JSON with the card instruction, or "" to stay silent.
@@ -374,6 +372,20 @@ fn emit(text: &str) {
     let _ = out.flush();
 }
 
+/// Print waiting messages, then tidy up. See `inbox::housekeep` for the order.
+fn deliver_hook(raw: &str, harness: &str) {
+    let out = deliver_output(raw, harness);
+    if !out.is_empty() {
+        emit(&format!("{out}\n"));
+    }
+    let session = serde_json::from_str::<Value>(raw).ok()
+        .and_then(|data| ["session_id", "sessionId"].iter()
+            .find_map(|key| data.get(*key).and_then(Value::as_str).map(str::to_owned)));
+    if let Some(session) = session.filter(|id| crate::inbox::path(id).is_ok_and(|path| path.exists())) {
+        crate::inbox::housekeep(&session);
+    }
+}
+
 /// One `everett hook <stem>` invocation: stdin JSON -> stdout. Always exit 0.
 pub fn hook_main(stem: &str, args: &[String]) -> i32 {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook_main_inner(stem, args)));
@@ -420,30 +432,18 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
             stop_event(&raw, "codex");
         }
         "claude_inbox" => {
-            let out = deliver_output(&stdin_raw(), "claude");
-            if !out.is_empty() {
-                emit(&format!("{out}\n"));
-            }
+            deliver_hook(&stdin_raw(), "claude");
         }
         "codex_inbox" => {
-            let out = deliver_output(&stdin_raw(), "codex");
-            if !out.is_empty() {
-                emit(&format!("{out}\n"));
-            }
+            deliver_hook(&stdin_raw(), "codex");
         }
         "grok_stop" => grok_stop_hook(&stdin_raw()),
         "muse_stop" => muse_stop_hook(&stdin_raw()),
         "grok_inbox" => {
-            let out = deliver_output(&stdin_raw(), "grok");
-            if !out.is_empty() {
-                emit(&format!("{out}\n"));
-            }
+            deliver_hook(&stdin_raw(), "grok");
         }
         "muse_inbox" => {
-            let out = deliver_output(&stdin_raw(), "muse");
-            if !out.is_empty() {
-                emit(&format!("{out}\n"));
-            }
+            deliver_hook(&stdin_raw(), "muse");
         }
         "omp_bind" | "pi_bind" => {
             if let Some(sid) = args.first() {
@@ -479,6 +479,7 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
                     if !text.is_empty() {
                         emit(&text);
                     }
+                    crate::inbox::housekeep(sid);
                 }
             }
         }
@@ -501,6 +502,7 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
                     if !text.is_empty() {
                         emit(&text);
                     }
+                    crate::inbox::housekeep(sid);
                 }
             }
         }

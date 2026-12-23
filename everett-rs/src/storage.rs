@@ -411,6 +411,21 @@ fn trusted_directory(path: &Path) -> std::io::Result<bool> {
     windows::directory_is_trusted_ancestor(&open_directory(path)?)
 }
 
+/// True when `path` is already a directory only this user can use, so
+/// `private_dir` would change nothing.
+#[cfg(unix)]
+pub(crate) fn is_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir() && metadata.mode() & 0o7777 == 0o700 && metadata.uid() == unsafe { libc::geteuid() }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn is_private_dir(_: &Path) -> bool {
+    false
+}
+
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
     private_dir_io(path).map_err(io_error)
 }

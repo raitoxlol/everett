@@ -339,6 +339,30 @@ pub fn read_edges(path: &Path) -> EdgeRows {
     read_windows(&mut file, metadata.len(), CHUNK as u64).unwrap_or_default()
 }
 
+/// Whether the parts of a transcript that `read_edges` parses can name `id`.
+/// Searching bytes is much cheaper than parsing every row.
+pub(crate) fn edges_mention(path: &Path, id: &regex::bytes::Regex) -> bool {
+    let window = CHUNK as u64;
+    let read = || -> std::io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        file.by_ref().take(window.min(size)).read_to_end(&mut bytes)?;
+        if id.is_match(&bytes) {
+            return Ok(true);
+        }
+        if size <= window {
+            return Ok(false);
+        }
+        bytes.clear();
+        file.seek(SeekFrom::Start(window.max(size - window) - 1))?;
+        file.take(window + 1).read_to_end(&mut bytes)?;
+        Ok(id.is_match(&bytes))
+    };
+    // An unreadable file goes to the full parse, which decides as before.
+    read().unwrap_or(true)
+}
+
 fn read_windows(file: &mut (impl Read + Seek), size: u64, window: u64) -> std::io::Result<EdgeRows> {
     let rows = |bytes: &[u8]| {
         String::from_utf8_lossy(bytes).split('\n')

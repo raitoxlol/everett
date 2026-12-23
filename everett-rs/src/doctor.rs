@@ -133,7 +133,7 @@ fn pi_extension_baked(source: &str) -> Option<&str> {
     None
 }
 
-fn pi_extension_baked_value(source: &str) -> Option<String> {
+pub(crate) fn pi_extension_baked_value(source: &str) -> Option<String> {
     serde_json::from_str::<String>(&format!("\"{}\"", pi_extension_baked(source)?)).ok()
 }
 
@@ -258,12 +258,18 @@ fn owner_label(owner: &str) -> String {
         .unwrap_or_else(|| owner.to_string())
 }
 
+const SIGN_IN_WARNING_DAYS: f64 = 7.0;
+
 fn account_check() -> (Option<bool>, String) {
     match crate::config::get("auth.provider", Some("EVERETT_AUTH_PROVIDER"), "cloudflare").as_str() {
         "cloudflare" => match crate::cloudflare_auth::load() {
             Ok(Some(stored)) if stored.expired() => (
                 Some(false),
                 "account: Cloudflare credential expired; run `everett account login` (only Cloudflare relay features need it)".into(),
+            ),
+            Ok(Some(stored)) if stored.days_left() < SIGN_IN_WARNING_DAYS => (
+                Some(false),
+                format!("account: Cloudflare sign-in expires in {} days; run `everett account login` before then to keep this device connected", stored.days_left().floor()),
             ),
             Ok(Some(stored)) => (
                 None,
@@ -549,6 +555,21 @@ pub fn run(hours: f64) -> i32 {
         if let Some(step) = hermes_step {
             next_steps.push(step.to_string());
         }
+    }
+
+    println!("versions:");
+    let points = crate::access_points::collect();
+    let mut behind = false;
+    for point in &points {
+        behind |= !point.current();
+        line(&mut warnings, Some(point.current()), &format!("  {}: {} ({})", point.name,
+            point.version.as_deref().unwrap_or("no version reported"), point.path));
+    }
+    if points.is_empty() {
+        line(&mut warnings, None, "  no everett command, hooks or MCP registrations found");
+    }
+    if behind {
+        next_steps.push("everett setup update --apply".to_string());
     }
 
     let sessions = crate::registry::scan(hours, false, None, "");

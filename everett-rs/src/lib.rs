@@ -1,4 +1,5 @@
 pub mod access;
+pub mod access_points;
 mod account;
 pub mod build_info;
 pub mod adapters;
@@ -60,6 +61,7 @@ pub mod trunk;
 pub mod trunk_schedule;
 pub mod tui;
 pub mod tunnel;
+pub mod update;
 
 #[cfg(windows)]
 mod windows_profile;

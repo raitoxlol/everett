@@ -780,7 +780,9 @@ pub fn cmd_send(args: &SendArgs, hours: f64) -> i32 {
         return match crate::send::ping_execute(&session, text, args.timeout, None, None, &delivery, None) {
             Ok(outcome) => {
                 let result = outcome.receipt;
-                let heading = if result.get("pinged").and_then(Value::as_bool) == Some(true) {
+                let heading = if result.get("process_exited").is_some() && result["delivered"] == false {
+                    "NO REPLY"
+                } else if result.get("pinged").and_then(Value::as_bool) == Some(true) {
                     "PINGED"
                 } else if result.get("fallback").and_then(Value::as_str) == Some("inbox") {
                     "QUEUED, NOT PINGED"
@@ -876,7 +878,7 @@ pub fn cmd_send(args: &SendArgs, hours: f64) -> i32 {
         Ok(result) => {
             let mut payload = r.clone();
             payload.insert("manual_command".into(), r.get("command").cloned().unwrap_or(Value::Null));
-            payload.insert("delivered".into(), json!(true));
+            crate::send::record_exit(&mut payload, &result.reply);
             payload.insert("command".into(), json!(result.command));
             payload.insert("reply".into(), json!(result.reply));
             emit(
@@ -884,7 +886,8 @@ pub fn cmd_send(args: &SendArgs, hours: f64) -> i32 {
                 &payload,
                 vec![
                     routed_line,
-                    Some(format!("SENT  {}", label)),
+                    Some(format!("{}  {}", if payload["delivered"] == true { "SENT" } else { "NO REPLY" }, label)),
+                    payload.get("note").and_then(Value::as_str).map(|note| format!("  {note}")),
                     if result.reply.is_empty() { None } else { Some(result.reply) },
                 ],
             );

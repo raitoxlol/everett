@@ -87,6 +87,44 @@ pub(crate) fn hook_events(harness: &str) -> impl Iterator<Item = &'static str> {
     })
 }
 
+pub(crate) fn launcher_path() -> Option<(PathBuf, bool)> {
+    launcher::current()
+}
+
+/// Every Everett program this harness's hooks or extension start.
+pub(crate) fn hook_programs(harness: &str) -> Vec<String> {
+    let extension = |path: PathBuf| fs::read_to_string(path).ok()
+        .and_then(|source| crate::doctor::pi_extension_baked_value(&source)).into_iter().collect();
+    match harness {
+        "omp" => return extension(omp_extension_path()),
+        "pi" => return extension(pi_extension_path()),
+        _ => {}
+    }
+    let data = load(&settings_path(harness)).unwrap_or_default();
+    let mut programs = Vec::new();
+    for entries in data.get("hooks").and_then(Value::as_object).into_iter().flat_map(|hooks| hooks.values()) {
+        let hooks = entries.as_array().into_iter().flatten()
+            .filter_map(|entry| entry.get("hooks").and_then(Value::as_array)).flatten();
+        for tokens in hooks.filter_map(|hook| hook.get("command").and_then(Value::as_str)).filter_map(command_tokens) {
+            let [program, mode, script] = &tokens[..] else { continue };
+            let own = mode == "hook" && HOOKS.iter().flat_map(|(_, hooks)| hooks.iter()).any(|(_, name, _)| name == script);
+            if own && !programs.contains(program) {
+                programs.push(program.clone());
+            }
+        }
+    }
+    programs
+}
+
+/// The program this harness's Everett MCP registration starts.
+pub(crate) fn mcp_program(harness: &str) -> Option<String> {
+    if harness == "pi" {
+        return None; // Pi's extension is also its MCP registration.
+    }
+    mcp_entry(harness, &mcp_config(harness).ok()?).ok()??
+        .get("command").and_then(Value::as_str).filter(|command| !command.is_empty()).map(str::to_owned)
+}
+
 fn exe_identity() -> (String, bool) {
     launcher::current()
         .map(|(path, on_path)| (path.to_string_lossy().to_string(), on_path))

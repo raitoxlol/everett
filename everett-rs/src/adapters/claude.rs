@@ -179,7 +179,12 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
 
 pub(crate) fn inbox_owner_count(id: &str) -> usize {
     let root = config_dir().join("projects");
-    let ids = paths::glob(&root, "*/*.jsonl").into_iter().map(|path| {
+    // `session_id` can only return the file name or a value from the file's edges.
+    let Ok(mention) = regex::bytes::Regex::new(&format!("(?i){}", regex::escape(id))) else { return 0 };
+    let ids = paths::glob(&root, "*/*.jsonl").into_iter().filter(|path| {
+        path.file_stem().is_some_and(|stem| crate::inbox::same_name(&stem.to_string_lossy(), id))
+            || crate::session::edges_mention(path, &mention)
+    }).map(|path| {
         let (head, tail) = read_edges(&path);
         session_id(&path, head.iter().chain(&tail))
     });
