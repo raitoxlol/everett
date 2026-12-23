@@ -1,5 +1,9 @@
 use clap::{CommandFactory, Parser, Subcommand};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use everett::cli;
 
 const EVENT_KINDS: &[&str] = &["done", "blocked", "needs-input", "info"];
