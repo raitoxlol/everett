@@ -99,7 +99,7 @@ try {
 
     # A hold that outlasts the wait fails clearly and keeps the installed executable.
     $installed = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-    [System.IO.File]::SetLastWriteTimeUtc($exe, [datetime]::new(2001, 1, 1, 0, 0, 0, 'Utc'))
+    [System.IO.File]::SetLastWriteTimeUtc($exe, [datetime]::new(2001, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc))
     $holder = Start-FileHold $exe 120000
     $failure = $null
     try {

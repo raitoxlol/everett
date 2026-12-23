@@ -54,7 +54,7 @@ everett setup doctor
 everett ls
 ```
 
-Restart your agents so they load Everett. Rerun the installer to update.
+Restart your agents so they load Everett. To update later, run `everett setup update --apply`.
 
 ### Windows x64
 
@@ -69,7 +69,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\everett-install.ps1
 The installer ends by printing the commands to run next, including one that puts `everett` on the
 PATH of the current window. It does not change your saved PATH unless you add `-AddToPath` to the
 second command above, which appends that folder to your user PATH and prints how to undo it.
-Then run `everett setup --yes --no-backfill` and `everett setup doctor`. Rerun the installer to update.
+Then run `everett setup --yes --no-backfill` and `everett setup doctor`. To update later, run `everett setup update --apply`.
 To install by hand, download the Windows zip and its SHA-256 checksum from [the latest release](https://github.com/raitoxlol/everett/releases/latest).
 
 For manual Claude Code setup, use `claude mcp add everett -- everett.exe mcp`.
@@ -157,6 +157,24 @@ Pinning only `EVERETT_VERSION` still runs the installer from the URL you downloa
 `everett setup hooks --apply` and `everett setup mcp --apply`. They back up each file and replace
 the Python hook commands, `-m everett mcp` launchers (and their `PYTHONPATH`), and the OMP extension with
 the native binary. Then `pipx uninstall everett-sessions`.
+
+### Update
+
+```sh
+everett setup update              # check for a newer release and list what each agent runs
+everett setup update --apply      # install it and move Everett's hooks and MCP entries to it
+everett setup update --rollback   # put the previous version back
+everett setup update --auto on    # check once a day and install new releases (off by default)
+```
+
+An agent can run these commands for you. Only the latest official release can be installed, and its
+SHA-256 checksum must match. Homebrew installs update with `brew upgrade everett`. A running
+`everett connect relay` restarts itself as the new version (on Windows, restart it yourself). Restart
+open agent sessions so their MCP server does too. Each device updates itself, so turn on `--auto on`
+on each one.
+
+`everett setup doctor` lists the version behind the command, every hook, every MCP entry and every
+running service under `versions:`.
 
 ### Uninstall
 
@@ -582,6 +600,7 @@ Start with the receipt. A session can pick up a message without finishing the wo
 | What you see | What to do |
 |---|---|
 | A reply from a resumed agent | Read the answer in the send result. |
+| `NO REPLY` | The agent process exited normally but printed nothing. Everett cannot tell whether it read the request. |
 | `PINGED` or `PENDING` with a message ID | The request is recorded. Check `everett status MESSAGE_ID` for pickup and a reply. |
 | `QUEUED, NOT PINGED` | The local inbox already has the request. Have the agent call `everett_inbox`. Reuse the ID to check progress. |
 | A remote inbox receipt | Follow its `everett status --peer` command. Remote delivery requires explicit `--mode inbox`. |

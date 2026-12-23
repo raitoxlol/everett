@@ -44,6 +44,8 @@ transport without sending or queueing. T3, live OMP extension, and attached Clau
 pings report `transport` and a null `command` and `manual_command`, because they
 use inbox nudges rather than provider resume commands. T3 also reports `thread_id`.
 Idle headless delivery reports `transport: "resume"` with the provider command.
+After a headless run, `process_exited: true` means the provider process exited with code 0.
+`delivered` is true only if it also printed a reply. Without one the CLI prints `NO REPLY`.
 The preview leaves `pinged`, `queued`, and `delivered` false. It does not prove
 that a provider will accept a nudge or return a reply.
 

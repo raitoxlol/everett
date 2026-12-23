@@ -1,6 +1,6 @@
 [package]
 name = "everett"
-version = "2.9.0"
+version = "2.9.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Let your agents talk to each other across sessions and machines"
