@@ -82,7 +82,7 @@
         },
         "idempotency_key": {
           "type": "string",
-          "description": "Stable key for explicit remote sends."
+          "description": "Stable key for remote sends or mode=inbox to an exact local session ID. Local retries reuse the same sender's receipt for seven days."
         },
         "hours": {
           "type": "number",
