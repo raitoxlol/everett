@@ -59,7 +59,7 @@ pub const ROUTERS: [&str; 2] = ["local", "jev"];
 #[derive(clap::Args)]
 pub struct SendArgs {
     text: String,
-    /// retry a remote inbox send without posting it twice
+    /// retry an explicit --mode inbox send without posting twice (local: use a full session ID)
     #[arg(long)]
     idempotency_key: Option<String>,
     #[arg(long)]
@@ -642,6 +642,10 @@ pub fn cmd_send(args: &SendArgs, hours: f64) -> i32 {
         }
         return cmd_remote_send(args, to);
     }
+    if args.idempotency_key.is_some() && (args.mode != "inbox" || args.to.is_none() || args.wake) {
+        eprintln!("everett: local --idempotency-key requires --mode inbox and an exact --to without --wake.");
+        return 2;
+    }
     if !args.timeout.is_finite() || args.timeout <= 0.0 {
         eprintln!("everett: --timeout must be a finite number greater than zero.");
         return 2;
@@ -670,6 +674,12 @@ pub fn cmd_send(args: &SendArgs, hours: f64) -> i32 {
                 return 2;
             }
         };
+        if let Some(key) = &args.idempotency_key {
+            if let Err(error) = crate::send::validate_retry_target(&session, to, key) {
+                eprintln!("everett: {error}");
+                return error.code;
+            }
+        }
         if args.wake && session.id != to.as_str() {
             eprintln!("everett: --wake requires the full exact session ID; prefixes and names are not allowed.");
             return 2;
@@ -1054,6 +1064,7 @@ fn send_inbox_cmd(args: &SendArgs, r: &Map<String, Value>, session: &Session, la
     let remote = result.get("peer").and_then(Value::as_str);
     let webhook_state = result.get("webhook").and_then(|value| value.get("state")).and_then(Value::as_str);
     let wake_clause = match webhook_state {
+        _ if result.get("replayed").and_then(Value::as_bool) == Some(true) => "retry matched the original message, no new send",
         Some("accepted") => "owner webhook returned HTTP 200; routine acceptance is not inbox consumption",
         Some(_) => "owner webhook did not accept a routine run",
         None => "no ping or wake was sent",

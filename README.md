@@ -620,6 +620,12 @@ For a verified Claude background session, the local interactive CLI also support
 If the attachment fails or times out, check the retained ID before retrying. See the
 [delivery policy](docs/message-delivery.md) and [agent support table](docs/agent-support.md).
 
+For a retryable local handoff, use `everett send --mode inbox --to local:codex/SESSION_ID --idempotency-key task-42 "Check uploads"`
+or pass `idempotency_key` to the local stdio `everett_send` tool with `mode: "inbox"`.
+Use a full session ID. For seven days the same sender, recipient and key return the original
+message ID, even after pickup. Retries report `replayed: true` and skip a second webhook.
+Changing the text requires a new key. Each recipient has a separate key scope.
+
 Local inboxes use `~/.everett/inbox/SESSION.jsonl` and record pickups in `SESSION.done`.
 Pending messages expire after seven days. Hooks can deliver up to five messages at once,
 with 2,000 characters per message and a 6,000-character batch budget. Only the selected
@@ -897,7 +903,9 @@ Stdio supports JSON-RPC 2.0 with MCP versions 2025-06-18, 2025-03-26 and 2024-11
 
 **Shared task board.** `everett_tasks` keeps one board per project at `<project>/.everett/tasks.json`, where the project is the nearest ancestor of the MCP server's working directory that contains `.git` (else that directory). Task ids (`t1`, `t2`, ...) come from a persisted counter and are never reused after `remove`. `claim` needs a host-bound caller and an `open` task; it does not take over a claimed task or reopen a done one. The board holds at most 500 tasks and titles are cut to 200 characters. Writes run under an exclusive lock on `tasks.lock` and replace the file atomically; `list` does not create the board. A symlinked `.everett` directory or `tasks.json` is refused.
 
-`everett_search` scores each term by where it matches: title 3, card 2, first or last request 1, working directory 0.5. `everett_peers` with `action: "sessions"` runs `everett ls` on an SSH peer; Cloudflare relay peers have no remote listing, so send to their sessions with `everett_send` using a peer-qualified `PEER/HARNESS/SESSION` destination id you already have (`sessions` only lists SSH peers; relay ids come from the peer device); remote sends are inbox-only — `mode: "ping"` queues nothing. Gateway bindings deny all four tools unless the owner grants them in the binding's `agent_tool_permissions` file — an `all` grant already covers them (see [MCP gateway](docs/gateway.md#owner-agent-access-over-https)).
+Session search ranks by the number of distinct query terms matched, then by field score, then by most recent activity. Each term scores once per field. The title adds 3 points, the card 2, the first and last requests 1 each, and the working directory 0.5. For a local result with a `to` address, pass it unchanged to `everett_send` with the same `hours` window. If the session has since been archived, the exact address prevents a similar ID from taking its place.
+
+`everett_peers` with `action: "sessions"` runs `everett ls` on an SSH peer; Cloudflare relay peers have no remote listing, so send to their sessions with `everett_send` using a peer-qualified `PEER/HARNESS/SESSION` destination id you already have (`sessions` only lists SSH peers; relay ids come from the peer device); remote sends are inbox-only — `mode: "ping"` queues nothing. Gateway bindings deny all four tools unless the owner grants them in the binding's `agent_tool_permissions` file — an `all` grant already covers them (see [MCP gateway](docs/gateway.md#owner-agent-access-over-https)).
 
 The `everett_send` MCP tool bounds `timeout` and `wait` to 1,800 seconds (30 minutes); values above that are capped. `wait` applies only to explicit `mode: "inbox"` and does not ping or wake the target. These MCP tool bounds do not add a 30-minute cap to the CLI `everett send` options. CLI `everett send` `--timeout` values, with or without `--spawn`, must be finite and positive; subprocess waits are capped at one year.
 

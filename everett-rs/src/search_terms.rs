@@ -16,10 +16,11 @@ fn token_re() -> &'static Regex {
 }
 
 pub(crate) fn words(text: &str) -> Vec<String> {
-    token_re()
-        .find_iter(&text.to_lowercase())
-        .map(|word| word.as_str().to_owned())
-        .collect()
+    word_slices(&text.to_lowercase()).map(str::to_owned).collect()
+}
+
+pub(crate) fn word_slices(text: &str) -> impl Iterator<Item = &str> {
+    token_re().find_iter(text).map(|word| word.as_str())
 }
 
 #[derive(Clone, Copy)]

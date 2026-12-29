@@ -73,7 +73,7 @@ pub(crate) fn everyday_tools() -> &'static [Value] {
     EVERYDAY.get_or_init(|| {
         let tool = |name: &str| tools().iter().find(|t| t["name"] == name).expect("known MCP tool");
         let mut ls = tool("everett_ls").clone();
-        ls["description"] = json!("List recent local sessions, or search titles, requests and cards with query. Search returns ranked results.");
+        ls["description"] = json!("List recent local sessions, or search titles, requests and cards with query. Copy the chosen search result's `to` into everett_send when present.");
         let search = &tool("everett_search")["inputSchema"]["properties"];
         let props = &mut ls["inputSchema"]["properties"];
         props["query"] = search["query"].clone();
@@ -122,7 +122,7 @@ pub fn tools() -> &'static Vec<Value> {
                 "inputSchema": {"type": "object", "properties": {
                     "text": s("Self-contained request text."),
                     "to": s("Exact local:HARNESS/SESSION, ID prefix, T3 thread ID, title, card, project, id:AGENT/HARNESS/SESSION, or LOCAL@SCOPE."),
-                    "idempotency_key": s("Stable key for explicit remote sends."),
+                    "idempotency_key": s("Stable key for remote sends or mode=inbox to an exact local session ID. Local retries reuse the same sender's receipt for seven days."),
                     "hours": hours_prop(),
                     "spawn": {"type": "boolean", "description": "Allow spawning NEW session.", "default": false},
                     "dir": s("Working directory for spawned session."),
@@ -798,6 +798,9 @@ pub(crate) fn tool_send(
         ));
     }
     if !reply_to.is_empty() {
+        if args.get("idempotency_key").is_some_and(|key| !key.is_null()) {
+            return Err(err2(2, "Replies do not support idempotency_key."));
+        }
         if !caller_bound {
             return Err(err2(
                 2,
@@ -852,6 +855,11 @@ pub(crate) fn tool_send(
         out.insert("queued".into(), json!(true));
         out.insert("wake".into(), json!(false));
         return Ok(out);
+    }
+    if args.get("idempotency_key").is_some_and(|key| !key.is_null())
+        && (idempotency_key.is_empty() || mode != "inbox" || to.is_empty() || exact_ids)
+    {
+        return Err(err2(2, "Use a non-empty idempotency_key with mode=inbox and an exact local session ID outside the gateway."));
     }
     let caller = if caller.is_empty() {
         None
@@ -910,6 +918,9 @@ pub(crate) fn tool_send(
             })
         })?;
         session = found;
+        if !idempotency_key.is_empty() {
+            crate::send::validate_retry_target(&session, &to, &idempotency_key)?;
+        }
         if session.id != to {
             decision.insert("resolved_from".into(), json!(to));
             decision.insert("resolved_to".into(), json!(session.id.clone()));
@@ -1041,7 +1052,9 @@ pub(crate) fn tool_send(
             },
         )
         .map_err(ToolFailure::Tool)?;
-        let note = if let Some(note) = result.get("pickup_note").and_then(Value::as_str) {
+        let note = if result.get("replayed").and_then(Value::as_bool) == Some(true) {
+            "Retry matched the original message. Nothing was sent again. Check delivered for pickup and everett_status for replies.".to_string()
+        } else if let Some(note) = result.get("pickup_note").and_then(Value::as_str) {
             note.to_owned()
         } else if result.get("delivered").and_then(Value::as_bool) == Some(true) {
             "Inbox pickup was observed. No ping or wake was sent. Read replies with everett_inbox."
@@ -1647,18 +1660,24 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
         .and_then(Value::as_u64)
         .unwrap_or(10)
         .clamp(1, 50) as usize;
-    let terms: Vec<String> = {
-        let mut seen = std::collections::HashSet::new();
-        crate::search_terms::tokens(&query)
-            .into_iter()
-            .filter(|t| seen.insert(t.clone()))
-            .collect()
-    };
+    let mut positions = std::collections::HashMap::new();
+    let mut terms = Vec::new();
+    let lower = query.to_lowercase();
+    for term in crate::search_terms::word_slices(&lower) {
+        if crate::search_terms::is_search_term(term) {
+            positions.entry(term).or_insert_with(|| {
+                terms.push(term);
+                terms.len() - 1
+            });
+        }
+    }
     if terms.is_empty() {
         return Ok(Map::from_iter([("results".into(), json!([]))]));
     }
     let sessions = crate::registry::scan(hours, include_auto, None, &harness);
-    let mut scored: Vec<(f64, &Session, Vec<String>)> = sessions
+    // Only query words need tracking. Count each at most once in a field.
+    let mut last_field = vec![None; terms.len()];
+    let mut scored: Vec<(f64, &Session, Vec<&str>)> = sessions
         .iter()
         .filter_map(|s| {
             // Field weights: a term in the title or card says more than one in a request.
@@ -1669,35 +1688,50 @@ fn tool_search(args: &Map<String, Value>) -> std::result::Result<Map<String, Val
                 (s.last_user.as_str(), 1.0),
                 (s.cwd.as_str(), 0.5),
             ];
-            let field_tokens: Vec<(f64, std::collections::HashSet<String>)> = fields
-                .iter()
-                .map(|(text, weight)| {
-                    (*weight, crate::search_terms::tokens(text).into_iter().collect())
-                })
-                .collect();
+            last_field.fill(None);
             let mut score = 0.0;
-            let mut matched = Vec::new();
-            for term in &terms {
-                let mut hit = false;
-                for (weight, tokens) in &field_tokens {
-                    if tokens.contains(term) {
-                        score += weight;
-                        hit = true;
+            for (field, (text, weight)) in fields.into_iter().enumerate() {
+                let lower = text.to_lowercase();
+                // For short queries, rule out unrelated fields before tokenizing.
+                // Bound the extra scans even when the query is a pasted sentence.
+                if terms.len() <= 3 && !terms.iter().any(|term| lower.contains(*term)) {
+                    continue;
+                }
+                for word in crate::search_terms::word_slices(&lower) {
+                    if let Some(&index) = positions.get(word) {
+                        if last_field[index] != Some(field) {
+                            score += weight;
+                            last_field[index] = Some(field);
+                        }
                     }
                 }
-                if hit {
-                    matched.push(term.clone());
-                }
             }
-            (score > 0.0).then_some((score, s, matched))
+            if score == 0.0 {
+                return None;
+            }
+            let matched = terms.iter().zip(&last_field)
+                .filter_map(|(&term, seen)| seen.map(|_| term))
+                .collect();
+            Some((score, s, matched))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.last_active.total_cmp(&a.1.last_active)));
+    // Repeating a shared topic across fields must not bury a more specific match.
+    scored.sort_by(|a, b| {
+        b.2.len().cmp(&a.2.len())
+            .then_with(|| b.0.total_cmp(&a.0))
+            .then_with(|| b.1.last_active.total_cmp(&a.1.last_active))
+    });
+    let local = !gateway_bound(|key| std::env::var_os(key).is_some());
     let results: Vec<Value> = scored
         .into_iter()
         .take(limit)
         .map(|(score, s, matched)| {
             let mut b = session_brief(s);
+            if local {
+                if let Some(target) = crate::registry::local_target(&s.harness, &s.id) {
+                    b.insert("to".into(), json!(target));
+                }
+            }
             b.insert("score".into(), json!(score));
             b.insert("matched".into(), json!(matched));
             Value::Object(b)
