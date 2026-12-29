@@ -556,10 +556,15 @@ fn post_inner(
         return relay_publication::publish(&target, to.id, message, legacy_id, false);
     }
     check_deadline(deadline)?;
-    let line = serde_json::to_string(&message).unwrap() + "\n";
     let mut file = open_inbox_append(&target)?;
-    verify_inbox_for_publication(&file, to.id, deadline)
+    let retained = verify_inbox_for_publication(&file, to.id, deadline, &message)
         .map_err(|error| EverettError::new(error.code, format!("{}: {error}", target.display())))?;
+    if let Some(mut retained) = retained {
+        // Receipt only. Never persist this flag or re-dispatch a webhook.
+        retained.insert("replayed".into(), json!(true));
+        return Ok(retained);
+    }
+    let line = serde_json::to_string(&message).unwrap() + "\n";
     append_inbox_line(&mut file, &target, &line, deadline)?;
     Ok(message)
 }
@@ -750,9 +755,18 @@ fn decode_inbox_line(bytes: &[u8]) -> std::result::Result<Option<&str>, std::str
     }
 }
 
-fn verify_inbox_for_publication(file: &fs::File, session_id: &str, deadline: Option<Instant>) -> Result<()> {
+// Compare the request during the existing validation pass under the append lock.
+// Acknowledged rows are retained for replies and still count as prior sends.
+fn verify_inbox_for_publication(
+    file: &fs::File,
+    session_id: &str,
+    deadline: Option<Instant>,
+    incoming: &Map<String, Value>,
+) -> Result<Option<Map<String, Value>>> {
     let mut reader = BufReader::new(file);
     let mut bytes = Vec::new();
+    let mut retained = None;
+    let key = incoming.get("local_retry_key");
     for line_number in 1.. {
         check_deadline(deadline)?;
         if reader.read_until(b'\n', &mut bytes)
@@ -760,10 +774,22 @@ fn verify_inbox_for_publication(file: &fs::File, session_id: &str, deadline: Opt
         {
             break;
         }
-        inspect_inbox_line(&bytes, session_id, line_number, false)?;
+        let row = inspect_inbox_line(&bytes, session_id, line_number, false)?;
+        if let (Some(key), Some(row)) = (key, row) {
+            if row.get("local_retry_key") == Some(key)
+                && ["from", "from_harness", "from_hermes_profile", "to", "to_harness", "to_hermes_profile"]
+                    .iter().all(|field| row.get(*field) == incoming.get(*field))
+                && row_is_current(&row, now())
+            {
+                if row.get("text") != incoming.get("text") || row.get("relay_lineage") != incoming.get("relay_lineage") {
+                    return Err(EverettError::new(2, "Idempotency key already used for a different request. Use a new key."));
+                }
+                retained = Some(row);
+            }
+        }
         bytes.clear();
     }
-    Ok(())
+    Ok(retained)
 }
 
 fn inspect_inbox_line(
@@ -1529,6 +1555,7 @@ fn label_external(message: &mut Map<String, Value>) {
 }
 
 pub fn consumption_message(mut message: Map<String, Value>) -> Map<String, Value> {
+    message.remove("local_retry_key");
     message.remove("from_hermes_profile");
     message.remove("to_hermes_profile");
     if external(&message) {

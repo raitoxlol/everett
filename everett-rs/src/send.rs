@@ -1213,7 +1213,7 @@ pub(crate) fn queue_conversation_inbox(
         .ok_or_else(|| EverettError::new(4, "The configured destination has no verified inbox owner."))?;
     let recipient = inbox::Recipient::new(to.id, &harness).pinned(installation.as_ref());
     recipient.verify_current(false)?;
-    let message = post_inbox_message(recipient, text, &who, None, false)?;
+    let message = post_inbox_message(recipient, text, &who, None, false, None)?;
     Ok(Map::from_iter([
         ("mode".into(), json!("inbox")),
         ("to".into(), json!(to.id)),
@@ -1254,6 +1254,19 @@ pub(crate) fn local_inbox_target(session: &Session) -> Result<Recipient<'_>> {
     let recipient = selected_inbox_recipient(session)?;
     recipient.verified_owner(false)?;
     Ok(recipient)
+}
+
+/// A retry must not silently switch to a prefix match, a new project owner,
+/// or another provider session behind the same T3 thread.
+pub(crate) fn validate_retry_target(session: &Session, target: &str, key: &str) -> Result<()> {
+    let target = target.trim();
+    if target != session.id && crate::registry::local_target(&session.harness, &session.id).as_deref() != Some(target) {
+        return Err(EverettError::new(2, "Use a full session ID or local:HARNESS/SESSION for a local inbox retry."));
+    }
+    if !session.remote_registration && !inbox::valid_id(key) {
+        return Err(EverettError::new(2, "Use a local idempotency key of 1–128 letters, digits, dots, underscores or hyphens."));
+    }
+    Ok(())
 }
 
 pub(crate) fn send_inbox_with_options(
@@ -1301,8 +1314,9 @@ pub(crate) fn send_inbox_with_options(
     }
     let who = sender_info_as(caller, caller_harness);
     let sender = who.get("sender").and_then(|v| v.as_str()).unwrap_or(inbox::HUMAN);
-    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding, ping_wake)?;
-    let webhook = if dispatch_local_webhook && external::is_external(&session.harness) {
+    let message = post_inbox_message(local_inbox_target(session)?, text, &who, t3_binding, ping_wake, key)?;
+    let replayed = message.get("replayed").and_then(Value::as_bool).unwrap_or(false);
+    let webhook = if !replayed && dispatch_local_webhook && external::is_external(&session.harness) {
         match crate::receiver_webhook::after_local_queue(&session.id, &session.harness, &message) {
             Ok(value) => value,
             Err(error) => Some(json!({"state": "error", "reason": error.message})),
@@ -1312,6 +1326,10 @@ pub(crate) fn send_inbox_with_options(
     };
     let mut result = Map::new();
     result.insert("mode".into(), json!("inbox"));
+    if let Some(key) = key {
+        result.insert("idempotency_key".into(), json!(key));
+        result.insert("replayed".into(), json!(replayed));
+    }
     result.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
     result.insert("reply_inbox".into(), json!(sender));
     result.insert("reply".into(), Value::Null);
@@ -1360,6 +1378,7 @@ fn post_inbox_message(
     who: &Map<String, Value>,
     t3_ping: Option<&inbox::t3_dispatch::Binding>,
     ping_wake: bool,
+    key: Option<&str>,
 ) -> Result<Map<String, Value>> {
     let sender = Recipient::sender(who);
     let installation = sender.installation(true)?;
@@ -1374,6 +1393,9 @@ fn post_inbox_message(
         ));
     }
     let mut metadata = context.as_ref().and_then(inbox::forward_provenance);
+    if let Some(key) = key {
+        metadata.get_or_insert_with(Map::new).insert("local_retry_key".into(), json!(key));
+    }
     if let Some(installation) = installation.as_ref() {
         metadata.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));
     }

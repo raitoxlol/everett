@@ -1,0 +1,195 @@
+//! An interrupted handoff can retry the same exact local queue request.
+mod common;
+
+use common::{fixture, fixture_command, Fixture};
+use serde_json::{json, Value};
+use std::process::{Output, Stdio};
+
+const TARGET: &str = "local:codex/atlas-001";
+
+fn atlas() -> Fixture {
+    let fx = fixture();
+    for (dir, id) in [
+        ("sessions/2026/12/29", "atlas-001"),
+        ("sessions/2026/12/29", "atlas-002"),
+        ("archived_sessions", "atlas-003"),
+    ] {
+        fx.write(
+            &format!(".codex/{dir}/{id}.jsonl"),
+            &common::jsonl(&[
+                json!({"type":"session_meta","payload":{"id":id,"cwd":"/work/atlas"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":"check atlas uploads"}]}}),
+            ]),
+        );
+    }
+    fx
+}
+
+fn send<'a>(target: &'a str, text: &'a str) -> [&'a str; 9] {
+    [
+        "send",
+        "--to",
+        target,
+        "--mode",
+        "inbox",
+        "--idempotency-key",
+        "task-42",
+        "--json",
+        text,
+    ]
+}
+
+fn parse(out: Output) -> Value {
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn concurrent_retries_and_replay_after_pickup_leave_one_request() {
+    let fx = atlas();
+    let args = send(TARGET, "continue upload");
+    let attempts: Vec<_> = (0..4)
+        .map(|_| {
+            fixture_command(&fx.home())
+                .args(args)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let receipts: Vec<_> = attempts
+        .into_iter()
+        .map(|p| parse(p.wait_with_output().unwrap()))
+        .collect();
+    let id = &receipts[0]["message_id"];
+    assert!(id.is_string());
+    assert!(receipts.iter().all(|r| r["message_id"] == *id && r["queued"] == true));
+    assert_eq!(receipts.iter().filter(|r| r["replayed"] == false).count(), 1);
+    let conflict = fx.run(&send(TARGET, "different request"));
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("different"));
+    let inbox = ["inbox", "--session", "atlas-001", "--json"];
+    let picked = &parse(fx.run(&inbox))["messages"];
+    assert_eq!(picked.as_array().unwrap().len(), 1);
+    assert_eq!(picked[0]["id"], *id);
+    assert!(picked[0].get("local_retry_key").is_none());
+    let replay = parse(fx.run(&args));
+    assert_eq!(replay["message_id"], *id);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["delivered"], true);
+    assert_eq!(replay["queued"], false);
+    assert_eq!(parse(fx.run(&inbox))["messages"], json!([]));
+    for neighbor in ["atlas-002", "atlas-003"] {
+        assert!(!fx.home().join(format!(".everett/inbox/{neighbor}.jsonl")).exists());
+    }
+}
+
+#[test]
+fn keyed_local_sends_require_an_exact_inbox_target() {
+    let fx = atlas();
+    for key in ["", "two words", "bad/key"] {
+        let mut args = send(TARGET, "check");
+        args[6] = key;
+        assert_eq!(fx.run(&args).status.code(), Some(2));
+    }
+    for target in ["atlas", "atlas-00", "local:codex/atlas-003", "local:codex/atlas-00"] {
+        let out = fx.run(&send(target, "continue upload"));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+    // A previously unique prefix may point elsewhere when one session is archived.
+    fx.write(
+        ".codex/sessions/2026/12/29/more.jsonl",
+        &common::jsonl(&[json!({"type":"session_meta","payload":{"id":"atlas-003-more","cwd":"/work/other"}})]),
+    );
+    let out = fx.run(&send("atlas-003", "continue upload"));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let out = fx.run(&["send", "--to", TARGET, "--idempotency-key", "k", "continue upload"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    for id in ["atlas-001", "atlas-002", "atlas-003", "atlas-003-more"] {
+        assert!(!fx.home().join(format!(".everett/inbox/{id}.jsonl")).exists());
+    }
+}
+
+#[test]
+fn a_stale_local_retry_cannot_redirect_to_a_remote_registration() {
+    let fx = atlas();
+    fx.write(
+        ".everett/external/atlas-003-more.json",
+        &json!({
+            "id":"atlas-003-more","harness":"openai-dot","title":"Archive","cwd":"/work",
+            "updated":1,"device":"synthetic/openai-dot/task"
+        })
+        .to_string(),
+    );
+    let preview = |target: &str| {
+        let mut args = send(target, "continue upload").to_vec();
+        args.push("--dry-run");
+        fx.run(&args)
+    };
+    let stale = preview("atlas-003");
+    assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("full session ID"));
+    let exact = parse(preview("atlas-003-more"));
+    assert_eq!(exact["dry_run"], true);
+    assert_eq!(exact["target"], "synthetic/openai-dot/task");
+}
+
+#[test]
+fn a_key_is_scoped_to_the_sender_and_recipient() {
+    let fx = atlas();
+    let args = send(TARGET, "check");
+    let first = parse(fx.run(&args));
+    let other = parse(fx.run(&send("atlas-002", "check")));
+    assert_ne!(first["message_id"], other["message_id"]);
+    let bound = [("EVERETT_SESSION_ID", "sender")];
+    let call = (
+        "everett_send",
+        json!({
+            "to": TARGET, "mode": "inbox", "text": "check", "idempotency_key": "task-42"
+        }),
+    );
+    let results = common::mcp_calls(&fx, &[], &bound, &[call.clone(), call]);
+    let sent = common::tool_json(&results[0]);
+    let retried = common::tool_json(&results[1]);
+    assert_eq!(sent["replayed"], false, "{sent}");
+    assert_eq!(retried["replayed"], true);
+    assert_ne!(sent["message_id"], first["message_id"]);
+    assert_eq!(sent["message_id"], retried["message_id"]);
+    let fresh = parse(fx.run(&["send", "--to", TARGET, "--mode", "inbox", "--json", "check"]));
+    assert_ne!(fresh["message_id"], first["message_id"]);
+}
+
+#[test]
+fn expired_rows_do_not_block_new_requests_before_compaction() {
+    let fx = atlas();
+    let first = parse(fx.run(&send(TARGET, "old")));
+    let path = fx.home().join(".everett/inbox/atlas-001.jsonl");
+    let mut row: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    row["ts"] = json!(1);
+    std::fs::write(path, common::jsonl(&[row])).unwrap();
+    let fresh = parse(fx.run(&send(TARGET, "new")));
+    assert_eq!(fresh["replayed"], false);
+    assert_ne!(fresh["message_id"], first["message_id"]);
+}
+
+#[test]
+fn a_retry_skips_the_webhook_even_if_the_first_attempt_failed() {
+    let fx = fixture();
+    fx.write(
+        ".everett/external/worker.json",
+        &json!({
+            "id":"worker","harness":"openai-dot","title":"Uploads","cwd":"/work/atlas","updated":1
+        })
+        .to_string(),
+    );
+    // An invalid policy produces a visible error without contacting any endpoint.
+    fx.write(".everett/relay-cloudflare/receiver-webhook.json", "{");
+    let args = send("worker", "check");
+    let first = parse(fx.run(&args));
+    assert_eq!(first["webhook"]["state"], "error");
+    let replay = parse(fx.run(&args));
+    assert_eq!(first["message_id"], replay["message_id"]);
+    assert_eq!(replay["replayed"], true);
+    assert!(replay.get("webhook").is_none());
+}
