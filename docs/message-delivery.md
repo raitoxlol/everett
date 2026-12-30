@@ -325,6 +325,11 @@ returned IDs in `.done`. A peek leaves the messages pending.
   Status can show `picked_up: true` with `picked_up_at_ms: null` if the process
   stopped before saving the optional timestamp. The pickup still counts.
 
+In a local stdio MCP batch, inbox reads run after the other tools and share
+one session, even if the first read is a peek. A read for a different session
+returns an error and leaves its messages pending. Send that read in a separate
+request. Responses keep their original positions in the batch.
+
 For a sender retry, reuse the original destination, sender identity, text and
 idempotency key. The key prevents another queue entry during the seven-day
 retention period. A successful flush only means Everett wrote the response.

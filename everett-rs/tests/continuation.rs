@@ -319,3 +319,25 @@ fn batched_pickups_only_consume_the_rows_in_the_flushed_response() {
     assert_eq!(read(4), json!([]));
     assert_eq!(parse(fx.run(&["inbox", "--session", "atlas-001", "--json"]))["messages"], json!([]));
 }
+
+#[test]
+fn a_batch_cannot_switch_inboxes_and_the_other_session_can_retry() {
+    let fx = atlas();
+    let first = parse(fx.run(&send(TARGET, "first")));
+    let other = parse(fx.run(&send("local:codex/atlas-002", "second")));
+    let call = |id: u32, thread: &str, peek: bool| json!({
+        "jsonrpc":"2.0", "id":id, "method":"tools/call",
+        "params":{"name":"everett_inbox", "arguments":{"peek":peek}, "_meta":{"threadId":thread}}
+    });
+    let batch = json!([call(1, "atlas-001", true), call(2, "atlas-002", false)]);
+    let retry = call(3, "atlas-002", false);
+    let original = call(4, "atlas-001", false);
+    let out = fx.run_stdin(&["mcp"], &format!("{batch}\n{retry}\n{original}\n"), &[]);
+    assert!(out.status.success(), "{out:?}");
+    let replies: Vec<Value> = fx.stdout(&out).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let messages = |r: &Value| common::tool_json(&r["result"])["messages"].clone();
+    assert_eq!(messages(&replies[0][0])[0]["id"], first["message_id"]);
+    assert_eq!(replies[0][1]["result"]["isError"], true);
+    assert_eq!(messages(&replies[1])[0]["id"], other["message_id"]);
+    assert_eq!(messages(&replies[2])[0]["id"], first["message_id"]);
+}
