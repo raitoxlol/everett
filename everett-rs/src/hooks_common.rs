@@ -299,6 +299,18 @@ const EVENTS: &[&str] = &["UserPromptSubmit", "PostToolUse"];
 
 /// Hook stdin JSON -> hook stdout JSON ("" to stay silent).
 pub fn deliver_output(raw: &str, harness: &str) -> String {
+    let mut pickup = None;
+    let output = prepare_output(raw, harness, &mut pickup);
+    if let Some(selection) = pickup {
+        if let Err(error) = selection.finish() {
+            eprintln!("everett: {error}");
+            return String::new();
+        }
+    }
+    output
+}
+
+fn prepare_output(raw: &str, harness: &str, pickup: &mut Option<crate::inbox::PendingSelection>) -> String {
     if std::env::var("EVERETT_SEND").map(|v| !v.is_empty()).unwrap_or(false) {
         return String::new();
     }
@@ -353,7 +365,9 @@ pub fn deliver_output(raw: &str, harness: &str) -> String {
     let mut parts = Vec::new();
     if crate::inbox::path(session_id).map(|p| p.exists()).unwrap_or(false) {
         let recipient = crate::inbox::Recipient::new(session_id, harness);
-        parts.push(crate::inbox::take_for(recipient, &Default::default()));
+        let (text, selection) = crate::inbox::prepare_injection(recipient, &Default::default());
+        *pickup = selection;
+        parts.push(text);
     }
     parts.extend(skill);
     parts.retain(|part| !part.is_empty());
@@ -369,17 +383,28 @@ pub fn deliver_output(raw: &str, harness: &str) -> String {
 /// Write hook output without panicking on a closed stdout (a harness that
 /// pipes us and exits early would otherwise kill the hook with SIGPIPE/EPIPE).
 fn emit(text: &str) {
+    emit_pickup(text, None);
+}
+
+fn emit_pickup(text: &str, pickup: Option<crate::inbox::PendingSelection>) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    if text.is_empty() || out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+        return;
+    }
+    if let Some(selection) = pickup {
+        if let Err(error) = selection.finish() {
+            eprintln!("everett: {error}");
+        }
+    }
 }
 
 /// Print waiting messages, then tidy up. See `inbox::housekeep` for the order.
 fn deliver_hook(raw: &str, harness: &str) {
-    let out = deliver_output(raw, harness);
+    let mut pickup = None;
+    let out = prepare_output(raw, harness, &mut pickup);
     if !out.is_empty() {
-        emit(&format!("{out}\n"));
+        emit_pickup(&format!("{out}\n"), pickup);
     }
     let session = serde_json::from_str::<Value>(raw).ok()
         .and_then(|data| ["session_id", "sessionId"].iter()
@@ -478,10 +503,8 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
                 if crate::inbox::valid_id(sid) {
                     crate::inbox::touch_live(sid, "pi", "turn");
                     let recipient = crate::inbox::Recipient::new(sid, "pi");
-                    let text = crate::inbox::take_for(recipient, &Default::default());
-                    if !text.is_empty() {
-                        emit(&text);
-                    }
+                    let (text, pickup) = crate::inbox::prepare_injection(recipient, &Default::default());
+                    emit_pickup(&text, pickup);
                     crate::inbox::housekeep(sid);
                 }
             }
@@ -501,10 +524,8 @@ fn hook_main_inner(stem: &str, args: &[String]) -> i32 {
                 if crate::inbox::valid_id(sid) {
                     crate::inbox::touch_live(sid, "omp", "turn");
                     let recipient = crate::inbox::Recipient::new(sid, "omp");
-                    let text = crate::inbox::take_for(recipient, &crate::omp_wake::nudged_ids(sid));
-                    if !text.is_empty() {
-                        emit(&text);
-                    }
+                    let (text, pickup) = crate::inbox::prepare_injection(recipient, &crate::omp_wake::nudged_ids(sid));
+                    emit_pickup(&text, pickup);
                     crate::inbox::housekeep(sid);
                 }
             }

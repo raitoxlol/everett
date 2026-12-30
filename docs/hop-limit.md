@@ -27,7 +27,9 @@ Set `hop_limit = "off"` in `~/.everett/config.toml`, or delete the line.
 Or `export EVERETT_HOP_LIMIT=off`.
 
 When a bound agent reads its inbox through the CLI, MCP or a hook, Everett remembers the
-highest hop count among the messages it picked up. A peek leaves the count unchanged.
+highest hop count among the messages selected for delivery before it writes the response.
+If output or acknowledgement fails, the messages stay pending and that count still applies.
+A peek leaves the count unchanged.
 A terminal user inspecting a session with `--session` only carries forward remote hops.
 
 ## Cross-device messages

@@ -1336,6 +1336,19 @@ pub(crate) fn tool_inbox(
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
+    let mut pickup = None;
+    let data = prepare_inbox(args, identity, &mut pickup)?;
+    if let Some(selection) = pickup {
+        selection.finish()?;
+    }
+    Ok(data)
+}
+
+fn prepare_inbox(
+    args: &Map<String, Value>,
+    identity: &Map<String, Value>,
+    pickup: &mut Option<crate::inbox::PendingSelection>,
+) -> std::result::Result<Map<String, Value>, ToolFailure> {
     let (sid, _) = caller_session(args, identity)?;
     if sid.is_empty() {
         return Err(ToolFailure::Tool(EverettError::new(2, unbound_message(identity))));
@@ -1355,12 +1368,17 @@ pub(crate) fn tool_inbox(
     } else {
         caller
     };
-    let selection = crate::inbox::select_pending(
-        recipient,
-        args.contains_key("message_id").then_some(message_id.as_str()),
-        args.contains_key("reply_to").then_some(reply_to.as_str()),
-    )?;
-    let items = &selection.items;
+    let selection = match pickup {
+        Some(selection) if !selection.for_session(&sid, recipient.harness) => {
+            return Err(ToolFailure::Tool(EverettError::new(2, "Inbox identity changed within the batch.")));
+        }
+        Some(selection) => selection,
+        None => pickup.insert(crate::inbox::select_pending(recipient, None, None)?),
+    };
+    let items = selection.items.iter()
+        .filter(|m| !selection.staged(m["id"].as_str().unwrap_or("")))
+        .filter(|m| !args.contains_key("message_id") || m["id"] == message_id)
+        .filter(|m| !args.contains_key("reply_to") || crate::inbox::is_reply_to(m, &reply_to));
     let overhead = inbox_batch_overhead(&sid);
     let mut size = overhead;
     let mut messages = Vec::new();
@@ -1443,7 +1461,7 @@ pub(crate) fn tool_inbox(
         .filter_map(|m| m.get("id").and_then(Value::as_str))
         .collect();
     use crate::inbox::Pickup;
-    selection.reveal(&ids, if peek { Pickup::Peek } else { Pickup::Agent })?;
+    selection.stage(&ids, if peek { Pickup::Peek } else { Pickup::Agent })?;
     Ok(inbox_result(&sid, &messages))
 }
 
@@ -1868,6 +1886,7 @@ fn call_handler(
     args: &Map<String, Value>,
     identity: &Map<String, Value>,
     queue_only_inbox: bool,
+    pickup: &mut Option<crate::inbox::PendingSelection>,
 ) -> std::result::Result<Map<String, Value>, ToolFailure> {
     if name.starts_with("everett_agent_") {
         let cloudflare = match name {
@@ -1975,7 +1994,7 @@ fn call_handler(
         "everett_skill" => tool_skill(args),
         "everett_whoami" => tool_whoami(identity),
         "everett_directory" => tool_directory(args),
-        "everett_inbox" => tool_inbox(args, identity),
+        "everett_inbox" => prepare_inbox(args, identity, pickup),
         "everett_sent" => tool_sent(args, identity),
         "everett_status" => tool_status(args, identity),
         "everett_retry" => tool_retry(args, identity),
@@ -2051,7 +2070,12 @@ fn error_data(message: &str) -> Map<String, Value> {
     }
 }
 
-fn call_tool(params: &Map<String, Value>, launch: Option<&str>, all_tools: bool) -> std::result::Result<Map<String, Value>, Value> {
+fn call_tool(
+    params: &Map<String, Value>,
+    launch: Option<&str>,
+    all_tools: bool,
+    pickup: &mut Option<crate::inbox::PendingSelection>,
+) -> std::result::Result<Map<String, Value>, Value> {
     let gateway_account = match gateway_account() {
         Ok(account) => account,
         Err(error) => return Ok(tool_result(Map::from_iter([("error".into(), json!(error.message))]), true)),
@@ -2231,7 +2255,7 @@ fn call_tool(params: &Map<String, Value>, launch: Option<&str>, all_tools: bool)
     let outcome = if name == "everett_control" {
         tool_control(authorized.as_ref().expect("control pipeline authorized"))
     } else {
-        call_handler(name, args, &identity, hermes_queue_only_inbox(launch))
+        call_handler(name, args, &identity, hermes_queue_only_inbox(launch), pickup)
     };
     let (data, is_error) = match outcome {
         Ok(mut data) => {
@@ -2347,10 +2371,22 @@ fn result(msg_id: &Value, result: Value) -> Value {
 
 /// One JSON-RPC message in, one response out (None for notifications).
 pub fn handle(message: &Value, launch: Option<&str>) -> Option<Value> {
-    handle_request(message, launch, requires_full_catalog(launch))
+    let mut pickup = None;
+    let response = handle_request(message, launch, requires_full_catalog(launch), &mut pickup);
+    if let Some(selection) = pickup {
+        if let Err(e) = selection.finish() {
+            return Some(error(&message["id"], INTERNAL_ERROR, &e.message));
+        }
+    }
+    response
 }
 
-fn handle_request(message: &Value, launch: Option<&str>, all_tools: bool) -> Option<Value> {
+fn handle_request(
+    message: &Value,
+    launch: Option<&str>,
+    all_tools: bool,
+    pickup: &mut Option<crate::inbox::PendingSelection>,
+) -> Option<Value> {
     let Some(map) = message.as_object() else {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         return Some(error(&id, INVALID_REQUEST, "Invalid Request"));
@@ -2456,7 +2492,7 @@ fn handle_request(message: &Value, launch: Option<&str>, all_tools: bool) -> Opt
                 .unwrap_or("")
                 .to_string();
             let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(params, launch, all_tools)));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(params, launch, all_tools, pickup)));
             match outcome {
                 Ok(Ok(out)) => Some(result(&msg_id, Value::Object(out))),
                 Ok(Err(e)) => Some(error(
@@ -2505,41 +2541,44 @@ pub fn serve(launch: Option<&str>, all_tools: bool) -> i32 {
         if line.is_empty() {
             continue;
         }
-        let message: Value = match serde_json::from_str(line) {
-            Ok(m) => m,
-            Err(_) => {
-                let _ = writeln!(
-                    out,
-                    "{}",
-                    serde_json::to_string(&error(&Value::Null, PARSE_ERROR, "Parse error"))
-                        .unwrap()
-                );
-                let _ = out.flush();
-                continue;
+        let mut pickup = None;
+        let response = match serde_json::from_str::<Value>(line) {
+            Err(_) => error(&Value::Null, PARSE_ERROR, "Parse error"),
+            Ok(Value::Array(batch)) if batch.is_empty() => {
+                error(&Value::Null, INVALID_REQUEST, "Invalid Request")
+            }
+            Ok(Value::Array(batch)) => {
+                // JSON-RPC allows any execution order. Run inbox reads together last:
+                // they share one locked snapshot until the entire batch flushes, and
+                // other tools (including a reply) may need that same lock.
+                let mut order: Vec<_> = (0..batch.len()).collect();
+                order.sort_by_key(|&i| batch[i]["params"]["name"] == "everett_inbox");
+                let mut responses = vec![None; batch.len()];
+                for i in order {
+                    responses[i] = handle_request(&batch[i], launch, all_tools, &mut pickup);
+                }
+                let responses: Vec<_> = responses.into_iter().flatten().collect();
+                if responses.is_empty() {
+                    continue;
+                }
+                Value::Array(responses)
+            }
+            Ok(message) => {
+                let Some(response) = handle_request(&message, launch, all_tools, &mut pickup) else {
+                    continue;
+                };
+                response
             }
         };
-        if let Value::Array(batch) = &message {
-            if batch.is_empty() {
-                // JSON-RPC 2.0 §6: an invalid batch gets one error object, not an array.
-                let _ = writeln!(
-                    out,
-                    "{}",
-                    serde_json::to_string(&error(&Value::Null, INVALID_REQUEST, "Invalid Request"))
-                        .unwrap()
-                );
-                let _ = out.flush();
-                continue;
-            }
-            let responses: Vec<Value> = batch.iter().filter_map(|message| handle_request(message, launch, all_tools)).collect();
-            if !responses.is_empty() {
-                let _ = writeln!(out, "{}", serde_json::to_string(&responses).unwrap());
-                let _ = out.flush();
-            }
-            continue;
+        let line = serde_json::to_string(&response).expect("JSON values are serializable");
+        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            return 2;
         }
-        if let Some(response) = handle_request(&message, launch, all_tools) {
-            let _ = writeln!(out, "{}", serde_json::to_string(&response).unwrap());
-            let _ = out.flush();
+        if let Some(selection) = pickup {
+            if let Err(error) = selection.finish() {
+                eprintln!("everett: {error}");
+                return error.code;
+            }
         }
     }
     log("stop", Map::new());
