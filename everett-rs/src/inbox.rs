@@ -973,7 +973,6 @@ pub(crate) struct PendingSelection {
 struct StagedPickup {
     file: tempfile::NamedTempFile,
     ids: HashSet<String>,
-    hops: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1021,8 +1020,12 @@ impl PendingSelection {
                 Pickup::Owner => row.contains_key("peer_client") || row.contains_key("peer_reply_id") || row.contains_key("relay_device"),
                 _ => false,
             }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max();
-            let hops = hops.max(self.staged.as_ref().and_then(|prior| prior.hops));
-            self.staged = Some(StagedPickup { file, ids, hops });
+            // Another process can forward the moment it sees output. Remember the
+            // highest hop count before writing, even if acknowledgement later fails.
+            if let Some(hops) = hops {
+                record_hops_for(recipient, hops);
+            }
+            self.staged = Some(StagedPickup { file, ids });
         }
         Ok(())
     }
@@ -1035,9 +1038,6 @@ impl PendingSelection {
             let mut times = pickup_times(&self.id);
             times.extend(staged.ids.iter().cloned().map(|id| (id, at)));
             save_pickup_times(&self.id, &times);
-        }
-        if let Some(hops) = staged.hops {
-            record_hops_for(self.recipient(), hops);
         }
         Ok(staged.ids)
     }
@@ -2575,6 +2575,29 @@ mod claim_tests {
             assert_eq!(current.file_attributes(), original.file_attributes());
         }
         assert!(pending_revision(session).unwrap() != previous, "ack replacement reused the revision");
+    }
+
+    #[test]
+    fn agent_inherits_hops_before_output_even_if_pickup_is_interrupted() {
+        if !crate::test_support::isolated("inbox::claim_tests::agent_inherits_hops_before_output_even_if_pickup_is_interrupted") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("EVERETT_HOP_LIMIT", "on");
+        let recipient = Recipient::new("worker", "codex");
+        let row = post_to(recipient, "At the limit", "caller", "message", "", 3, "claude", "", None).unwrap();
+        let id = row["id"].as_str().unwrap();
+        let mut selection = select_pending(recipient, None, None).unwrap();
+        selection.stage(&[id], Pickup::Peek).unwrap();
+        assert_eq!(session_hops_for(recipient), 0);
+        selection.stage(&[id], Pickup::Agent).unwrap();
+        assert_eq!(crate::send::caller_hops_for_recipient(recipient).unwrap(), 3);
+        drop(selection);
+        assert_eq!(session_hops_for(recipient), 3);
+        assert!(read_done_ids("worker").unwrap().is_empty());
+        assert_eq!(select_pending(recipient, None, None).unwrap().items[0]["id"], id);
     }
 
     #[test]
