@@ -103,17 +103,8 @@ fn thread_names_in(root: &Path) -> HashMap<String, String> {
     names
 }
 
-pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
-    let (head, tail) = read_edges(path);
-    let meta = head
-        .iter()
-        .find(|d| d.get("type").and_then(|v| v.as_str()) == Some("session_meta"))
-        .and_then(|d| d.get("payload").and_then(|p| p.as_object()))?;
-    let (first, last) = request_ends(&head, &tail, |d| user_text(d, true));
-    let src = meta.get("source");
-    let auto = src.and_then(|v| v.as_str()) == Some("exec")
-        || src.and_then(|v| v.as_object()).map(|o| o.contains_key("subagent")).unwrap_or(false);
-    let sid = meta
+fn session_id(path: &Path, meta: &Map<String, Value>) -> Option<String> {
+    meta
         .get("id")
         .and_then(|v| v.as_str())
         .or_else(|| meta.get("session_id").and_then(|v| v.as_str()))
@@ -128,7 +119,38 @@ pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
             })
             .captures(&stem)
             .map(|c| c[1].to_string())
-        })?;
+        })
+}
+
+// Most rollouts start with session_meta. Only trust a complete first row that
+// read_edges would include in its head, including a newline exactly at CHUNK.
+fn first_row_id(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = fs::File::open(path).ok()?;
+    let limit = file.metadata().ok()?.len().min(crate::session::CHUNK as u64 + 1);
+    let mut first = Vec::new();
+    BufReader::with_capacity(2048, file.take(limit)).read_until(b'\n', &mut first).ok()?;
+    if !first.ends_with(b"\n") {
+        return None;
+    }
+    let row: Map<String, Value> = serde_json::from_slice(&first).ok()?;
+    if row.get("type")?.as_str()? != "session_meta" {
+        return None;
+    }
+    session_id(path, row.get("payload")?.as_object()?)
+}
+
+pub fn parse(path: &Path, names: &HashMap<String, String>) -> Option<Session> {
+    let (head, tail) = read_edges(path);
+    let meta = head
+        .iter()
+        .find(|d| d.get("type").and_then(|v| v.as_str()) == Some("session_meta"))
+        .and_then(|d| d.get("payload").and_then(|p| p.as_object()))?;
+    let (first, last) = request_ends(&head, &tail, |d| user_text(d, true));
+    let src = meta.get("source");
+    let auto = src.and_then(|v| v.as_str()) == Some("exec")
+        || src.and_then(|v| v.as_object()).map(|o| o.contains_key("subagent")).unwrap_or(false);
+    let sid = session_id(path, meta)?;
     let mut s = Session::new(
         "codex",
         &sid,
@@ -158,7 +180,7 @@ pub(crate) fn inbox_owner_count(id: &str) -> usize {
     let archived = paths::glob(&root.join("archived_sessions"), "*.jsonl");
     let names = HashMap::new();
     crate::inbox::owner_count(id, paths.into_iter().chain(archived).filter_map(|path| {
-        parse(&path, &names).map(|session| session.id)
+        first_row_id(&path).or_else(|| parse(&path, &names).map(|session| session.id))
     }))
 }
 
@@ -183,4 +205,20 @@ pub fn scan(since_hours: f64) -> Vec<Session> {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn owner_prefix_respects_metadata_precedence_and_head_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout-01234567-89ab-cdef-0123-456789abcdef.jsonl");
+    let meta = r#"{"type":"session_meta","payload":{"id":"target","session_id":"neighbor"}}"#;
+    for (width, expected) in [(crate::session::CHUNK, Some("target")), (crate::session::CHUNK + 1, None)] {
+        fs::write(&path, format!("{meta}{}\n", " ".repeat(width - meta.len()))).unwrap();
+        assert_eq!(first_row_id(&path).as_deref(), expected);
+        assert_eq!(parse(&path, &HashMap::new()).map(|s| s.id).as_deref(), expected);
+    }
+    fs::write(&path, format!("{{}}\n{meta}\n")).unwrap();
+    assert_eq!(first_row_id(&path), None);
+    assert_eq!(parse(&path, &HashMap::new()).unwrap().id, "target");
 }

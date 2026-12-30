@@ -717,6 +717,10 @@ fn inspect_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Opt
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(inbox_read_error(session_id, error)),
     };
+    inspect_open_inbox(&mut file, session_id, strict).map(Some)
+}
+
+fn inspect_open_inbox(file: &mut fs::File, session_id: &str, strict: bool) -> Result<InboxRead> {
     let mut raw = Vec::new();
     file.read_to_end(&mut raw).map_err(|error| inbox_read_error(session_id, error))?;
     #[cfg(test)]
@@ -735,7 +739,7 @@ fn inspect_inbox_at(source: &Path, session_id: &str, strict: bool) -> Result<Opt
             }
         }
     }
-    Ok(Some(inbox))
+    Ok(inbox)
 }
 
 fn inbox_read_error(session_id: &str, error: impl std::fmt::Display) -> EverettError {
@@ -767,6 +771,8 @@ fn verify_inbox_for_publication(
     let mut bytes = Vec::new();
     let mut retained = None;
     let key = incoming.get("local_retry_key");
+    let mut inferred = None;
+    let mut ambiguous = false;
     for line_number in 1.. {
         check_deadline(deadline)?;
         if reader.read_until(b'\n', &mut bytes)
@@ -777,17 +783,37 @@ fn verify_inbox_for_publication(
         let row = inspect_inbox_line(&bytes, session_id, line_number, false)?;
         if let (Some(key), Some(row)) = (key, row) {
             if row.get("local_retry_key") == Some(key)
-                && ["from", "from_harness", "from_hermes_profile", "to", "to_harness", "to_hermes_profile"]
+                && ["from", "from_hermes_profile", "to", "to_harness", "to_hermes_profile"]
                     .iter().all(|field| row.get(*field) == incoming.get(*field))
                 && row_is_current(&row, now())
             {
-                if row.get("text") != incoming.get("text") || row.get("relay_lineage") != incoming.get("relay_lineage") {
-                    return Err(EverettError::new(2, "Idempotency key already used for a different request. Use a new key."));
+                // An unbound caller can gain or lose its transcript across a restart.
+                // Never treat an unknown harness as a wildcard for explicit identities.
+                let prior = row.get("from_harness").and_then(Value::as_str);
+                let current = incoming.get("from_harness").and_then(Value::as_str);
+                if prior == current {
+                    retained = Some(row);
+                } else if prior == Some("") || current == Some("") {
+                    let known = if prior == Some("") { incoming } else { &row };
+                    if known.get("local_retry_inferred").and_then(Value::as_bool) != Some(true)
+                        || inferred.is_some()
+                    {
+                        ambiguous = true;
+                    }
+                    inferred = Some(row);
                 }
-                retained = Some(row);
             }
         }
         bytes.clear();
+    }
+    if retained.is_none() && ambiguous {
+        return Err(EverettError::new(2, "Cannot verify the original sender for this retry. Check the original inbox before sending again."));
+    }
+    let retained = retained.or(inferred);
+    if let Some(row) = &retained {
+        if row.get("text") != incoming.get("text") || row.get("relay_lineage") != incoming.get("relay_lineage") {
+            return Err(EverettError::new(2, "Idempotency key already used for a different request. Use a new key."));
+        }
     }
     Ok(retained)
 }
@@ -934,13 +960,20 @@ pub fn mark_done(session_id: &str, ids: &[&str]) {
 
 /// Holds one inbox snapshot and the verified owner until the caller selects
 /// the rows that fit its response.
-pub(crate) struct PendingSelection<'a> {
-    id: &'a str,
+pub(crate) struct PendingSelection {
+    id: String,
+    staged: Option<StagedPickup>,
     harness: String,
     installation: Option<Installation>,
     acknowledgments: String,
     _lock: fs::File,
     pub(crate) items: Vec<Map<String, Value>>,
+}
+
+struct StagedPickup {
+    file: tempfile::NamedTempFile,
+    ids: HashSet<String>,
+    hops: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -953,12 +986,23 @@ pub(crate) enum Pickup {
     Claim,
 }
 
-impl PendingSelection<'_> {
+impl PendingSelection {
     fn recipient(&self) -> Recipient<'_> {
-        Recipient::new(self.id, &self.harness).pinned(self.installation.as_ref())
+        Recipient::new(&self.id, &self.harness).pinned(self.installation.as_ref())
     }
 
-    pub(crate) fn reveal(&self, ids: &[&str], pickup: Pickup) -> Result<HashSet<String>> {
+    pub(crate) fn for_session(&self, id: &str, harness: &str) -> bool {
+        self.id == id && (harness.is_empty() || self.harness == harness)
+    }
+
+    pub(crate) fn staged(&self, id: &str) -> bool {
+        self.staged.as_ref().is_some_and(|prior| prior.ids.contains(id))
+    }
+
+    // Prepare the private, synced acknowledgement before exposing any output.
+    // Keep the inbox locked until the whole response has flushed. Dropping the
+    // selection on an output error leaves the old .done file untouched.
+    pub(crate) fn stage(&mut self, ids: &[&str], pickup: Pickup) -> Result<()> {
         let recipient = self.recipient();
         recipient.verify_current(true)?;
         let selected: HashSet<_> = ids.iter().copied().collect();
@@ -966,27 +1010,49 @@ impl PendingSelection<'_> {
             item["id"].as_str().is_some_and(|id| selected.contains(id))
         }).collect();
         persist_selected_context(recipient, &rows)?;
-        let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-        if pickup != Pickup::Peek && !ids.is_empty() {
-            acknowledge_locked(self.id, self.acknowledgments.clone(), &ids)?;
+        if pickup != Pickup::Peek && !rows.is_empty() {
+            let mut ids: HashSet<_> = rows.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
+            if let Some(prior) = &self.staged {
+                ids.extend(prior.ids.iter().cloned());
+            }
+            let file = prepare_acknowledgments(&self.id, self.acknowledgments.clone(), &ids)?;
             let hops = rows.iter().filter(|row| match pickup {
                 Pickup::Agent => true,
                 Pickup::Owner => row.contains_key("peer_client") || row.contains_key("peer_reply_id") || row.contains_key("relay_device"),
                 _ => false,
             }).filter_map(|row| row.get("hops").and_then(Value::as_i64)).max();
-            if let Some(hops) = hops {
-                record_hops_for(recipient, hops);
-            }
+            let hops = hops.max(self.staged.as_ref().and_then(|prior| prior.hops));
+            self.staged = Some(StagedPickup { file, ids, hops });
         }
-        Ok(ids.into_iter().map(str::to_owned).collect())
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<HashSet<String>> {
+        let Some(staged) = self.staged.take() else { return Ok(HashSet::new()) };
+        staged.file.persist(done_path(&self.id))
+            .map_err(|error| EverettError::new(2, format!("cannot save inbox acknowledgements: {error}")))?;
+        if let Some(at) = crate::delivery_status::unix_ms(now()) {
+            let mut times = pickup_times(&self.id);
+            times.extend(staged.ids.iter().cloned().map(|id| (id, at)));
+            save_pickup_times(&self.id, &times);
+        }
+        if let Some(hops) = staged.hops {
+            record_hops_for(self.recipient(), hops);
+        }
+        Ok(staged.ids)
+    }
+
+    fn claim(mut self, ids: &[&str]) -> Result<HashSet<String>> {
+        self.stage(ids, Pickup::Claim)?;
+        self.finish()
     }
 }
 
-pub(crate) fn select_pending<'a>(
-    recipient: Recipient<'a>,
+pub(crate) fn select_pending(
+    recipient: Recipient<'_>,
     message_id: Option<&str>,
     reply_to: Option<&str>,
-) -> Result<PendingSelection<'a>> {
+) -> Result<PendingSelection> {
     let target = path(recipient.id)?;
     let lock = lock_file(&target)?;
     let (harness, installation) = state_owner(recipient)?;
@@ -1005,17 +1071,17 @@ pub(crate) fn select_pending<'a>(
         .filter(|item| message_id.is_none_or(|id| item["id"].as_str() == Some(id)))
         .filter(|item| reply_to.is_none_or(|id| is_reply_to(item, id)))
         .collect();
-    Ok(PendingSelection { id: recipient.id, harness, installation, acknowledgments, _lock: lock, items })
+    Ok(PendingSelection { id: recipient.id.to_owned(), staged: None, harness, installation, acknowledgments, _lock: lock, items })
 }
 
 pub(crate) fn claim_pending(recipient: Recipient<'_>, selected: &[&str]) -> Result<HashSet<String>> {
     if selected.is_empty() {
         return Ok(HashSet::new());
     }
-    select_pending(recipient, None, None)?.reveal(selected, Pickup::Claim)
+    select_pending(recipient, None, None)?.claim(selected)
 }
 
-fn acknowledge_locked(session_id: &str, mut body: String, ids: &[&str]) -> Result<()> {
+fn prepare_acknowledgments(session_id: &str, mut body: String, ids: &HashSet<String>) -> Result<tempfile::NamedTempFile> {
     let done = done_path(session_id);
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
@@ -1024,14 +1090,8 @@ fn acknowledge_locked(session_id: &str, mut body: String, ids: &[&str]) -> Resul
         body.push_str(id);
         body.push('\n');
     }
-    crate::storage::save(&done, body.as_bytes())
-        .map_err(|error| EverettError::new(2, format!("cannot save inbox acknowledgements: {error}")))?;
-    if let Some(at) = crate::delivery_status::unix_ms(now()) {
-        let mut times = pickup_times(session_id);
-        times.extend(ids.iter().map(|id| ((*id).to_owned(), at)));
-        save_pickup_times(session_id, &times);
-    }
-    Ok(())
+    crate::storage::prepare_save(&done, body.as_bytes())
+        .map_err(|error| EverettError::new(2, format!("cannot save inbox acknowledgements: {error}")))
 }
 
 pub(crate) fn read_acknowledgments(path: &Path) -> Result<String> {
@@ -1464,7 +1524,7 @@ fn wait_reply_with_recipient(
                 return Some(item);
             }
             let selection = select_pending(sender, Some(id), None).ok()?;
-            if selection.items.first() == Some(&item) && selection.reveal(&[id], Pickup::Claim).ok()?.contains(id) {
+            if selection.items.first() == Some(&item) && selection.claim(&[id]).ok()?.contains(id) {
                 return Some(item);
             }
         }
@@ -1556,6 +1616,7 @@ fn label_external(message: &mut Map<String, Value>) {
 
 pub fn consumption_message(mut message: Map<String, Value>) -> Map<String, Value> {
     message.remove("local_retry_key");
+    message.remove("local_retry_inferred");
     message.remove("from_hermes_profile");
     message.remove("to_hermes_profile");
     if external(&message) {
@@ -1974,32 +2035,50 @@ fn rewrite_compacted_file(target: &Path, body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+// A rewrite also repairs permissions and detaches shared files. Only skip it
+// when the file we just read already has the properties of a fresh queue.
+#[cfg(unix)]
+fn can_keep_queue(file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|meta| {
+        meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() }
+    }) && crate::storage::file_is_private(file)
+}
+
+// Preserve the existing rewrite where we cannot also verify the link count.
+#[cfg(not(unix))]
+fn can_keep_queue(_file: &fs::File) -> bool {
+    false
+}
+
 /// Shrink this session's files under its lock: drop expired records only —
 /// delivered records stay so reply_to lookups still resolve — prune .done to
 /// ids still on disk.
-fn compact(session_id: &str, target: &Path, messages: Vec<Map<String, Value>>) {
+fn compact(session_id: &str, target: &Path) {
+    let Ok(mut file) = crate::storage::open_regular_read(target) else { return };
+    let Ok(inbox) = inspect_open_inbox(&mut file, session_id, true) else { return };
     let Ok(done) = read_acknowledgments(&done_path(session_id)) else { return };
     let done: HashSet<&str> = done.split_whitespace().collect();
     let now = now();
-    let kept: Vec<Map<String, Value>> = messages
-        .into_iter()
-        .filter(|m| {
-            let ts = m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            now - ts < TTL
-        })
-        .collect();
+    let mut kept = inbox.rows;
+    let count = kept.len();
+    kept.retain(|message| row_is_current(message, now));
+    let rewrite = kept.len() != count || !can_keep_queue(&file);
+    drop(file);
+    if rewrite {
+        let body: String = kept.iter()
+            .filter_map(|m| serde_json::to_string(m).ok())
+            .map(|s| s + "\n")
+            .collect();
+        if rewrite_compacted_file(target, &body).is_err() {
+            return;
+        }
+    }
+    // Retired receipts may remain from a previous interrupted cleanup.
     let keep_ids: HashSet<&str> = kept
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
         .collect();
-    let body: String = kept
-        .iter()
-        .filter_map(|m| serde_json::to_string(m).ok())
-        .map(|s| s + "\n")
-        .collect();
-    if rewrite_compacted_file(target, &body).is_err() {
-        return;
-    }
     let _ = t3_dispatch::forget_retired_dispatches(session_id, &keep_ids, target);
     let live_done: Vec<&str> = done.iter().copied().filter(|id| keep_ids.contains(id)).collect();
     if live_done.len() != done.len() {
@@ -2062,17 +2141,26 @@ pub(crate) fn housekeep(session_id: &str) {
         // sent in between would be erased. If a sender or another hook holds it, tidy later.
         let guard = open_lock(&target).ok().filter(|lock| fs2::FileExt::try_lock_exclusive(lock).is_ok());
         if guard.is_some() {
-            if let Ok(Some(messages)) = read_inbox_if_present(session_id, true) {
-                compact(session_id, &target, messages.rows);
-            }
+            compact(session_id, &target);
         }
     }
     reap_stale(now());
 }
 
 pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> String {
-    let Ok(selection) = select_pending(recipient, None, None) else {
-        return String::new();
+    let (text, selection) = prepare_injection(recipient, excluded);
+    if let Some(selection) = selection {
+        if let Err(error) = selection.finish() {
+            eprintln!("everett: {error}");
+            return String::new();
+        }
+    }
+    text
+}
+
+pub(crate) fn prepare_injection(recipient: Recipient<'_>, excluded: &HashSet<String>) -> (String, Option<PendingSelection>) {
+    let Ok(mut selection) = select_pending(recipient, None, None) else {
+        return (String::new(), None);
     };
     let pending: Vec<_> = selection.items.iter()
         .filter(|m| !m["id"].as_str().is_some_and(|id| excluded.contains(id)))
@@ -2080,12 +2168,13 @@ pub(crate) fn take_for(recipient: Recipient<'_>, excluded: &HashSet<String>) -> 
     let (text, ids) = render_for(&pending, None, Some(selection.recipient()));
     if !ids.is_empty() {
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-        if let Err(error) = selection.reveal(&ids, Pickup::Agent) {
-            eprintln!("everett: {}", error.message);
-            return String::new();
+        if let Err(error) = selection.stage(&ids, Pickup::Agent) {
+            eprintln!("everett: {error}");
+            return (String::new(), None);
         }
+        return (text, Some(selection));
     }
-    text
+    (text, None)
 }
 
 pub fn live_path(session_id: &str) -> PathBuf {
@@ -2444,6 +2533,14 @@ mod claim_tests {
     }
 
     #[test]
+    fn compaction_replaces_a_hard_linked_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        fs::hard_link(queue.path(), dir.path().join("alias")).unwrap();
+        assert!(!can_keep_queue(queue.as_file()));
+    }
+
+    #[test]
     fn pending_revision_detects_equal_length_ack_replacement_with_preserved_timestamps() {
         if !crate::test_support::isolated("inbox::claim_tests::pending_revision_detects_equal_length_ack_replacement_with_preserved_timestamps") {
             return;
@@ -2478,6 +2575,59 @@ mod claim_tests {
             assert_eq!(current.file_attributes(), original.file_attributes());
         }
         assert!(pending_revision(session).unwrap() != previous, "ack replacement reused the revision");
+    }
+
+    #[test]
+    fn interrupted_pickup_redelivers_the_same_id_to_one_reader() {
+        if !crate::test_support::isolated("inbox::claim_tests::interrupted_pickup_redelivers_the_same_id_to_one_reader") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("EVERETT_HOME", home.path());
+        std::env::set_var("HOME", home.path());
+        let recipient = Recipient::new(HUMAN, "");
+        let send = |text| post(HUMAN, text, "worker", "message", "", 0, "claude", "", None).unwrap();
+        let earlier = send("Already acknowledged");
+        let earlier_id = earlier["id"].as_str().unwrap();
+        let acknowledged = claim_pending(recipient, &[earlier_id]).unwrap();
+        assert_eq!(acknowledged, HashSet::from([earlier_id.to_owned()]));
+        let queued = send("Check the build");
+        let id = queued["id"].as_str().unwrap();
+        let original = fs::read(path(HUMAN).unwrap()).unwrap();
+
+        // The consumer received the response, but stopped before publishing the acknowledgement.
+        let receive = || prepare_injection(recipient, &HashSet::new());
+        let (response, selection) = receive();
+        let selection = selection.unwrap();
+        assert!(selection.staged(id));
+        assert!(response.contains(id) && response.contains("Check the build"));
+        assert!(!response.contains(earlier_id));
+        drop(selection);
+        assert_eq!(read_done_ids(HUMAN).unwrap(), acknowledged);
+
+        // Only one competing reader can complete the retry. Neither can take the earlier row.
+        let gate = std::sync::Barrier::new(2);
+        let retry = || {
+            gate.wait();
+            let (response, selection) = receive();
+            if let Some(selection) = selection {
+                assert!(response.contains(id) && response.contains("Check the build"));
+                assert!(!response.contains(earlier_id));
+                assert_eq!(selection.finish().unwrap(), HashSet::from([id.to_owned()]));
+                true
+            } else {
+                assert!(response.is_empty());
+                false
+            }
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(retry);
+            let received = retry();
+            assert_ne!(received, other.join().unwrap());
+        });
+        assert_eq!(read_done_ids(HUMAN).unwrap(), HashSet::from([earlier_id.to_owned(), id.to_owned()]));
+        assert!(select_pending(recipient, None, None).unwrap().items.is_empty());
+        assert_eq!(fs::read(path(HUMAN).unwrap()).unwrap(), original);
     }
 
     #[test]
@@ -2784,8 +2934,9 @@ fn hermes_peek_fails_if_verification_becomes_unavailable_after_selection() {
     post_to(to, "sealed", HUMAN, "message", "", 1, "", "", Some(Map::from_iter([
         ("relay_message_id".into(), json!("signed-parent"))
     ]))).unwrap();
-    let selected = select_pending(to, None, None).unwrap();
+    let mut selected = select_pending(to, None, None).unwrap();
     assert_eq!(selected.items.len(), 1);
     db.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    assert!(selected.reveal(&[selected.items[0]["id"].as_str().unwrap()], Pickup::Peek).is_err());
+    let id = selected.items[0]["id"].as_str().unwrap().to_owned();
+    assert!(selected.stage(&[&id], Pickup::Peek).is_err());
 }

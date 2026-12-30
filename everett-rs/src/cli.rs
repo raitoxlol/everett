@@ -1319,31 +1319,34 @@ pub fn cmd_inbox(args: &InboxArgs) -> i32 {
             }
         };
     }
-    let selection = match crate::inbox::select_pending(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
+    let mut selection = match crate::inbox::select_pending(recipient, args.message.as_deref(), args.reply_to.as_deref()) {
         Ok(selection) => selection,
         Err(error) => {
             eprintln!("everett: {error}");
             return error.code;
         }
     };
-    let items = &selection.items;
-    let viewed_ids: Vec<_> = items.iter().filter_map(|row| row["id"].as_str()).collect();
+    let ids: Vec<_> = selection.items.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
+    let viewed_ids: Vec<_> = ids.iter().map(String::as_str).collect();
     use crate::inbox::Pickup;
     let pickup = if args.peek { Pickup::Peek } else if caller.is_empty() { Pickup::Owner } else { Pickup::Agent };
-    if let Err(error) = selection.reveal(&viewed_ids, pickup) {
-        eprintln!("everett: {error}");
-        return error.code;
-    }
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"session": sid, "messages": items.iter().cloned().map(crate::inbox::consumption_message).collect::<Vec<_>>()})).unwrap_or_default()
-        );
-        return 0;
+    let result = selection.stage(&viewed_ids, pickup).and_then(|()| {
+        write_inbox(sid, &selection.items, args.json)
+            .map_err(|error| crate::error::EverettError::new(2, format!("cannot write inbox: {error}")))?;
+        selection.finish()
+    });
+    report(result, |_| {})
+}
+
+fn write_inbox(sid: &str, items: &[Map<String, Value>], json: bool) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    if json {
+        let messages = items.iter().cloned().map(crate::inbox::consumption_message).collect::<Vec<_>>();
+        writeln!(out, "{}", serde_json::to_string_pretty(&json!({"session": sid, "messages": messages}))?)?;
+        return out.flush();
     }
     if items.is_empty() {
-        println!("inbox {}: empty", sid);
-        return 0;
+        writeln!(out, "inbox {}: empty", sid)?;
     }
     for m in items {
         let kind = match m.get("kind").and_then(|v| v.as_str()) {
@@ -1351,17 +1354,17 @@ pub fn cmd_inbox(args: &InboxArgs) -> i32 {
             Some("event") => "event".to_string(),
             _ => "message".to_string(),
         };
-        println!(
+        writeln!(out,
             "{}  {} ago  from {}  ({})",
             m.get("id").and_then(|v| v.as_str()).unwrap_or(""),
             ago(m.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0)),
             m.get("from").and_then(|v| v.as_str()).unwrap_or(""),
             kind
-        );
+        )?;
         let text = crate::inbox::consumption_text(m);
-        println!("  {}", text.replace('\n', "\n  "));
+        writeln!(out, "  {}", text.replace('\n', "\n  "))?;
     }
-    0
+    out.flush()
 }
 
 pub fn cmd_event(kind: &str, message: &str, session: Option<&str>, project: Option<&str>) -> i32 {

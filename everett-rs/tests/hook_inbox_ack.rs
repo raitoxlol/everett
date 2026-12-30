@@ -269,3 +269,46 @@ fn claude_hook_compaction_keeps_inbox_files_private() {
         assert!(hook().is_empty());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn idle_hook_keeps_a_current_private_queue_but_prunes_retired_acknowledgments() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fx = fixture();
+    let body = jsonl(&[json!({
+        "id":"request", "kind":"message", "from":"caller", "to":"worker", "to_harness":"claude",
+        "text":"Check the build", "ts":everett::session::now()
+    })]);
+    let queue = fx.write(".everett/inbox/worker.jsonl", &body);
+    fs::set_permissions(&queue, fs::Permissions::from_mode(0o600)).unwrap();
+    let done = fx.write(".everett/inbox/worker.done", "request\nretired\n");
+    let original = fs::File::open(&queue).unwrap();
+
+    for _ in 0..2 {
+        assert!(run_claude_inbox_hook(&fx).is_empty());
+        assert_eq!(fs::read_to_string(&done).unwrap(), "request\n");
+        assert_eq!(fs::read_to_string(&queue).unwrap(), body);
+        assert_eq!(fs::metadata(&queue).unwrap().ino(), original.metadata().unwrap().ino());
+    }
+
+    fs::set_permissions(&queue, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(run_claude_inbox_hook(&fx).is_empty());
+    assert_eq!(fs::metadata(&queue).unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn idle_hook_still_removes_expired_messages_and_their_receipts() {
+    let fx = fixture();
+    let row = |id, ts| json!({
+        "id":id, "kind":"message", "from":"caller", "to":"worker", "to_harness":"claude",
+        "text":"Check the build", "ts":ts
+    });
+    let current = row("current", everett::session::now());
+    let queue = fx.write(".everett/inbox/worker.jsonl", &jsonl(&[row("old", 1.0), current.clone()]));
+    let done = fx.write(".everett/inbox/worker.done", "old\ncurrent\n");
+    assert!(run_claude_inbox_hook(&fx).is_empty());
+    assert_eq!(fs::read_to_string(done).unwrap(), "current\n");
+    let retained: Value = serde_json::from_slice(&fs::read(queue).unwrap()).unwrap();
+    assert_eq!(retained, current);
+}

@@ -308,12 +308,28 @@ request is `unconfirmed` until its retry window ends, then `expired` unless a
 stronger local observation exists. Expiry does not rule out an earlier pickup or
 reply. Status queries do not rewrite local receipts or establish task success.
 
-`everett_inbox(peek=true)` leaves messages unread. A normal `everett_inbox` call
-or an accepting hook marks the returned message ids consumed so they do not
-appear again. Records remain available for `reply_to` lookup until expiry.
-Normal inbox reads claim messages under the inbox lock before returning them, and
-hooks persist pickup acknowledgement before returning work. If acknowledgement fails,
-the hook does not return that work. Peek remains non-consuming.
+### Local pickup and retries
+
+Local pickup has **at-least-once** semantics while a message is eligible and
+the recipient keeps retrying. The CLI, stdio MCP and inbox hooks hold the
+inbox lock while they select messages, flush the response and record the
+returned IDs in `.done`. A peek leaves the messages pending.
+
+- If the write fails, the selected IDs remain pending. A reader may have seen
+  part of the response.
+- If output succeeds but the process stops before recording pickup, a retry
+  can return the **same ID**. There is still one queued request. Check what
+  already ran before repeating a side effect.
+- Once pickup is recorded, competing readers skip those IDs. Other pending
+  messages remain eligible. Records stay available for replies until expiry.
+  Status can show `picked_up: true` with `picked_up_at_ms: null` if the process
+  stopped before saving the optional timestamp. The pickup still counts.
+
+For a sender retry, reuse the original destination, sender identity, text and
+idempotency key. The key prevents another queue entry during the seven-day
+retention period. A successful flush only means Everett wrote the response.
+The receiving app can still stop before acting on it. Confirm completion
+with a reply or the result of the requested work.
 
 New messages queued for a resolved session record the recipient's harness and
 exact session ID. Everett checks both when peeking, claiming, and replying.

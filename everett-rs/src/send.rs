@@ -1170,6 +1170,9 @@ pub fn sender_info_as(caller: Option<&str>, caller_harness: Option<&str>) -> Map
     out.insert("sender".into(), json!(sid));
     out.insert("from_harness".into(), json!(harness));
     out.insert("from_card".into(), json!(card));
+    if caller.harness.is_empty() && crate::harness::NATIVE.contains(&harness) && harness != "hermes" {
+        out.insert("inferred_harness".into(), json!(true));
+    }
     out
 }
 
@@ -1394,7 +1397,11 @@ fn post_inbox_message(
     }
     let mut metadata = context.as_ref().and_then(inbox::forward_provenance);
     if let Some(key) = key {
-        metadata.get_or_insert_with(Map::new).insert("local_retry_key".into(), json!(key));
+        let metadata = metadata.get_or_insert_with(Map::new);
+        metadata.insert("local_retry_key".into(), json!(key));
+        if who.contains_key("inferred_harness") {
+            metadata.insert("local_retry_inferred".into(), json!(true));
+        }
     }
     if let Some(installation) = installation.as_ref() {
         metadata.get_or_insert_with(Map::new).insert("from_hermes_profile".into(), json!(installation));

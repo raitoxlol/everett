@@ -602,7 +602,7 @@ pub(crate) fn retire(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prepare_save(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+pub(crate) fn prepare_save(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().ok_or_else(|| bad("missing parent"))?;
     #[cfg(unix)]
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;

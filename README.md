@@ -625,11 +625,20 @@ or pass `idempotency_key` to the local stdio `everett_send` tool with `mode: "in
 Use a full session ID. For seven days the same sender, recipient and key return the original
 message ID, even after pickup. Retries report `replayed: true` and skip a second webhook.
 Changing the text requires a new key. Each recipient has a separate key scope.
+Keep the sender session ID and any explicit harness binding stable across retries.
+If a transcript appears or disappears, Everett can still match an inferred sender.
+If the original sender is ambiguous, check the inbox before trying again.
 
 Local inboxes use `~/.everett/inbox/SESSION.jsonl` and record pickups in `SESSION.done`.
 Pending messages expire after seven days. Hooks can deliver up to five messages at once,
-with 2,000 characters per message and a 6,000-character batch budget. Only the selected
-messages are marked delivered. Headless send runs skip inbox pickup. The optional
+with 2,000 characters per message and a 6,000-character batch budget.
+
+**Local pickup can repeat a message.** The CLI, stdio MCP and inbox hooks write the
+response before recording pickup. If a reader stops between those steps, the next
+reader can receive the same ID. Use the message ID to check for completed work
+before repeating an action. See [local pickup and retries](docs/message-delivery.md#local-pickup-and-retries).
+
+Headless send runs skip inbox pickup. The optional
 [hop limit](docs/hop-limit.md) defaults to off and allows three hops when enabled with `on`.
 
 **Private local storage (Unix).** Inbox compaction, live-record, and event-state writes use same-directory temporary files created with mode `0600` before writing, then atomically persist replacements. Compaction replaces the session `.jsonl` and `.done` files. Live-record replacements are at `~/.everett/inbox/live/<session-id>.json` (or `$EVERETT_HOME/.everett/inbox/live/` when `EVERETT_HOME` is set). The `live/` directory is created with mode `0700` and has group/other permission bits removed; associated lock files request mode `0600` at creation and reapply it when opened. Event-state replacements are the per-session `~/.everett/state/<session-id>.json` files and `~/.everett/subscriptions.json`; their directories keep their existing permissions.
